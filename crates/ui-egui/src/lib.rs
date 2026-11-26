@@ -36,6 +36,7 @@ mod document;
 pub mod elide;
 mod external_results;
 pub mod feature_graph;
+pub mod ffs_panel;
 pub mod fields;
 pub mod files;
 #[cfg(not(target_arch = "wasm32"))]
@@ -156,6 +157,8 @@ pub struct UiState {
     /// The status bar along the window's bottom edge (Settings › General › Window; off by default,
     /// remembered per user).
     pub status_bar: bool,
+    /// The Fitness-for-Service (FFS / FAD) panel (bottom).
+    pub show_ffs: bool,
     /// The mouse navigation preset ([`navigation::NAV_PRESETS`] id; remembered per user).
     pub nav_preset: String,
     /// The wheel zooms the other way (remembered per user).
@@ -197,6 +200,7 @@ impl Default for UiState {
             history_dock: shell::HistoryDock::default(),
             legend_anchor: shell::LegendAnchor::default(),
             status_bar: false,
+            show_ffs: false,
             nav_preset: navigation::DEFAULT_PRESET.into(),
             reverse_zoom: false,
             navigation: navigation::NavSettings::default(),
@@ -475,6 +479,7 @@ struct CachedCrackFront {
     symmetric: Option<bool>,
     rings: Option<usize>,
     interaction_integral: Option<bool>,
+    every_step: Option<bool>,
     function_type: String,
 }
 
@@ -494,11 +499,12 @@ impl CachedCrackFront {
         let symmetric = obj.get("symmetric").and_then(Value::as_bool);
         let rings = obj.get("rings").and_then(Value::as_u64).and_then(|r| usize::try_from(r).ok()).filter(|r| (1..=20).contains(r));
         let interaction_integral = obj.get("interaction_integral").and_then(Value::as_bool);
+        let every_step = obj.get("every_step").and_then(Value::as_bool);
         let function_type = match obj.get("function_type").and_then(Value::as_str) {
             Some("front_average") => "front_average".to_string(),
             _ => "pointwise".to_string(),
         };
-        Some(Self { set, normal, symmetric, rings, interaction_integral, function_type })
+        Some(Self { set, normal, symmetric, rings, interaction_integral, every_step, function_type })
     }
 
     fn to_json(&self) -> Value {
@@ -515,6 +521,9 @@ impl CachedCrackFront {
         }
         if let Some(ii) = self.interaction_integral {
             obj.insert("interaction_integral".into(), json!(ii));
+        }
+        if let Some(es) = self.every_step {
+            obj.insert("every_step".into(), json!(es));
         }
         obj.insert("function_type".into(), json!(self.function_type));
         Value::Object(obj)
@@ -601,6 +610,8 @@ pub struct ModelApp {
     pub xy: Option<XyPlot>,
     /// Reference-coordinate path editor; numerical samples remain engine session state.
     pub path_editor: Option<path_panel::Editor>,
+    /// Container-agnostic FFS crack-front and API 579 FAD state.
+    pub(crate) ffs: Option<ffs_panel::FfsState>,
     /// The last command reply with more to it than its status line, shown in the context panel.
     pub reply: Option<reply::Reply>,
     /// The Feature Graph rows opened to their details: (body, feature id).
@@ -834,6 +845,7 @@ impl ModelApp {
             fluid_forces: None,
             xy: None,
             path_editor: None,
+            ffs: None,
             reply: None,
             features_open: Default::default(),
             results_shown: false,
@@ -1045,8 +1057,8 @@ impl ModelApp {
             self.dialog = None;
         }
         // The results display commands reply with what is shown, which the viewport shows.
-        // The reaction sums and the forces show in the results panel, not the context panel.
-        let in_panel = matches!(id, "results.reactions" | "results.fluid.forces");
+        // The reaction sums, the forces, and FFS show in their own panels, not the context panel.
+        let in_panel = matches!(id, "results.reactions" | "results.fluid.forces" | "results.ffs");
         let display = (id.starts_with("results.") && !in_panel && id != "results.read") || id == "solve.run";
         // The reaction sums show in the results panel, however they were asked for.
         if id == "results.reactions"
@@ -1059,6 +1071,19 @@ impl ModelApp {
             && let Some(step) = params.get("step").and_then(Value::as_str)
         {
             self.fluid_forces = Some((step.to_string(), r.as_ref().ok().cloned()));
+        }
+        if id == "results.clear" && r.is_ok() {
+            self.ffs = None;
+            self.ui.show_ffs = false;
+        }
+        if id == "results.ffs"
+            && params.get("path").is_none()
+            && let Ok(v) = &r
+            && let Some(ffs) = self.ffs.as_mut()
+            && let Ok(report) = serde_json::from_value::<fieldcraft_engine::ffs::FfsReport>(v.clone())
+        {
+            ffs.cached_report = Some(report);
+            ffs.last_error = None;
         }
         // The XY plot's series, however it was asked for; the panel opens on it.
         if id == "results.xy" && (r.is_ok() || params.get("path").is_none()) {
@@ -1131,9 +1156,9 @@ impl ModelApp {
             return;
         }
         // A reply reads as one line; the whole of a rich one shows in the context panel (the
-        // reaction sums have their own place in the results panel).
+        // reaction sums and FFS assessment have their own panels).
         let mut line = format!("{label}: {}", reply::summary_in(id, v, Some(self.session.units())));
-        let in_panel = matches!(id, "results.reactions" | "results.fluid.forces");
+        let in_panel = matches!(id, "results.reactions" | "results.fluid.forces" | "results.ffs");
         if reply::is_rich(v) && !(in_panel && self.plot().is_some()) {
             line.push_str(" (details in the panel)");
             // Kept with their units: a live reply runs again in whatever units are shown then.
@@ -3313,6 +3338,7 @@ impl ModelApp {
         let rest = ui.available_rect_before_wrap();
         let prepared = self.with_panels(|app, panels| panels.prepare(app, ui, rest)).unwrap_or(false);
         let mut over = ui.new_child(egui::UiBuilder::new().id_salt("fc_shell_cards").max_rect(rest));
+        ffs_panel::panel(self, &mut over);
         context::panel(self, &mut over);
         let view = over.available_rect_before_wrap();
         let mut viewport = ui.new_child(egui::UiBuilder::new().id_salt("fc_shell_view").max_rect(view));
@@ -5767,6 +5793,16 @@ mod tests {
         app.run("warp3d.check", json!({"crack_front": {"set": "cf_old", "rings": 6, "symmetric": true}})).unwrap();
         assert_eq!(app.active_crack_front.as_ref().map(|c| c.set.as_str()), Some("cf_old"));
 
+        // `every_step` survives CachedCrackFront round-trip on WARP3D deck.write / solve forms.
+        app.active_crack_front = CachedCrackFront::from_json(&json!({
+            "set": "cf_old",
+            "rings": 6,
+            "symmetric": true,
+            "every_step": true,
+            "function_type": "pointwise"
+        }));
+        assert_eq!(app.active_crack_front.as_ref().and_then(|c| c.every_step), Some(true));
+
         app.run("model.rename", json!({"kind": "set", "from": "cf_old", "to": "cf_new"})).unwrap();
         assert_eq!(app.active_crack_front.as_ref().map(|c| c.set.as_str()), Some("cf_new"));
 
@@ -5774,6 +5810,7 @@ mod tests {
         app.open_form("warp3d.check", json!({}));
         let check_params: Value = serde_json::from_str(&app.dialog.as_ref().unwrap().text).unwrap();
         assert_eq!(check_params["crack_front"]["set"], "cf_new");
+        assert_eq!(check_params["crack_front"]["every_step"], true);
         assert!(check_params.get("crack_face").is_none_or(Value::is_null));
 
         app.open_form("deck.write", json!({"format": "warp3d"}));

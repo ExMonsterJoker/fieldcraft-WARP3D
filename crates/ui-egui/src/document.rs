@@ -75,6 +75,7 @@ impl ModelApp {
             fluid_forces,
             xy,
             path_editor,
+            ffs,
             reply,
             features_open,
             results_shown: shown,
@@ -186,6 +187,7 @@ impl ModelApp {
         *fluid_forces = None;
         *xy = None;
         *path_editor = None;
+        *ffs = None;
         *reply = None;
         features_open.clear();
         // The new document's stage chose the workspace: results it opens with bring no tab.
@@ -246,6 +248,7 @@ impl UiState {
             history_dock: _,
             legend_anchor: _,
             status_bar: _,
+            show_ffs,
             nav_preset: _,
             reverse_zoom: _,
             navigation: _,
@@ -256,6 +259,7 @@ impl UiState {
             menu,
         } = self;
         *menu = None;
+        *show_ffs = false;
         if let Some(tab) = tab {
             self.select_tab(tab);
         }
