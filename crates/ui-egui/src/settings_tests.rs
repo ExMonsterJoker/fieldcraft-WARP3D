@@ -1065,3 +1065,16 @@ fn the_window_opens_in_the_day_theme_while_the_system_is_unknown() {
     let app = app(&prefs);
     assert!(!app.ui.dark, "no Dark-to-Light flash");
 }
+
+#[test]
+fn warp3d_bin_is_refused_over_control_and_excluded_from_describe() {
+    let prefs = Temp::new("warp3d-bin");
+    let mut app = app(&prefs);
+    app.set_warp3d_bin(Some("/tmp/custom-warp3d".into()));
+    let shown = describe(&app);
+    assert!(shown["values"].get("warp3d_bin").is_none(), "describe must never expose warp3d_bin: {shown}");
+
+    let err = from_control(&mut app, &json!({"page": "general", "set": {"warp3d_bin": "/tmp/evil"}})).unwrap_err();
+    assert!(err.contains("warp3d_bin") && err.contains("control channel"), "{err}");
+    assert_eq!(app.prefs.warp3d_bin.as_deref(), Some("/tmp/custom-warp3d"));
+}

@@ -29,9 +29,13 @@ pub use cmd::replace::{MESHERS, Replacement, replacement, thousands};
 pub use cmd::spacemouse_driver::use_installed_driver_folder;
 pub use cmd::update::enable_checks as enable_update_checks;
 pub use cmd::{DeckFormatInfo, deck_format_info};
+pub use cmd::{effective_structural_backend, warp3d_binary_status, warp3d_check_preview, warp3d_quick_note};
 /// Write an output (a picture, an export) where a user named, never over a model or design.
 pub use fieldcraft_io::fs::write_output;
 pub use fieldcraft_io::{Item as ViewItem, ItemKind};
+pub use fieldcraft_warp3d::{
+    CheckScope, DiagnosticSeverity, Warp3dBinarySource, Warp3dBinaryStatus, Warp3dCheckReport, Warp3dDiagnostic, Warp3dQuickNote,
+};
 pub mod history;
 pub mod linearise;
 pub mod path;
@@ -496,6 +500,9 @@ pub struct Session {
     /// neither journalled, saved with the model nor undone; a file replacing the session keeps
     /// them. The desktop app keeps them in its preferences and applies them to the device.
     pub spacemouse: fieldcraft_spacemouse::DevicePrefs,
+    /// Desktop-only WARP3D executable override path hydrated from host preferences. Never
+    /// serialized in `.fieldcraft` files, recorded in the journal, or exposed to commands/MCP.
+    pub warp3d_bin: Option<std::path::PathBuf>,
 }
 
 impl Session {
@@ -874,7 +881,6 @@ impl Session {
         self.results.get(step).filter(|(revision, _)| *revision == self.revision).map(|(_, r)| r)
     }
 
-<<<<<<< HEAD
     /// The imported result frames, including their own sampling geometry.
     pub fn external_results(&self) -> Option<&fieldcraft_io::external::Series> {
         self.external.as_deref()
@@ -1067,6 +1073,7 @@ impl Session {
             run: self.run.clone(),
             solver_diagnostics: self.solver_diagnostics.clone(),
             origin: self.origin,
+            warp3d_bin: self.warp3d_bin.clone(),
             ..Session::default()
         }
     }
@@ -1096,7 +1103,6 @@ impl Session {
         if let Some((domains, crack_set_name)) = fracture {
             self.store_fracture_results(step, domains, crack_set_name.as_deref());
         }
->>>>>>> 61183d6d (warp3d: add Stage 1-4 crate, core solids, runner, fracture parser, and engine/UI integration)
     }
 
     /// The path to use for `access` to the file at `path`, checked against [`Session::file_access`].
@@ -1135,6 +1141,7 @@ impl Session {
             default_units: self.default_units.clone(),
             camera_requests: self.camera_requests,
             spacemouse: self.spacemouse,
+            warp3d_bin: self.warp3d_bin.clone(),
             ..Session::default()
         }
     }
@@ -1298,7 +1305,7 @@ mod tests {
     fn command_ids_are_unique_and_well_formed() {
         let mut ids: Vec<&str> = commands().iter().map(|c| c.id).collect();
         for id in &ids {
-            assert!(id.split('.').count() >= 2 && id.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_'), "{id}");
+            assert!(id.split('.').count() >= 2 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_'), "{id}");
         }
         ids.sort_unstable();
         let n = ids.len();
@@ -1403,6 +1410,13 @@ mod tests {
             json!({"outline": [[0, 0], [10, 0], [10, 10], [0, 10]], "holes": [[[1e308, 0], [0, 1], [1, 1]]], "size": 1e-300}),
             json!({"outline": [[0, 0], [10, 0], [10, 10], [0, 10]], "size": 1e-9, "max_elements": 4}),
             json!({"outline": [[0, 0], [10, 0], [10, 10], [0, 10]], "holes": [[[1, 1], [2, 1], [1, 2]]], "size": 2, "max_elements": 1000}),
+            // WARP3D pre-flight check hostile inputs.
+            json!({"step": 123}),
+            json!({"step": "x".repeat(100_000)}),
+            json!({"crack_face": []}),
+            json!({"crack_face": "x".repeat(100_000)}),
+            json!({"crack_front": "bad"}),
+            json!({"crack_front": {"set": null, "normal": [f64::NAN, 0, 1], "rings": -5}}),
             // Stress classification lines.
             json!({"step": "Bend", "from": [f64::NAN, 0, 0], "to": [1, 0, 0]}),
             json!({"step": "Bend", "from": [1e308, 0, 0], "to": [-1e308, 0, 0]}),
@@ -1915,5 +1929,19 @@ mod tests {
         let failure = run.failure.unwrap();
         assert_eq!(failure.to_json(), json!({"step": 2, "error": "no `command`"}));
         assert_eq!(failure.into_error().to_string(), "step 2: no `command`");
+    }
+
+    #[test]
+    fn warp3d_bin_survives_engine_session_propagation_paths() {
+        let custom = std::path::PathBuf::from("/opt/warp3d-custom/bin/warp3d");
+        let mut s = Session { warp3d_bin: Some(custom.clone()), ..Session::default() };
+
+        assert_eq!(s.lightweight_solve_session().warp3d_bin.as_ref(), Some(&custom));
+        assert_eq!(s.empty_like().warp3d_bin.as_ref(), Some(&custom));
+        assert_eq!(s.empty_like_preserving_units().warp3d_bin.as_ref(), Some(&custom));
+
+        let replacement = Session::default();
+        s.replace_with(replacement);
+        assert_eq!(s.warp3d_bin.as_ref(), Some(&custom));
     }
 }
