@@ -980,6 +980,7 @@ pub static CATALOGUE: &[Capability] = &[
         "Open an external result grid or PVD time series and keep it with the model",
         &["results.external.view"],
     ),
+    ready("results.read", "Read Results", Results, "Files", "Read external solver results (WARP3D flat files) into the session"),
     soon("results.convergence", "Convergence", Results, "Files", "M9", "Mesh convergence studies"),
     // ---- Tools ----
     // Renaming starts from a definition's item menu (Rename…); the search finds it here too.

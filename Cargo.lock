@@ -2199,6 +2199,7 @@ dependencies = [
  "fieldcraft-solver",
  "fieldcraft-spacemouse",
  "fieldcraft-update",
+ "fieldcraft-warp3d",
  "libm",
  "log",
  "png",
@@ -2524,6 +2525,17 @@ dependencies = [
  "thiserror 2.0.21",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "fieldcraft-warp3d"
+version = "0.9.0"
+dependencies = [
+ "fieldcraft-model",
+ "fieldcraft-solver",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

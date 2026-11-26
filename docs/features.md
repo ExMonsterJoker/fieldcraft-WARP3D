@@ -184,6 +184,7 @@ the control channel and AI agents over MCP (docs/mcp.md) run the same commands.
 | Files | Export VTU — Write a solved step as VTK unstructured grids for ParaView | ready | `results.export.vtu`, `results.export.animation`, `results.render.save`, `results.render.delete` |
 | Files | OpenFOAM Results — Read the results of an OpenFOAM case written from a fluid step, as the step's results for viewing | ready | `results.openfoam` |
 | Files | Import VTU — Open an external result grid or PVD time series and keep it with the model | ready | `results.import.vtu`, `results.external.view` |
+| Files | Read Results — Read external solver results (WARP3D flat files) into the session | ready | `results.read` |
 | Files | Convergence — Mesh convergence studies | coming soon (M9) |  |
 
 ## Tools

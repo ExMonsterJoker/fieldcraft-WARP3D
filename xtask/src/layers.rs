@@ -52,6 +52,7 @@ pub const TABLE: &[(&str, Class)] = &[
     // L2: solvers.
     ("solver", Class::Layer(2)),
     ("explicit", Class::Layer(2)),
+    ("warp3d", Class::Layer(2)),
     ("lbm", Class::Layer(2)),
     ("fcm", Class::Layer(2)),
     ("fv", Class::Layer(2)),
@@ -99,6 +100,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["gpu", "mesh-gpu"],
     // The window reads the 3D mouse through its device layer.
     &["spacemouse-hid", "ui-egui"],
+    // The WARP3D adapter converts flat-file results into the solver crate's StaticResult.
+    &["solver", "warp3d"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
