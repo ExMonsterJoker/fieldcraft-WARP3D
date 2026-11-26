@@ -24,6 +24,7 @@ mod step;
 
 pub use datum::edit_params as datum_edit_params;
 pub use datum::preview as datum_preview;
+pub use deck::{DeckFormatInfo, deck_format_info};
 pub use fieldcraft_mesh::relax::{ElementChange, Moved as NodeMoved};
 pub use mesh::analytic_surfaces;
 pub use node_move::{
@@ -297,6 +298,7 @@ pub static ALL: &[CommandSpec] = &[
     results::EXPORT_VTU,
     external::IMPORT,
     external::VIEW,
+    results::READ,
     render::SAVE,
     render::DELETE,
     render::EXPORT,
