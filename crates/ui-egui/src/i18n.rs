@@ -126,7 +126,8 @@ mod tests {
     }
 
     /// Messages that hold a product name, the same in every language.
-    const NAMES: &[&str] = &["settings.group_app", "settings.updates_skipped_version", "links.discord_label", "links.discord_name"];
+    const NAMES: &[&str] =
+        &["settings.group_app", "settings.updates_skipped_version", "settings.warp3d", "links.discord_label", "links.discord_name"];
 
     /// The catalogue installed for `id` carries every English message of FieldCraft's own
     /// (`locales/en.json` and the `workspace.*` ones), non-empty, with English's placeholders, and
