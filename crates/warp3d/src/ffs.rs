@@ -61,6 +61,14 @@ pub enum SpreadStatus {
     Unverified, // kept_rings < 2 || |j_mean| <= MIN_J_DENOM || non-finite
 }
 
+/// Policy for excluding innermost singular crack-tip rings before computing mean `J`, `K_J`,
+/// and `ring_spread`.
+///
+/// Note on nonlinear EPFM ring dependence (WARP3D 18.5.0 Manual §3.4): under incremental `mises`
+/// ($J_2$ flow) plasticity, contained-yielding increments can exhibit genuine outward radial
+/// `J`-drift across concentric rings (unlike `deformation` plasticity, which is path-independent).
+/// Keep nonlinear crack tubes tight ($r \le 0.05a$, typically 4–5 rings with Ring 1 excluded);
+/// this enum filters inner rings only, so pass the desired outer ring count in `CrackFrontSpec::rings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RingExclusion {

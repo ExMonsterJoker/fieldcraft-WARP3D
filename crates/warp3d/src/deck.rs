@@ -390,6 +390,9 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
 
     // WARP3D expects (total_strain, yield_stress) pairs, whereas FieldCraft stores plastic strain.
     // Emit curves before materials so `curve <id>` forward-references remain valid.
+    // Per WARP3D 18.5.0 Manual §2.2.2, `stress-strain curve` expects total strains
+    // (`eps = sigma / E + eps_p`), forbids `(0, 0)`, and treats Point 1 (`eps_p = 0`) as the
+    // strictly linear-elastic proportional limit. Do not shift subsequent hardening points.
     for (cid, elastic, points) in &stress_strain_curves {
         let young = match elastic {
             Elastic::Isotropic { young, .. } => *young,

@@ -122,6 +122,12 @@ pub fn push_wrapped(out: &mut String, line: &str) {
 /// Order the nodes of `front_set` along shared `Hex8`, `Wedge6`, or `Hex20` element edges into
 /// a continuous open chain or closed loop. Refuses tetrahedral (`Tet4`/`Tet10`) meshes, mixed
 /// linear/quadratic fronts, wedge cap/multi-axial front contacts, and branched or disconnected fronts.
+///
+/// For nonlinear EPFM meshes using untied coincident collapsed `Hex20` (`q3disop`) wedges
+/// (WARP3D 18.5.0 Manual §3.1.8 & §4.4.5, Fig. 4.8c), `front_set` should contain **only one
+/// coincident node per front station** (specifically the uncracked-ligament ray node carrying the
+/// crack-plane symmetry constraint). That keeps the topological chain single-valued here while
+/// WARP3D's `front nodes ... quadratic verify` automatically locates all coincident tip nodes.
 pub fn order_crack_front(model: &Model, set_name: &str, front_set: &[u32]) -> Result<OrderedFront> {
     if model.elements().values().any(|e| matches!(e.kind, ElementKind::Tet4 | ElementKind::Tet10)) {
         return Err(Warp3dError::Unsupported(
