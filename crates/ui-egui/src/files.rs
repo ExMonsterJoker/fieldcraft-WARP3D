@@ -1758,7 +1758,11 @@ impl ModelApp {
         let mut done = o.done;
         if o.command == "deck.read" {
             self.imported_document = Some(self.session.opened());
-            done = format!("{}: {} unread keywords (details in the panel)", crate::command_label(o.command), o.reply["unknown_count"]);
+            done = if o.reply.get("post_compute").is_some_and(Value::is_object) {
+                format!("{}: {} pre-freeze unread keywords (details in the panel)", crate::command_label(o.command), o.reply["unknown_count"])
+            } else {
+                format!("{}: {} unread keywords (details in the panel)", crate::command_label(o.command), o.reply["unknown_count"])
+            };
             crate::context::opened(self, crate::context::Opened::Reply);
             self.reply = Some(crate::reply::Reply {
                 command: o.command.into(),
@@ -3203,6 +3207,41 @@ elements
         assert_eq!(rerun.value["units_source"], "header");
         assert_eq!(app.session.model.node(1).unwrap().xyz, [1.0, 0.0, 0.0]);
         assert_eq!(app.session.default_units.preset(), fieldcraft_model::units::Preset::MmTonneS);
+    }
+
+    #[test]
+    fn warp3d_post_compute_status_reports_pre_freeze_unread_keywords_and_warnings() {
+        let dir = temp("warp3d-post-compute-status");
+        let path = dir.join("staged.inp");
+        std::fs::write(
+            &path,
+            "! fieldcraft-units: m-kg-s-N-Pa\n\
+             material S\n\
+               properties linear e 2e11 nu 0.3\n\
+             coordinates\n\
+               1 0 0 0\n\
+               2 1 0 0\n\
+               3 0 1 0\n\
+               4 0 0 1\n\
+             incidences\n\
+               1 1 2 3 4\n\
+             elements\n\
+               1 type tet4 linear material S\n\
+             blocking automatic\n\
+             compute displacements\n\
+             release constraints\n",
+        )
+        .unwrap();
+
+        let mut app = ModelApp::new(Session::default());
+        app.open_form("deck.read", json!({"format": "warp3d", "path": path}));
+        app.submit_dialog();
+        app.wait_loaded();
+
+        let status = app.status.as_ref().expect("status set").text.clone();
+        assert!(status.contains("1 pre-freeze unread keywords (details in the panel)"), "{status}");
+        assert!(status.contains("release_constraints"), "{status}");
+        assert!(!status.contains("post-compute solves skipped"), "status line should not duplicate reply summary: {status}");
     }
 
     #[test]
