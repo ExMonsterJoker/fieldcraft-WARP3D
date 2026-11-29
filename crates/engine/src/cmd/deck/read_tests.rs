@@ -448,7 +448,14 @@ fn warp3d_write_then_read_round_trips_and_solves_identically_after_reconstrainin
     assert_eq!(result["stopped_at"]["reason"], "compute");
     assert_eq!(result["stopped_at"]["file"], "bar_warp3d.inp");
     assert!(result["stopped_at"]["line"].as_u64().unwrap() > 0);
-    assert!(result["unknown"].as_array().unwrap().iter().any(|u| u["keyword"] == "compute" && u.get("file").is_none()));
+    assert!(!result["unknown"].as_array().unwrap().iter().any(|u| u["keyword"] == "compute"));
+    assert_eq!(result["post_compute"]["compute_count"], 1);
+    assert_eq!(result["post_compute"]["output_count"], 4);
+    assert_eq!(result["post_compute"]["domain_count"], 0);
+    assert_eq!(result["post_compute"]["unopened_includes"], json!([]));
+    assert_eq!(result["post_compute"]["unopened_include_count"], 0);
+    assert_eq!(result["post_compute"]["mutations"], json!([]));
+    assert_eq!(result["post_compute"]["truncated"], false);
     assert!(s.model.steps().is_empty());
     assert_eq!(s.model.boundary_conditions().len(), 1);
     assert_eq!(s.model.loads().len(), 1);
@@ -496,6 +503,7 @@ fn warp3d_units_precedence_null_empty_refusal_and_header_validation() {
     assert_eq!(r_hdr["units_source"], "header");
     assert!((s_hdr.model.node(1).unwrap().xyz[0] - 2.0).abs() < 1e-12);
     assert!(r_hdr.get("unknown").is_some());
+    assert!(r_hdr.get("post_compute").is_none());
 
     // `units: null` on Abaqus falls back to session preset without leaking WARP3D-only fields.
     let mut s_abq = bar_full_hex8();
@@ -505,6 +513,7 @@ fn warp3d_units_precedence_null_empty_refusal_and_header_validation() {
     assert!(r_abq.get("units_source").is_none());
     assert!(r_abq.get("stopped_at").is_none());
     assert!(r_abq.get("includes_read").is_none());
+    assert!(r_abq.get("post_compute").is_none());
 
     // 2. Headerless WARP3D falls back to session display preset (ignoring overrides) and warns.
     let headerless = dir.join("headerless.inp");
@@ -512,6 +521,7 @@ fn warp3d_units_precedence_null_empty_refusal_and_header_validation() {
     let r_sess = s.execute("deck.read", &json!({"format":"warp3d","path":headerless})).unwrap();
     assert_eq!(r_sess["units"], "in-lbf-s-psi");
     assert_eq!(r_sess["units_source"], "session");
+    assert!(r_sess.get("post_compute").is_none());
     assert!(r_sess["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("in-lbf-s-psi")));
     let inch = fieldcraft_model::units::Quantity::Length.parse("1 in", crate::units::si()).unwrap();
     assert_eq!(s.model.node(1).unwrap().xyz, [inch, 0.0, 0.0]);
@@ -625,6 +635,8 @@ fn warp3d_includes_macros_bcs_loads_and_resolve() {
     assert_eq!(reply["boundary_conditions"], 1);
     assert_eq!(reply["loads"], 1);
     assert_eq!(reply["includes_read"], json!(["params.inp", "sub/mesh.inp", "bcs_loads.inp"]));
+    assert_eq!(reply["post_compute"]["unopened_includes"], json!(["post_compute_missing.inp"]));
+    assert_eq!(reply["post_compute"]["unopened_include_count"], 1);
 
     let bcs: Vec<String> = s.model.boundary_conditions().keys().cloned().collect();
     let lds: Vec<String> = s.model.loads().keys().cloned().collect();
@@ -709,6 +721,108 @@ fn warp3d_include_confinement_redacts_host_paths_and_keeps_session() {
     assert_eq!(super::deck_dir_for(Path::new("root.inp")), Path::new("."));
     let wasm_err = super::wasm_include_refused("sub.inp").unwrap_err();
     assert!(matches!(wasm_err, fieldcraft_warp3d::reader::ReadError::IncludeRefused(_)), "{wasm_err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn warp3d_post_compute_benchmark_mutations_and_wasm_include_parity() {
+    let dir = folder();
+    let prefix = "\
+! fieldcraft-units: m-kg-s-N-Pa
+material Steel
+  properties linear e 2.1e11 nu 0.3
+coordinates
+  1 0 0 0
+  2 1 0 0
+  3 0 1 0
+  4 0 0 1
+incidences
+  1 1 2 3 4
+elements
+  1 type tet4 linear material Steel
+constraints
+  1 u 0 v 0 w 0
+loading pull
+  nodal loads
+    2 force_x 10.0
+";
+
+    // 1. Clean-room 65-step fracture deck modeled on API TR 579-A Benchmark 2:
+    //    2 pre-freeze skipped blocks (`blocking`, `nonlinear analysis parameters`),
+    //    65 `compute displacements` + 65 `domain` + `compute domain integral` blocks.
+    let mut bench = format!("{prefix}blocking automatic\nnonlinear analysis parameters\n  maximum iterations 5\n");
+    for step in 1..=65 {
+        bench.push_str(&format!(
+            "compute displacements for loading drv step {step}\n\
+             domain d_{step:02}\n\
+               elements 1\n\
+               list 'front'\n\
+             compute domain integral\n\
+             output flat text nodal displacements\n"
+        ));
+    }
+    let bench_path = dir.join("bench65.inp");
+    std::fs::write(&bench_path, &bench).unwrap();
+
+    let mut s = Session::default();
+    let r_bench = s.execute("deck.read", &json!({"format": "warp3d", "path": bench_path})).unwrap();
+    assert_eq!(r_bench["unknown_count"], 2);
+    assert!(!r_bench["unknown"].as_array().unwrap().iter().any(|u| u["keyword"] == "compute"));
+    assert_eq!(r_bench["post_compute"]["compute_count"], 65);
+    assert_eq!(r_bench["post_compute"]["domain_count"], 65);
+    assert_eq!(r_bench["post_compute"]["output_count"], 65);
+    assert_eq!(r_bench["post_compute"]["mutations"], json!([]));
+    assert_eq!(r_bench["history_imported"], false);
+
+    // 2. Clean-room staged `release constraints` deck: root file omits `"file"` on mutation.
+    let staged_path = dir.join("staged.inp");
+    std::fs::write(
+        &staged_path,
+        format!(
+            "{prefix}compute displacements for loading drv step 1\n\
+             release constraints steps 1\n\
+               2 u v w\n\
+             compute displacements for loading drv step 2\n"
+        ),
+    )
+    .unwrap();
+    let r_staged = s.execute("deck.read", &json!({"format": "warp3d", "path": staged_path})).unwrap();
+    let muts = r_staged["post_compute"]["mutations"].as_array().unwrap();
+    assert_eq!(muts.len(), 1);
+    assert_eq!(muts[0]["kind"], "release_constraints");
+    assert_eq!(muts[0]["count"], 1);
+    assert!(muts[0].get("file").is_none());
+    assert!(muts[0]["line"].as_u64().unwrap() > 0);
+    assert!(r_staged["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("release_constraints")));
+
+    // 3. WASM-parity include handling: post-compute `*input` never invokes `wasm_include_refused`,
+    //    while pre-compute `*input` still fails with `IncludeRefused`.
+    let pre_wasm = format!("{prefix}*input 'pre.inp'\ncompute displacements\n");
+    let pre_err = fieldcraft_warp3d::reader::read_with_includes(
+        "pre_wasm.inp",
+        pre_wasm.as_bytes(),
+        None,
+        fieldcraft_model::units::Preset::MKgS,
+        fieldcraft_warp3d::reader::ReadLimits::default(),
+        |req| super::wasm_include_refused(req.target),
+    )
+    .unwrap_err();
+    assert!(matches!(pre_err, fieldcraft_warp3d::reader::ReadError::IncludeRefused(_)), "{pre_err:?}");
+
+    let post_wasm = format!("{prefix}compute displacements\n*input 'post.inp'\n");
+    let post_ok = fieldcraft_warp3d::reader::read_with_includes(
+        "post_wasm.inp",
+        post_wasm.as_bytes(),
+        None,
+        fieldcraft_model::units::Preset::MKgS,
+        fieldcraft_warp3d::reader::ReadLimits::default(),
+        |req| super::wasm_include_refused(req.target),
+    )
+    .unwrap();
+    let pc = post_ok.post_compute.expect("post_compute");
+    assert_eq!(pc.unopened_includes, vec!["post.inp"]);
+    assert_eq!(pc.unopened_include_count, 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

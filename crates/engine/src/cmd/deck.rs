@@ -49,7 +49,7 @@ pub const WRITE: CommandSpec = CommandSpec {
 pub const READ: CommandSpec = CommandSpec {
     id: "deck.read",
     label: "Read Deck",
-    params: r#"{"format":"abaqus|warp3d","path":"part.inp","units"?:"mm-t-s-N-MPa|m-kg-s-N-Pa|mm-kg-ms-kN-GPa|mm-g-ms-N-MPa|in-lbf-s-psi"} — replaces the model with an Abaqus deck's mesh, sets, element surfaces, elastic/density materials, sections and linear history written by the current writer, or a WARP3D deck's mesh, sets, materials and sections (plus constraints, static load patterns, relative `*input` includes on native, `*parameter`/`@param` macros, and discretized `n_power > 1.0` hardening); WARP3D auto-detects `! fieldcraft-units:` headers when `units` is omitted or null, otherwise uses `units` or the current display preset (ignoring overrides) and stores SI; the reply states counts, units (plus `units_source`, `stopped_at`, `boundary_conditions`, `loads`, and `includes_read` for WARP3D), unread keywords with original lines (first 100 and total count), and warnings. Unsupported history remains reported and is not stored; unsafe include paths and unsupported physical variants are refused. Empty supported data is refused. Success clears old results/design/path/undo and is unsaved; errors leave the whole session intact."#,
+    params: r#"{"format":"abaqus|warp3d","path":"part.inp","units"?:"mm-t-s-N-MPa|m-kg-s-N-Pa|mm-kg-ms-kN-GPa|mm-g-ms-N-MPa|in-lbf-s-psi"} — replaces the model with an Abaqus deck's mesh, sets, element surfaces, elastic/density materials, sections and linear history written by the current writer, or a WARP3D deck's mesh, sets, materials and sections (plus constraints, static load patterns, relative `*input` includes on native, `*parameter`/`@param` macros, and discretized `n_power > 1.0` hardening); WARP3D auto-detects `! fieldcraft-units:` headers when `units` is omitted or null, otherwise uses `units` or the current display preset (ignoring overrides) and stores SI; the reply states counts, units (plus `units_source`, `stopped_at`, `boundary_conditions`, `loads`, `includes_read`, and `post_compute` when `compute` appears for WARP3D), pre-freeze unread keywords with original lines (first 100 and total count), and warnings. Unsupported history remains reported and is not stored; unsafe include paths and unsupported physical variants are refused. Empty supported data is refused. Success clears old results/design/path/undo and is unsaved; errors leave the whole session intact."#,
     form: Some(super::forms::DECK_READ),
     kind: CommandKind::Session,
     requires: &[],
@@ -266,7 +266,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         Some(st) => json!({"file": st.file, "line": st.line, "reason": st.reason}),
         None => Value::Null,
     };
-    let reply = json!({
+    let mut reply = json!({
         "format": "warp3d",
         "path": path,
         "units": imported.units.label(),
@@ -285,6 +285,30 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         "stopped_at": stopped_at,
         "history_imported": false,
     });
+    if let Some(pc) = &imported.post_compute
+        && let Some(obj) = reply.as_object_mut()
+    {
+        let mutations: Vec<Value> = pc
+            .mutations
+            .iter()
+            .map(|m| match &m.file {
+                Some(f) => json!({"kind": m.kind, "file": f, "line": m.line, "count": m.count}),
+                None => json!({"kind": m.kind, "line": m.line, "count": m.count}),
+            })
+            .collect();
+        obj.insert(
+            "post_compute".into(),
+            json!({
+                "compute_count": pc.compute_count,
+                "output_count": pc.output_count,
+                "domain_count": pc.domain_count,
+                "unopened_includes": pc.unopened_includes,
+                "unopened_include_count": pc.unopened_include_count,
+                "mutations": mutations,
+                "truncated": pc.truncated,
+            }),
+        );
+    }
     // The new, unsaved document has no journal, but still needs its own dirty revision.
     let opened = Session { model: imported.model, revision: crate::next_revision(), non_journalled_base: true, ..Session::default() };
     s.replace_with(opened);
