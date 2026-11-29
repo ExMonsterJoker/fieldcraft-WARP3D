@@ -600,6 +600,7 @@ pub(crate) fn build_model(
         warnings,
         stopped_at: parsed.stopped_at,
         includes_read: parsed.includes_read,
+        post_compute: parsed.post_compute,
     })
 }
 
