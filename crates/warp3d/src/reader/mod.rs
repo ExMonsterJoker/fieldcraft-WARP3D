@@ -4,12 +4,15 @@
 //! Mises materials, solid sections, explicit integer `list` node sets, `constraints`, and static
 //! `loading` patterns) into SI [`fieldcraft_model::Model`] instances using
 //! [`fieldcraft_model::units::DisplaySystem::to_si`]. Supports relative `*input` includes and
-//! single-pass `*parameter`/`@param` macro expansion, and halts lexing and parsing immediately on
-//! the first `compute` statement (`history_imported: false`).
+//! single-pass `*parameter`/`@param` macro expansion, freezes model ingestion at the first
+//! `compute` statement (`history_imported: false`), and runs a read-only post-`compute` tail scan
+//! to report solve activity, unopened post-`compute` includes, and mid-analysis model mutations.
 
 mod build;
+mod directives;
 mod lex;
 mod parse;
+mod post_compute;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +43,10 @@ pub const MAX_PARAM_LEN: usize = 1024;
 pub const MAX_SUBS_PER_LINE: usize = 30;
 /// Maximum deferred `constraints` `plane ...` directives per deck import.
 pub const MAX_DEFERRED_PLANES: usize = 4_096;
+/// Maximum deduplicated post-`compute` unopened include targets retained in [`PostComputeSummary`].
+pub const MAX_POST_COMPUTE_INCLUDES: usize = 64;
+/// Maximum byte length of a retained post-`compute` include target string.
+pub const MAX_POST_COMPUTE_STR_BYTES: usize = 128;
 
 const HEADER_SCAN_LINES: usize = 128;
 
@@ -158,6 +165,27 @@ pub struct StoppedAt {
     pub reason: String,
 }
 
+/// One mid-analysis model mutation detected after the first `compute` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostComputeMutation {
+    pub kind: String,
+    pub file: Option<String>,
+    pub line: usize,
+    pub count: usize,
+}
+
+/// Read-only summary of post-`compute` activity scanned after freezing model construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostComputeSummary {
+    pub compute_count: usize,
+    pub output_count: usize,
+    pub domain_count: usize,
+    pub unopened_includes: Vec<String>,
+    pub unopened_include_count: usize,
+    pub mutations: Vec<PostComputeMutation>,
+    pub truncated: bool,
+}
+
 /// Imported WARP3D model data, resolved unit provenance, and diagnostics.
 #[derive(Debug, Clone)]
 pub struct ImportedDeck {
@@ -169,6 +197,7 @@ pub struct ImportedDeck {
     pub warnings: Vec<String>,
     pub stopped_at: Option<StoppedAt>,
     pub includes_read: Vec<String>,
+    pub post_compute: Option<PostComputeSummary>,
 }
 
 /// Scan the first 128 physical lines for a `! fieldcraft-units: <preset>` header comment.

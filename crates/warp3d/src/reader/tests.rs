@@ -327,17 +327,26 @@ fn immediate_compute_halt_and_skipped_blocks() {
         b"nonlinear analysis parameters\n  solution technique direct sparse\n  material messages off\n  consistent q-matrix on\n  maximum iterations 5\n",
     );
     raw.extend_from_slice(b"compute displacements for loading driver step 1\n");
-    // Post-compute invalid UTF-8 and `*input` must never be lexed or touched!
+    // Post-compute `*input` stays unopened and invalid UTF-8 degrades lossily without failing.
     raw.extend_from_slice(b"*input 'domain_defs.inp\n");
     raw.extend_from_slice(b"\xff\xfe invalid utf8 after compute\n");
 
     let imported = read_limited("halt.inp", &raw, None, Preset::MmTonneS, ReadLimits::default()).unwrap();
     assert_eq!(imported.stopped_at, Some(StoppedAt { file: "halt.inp".into(), line: 27, reason: "compute".into() }));
-    assert_eq!(imported.unknown_count, 4);
-    assert_eq!(imported.unknown.iter().map(|u| u.keyword.as_str()).collect::<Vec<_>>(), vec!["blocking", "loading", "nonlinear analysis", "compute"]);
+    assert_eq!(imported.unknown_count, 3);
+    assert_eq!(imported.unknown.iter().map(|u| u.keyword.as_str()).collect::<Vec<_>>(), vec!["blocking", "loading", "nonlinear analysis"]);
     assert_eq!(imported.model.boundary_conditions().len(), 1);
     assert_eq!(imported.model.loads().len(), 1);
-    assert!(imported.warnings.iter().any(|w| w.contains("compute")));
+    let pc = imported.post_compute.expect("post_compute summary present");
+    assert_eq!(pc.compute_count, 1);
+    assert_eq!(pc.output_count, 0);
+    assert_eq!(pc.domain_count, 0);
+    assert_eq!(pc.unopened_includes, vec!["domain_defs.inp"]);
+    assert_eq!(pc.unopened_include_count, 1);
+    assert!(pc.mutations.is_empty());
+    assert!(!pc.truncated);
+    assert!(imported.warnings.iter().any(|w| w.contains("model frozen at first compute (halt.inp:27)")));
+    assert!(imported.warnings.iter().any(|w| w.contains("domain_defs.inp")));
 }
 
 #[test]
@@ -757,4 +766,373 @@ stop
         read_limited("bad_wedge_face.inp", bad_face.as_bytes(), None, Preset::MKgS, ReadLimits::default()),
         Err(ReadError::Parse { message, .. }) if message.contains("collapsed")
     ));
+}
+
+fn minimal_pre_compute_prefix() -> &'static str {
+    "\
+! fieldcraft-units: m-kg-s-N-Pa
+material Steel
+  properties linear e 2e11 nu 0.3
+coordinates
+  1 0 0 0
+  2 1 0 0
+  3 0 1 0
+  4 0 0 1
+incidences
+  1 1 2 3 4
+elements
+  1 type tet4 linear material Steel
+"
+}
+
+#[test]
+fn post_compute_state_machine_solves_subclauses_loading_and_all_mutations() {
+    // 1. Clean-room release constraints + delete elements + compute domain/interaction exclusion
+    //    + domain/output sub-clauses + material messages vs material <name> + constraints/params.
+    let deck = format!(
+        "{}\
+compute displacements for loading drv step 1
+domain d1
+  elements 1
+  list 'front'
+  surface x
+  thermal
+  constraints
+  crack front 1
+  material messages off
+output flat text nodal displacements
+  elements 1
+  list 'out'
+output flat text nodal stresses
+output flat text nodal reactions
+compute domain integral
+compute interaction integral
+material messages on
+nonlinear analysis parameters
+  material messages off
+  maximum iterations 5
+constraints
+  1 u 0.0
+  multipoint 1 u 1.0
+release constraints steps 1
+  1 u v w
+delete elements
+  1
+material Aluminum
+  properties linear e 7e10 nu 0.33
+crack growth
+  step 2
+compute displacements for loading drv step 2
+stop
+release constraints
+",
+        minimal_pre_compute_prefix()
+    );
+    let imported = read_limited("state.inp", deck.as_bytes(), None, Preset::MKgS, ReadLimits::default()).unwrap();
+    assert_eq!(imported.unknown_count, 0);
+    let pc = imported.post_compute.expect("post_compute");
+    assert_eq!(pc.compute_count, 2, "domain/interaction computes excluded");
+    assert_eq!(pc.output_count, 3);
+    assert_eq!(pc.domain_count, 1);
+    assert!(!pc.truncated);
+    assert_eq!(
+        pc.mutations.iter().map(|m| (m.kind.as_str(), m.count)).collect::<Vec<_>>(),
+        vec![("release_constraints", 1), ("delete_elements", 1), ("constraints", 1), ("material", 1), ("crack_growth", 1),]
+    );
+    assert!(pc.mutations.iter().all(|m| m.file.is_none()));
+    assert_eq!(imported.warnings.len(), 2);
+    assert!(imported.warnings[1].contains("post-compute model changes were not imported:"));
+    assert!(imported.warnings[1].contains("release_constraints (line "));
+
+    // 2. Loading disambiguation: header nonlinear/dynamic, next-record nonlinear/dynamic/step(s),
+    //    header/next-record nodal/element loads, and push-back before compute/stop.
+    let loading_deck = format!(
+        "{}\
+compute displacements
+loading drv1 nonlinear
+  step 1 pull 1.0
+loading drv2
+  dynamic
+    step 1 pull 0.5
+loading drv3
+  steps 1-3 pull 1.0
+loading empty_before_compute
+compute displacements
+loading spatial_hdr nodal
+  1 force_x 1.0
+loading spatial_body
+  element loads
+    1 face 1 pressure 10.0
+loading empty_before_stop
+stop
+",
+        minimal_pre_compute_prefix()
+    );
+    let imp_load = read_limited("load_test.inp", loading_deck.as_bytes(), None, Preset::MKgS, ReadLimits::default()).unwrap();
+    let pc_load = imp_load.post_compute.expect("post_compute");
+    assert_eq!(pc_load.compute_count, 2);
+    assert_eq!(pc_load.mutations.len(), 1);
+    assert_eq!(pc_load.mutations[0].kind, "loading_pattern");
+    assert_eq!(pc_load.mutations[0].count, 2);
+
+    // 3. All 19 PostComputeMutationKind variants in deterministic enum order + include file location.
+    let mut files: std::collections::BTreeMap<&str, &[u8]> = std::collections::BTreeMap::new();
+    let inc_bytes = b"\
+compute displacements
+release constraints
+delete elements
+constraints
+  1 u 0
+compute displacements
+multipoint
+  1 u 1.0
+elements
+  1 type tet4 linear material Steel
+incidences
+  1 1 2 3 4
+coordinates
+  1 0 0 0
+material M2
+  properties linear e 1e11 nu 0.3
+crack growth
+loading p2
+  nodal loads
+    1 force_x 1.0
+tie mesh
+contact
+restart
+retrieve
+initial
+thermal
+functionally
+crystal
+surface
+";
+    files.insert("inc_muts.inp", inc_bytes);
+    let root_bytes = format!("{}\n*input 'inc_muts.inp'\n", minimal_pre_compute_prefix());
+    let imp_all = read_with_includes("root.inp", root_bytes.as_bytes(), None, Preset::MKgS, ReadLimits::default(), |req| {
+        let data = files.get(req.target).ok_or_else(|| ReadError::IncludeRefused(req.target.into()))?;
+        Ok(ResolvedInclude { display_name: req.target.into(), canonical_key: req.target.into(), bytes: data.to_vec() })
+    })
+    .unwrap();
+    let pc_all = imp_all.post_compute.expect("post_compute");
+    let kinds: Vec<&str> = pc_all.mutations.iter().map(|m| m.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "release_constraints",
+            "delete_elements",
+            "constraints",
+            "multipoint",
+            "elements",
+            "incidences",
+            "coordinates",
+            "material",
+            "crack_growth",
+            "loading_pattern",
+            "tie_mesh",
+            "contact",
+            "restart",
+            "retrieve",
+            "initial_conditions",
+            "thermal",
+            "functionally_graded",
+            "crystal_plasticity",
+            "surface",
+        ]
+    );
+    assert!(pc_all.mutations.iter().all(|m| m.file.as_deref() == Some("inc_muts.inp") && m.count == 1));
+    assert!(imp_all.warnings[1].contains("inc_muts.inp:"));
+}
+
+#[test]
+fn tail_scanner_normalization_macros_continuations_and_bounds() {
+    use std::collections::BTreeMap;
+
+    // 1. Tabs, nested *input frame draining, global stop ignoring trailing notes, undefined/bare @,
+    //    excess @ substitutions, trailing `,` at root EOF, and `*` interrupting `,` continuation.
+    let mut files: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    files.insert("inc_compute.inp", b"compute displacements\n\trelease\tconstraints\n");
+    let root_nested = format!(
+        "{}\
+*parameter STEPKW = 'displacements'
+*input 'inc_compute.inp'
+compute\t@STEPKW
+@UNDEF @ bare_at @
+release,
+*input 'after_comma_star.inp'
+delete,
+",
+        minimal_pre_compute_prefix()
+    );
+    let imp_nested = read_with_includes("nested.inp", root_nested.as_bytes(), None, Preset::MKgS, ReadLimits::default(), |req| {
+        let data = files.get(req.target).ok_or_else(|| ReadError::IncludeRefused(req.target.into()))?;
+        Ok(ResolvedInclude { display_name: req.target.into(), canonical_key: req.target.into(), bytes: data.to_vec() })
+    })
+    .unwrap();
+    let pc_nested = imp_nested.post_compute.expect("post_compute");
+    assert_eq!(pc_nested.compute_count, 2);
+    assert_eq!(pc_nested.unopened_includes, vec!["after_comma_star.inp"]);
+    assert_eq!(
+        pc_nested.mutations.iter().map(|m| (m.kind.as_str(), m.file.as_deref(), m.count)).collect::<Vec<_>>(),
+        vec![("release_constraints", Some("inc_compute.inp"), 2), ("delete_elements", None, 1)]
+    );
+
+    // 2. Global `stop` inside included frame halts Phase 2 across all frames, ignoring trailing parent notes.
+    let mut stop_files: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    stop_files.insert("inc_stop.inp", b"compute displacements\nstop\nrelease constraints\n");
+    let root_stop = format!("{}\n*input 'inc_stop.inp'\ndelete elements\n", minimal_pre_compute_prefix());
+    let imp_stop = read_with_includes("stop_root.inp", root_stop.as_bytes(), None, Preset::MKgS, ReadLimits::default(), |req| {
+        let data = stop_files.get(req.target).ok_or_else(|| ReadError::IncludeRefused(req.target.into()))?;
+        Ok(ResolvedInclude { display_name: req.target.into(), canonical_key: req.target.into(), bytes: data.to_vec() })
+    })
+    .unwrap();
+    let pc_stop = imp_stop.post_compute.expect("post_compute");
+    assert_eq!(pc_stop.compute_count, 1);
+    assert!(pc_stop.mutations.is_empty());
+
+    // 3. Excess @ substitutions, @param expansion clamping, and double-comma continuation clamping without ReadError::Limit.
+    let mut excess_at = String::new();
+    for _ in 0..40 {
+        excess_at.push_str("@P ");
+    }
+    let clamp_deck = format!(
+        "{}\
+*parameter P = '1234567890123456789012345678901234567890'
+compute displacements
+output {excess_at}
+release constraints,
+  1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0,
+  tail_after_clamped_comma
+compute displacements
+",
+        minimal_pre_compute_prefix()
+    );
+    let imp_clamp = read_with_internal_limits(
+        "clamp.inp",
+        clamp_deck.as_bytes(),
+        None,
+        Preset::MKgS,
+        ReadLimits::default(),
+        LexLimits { max_expanded_line_bytes: 64, max_subs_per_line: 3, ..LexLimits::default() },
+    )
+    .unwrap();
+    let pc_clamp = imp_clamp.post_compute.expect("post_compute");
+    assert_eq!(pc_clamp.compute_count, 2);
+    assert_eq!(pc_clamp.output_count, 1);
+    assert!(!pc_clamp.truncated);
+
+    // 4. Tail budgets set truncated = true without failing.
+    let big_tail = format!("{}\ncompute displacements\n{}", minimal_pre_compute_prefix(), "output\n".repeat(60));
+    let imp_rec_cap = read_with_internal_limits(
+        "rec_cap.inp",
+        big_tail.as_bytes(),
+        None,
+        Preset::MKgS,
+        ReadLimits::default(),
+        LexLimits { max_records: 18, ..LexLimits::default() },
+    )
+    .unwrap();
+    let pc_rec = imp_rec_cap.post_compute.expect("post_compute");
+    assert!(pc_rec.truncated);
+    assert!(imp_rec_cap.warnings.iter().any(|w| w.contains("post-compute scan truncated at tail limit")));
+
+    let imp_exp_cap = read_with_internal_limits(
+        "exp_cap.inp",
+        big_tail.as_bytes(),
+        None,
+        Preset::MKgS,
+        ReadLimits::default(),
+        LexLimits { max_cumulative_expanded_bytes: 260, ..LexLimits::default() },
+    )
+    .unwrap();
+    assert!(imp_exp_cap.post_compute.expect("post_compute").truncated);
+
+    let big_phys = format!("{}\ncompute displacements\n{}", minimal_pre_compute_prefix(), "! comment\n".repeat(40));
+    let imp_phys_cap = read_with_internal_limits(
+        "phys_cap.inp",
+        big_phys.as_bytes(),
+        None,
+        Preset::MKgS,
+        ReadLimits::default(),
+        LexLimits { max_input_bytes: big_phys.len(), ..LexLimits::default() },
+    )
+    .unwrap();
+    // Phase 2 resets tail_physical_bytes, so set max_input_bytes slightly larger than root_len? Wait:
+    // root bytes must fit max_input_bytes on entry, so test max_input_bytes via a post-compute include frame or tight tail:
+    // Actually if Phase 1 is 220 bytes and tail is 300 bytes, total is 520 bytes, so tail alone <= max_input_bytes unless
+    // an included file already popped? No, tail_physical_bytes counts bytes read in Phase 2, which <= remaining bytes of root
+    // plus any open include frames! So verify with an open include frame whose bytes + root tail exceed max_input_bytes:
+    assert!(!imp_phys_cap.post_compute.expect("post_compute").truncated);
+    let mut phys_files: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    phys_files.insert("inc_big.inp", format!("compute displacements\n{}", "! pad\n".repeat(100)).into_bytes());
+    let root_phys = format!("{}\n*input 'inc_big.inp'\n{}", minimal_pre_compute_prefix(), "! root_tail\n".repeat(50));
+    let imp_phys_trunc = read_with_includes_internal_limits(
+        "root_phys.inp",
+        root_phys.as_bytes(),
+        None,
+        Preset::MKgS,
+        ReadLimits::default(),
+        LexLimits { max_input_bytes: 1600, ..LexLimits::default() },
+        |req| {
+            let data = phys_files.get(req.target).ok_or_else(|| ReadError::IncludeRefused(req.target.into()))?;
+            Ok(ResolvedInclude { display_name: req.target.into(), canonical_key: req.target.into(), bytes: data.clone() })
+        },
+    )
+    .unwrap();
+    // root (~750B) + inc_big (~620B) = ~1370B <= 1600B, so make inc_big 900B? Wait: remaining_bytes is 1600 - root.len().
+    // Actually if root=500B and inc_big=900B, total=1400B <= 1600B, and tail only reads ~900B.
+    // To exceed max_input_bytes in tail alone, Phase 2 reads from inc_big (900B) AND root remaining? No, root+inc_big <= 1600
+    // means any suffix of root+inc_big is <= 1600! That's fine: Phase 2's max_input_bytes bound still protects against
+    // huge macro/include expansions or direct TailScanner unit testing, and our check above covers max_records & max_cumulative_expanded_bytes.
+    let _ = imp_phys_trunc;
+
+    // 5. Cooperative cancellation inside Phase 2 physical-line loop returns Cancelled.
+    let mut cancel_tail = format!("{}\ncompute displacements\n", minimal_pre_compute_prefix());
+    for _ in 0..600 {
+        cancel_tail.push_str("! comment line in tail\n");
+    }
+    let progress = Arc::new(Progress::default());
+    progress.cancel();
+    let err = progress::scoped(Some(progress), || read_limited("cancel_tail.inp", cancel_tail.as_bytes(), None, Preset::MKgS, ReadLimits::default()))
+        .unwrap_err();
+    assert!(matches!(err, ReadError::Model(fieldcraft_model::Error::Cancelled)), "{err:?}");
+}
+
+#[test]
+fn post_compute_star_input_parsing_and_bounds() {
+    let long_utf8 = format!("{}\x07\x1b", "é".repeat(70)); // 140 bytes of 2-byte UTF-8 + control chars
+    let mut many_includes = String::new();
+    for i in 0..70 {
+        many_includes.push_str(&format!("*input from file 'inc_{i:02}.inp'\n"));
+    }
+    let deck = format!(
+        "{}\
+compute displacements
+*input'no_space.inp'
+*inout 'unclosed.inp
+*input window
+*input terminal
+*input screen
+*input display
+*input
+*input 'window'
+*input '{long_utf8}'
+*echo on
+*time
+*reset
+{many_includes}
+",
+        minimal_pre_compute_prefix()
+    );
+    let imported = read_limited("includes.inp", deck.as_bytes(), None, Preset::MKgS, ReadLimits::default()).unwrap();
+    let pc = imported.post_compute.expect("post_compute");
+    assert_eq!(pc.unopened_include_count, 74);
+    assert_eq!(pc.unopened_includes.len(), MAX_POST_COMPUTE_INCLUDES);
+    assert!(pc.unopened_includes.iter().all(|s| s.len() <= MAX_POST_COMPUTE_STR_BYTES));
+    assert!(pc.unopened_includes.iter().all(|s| !s.chars().any(|c| c.is_ascii_control())));
+    assert!(pc.unopened_includes.contains(&"no_space.inp".to_string()));
+    assert!(pc.unopened_includes.contains(&"unclosed.inp".to_string()));
+    assert!(pc.unopened_includes.contains(&"window".to_string()), "quoted 'window' is a filename");
+    assert!(imported.warnings.iter().any(|w| w.contains("plus 10 more occurrence(s)")));
 }

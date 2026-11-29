@@ -5,8 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_model::{ElementKind, Integration, MAX_LABEL, progress};
 
+use super::directives::{SkipMode, is_stress_strain_header, is_top_level_directive, matchs, matchs_exact, star_directive};
 use super::lex::{Lexer, Record, Token, parse_f64};
-use super::{IncludeRequest, LexLimits, MAX_UNKNOWN_SHOWN, ReadError, ReadLimits, ResolvedInclude, StoppedAt, UnknownDirective};
+use super::{
+    IncludeRequest, LexLimits, MAX_UNKNOWN_SHOWN, PostComputeSummary, ReadError, ReadLimits, ResolvedInclude, StoppedAt, UnknownDirective,
+    post_compute,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RawMaterialKind {
@@ -180,35 +184,7 @@ pub(crate) struct ParsedDeck {
     pub warnings: Vec<String>,
     pub stopped_at: Option<StoppedAt>,
     pub includes_read: Vec<String>,
-}
-
-/// WARP3D prefix match (`token.len() >= min_len` and ASCII case-insensitive prefix equals `word`).
-pub(crate) fn matchs(token: &str, word: &str, min_len: usize) -> bool {
-    let Some(t_pref) = token.as_bytes().get(..min_len) else {
-        return false;
-    };
-    let Some(w_pref) = word.as_bytes().get(..min_len) else {
-        return false;
-    };
-    t_pref.eq_ignore_ascii_case(w_pref)
-}
-
-pub(crate) fn matchs_exact(token: &str, word: &str) -> bool {
-    token.eq_ignore_ascii_case(word)
-}
-
-fn star_directive(rec: &Record) -> Option<(&str, usize)> {
-    let first = rec.tok_obj(0)?;
-    if first.quoted {
-        return None;
-    }
-    let after = first.text.strip_prefix('*')?;
-    if after.is_empty() {
-        let second = rec.tok(1).unwrap_or("");
-        Some((second, 2))
-    } else {
-        Some((after, 1))
-    }
+    pub post_compute: Option<PostComputeSummary>,
 }
 
 fn parse_star_parameter(rec: &Record, start_idx: usize, lex: &mut Lexer<'_>) -> Result<(), ReadError> {
@@ -315,84 +291,6 @@ where
         return Ok(Some(rec));
     }
     Ok(None)
-}
-
-fn is_stress_strain_header(rec: &Record) -> bool {
-    let Some(t0) = rec.tok_obj(0) else {
-        return false;
-    };
-    if t0.quoted {
-        return false;
-    }
-    if matchs_exact(&t0.text, "stress-strain") {
-        return true;
-    }
-    matchs(&t0.text, "stress", 6) && rec.tok(1).is_some_and(|t1| matchs(t1, "strain", 6))
-}
-
-fn is_top_level_directive(rec: &Record) -> bool {
-    let Some(t0_obj) = rec.tok_obj(0) else {
-        return false;
-    };
-    if t0_obj.quoted {
-        return false;
-    }
-    let t0 = t0_obj.text.as_str();
-    let t1 = rec.tok(1);
-
-    if is_stress_strain_header(rec) {
-        return true;
-    }
-    if matchs(t0, "number", 3) {
-        return t1.is_some_and(|t| matchs(t, "of", 2) || matchs(t, "nodes", 4) || matchs(t, "elements", 4));
-    }
-    if matchs(t0, "nonlinear", 7) || matchs(t0, "dynamic", 7) || matchs(t0, "solution", 4) {
-        // Inside `loading <name>`, bare `nonlinear` or `dynamic` starts a driver step schedule,
-        // and inside `nonlinear analysis parameters`, `solution technique ...` sets solver method.
-        return t1.is_some_and(|t| matchs(t, "analysis", 5) || matchs(t, "parameters", 5));
-    }
-    if matchs(t0, "analysis", 5) {
-        return t1.is_some_and(|t| matchs(t, "parameters", 5));
-    }
-    if matchs(t0, "tie", 3) {
-        return t1.is_some_and(|t| matchs(t, "mesh", 4));
-    }
-
-    matchs(t0, "structure", 9)
-        || matchs(t0, "material", 8)
-        || matchs(t0, "elements", 8)
-        || matchs(t0, "coordinates", 5)
-        || matchs(t0, "incidences", 5)
-        || matchs(t0, "blocking", 5)
-        || matchs(t0, "constraints", 11)
-        || matchs(t0, "loading", 7)
-        || matchs(t0, "compute", 4)
-        || matchs(t0, "list", 4)
-        || matchs(t0, "parameters", 5)
-        || matchs(t0, "output", 6)
-        || matchs(t0, "save", 4)
-        || matchs(t0, "restart", 4)
-        || matchs(t0, "retrieve", 4)
-        || matchs(t0, "release", 7)
-        || matchs(t0, "mesh", 4)
-        || matchs(t0, "initial", 4)
-        || matchs(t0, "contact", 4)
-        || matchs(t0, "thermal", 4)
-        || matchs(t0, "functionally", 4)
-        || matchs(t0, "crystal", 7)
-        || matchs(t0, "crack", 5)
-        || matchs(t0, "domain", 5)
-        || matchs(t0, "table", 5)
-        || matchs(t0, "surface", 7)
-        || matchs(t0, "stop", 4)
-        || matchs(t0, "exit", 4)
-        || matchs(t0, "quit", 4)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SkipMode {
-    General,
-    Parameters,
 }
 
 fn record_unknown(parsed: &mut ParsedDeck, keyword: &str, rec: &Record) {
@@ -2166,7 +2064,7 @@ where
         let Some(t0_obj) = row.tok_obj(0) else {
             continue;
         };
-        if !t0_obj.quoted && (matchs(&t0_obj.text, "nonlinear", 9) || matchs(&t0_obj.text, "dynamic", 7) || matchs(&t0_obj.text, "step", 4)) {
+        if !t0_obj.quoted && (matchs(&t0_obj.text, "nonlinear", 7) || matchs(&t0_obj.text, "dynamic", 7) || matchs(&t0_obj.text, "step", 4)) {
             skip_block(lex, include_loader, parsed, "loading", rec, SkipMode::General)?;
             break;
         }
@@ -2235,10 +2133,12 @@ where
         warnings: Vec::new(),
         stopped_at: None,
         includes_read: Vec::new(),
+        post_compute: None,
     };
 
     let mut elem_seq = 0usize;
     let mut member_budget = limits.members;
+    let mut first_compute: Option<Record> = None;
 
     while let Some(rec) = next_record(&mut lex, &mut include_loader)? {
         let Some(t0_obj) = rec.tok_obj(0) else {
@@ -2256,12 +2156,8 @@ where
         }
 
         if matchs(t0, "compute", 4) {
-            record_unknown(&mut parsed, "compute", &rec);
             parsed.stopped_at = Some(StoppedAt { file: rec.file.clone(), line: rec.line, reason: "compute".into() });
-            parsed.warnings.push(format!(
-                "stopped reading at `compute` ({}:{}); post-compute commands and analysis history were not imported",
-                rec.file, rec.line
-            ));
+            first_compute = Some(rec);
             break;
         }
 
@@ -2373,6 +2269,15 @@ where
         parsed.warnings.push("WARP3D `temperature` loads were ignored during static model-data import".into());
     }
     parsed.includes_read = lex.take_includes_read();
+
+    if let Some(rec) = first_compute {
+        let mut tail = lex.into_tail_scanner();
+        let summary = post_compute::scan(rec, &mut tail)?;
+        if let Some(ref stopped_at) = parsed.stopped_at {
+            parsed.warnings.extend(post_compute::build_warnings(stopped_at, &summary));
+        }
+        parsed.post_compute = Some(summary);
+    }
 
     Ok(parsed)
 }

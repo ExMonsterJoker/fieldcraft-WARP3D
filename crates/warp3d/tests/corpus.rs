@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use fieldcraft_model::Severity;
 use fieldcraft_model::steps::{Procedure, Step};
 use fieldcraft_model::units::Preset;
-use fieldcraft_warp3d::reader::{IncludeRequest, ReadError, ReadLimits, ResolvedInclude, read_with_includes};
+use fieldcraft_warp3d::reader::{IncludeRequest, PostComputeSummary, ReadError, ReadLimits, ResolvedInclude, read_with_includes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bucket {
@@ -28,6 +28,7 @@ struct EntryOutcome {
     rel_path: String,
     bucket: Bucket,
     detail: String,
+    post_compute: Option<PostComputeSummary>,
 }
 
 fn rel_slash(root: &Path, path: &Path) -> String {
@@ -191,11 +192,11 @@ fn run_one_deck(warp3d_home: &Path, deck_path: &Path) -> EntryOutcome {
     let rel_path = rel_slash(warp3d_home, deck_path);
     let root_bytes = match fs::read(deck_path) {
         Ok(b) => b,
-        Err(e) => return EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("failed to read root deck: {e}") },
+        Err(e) => return EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("failed to read root deck: {e}"), post_compute: None },
     };
     let deck_dir = match deck_path.parent().and_then(|p| p.canonicalize().ok()) {
         Some(d) => d,
-        None => return EntryOutcome { rel_path, bucket: Bucket::C, detail: "failed to canonicalize deck parent dir".into() },
+        None => return EntryOutcome { rel_path, bucket: Bucket::C, detail: "failed to canonicalize deck parent dir".into(), post_compute: None },
     };
 
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -211,7 +212,7 @@ fn run_one_deck(warp3d_home: &Path, deck_path: &Path) -> EntryOutcome {
             } else {
                 "non-string panic payload".to_string()
             };
-            EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("PANIC: {msg}") }
+            EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("PANIC: {msg}"), post_compute: None }
         }
         Ok(Ok(imported)) => match verify_imported_model(&imported) {
             Ok(()) => EntryOutcome {
@@ -225,16 +226,17 @@ fn run_one_deck(warp3d_home: &Path, deck_path: &Path) -> EntryOutcome {
                     imported.model.loads().len(),
                     imported.includes_read.len()
                 ),
+                post_compute: imported.post_compute,
             },
-            Err(reason) => EntryOutcome { rel_path, bucket: Bucket::C, detail: reason },
+            Err(reason) => EntryOutcome { rel_path, bucket: Bucket::C, detail: reason, post_compute: None },
         },
-        Ok(Err(e @ ReadError::Unsupported { .. })) => EntryOutcome { rel_path, bucket: Bucket::B, detail: e.to_string() },
-        Ok(Err(ReadError::IncludeRefused(r))) => EntryOutcome { rel_path, bucket: Bucket::B, detail: r },
+        Ok(Err(e @ ReadError::Unsupported { .. })) => EntryOutcome { rel_path, bucket: Bucket::B, detail: e.to_string(), post_compute: None },
+        Ok(Err(ReadError::IncludeRefused(r))) => EntryOutcome { rel_path, bucket: Bucket::B, detail: r, post_compute: None },
         Ok(Err(ReadError::Parse { file, line, message })) => {
-            EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("Parse {file}:{line}: {message}") }
+            EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("Parse {file}:{line}: {message}"), post_compute: None }
         }
-        Ok(Err(ReadError::Model(e))) => EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("Model: {e}") },
-        Ok(Err(ReadError::Limit(e))) => EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("Limit: {e}") },
+        Ok(Err(ReadError::Model(e))) => EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("Model: {e}"), post_compute: None },
+        Ok(Err(ReadError::Limit(e))) => EntryOutcome { rel_path, bucket: Bucket::C, detail: format!("Limit: {e}"), post_compute: None },
     }
 }
 
@@ -302,6 +304,10 @@ fn warp3d_corpus_sweep() {
         };
         assert_eq!(outcome.bucket, Bucket::A, "anchor `{anchor}` expected Bucket A, got {:?}: {}", outcome.bucket, outcome.detail);
     }
+
+    let test_87 = by_path.get("verification/test87/test_87").expect("test_87 present");
+    let pc_87 = test_87.post_compute.as_ref().expect("test_87 post_compute summary");
+    assert!(pc_87.unopened_includes.contains(&"domain_defs.inp".to_string()), "test_87 unopened_includes: {:?}", pc_87.unopened_includes);
 
     assert!(bucket_c.is_empty(), "expected Bucket C == 0 (0 panics / 0 parse errors), found {}:\n{}", bucket_c.len(), bucket_c.join("\n"));
 }

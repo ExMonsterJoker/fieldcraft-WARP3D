@@ -1,12 +1,13 @@
 //! Ordered 6-stage normalization, include stack, `@param` expansion, and tokenization pipeline
-//! for WARP3D ASCII decks.
+//! for WARP3D ASCII decks, plus the read-only post-`compute` [`TailScanner`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_model::progress;
 
-use super::{IncludeRequest, LexLimits, ReadError, ResolvedInclude};
+use super::directives;
+use super::{IncludeRequest, LexLimits, MAX_POST_COMPUTE_INCLUDES, MAX_POST_COMPUTE_STR_BYTES, ReadError, ResolvedInclude};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Token {
@@ -48,6 +49,281 @@ struct IncludeFrame<'a> {
     bytes: Cow<'a, [u8]>,
     offset: usize,
     line_no: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexMode {
+    Strict,
+    Tail,
+}
+
+pub(crate) fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("")
+}
+
+fn clamp_string_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let valid_end = clamp_utf8_bytes(s, max_bytes).len();
+        s.truncate(valid_end);
+    }
+}
+
+fn expand_params_with_mode(
+    line: &str,
+    params: &BTreeMap<String, String>,
+    limits: &LexLimits,
+    file: &str,
+    line_no: usize,
+    mode: LexMode,
+) -> Result<String, ReadError> {
+    if !line.contains('@') {
+        return Ok(match mode {
+            LexMode::Strict => line.to_string(),
+            LexMode::Tail => clamp_utf8_bytes(line, limits.max_expanded_line_bytes).to_string(),
+        });
+    }
+    let mut out = String::with_capacity(line.len().min(limits.max_expanded_line_bytes));
+    let mut subs = 0usize;
+    let mut rest = line;
+    while let Some(at_pos) = rest.find('@') {
+        let before = rest.get(..at_pos).unwrap_or("");
+        match mode {
+            LexMode::Strict => {
+                out.push_str(before);
+                if out.len() > limits.max_expanded_line_bytes {
+                    return Err(ReadError::Limit(format!(
+                        "{file}:{line_no}: macro-expanded line exceeds {} byte expanded limit",
+                        limits.max_expanded_line_bytes
+                    )));
+                }
+            }
+            LexMode::Tail => {
+                let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+                out.push_str(clamp_utf8_bytes(before, rem));
+                if out.len() >= limits.max_expanded_line_bytes {
+                    return Ok(out);
+                }
+            }
+        }
+
+        subs = subs.saturating_add(1);
+        if subs > limits.max_subs_per_line {
+            match mode {
+                LexMode::Strict => {
+                    return Err(ReadError::Parse {
+                        file: file.to_string(),
+                        line: line_no,
+                        message: format!("exceeded {} `@param` substitutions on one line", limits.max_subs_per_line),
+                    });
+                }
+                LexMode::Tail => {
+                    let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+                    out.push_str(clamp_utf8_bytes(rest.get(at_pos..).unwrap_or(""), rem));
+                    return Ok(out);
+                }
+            }
+        }
+
+        let after_at = rest.get(at_pos + 1..).unwrap_or("");
+        let token_end = after_at.find(|c: char| c.is_ascii_whitespace()).unwrap_or(after_at.len());
+        let raw_tok = after_at.get(..token_end).unwrap_or("");
+        let mut name_slice = raw_tok;
+        if let Some(s) = name_slice.strip_suffix(',') {
+            name_slice = s;
+        }
+        if let Some(s) = name_slice.strip_suffix('\'').or_else(|| name_slice.strip_suffix('"')) {
+            name_slice = s;
+        }
+        let suffix = raw_tok.get(name_slice.len()..).unwrap_or("");
+        if name_slice.is_empty() {
+            match mode {
+                LexMode::Strict => {
+                    return Err(ReadError::Parse { file: file.to_string(), line: line_no, message: "empty `@` parameter reference".into() });
+                }
+                LexMode::Tail => {
+                    let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+                    out.push_str(clamp_utf8_bytes("@", rem));
+                    let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+                    out.push_str(clamp_utf8_bytes(raw_tok, rem));
+                    rest = after_at.get(token_end..).unwrap_or("");
+                    if out.len() >= limits.max_expanded_line_bytes {
+                        return Ok(out);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let Some(val) = params.get(name_slice) else {
+            match mode {
+                LexMode::Strict => {
+                    return Err(ReadError::Parse {
+                        file: file.to_string(),
+                        line: line_no,
+                        message: format!("undefined `*parameter` `{name_slice}`"),
+                    });
+                }
+                LexMode::Tail => {
+                    let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+                    out.push_str(clamp_utf8_bytes("@", rem));
+                    let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+                    out.push_str(clamp_utf8_bytes(raw_tok, rem));
+                    rest = after_at.get(token_end..).unwrap_or("");
+                    if out.len() >= limits.max_expanded_line_bytes {
+                        return Ok(out);
+                    }
+                    continue;
+                }
+            }
+        };
+
+        match mode {
+            LexMode::Strict => {
+                if out.len().saturating_add(val.len()).saturating_add(suffix.len()) > limits.max_expanded_line_bytes {
+                    return Err(ReadError::Limit(format!(
+                        "{file}:{line_no}: macro-expanded line exceeds {} byte expanded limit",
+                        limits.max_expanded_line_bytes
+                    )));
+                }
+                out.push_str(val);
+                out.push_str(suffix);
+            }
+            LexMode::Tail => {
+                let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+                out.push_str(clamp_utf8_bytes(val, rem));
+                let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+                out.push_str(clamp_utf8_bytes(suffix, rem));
+                if out.len() >= limits.max_expanded_line_bytes {
+                    return Ok(out);
+                }
+            }
+        }
+        rest = after_at.get(token_end..).unwrap_or("");
+    }
+    match mode {
+        LexMode::Strict => {
+            if out.len().saturating_add(rest.len()) > limits.max_expanded_line_bytes {
+                return Err(ReadError::Limit(format!(
+                    "{file}:{line_no}: macro-expanded line exceeds {} byte expanded limit",
+                    limits.max_expanded_line_bytes
+                )));
+            }
+            out.push_str(rest);
+        }
+        LexMode::Tail => {
+            let rem = limits.max_expanded_line_bytes.saturating_sub(out.len());
+            out.push_str(clamp_utf8_bytes(rest, rem));
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn next_active_line_with_mode(
+    frames: &mut Vec<IncludeFrame<'_>>,
+    mut active_keys: Option<&mut BTreeSet<String>>,
+    params: &BTreeMap<String, String>,
+    limits: &LexLimits,
+    mode: LexMode,
+    tail_physical_lines: &mut usize,
+    tail_physical_bytes: &mut usize,
+    tail_truncated: &mut bool,
+) -> Result<Option<(String, usize, bool, String)>, ReadError> {
+    loop {
+        let Some(top) = frames.last_mut() else {
+            return Ok(None);
+        };
+        if top.offset >= top.bytes.len() {
+            if frames.len() > 1 {
+                if let Some(popped) = frames.pop()
+                    && let Some(keys) = active_keys.as_deref_mut()
+                {
+                    keys.remove(&popped.canonical_key);
+                }
+                continue;
+            }
+            return Ok(None);
+        }
+
+        let slice = top.bytes.get(top.offset..).unwrap_or(&[]);
+        let (raw_line, advance) = match slice.iter().position(|&b| b == b'\n') {
+            Some(pos) => (slice.get(..pos).unwrap_or(slice), pos + 1),
+            None => (slice, slice.len()),
+        };
+        top.offset = top.offset.saturating_add(advance);
+        top.line_no = top.line_no.saturating_add(1);
+        let line_no = top.line_no;
+        let frame_file = top.display_name.clone();
+        let is_root = top.is_root;
+
+        if mode == LexMode::Tail {
+            *tail_physical_lines = tail_physical_lines.saturating_add(1);
+            if tail_physical_lines.is_multiple_of(256) {
+                progress::check()?;
+            }
+            *tail_physical_bytes = tail_physical_bytes.saturating_add(advance);
+            if *tail_physical_bytes > limits.max_input_bytes {
+                *tail_truncated = true;
+                return Ok(None);
+            }
+        }
+
+        let raw = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if raw.is_empty() {
+            continue;
+        }
+
+        // Stage 1: col-1 `!`, `#`, or col-1 `c`/`C` followed by space, tab, or EOL.
+        let first = raw.first().copied();
+        let is_col1_comment = matches!(first, Some(b'!' | b'#'))
+            || (matches!(first, Some(b'c' | b'C')) && (raw.len() == 1 || matches!(raw.get(1), Some(b' ' | b'\t'))));
+        if is_col1_comment {
+            continue;
+        }
+
+        // Stage 2: unconditional split at first `$`; validate active UTF-8 in Strict mode,
+        // clamp and decode lossily in Tail mode.
+        let active_bytes = match raw.iter().position(|&b| b == b'$') {
+            Some(pos) => raw.get(..pos).unwrap_or(raw),
+            None => raw,
+        };
+        let active: Cow<'_, str> = match mode {
+            LexMode::Strict => Cow::Borrowed(std::str::from_utf8(active_bytes).map_err(|_| ReadError::Parse {
+                file: frame_file.clone(),
+                line: line_no,
+                message: "invalid UTF-8 sequence in active deck input".into(),
+            })?),
+            LexMode::Tail => {
+                let capped = active_bytes.get(..active_bytes.len().min(limits.max_expanded_line_bytes)).unwrap_or(active_bytes);
+                String::from_utf8_lossy(capped)
+            }
+        };
+
+        // Stage 3: replace ASCII `\t` with space and skip blank lines.
+        let mut normalized = if active.contains('\t') { active.replace('\t', " ") } else { active.into_owned() };
+        if mode == LexMode::Tail {
+            clamp_string_utf8_bytes(&mut normalized, limits.max_expanded_line_bytes);
+        }
+        if normalized.trim().is_empty() {
+            continue;
+        }
+
+        // Stage 4: single-pass `@param` expansion (skipped on `*parameter` lines).
+        let expanded = if is_star_parameter_line(&normalized) {
+            normalized
+        } else {
+            expand_params_with_mode(&normalized, params, limits, &frame_file, line_no, mode)?
+        };
+
+        return Ok(Some((frame_file, line_no, is_root, expanded)));
+    }
 }
 
 pub(crate) struct Lexer<'a> {
@@ -94,6 +370,24 @@ impl<'a> Lexer<'a> {
 
     pub(crate) fn take_includes_read(&mut self) -> Vec<String> {
         std::mem::take(&mut self.includes_read)
+    }
+
+    /// Freeze Phase 1 I/O and consume the lexer into a read-only post-`compute` [`TailScanner`].
+    pub(crate) fn into_tail_scanner(self) -> TailScanner<'a> {
+        TailScanner {
+            frames: self.frames,
+            params: self.params,
+            limits: self.limits,
+            pushed: self.pushed,
+            pending_line: None,
+            unopened_includes: BTreeSet::new(),
+            unopened_include_count: 0,
+            truncated: false,
+            tail_records: 0,
+            tail_physical_bytes: 0,
+            tail_expanded_bytes: 0,
+            tail_physical_lines: 0,
+        }
     }
 
     pub(crate) fn set_param(&mut self, name: String, value: String, file: &str, line: usize) -> Result<(), ReadError> {
@@ -155,132 +449,20 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn expand_params(&self, line: &str, file: &str, line_no: usize) -> Result<String, ReadError> {
-        if !line.contains('@') {
-            return Ok(line.to_string());
-        }
-        let mut out = String::with_capacity(line.len());
-        let mut subs = 0usize;
-        let mut rest = line;
-        while let Some(at_pos) = rest.find('@') {
-            let before = rest.get(..at_pos).unwrap_or("");
-            out.push_str(before);
-            if out.len() > self.limits.max_expanded_line_bytes {
-                return Err(ReadError::Limit(format!(
-                    "{file}:{line_no}: macro-expanded line exceeds {} byte expanded limit",
-                    self.limits.max_expanded_line_bytes
-                )));
-            }
-            subs = subs.saturating_add(1);
-            if subs > self.limits.max_subs_per_line {
-                return Err(ReadError::Parse {
-                    file: file.to_string(),
-                    line: line_no,
-                    message: format!("exceeded {} `@param` substitutions on one line", self.limits.max_subs_per_line),
-                });
-            }
-            let after_at = rest.get(at_pos + 1..).unwrap_or("");
-            let token_end = after_at.find(|c: char| c.is_ascii_whitespace()).unwrap_or(after_at.len());
-            let raw_tok = after_at.get(..token_end).unwrap_or("");
-            let mut name_slice = raw_tok;
-            if let Some(s) = name_slice.strip_suffix(',') {
-                name_slice = s;
-            }
-            if let Some(s) = name_slice.strip_suffix('\'').or_else(|| name_slice.strip_suffix('"')) {
-                name_slice = s;
-            }
-            let suffix = raw_tok.get(name_slice.len()..).unwrap_or("");
-            if name_slice.is_empty() {
-                return Err(ReadError::Parse { file: file.to_string(), line: line_no, message: "empty `@` parameter reference".into() });
-            }
-            let Some(val) = self.params.get(name_slice) else {
-                return Err(ReadError::Parse { file: file.to_string(), line: line_no, message: format!("undefined `*parameter` `{name_slice}`") });
-            };
-            if out.len().saturating_add(val.len()).saturating_add(suffix.len()) > self.limits.max_expanded_line_bytes {
-                return Err(ReadError::Limit(format!(
-                    "{file}:{line_no}: macro-expanded line exceeds {} byte expanded limit",
-                    self.limits.max_expanded_line_bytes
-                )));
-            }
-            out.push_str(val);
-            out.push_str(suffix);
-            rest = after_at.get(token_end..).unwrap_or("");
-        }
-        if out.len().saturating_add(rest.len()) > self.limits.max_expanded_line_bytes {
-            return Err(ReadError::Limit(format!(
-                "{file}:{line_no}: macro-expanded line exceeds {} byte expanded limit",
-                self.limits.max_expanded_line_bytes
-            )));
-        }
-        out.push_str(rest);
-        Ok(out)
-    }
-
-    /// Read the next active physical line after applying stages 1–4:
-    /// col-1 comment skip, inline `$` split + strict active UTF-8 validation, tab normalization,
-    /// and single-pass `@param` expansion.
     fn next_active_line(&mut self) -> Result<Option<(String, usize, bool, String)>, ReadError> {
-        loop {
-            let Some(top) = self.frames.last_mut() else {
-                return Ok(None);
-            };
-            if top.offset >= top.bytes.len() {
-                if self.frames.len() > 1 {
-                    if let Some(popped) = self.frames.pop() {
-                        self.active_keys.remove(&popped.canonical_key);
-                    }
-                    continue;
-                }
-                return Ok(None);
-            }
-
-            let slice = top.bytes.get(top.offset..).unwrap_or(&[]);
-            let (raw_line, advance) = match slice.iter().position(|&b| b == b'\n') {
-                Some(pos) => (slice.get(..pos).unwrap_or(slice), pos + 1),
-                None => (slice, slice.len()),
-            };
-            top.offset = top.offset.saturating_add(advance);
-            top.line_no = top.line_no.saturating_add(1);
-            let line_no = top.line_no;
-            let raw = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            if raw.is_empty() {
-                continue;
-            }
-
-            // Stage 1: col-1 `!`, `#`, or col-1 `c`/`C` followed by space, tab, or EOL.
-            let first = raw.first().copied();
-            let is_col1_comment = matches!(first, Some(b'!' | b'#'))
-                || (matches!(first, Some(b'c' | b'C')) && (raw.len() == 1 || matches!(raw.get(1), Some(b' ' | b'\t'))));
-            if is_col1_comment {
-                continue;
-            }
-
-            let frame_file = top.display_name.clone();
-            let is_root = top.is_root;
-
-            // Stage 2: unconditional split at first `$`; decode post-`$` lossily (discarded),
-            // validate active pre-`$` slice as strict UTF-8.
-            let active_bytes = match raw.iter().position(|&b| b == b'$') {
-                Some(pos) => raw.get(..pos).unwrap_or(raw),
-                None => raw,
-            };
-            let active = std::str::from_utf8(active_bytes).map_err(|_| ReadError::Parse {
-                file: frame_file.clone(),
-                line: line_no,
-                message: "invalid UTF-8 sequence in active deck input".into(),
-            })?;
-
-            // Stage 3: replace ASCII `\t` with space and skip blank lines.
-            let normalized = if active.contains('\t') { active.replace('\t', " ") } else { active.to_string() };
-            if normalized.trim().is_empty() {
-                continue;
-            }
-
-            // Stage 4: single-pass `@param` expansion (skipped on `*parameter` lines).
-            let expanded = if is_star_parameter_line(&normalized) { normalized } else { self.expand_params(&normalized, &frame_file, line_no)? };
-
-            return Ok(Some((frame_file, line_no, is_root, expanded)));
-        }
+        let mut unused_lines = 0usize;
+        let mut unused_bytes = 0usize;
+        let mut unused_truncated = false;
+        next_active_line_with_mode(
+            &mut self.frames,
+            Some(&mut self.active_keys),
+            &self.params,
+            &self.limits,
+            LexMode::Strict,
+            &mut unused_lines,
+            &mut unused_bytes,
+            &mut unused_truncated,
+        )
     }
 
     /// Pull the next logical record (after trailing `,` continuations and tokenization).
@@ -347,6 +529,161 @@ impl<'a> Lexer<'a> {
         // Stage 6: tokenize with shared `'`/`"` quote toggle and context-sensitive `-`.
         let tokens = tokenize_line(&combined);
         Ok(Some(Record { file: start_file, line: start_line, is_root: start_is_root, tokens }))
+    }
+}
+
+/// Read-only, bounded post-`compute` tail scanner holding no include loader or model handle.
+pub(crate) struct TailScanner<'a> {
+    frames: Vec<IncludeFrame<'a>>,
+    params: BTreeMap<String, String>,
+    limits: LexLimits,
+    pushed: Option<Record>,
+    pending_line: Option<(String, usize, bool, String)>,
+    unopened_includes: BTreeSet<String>,
+    unopened_include_count: usize,
+    truncated: bool,
+    tail_records: usize,
+    tail_physical_bytes: usize,
+    tail_expanded_bytes: usize,
+    tail_physical_lines: usize,
+}
+
+impl<'a> TailScanner<'a> {
+    pub(crate) fn push_back(&mut self, record: Record) {
+        self.pushed = Some(record);
+    }
+
+    pub(crate) fn take_summary_parts(&mut self) -> (Vec<String>, usize, bool) {
+        (std::mem::take(&mut self.unopened_includes).into_iter().collect(), self.unopened_include_count, self.truncated)
+    }
+
+    fn next_tail_active_line(&mut self) -> Result<Option<(String, usize, bool, String)>, ReadError> {
+        next_active_line_with_mode(
+            &mut self.frames,
+            None,
+            &self.params,
+            &self.limits,
+            LexMode::Tail,
+            &mut self.tail_physical_lines,
+            &mut self.tail_physical_bytes,
+            &mut self.truncated,
+        )
+    }
+
+    fn record_unopened_include(&mut self, rec: &Record, start_idx: usize) {
+        let mut i = start_idx;
+        if let Some(t) = rec.tok_obj(i)
+            && !t.quoted
+            && directives::matchs(&t.text, "from", 4)
+            && rec.tokens.get(i + 1).is_some()
+        {
+            i += 1;
+        }
+        if let Some(t) = rec.tok_obj(i)
+            && !t.quoted
+            && directives::matchs(&t.text, "file", 4)
+            && rec.tokens.get(i + 1).is_some()
+        {
+            i += 1;
+        }
+        let Some(target_tok) = rec.tok_obj(i) else {
+            return;
+        };
+        let cleaned: String = target_tok.text.chars().filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control()).collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        if !target_tok.quoted
+            && (directives::matchs_exact(&cleaned, "window")
+                || directives::matchs_exact(&cleaned, "terminal")
+                || directives::matchs_exact(&cleaned, "screen")
+                || directives::matchs_exact(&cleaned, "display"))
+        {
+            return;
+        }
+        let clamped = clamp_utf8_bytes(&cleaned, MAX_POST_COMPUTE_STR_BYTES).to_string();
+        self.unopened_include_count = self.unopened_include_count.saturating_add(1);
+        if self.unopened_includes.len() < MAX_POST_COMPUTE_INCLUDES {
+            self.unopened_includes.insert(clamped);
+        }
+    }
+
+    pub(crate) fn next_tail_record(&mut self) -> Result<Option<Record>, ReadError> {
+        if let Some(rec) = self.pushed.take() {
+            return Ok(Some(rec));
+        }
+
+        loop {
+            if self.truncated {
+                return Ok(None);
+            }
+            let first = match self.pending_line.take() {
+                Some(line) => Some(line),
+                None => self.next_tail_active_line()?,
+            };
+            let Some((start_file, start_line, start_is_root, first_norm)) = first else {
+                return Ok(None);
+            };
+
+            let mut combined = if is_star_parameter_line(&first_norm) {
+                first_norm
+            } else {
+                let first_trimmed = first_norm.trim_end();
+                let mut line_continues = first_trimmed.ends_with(',');
+                let mut buf = if line_continues { first_trimmed.strip_suffix(',').unwrap_or(first_trimmed).to_string() } else { first_norm };
+
+                while line_continues {
+                    let Some((cont_file, cont_line, cont_is_root, next_norm)) = self.next_tail_active_line()? else {
+                        if self.truncated {
+                            return Ok(None);
+                        }
+                        break;
+                    };
+                    if next_norm.trim_start().starts_with('*') {
+                        self.pending_line = Some((cont_file, cont_line, cont_is_root, next_norm));
+                        break;
+                    }
+                    let next_trimmed = next_norm.trim_end();
+                    let (chunk, next_continues) = match next_trimmed.strip_suffix(',') {
+                        Some(stripped) => (stripped, true),
+                        None => (next_norm.as_str(), false),
+                    };
+                    if buf.len() < self.limits.max_expanded_line_bytes {
+                        buf.push(' ');
+                        let rem = self.limits.max_expanded_line_bytes.saturating_sub(buf.len());
+                        buf.push_str(clamp_utf8_bytes(chunk, rem));
+                    }
+                    line_continues = next_continues;
+                }
+                buf
+            };
+
+            clamp_string_utf8_bytes(&mut combined, self.limits.max_expanded_line_bytes);
+
+            self.tail_records = self.tail_records.saturating_add(1);
+            if self.tail_records > self.limits.max_records {
+                self.truncated = true;
+                return Ok(None);
+            }
+            self.tail_expanded_bytes = self.tail_expanded_bytes.saturating_add(combined.len());
+            if self.tail_expanded_bytes > self.limits.max_cumulative_expanded_bytes {
+                self.truncated = true;
+                return Ok(None);
+            }
+
+            let tokens = tokenize_line(&combined);
+            if tokens.is_empty() {
+                continue;
+            }
+            let rec = Record { file: start_file, line: start_line, is_root: start_is_root, tokens };
+            if let Some((dir, start_idx)) = directives::star_directive(&rec) {
+                if directives::matchs(dir, "input", 5) || directives::matchs(dir, "inout", 5) {
+                    self.record_unopened_include(&rec, start_idx);
+                }
+                continue;
+            }
+            return Ok(Some(rec));
+        }
     }
 }
 
