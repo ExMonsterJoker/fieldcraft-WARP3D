@@ -11,35 +11,9 @@ use fieldcraft_model::{
     BoundaryCondition, Elastic, ElementKind, HardeningPoint, Integration, Load, Model, Plastic, Procedure, Resolved, Step, Target,
 };
 
-use crate::fracture::{emit_domain_commands, push_wrapped};
+use crate::fracture::emit_domain_commands;
+use crate::syntax::{IdentNamespace, IdentSlot, push_comment, push_wrapped};
 use crate::{CrackFrontSpec, LabelMap, Result, Warp3dError, WrittenDeck};
-
-/// Sanitize a FieldCraft name into a unique WARP3D ASCII identifier (`[A-Za-z][A-Za-z0-9_]*`).
-fn warp3d_ident(raw: &str, prefix: &str, used: &mut BTreeSet<String>) -> String {
-    let mut base = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            base.push(ch);
-        } else {
-            base.push('_');
-        }
-    }
-    if base.is_empty() || !base.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-        base.insert_str(0, prefix);
-    }
-    // Keep identifiers compact for <= 72-char WARP3D command lines.
-    base.truncate(24);
-    let mut candidate = base.clone();
-    let mut suffix = 2usize;
-    while !used.insert(candidate.clone()) {
-        let tag = format!("_{suffix}");
-        let stem_len = 24usize.saturating_sub(tag.len());
-        let stem: String = base.chars().take(stem_len).collect();
-        candidate = format!("{stem}{tag}");
-        suffix += 1;
-    }
-    candidate
-}
 
 /// Map FieldCraft / Abaqus solid face numbers (1-based) to WARP3D face numbers.
 ///
@@ -172,21 +146,21 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
     let step_ref = select_step(&expressed, step).map_err(Warp3dError::Unsupported)?;
     let label_map = LabelMap::from_model(&expressed);
 
-    let mut used_idents: BTreeSet<String> = BTreeSet::new();
-    let step_ident = warp3d_ident(&step_ref.name, "s_", &mut used_idents);
-    let load_pat_ident = format!("{step_ident}_l");
+    let mut loading_ns = IdentNamespace::new(IdentSlot::Loading);
+    let step_ident = loading_ns.alloc(&step_ref.name)?;
 
     // Assign WARP3D identifiers and curve IDs to used materials.
     let mut used_materials: BTreeSet<String> = BTreeSet::new();
     for sec in expressed.sections().values() {
         used_materials.insert(sec.material.clone());
     }
+    let mut material_ns = IdentNamespace::new(IdentSlot::Material);
     let mut mat_idents: BTreeMap<String, String> = BTreeMap::new();
     let mut stress_strain_curves: Vec<(usize, &Elastic, &Vec<HardeningPoint>)> = Vec::new();
     let mut mat_curve_ids: BTreeMap<String, usize> = BTreeMap::new();
 
     for mat_name in &used_materials {
-        let ident = warp3d_ident(mat_name, "m_", &mut used_idents);
+        let ident = material_ns.alloc(mat_name)?;
         mat_idents.insert(mat_name.clone(), ident);
         if let Some(mat) = expressed.material(mat_name)
             && let (Some(elastic), Some(Plastic::Table { points })) = (&mat.elastic, &mat.plastic)
@@ -378,15 +352,16 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
 
     let has_loads = !nodal_forces.is_empty() || !pressure_loads.is_empty() || !traction_loads.is_empty() || !body_forces.is_empty();
     let has_constraints = !nodal_bcs.is_empty() || !mpc_lines.is_empty();
+    let load_pat_ident = if has_loads { Some(loading_ns.alloc_load_pattern(&step_ident)?) } else { None };
 
     // 3. Emit WARP3D deck sections.
     let mut out = String::with_capacity(4096);
-    push_wrapped(&mut out, "! FieldCraft WARP3D v18.5.0 Input Deck");
-    push_wrapped(&mut out, &format!("! fieldcraft-step: {}", step_ref.name));
-    push_wrapped(&mut out, &format!("! fieldcraft-units: {}", units.label()));
-    push_wrapped(&mut out, "!");
-    push_wrapped(&mut out, "structure fc_model");
-    push_wrapped(&mut out, "!");
+    out.push_str("! FieldCraft WARP3D v18.5.0 Input Deck\n");
+    push_comment(&mut out, &format!("fieldcraft-step: {}", step_ref.name));
+    out.push_str(&format!("! fieldcraft-units: {}\n", units.label()));
+    loading_ns.push_provenance_comments(&mut out);
+    material_ns.push_provenance_comments(&mut out);
+    out.push_str("!\nstructure fc_model\n!\n");
 
     // WARP3D expects (total_strain, yield_stress) pairs, whereas FieldCraft stores plastic strain.
     // Emit curves before materials so `curve <id>` forward-references remain valid.
@@ -544,8 +519,8 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
     }
 
     // Load pattern.
-    if has_loads {
-        push_wrapped(&mut out, &format!("loading {load_pat_ident}"));
+    if let Some(pat) = load_pat_ident.as_deref() {
+        push_wrapped(&mut out, &format!("loading {pat}"));
         if !nodal_forces.is_empty() {
             push_wrapped(&mut out, "  nodal loads");
             for (w_node, f) in &nodal_forces {
@@ -584,25 +559,17 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
     push_wrapped(&mut out, "  nonlinear");
     let first_factor = load_factors.first().copied().unwrap_or(1.0);
     let uniform = load_factors.iter().all(|&f| (f - first_factor).abs() <= 1.0e-15);
+    let emit_schedule_line = |out: &mut String, clause: &str, factor: f64| match (load_pat_ident.as_deref(), has_constraints) {
+        (Some(pat), true) => push_wrapped(out, &format!("    {clause} {pat} {factor:.8e} constraints {factor:.8e}")),
+        (Some(pat), false) => push_wrapped(out, &format!("    {clause} {pat} {factor:.8e}")),
+        (None, _) => push_wrapped(out, &format!("    {clause} constraints {factor:.8e}")),
+    };
     if uniform {
         let range = if n_steps == 1 { "step 1".into() } else { format!("steps 1-{n_steps}") };
-        if has_loads && has_constraints {
-            push_wrapped(&mut out, &format!("    {range} {load_pat_ident} {first_factor:.8e} constraints {first_factor:.8e}"));
-        } else if has_loads {
-            push_wrapped(&mut out, &format!("    {range} {load_pat_ident} {first_factor:.8e}"));
-        } else {
-            push_wrapped(&mut out, &format!("    {range} constraints {first_factor:.8e}"));
-        }
+        emit_schedule_line(&mut out, &range, first_factor);
     } else {
         for (idx, &factor) in load_factors.iter().enumerate() {
-            let step_no = idx + 1;
-            if has_loads && has_constraints {
-                push_wrapped(&mut out, &format!("    step {step_no} {load_pat_ident} {factor:.8e} constraints {factor:.8e}"));
-            } else if has_loads {
-                push_wrapped(&mut out, &format!("    step {step_no} {load_pat_ident} {factor:.8e}"));
-            } else {
-                push_wrapped(&mut out, &format!("    step {step_no} constraints {factor:.8e}"));
-            }
+            emit_schedule_line(&mut out, &format!("step {}", idx + 1), factor);
         }
     }
 
@@ -1206,7 +1173,7 @@ mod tests {
         model.add_step(step, None).unwrap();
 
         let written = write_deck(&model, None, None, Preset::MmTonneS).unwrap();
-        assert!(written.text.contains("loading TracOnly_l\n"), "traction-only step must emit loading block");
+        assert!(written.text.contains("loading fc_load\n"), "traction-only step must emit loading block");
         assert!(written.text.contains("  element loads\n"));
         assert!(!written.text.contains("  nodal loads\n"), "face traction must not lower to nodal loads");
         // Verify single conversion: 1.0e8 Pa -> 100 MPa (1.00000000e2), NOT double-converted 1.0e-4.
@@ -1442,5 +1409,244 @@ mod tests {
             let rel = (dt.j_mean - dp.j_mean).abs() / dp.j_mean;
             assert!(rel < 1.0e-3, "traction J={} vs pressure J={} (rel={rel})", dt.j_mean, dp.j_mean);
         }
+    }
+
+    fn unit_tensile_hex8_model(step_name: &str, mat_name: &str, with_load: bool) -> Model {
+        let mut model = Model::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+        ] {
+            model.set_node(id, xyz).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_material(mat_name, Material { elastic: Some(Elastic::Isotropic { young: 2.0e11, poisson: 0.3 }), ..Default::default() }).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("bottom", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model.add_set("top", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
+        model
+            .add_section(
+                "solid",
+                Section { set: "all".into(), material: mat_name.into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            )
+            .unwrap();
+        model.add_boundary_condition("fix_bot", BoundaryCondition::Fixed { target: Target::Set("bottom".into()) }).unwrap();
+        let mut step = Step::new(step_name, Procedure::Static {});
+        step.boundary_conditions.insert("fix_bot".into());
+        if with_load {
+            model
+                .add_load("pull_z", Load::Force { target: Target::Set("top".into()), vector: [0.0, 0.0, 1.0e6], distribution: Default::default() })
+                .unwrap();
+            step.loads.insert("pull_z".into());
+        } else {
+            model
+                .add_boundary_condition(
+                    "pull_disp",
+                    BoundaryCondition::Displacement { target: Target::Set("top".into()), values: [None, None, Some(1.0e-3), None, None, None] },
+                )
+                .unwrap();
+            step.boundary_conditions.insert("pull_disp".into());
+        }
+        model.add_step(step, None).unwrap();
+        model
+    }
+
+    #[test]
+    fn write_deck_ident_hygiene_and_header_ordering() {
+        // 1. Long step names decouple load pattern to `fc_load` and record provenance after units.
+        for (raw_step, expected_step) in [("Pressurize", "Pressuri"), ("DisplacementStep", "Displace")] {
+            let m = unit_tensile_hex8_model(raw_step, "Steel", true);
+            let w = write_deck(&m, None, None, Preset::MKgS).unwrap();
+            let lines: Vec<&str> = w.text.lines().collect();
+            assert_eq!(lines[0], "! FieldCraft WARP3D v18.5.0 Input Deck");
+            assert_eq!(lines[1], format!("! fieldcraft-step: {raw_step}"));
+            assert_eq!(lines[2], "! fieldcraft-units: m-kg-s-N-Pa");
+            assert_eq!(lines[3], format!("! fieldcraft-ident: {raw_step} -> {expected_step}"));
+            assert!(w.text.contains("loading fc_load\n"));
+            assert!(w.text.contains(&format!("loading {expected_step}\n")));
+            assert!(w.text.contains("    step 1 fc_load 1.00000000e0 constraints 1.00000000e0\n"));
+        }
+
+        // 2. Displacement-BC-only step (has_loads == false) never emits a load pattern or `fc_load`.
+        let no_load = unit_tensile_hex8_model("Pressurize", "Steel", false);
+        let w_no_load = write_deck(&no_load, None, None, Preset::MKgS).unwrap();
+        assert!(!w_no_load.text.contains("fc_load"));
+        assert!(w_no_load.text.contains("loading Pressuri\n"));
+        assert!(w_no_load.text.contains("    step 1 constraints 1.00000000e0\n"));
+
+        // 3. Step named `fc_load` with loads deduplicates load pattern to `fc_loa_2`.
+        let m_fc = unit_tensile_hex8_model("fc_load", "Steel", true);
+        let w_fc = write_deck(&m_fc, None, None, Preset::MKgS).unwrap();
+        assert!(w_fc.text.contains("loading fc_loa_2\n"));
+        assert!(w_fc.text.contains("loading fc_load\n"));
+
+        // 4. Independent namespaces keep `"Steel"` step and `"Steel"` material untouched.
+        let m_steel = unit_tensile_hex8_model("Steel", "Steel", true);
+        let w_steel = write_deck(&m_steel, None, None, Preset::MKgS).unwrap();
+        assert!(!w_steel.text.contains("! fieldcraft-ident:"));
+        assert!(w_steel.text.contains("material Steel\n"));
+        assert!(w_steel.text.contains("loading Steel_l\n"));
+        assert!(w_steel.text.contains("loading Steel\n"));
+
+        // 5. Max-length (64-char) step name clamps `! fieldcraft-step:` cleanly to <= 80 bytes.
+        let long_step = format!("Step-{}", "x".repeat(59));
+        let m_long = unit_tensile_hex8_model(&long_step, "Steel", true);
+        let w_long = write_deck(&m_long, None, None, Preset::MKgS).unwrap();
+        let h_lines: Vec<&str> = w_long.text.lines().collect();
+        assert!(h_lines[1].starts_with("! fieldcraft-step: Step-"));
+        assert_eq!(h_lines[1].len(), crate::syntax::MAX_WARP3D_COMMENT_LEN);
+        assert_eq!(h_lines[2], "! fieldcraft-units: m-kg-s-N-Pa");
+        for line in &h_lines {
+            if line.starts_with('!') {
+                assert!(*line == "!" || line.starts_with("! "));
+                assert!(line.len() <= crate::syntax::MAX_WARP3D_COMMENT_LEN);
+            }
+        }
+
+        // 6. >150 long colliding materials keep `! fieldcraft-units:` on line 3 before provenance.
+        let mut many = Model::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+        ] {
+            many.set_node(id, xyz).unwrap();
+        }
+        for idx in 0..160u32 {
+            let eid = idx + 1;
+            many.set_element(eid, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+            let mat_name = format!("Aluminum_6061_T6_Long_Alloy_Spec_Number_{idx:03}");
+            many.add_material(&mat_name, Material { elastic: Some(Elastic::Isotropic { young: 7.0e10, poisson: 0.33 }), ..Default::default() })
+                .unwrap();
+            let set_name = format!("set_{idx:03}");
+            many.add_set(&set_name, Set { elements: vec![eid], ..Set::default() }).unwrap();
+            many.add_section(
+                &format!("sec_{idx:03}"),
+                Section { set: set_name, material: mat_name, kind: SectionKind::Solid {}, formulation: Default::default() },
+            )
+            .unwrap();
+        }
+        many.add_set("bot", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        many.add_boundary_condition("fix", BoundaryCondition::Fixed { target: Target::Set("bot".into()) }).unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.insert("fix".into());
+        many.add_step(step, None).unwrap();
+
+        let w_many = write_deck(&many, None, None, Preset::MmTonneS).unwrap();
+        let m_lines: Vec<&str> = w_many.text.lines().collect();
+        assert_eq!(m_lines[2], "! fieldcraft-units: mm-t-s-N-MPa");
+        let prov_count = m_lines.iter().filter(|l| l.starts_with("! fieldcraft-ident: ")).count();
+        assert_eq!(prov_count, 160);
+        for l in m_lines.iter().filter(|l| l.starts_with("! fieldcraft-ident: ")) {
+            assert!(l.len() <= crate::syntax::MAX_WARP3D_COMMENT_LEN);
+            assert!(l.contains(" -> "));
+        }
+        assert_eq!(crate::reader::scan_units_header(w_many.text.as_bytes()).unwrap(), Some((Preset::MmTonneS, 3)));
+    }
+
+    #[test]
+    fn write_deck_roundtrip_hygiene_steps_and_materials() {
+        let cases = [
+            ("Pressurize", "Steel", "Steel"),
+            ("ConstraintsStep", "Aluminum_6061-T6-Plate-Extra-Long-Spec-Name-A", "Aluminum_6061_T6_Plate_E"),
+            ("Step-Line-Long", "constraints", "w_constraints"),
+        ];
+        for (step_name, mat_name, expected_mat) in cases {
+            let model = unit_tensile_hex8_model(step_name, mat_name, true);
+            let written = write_deck(&model, None, None, Preset::InLbfS).unwrap();
+            let imported =
+                crate::reader::read_limited("hygiene_rt.inp", written.text.as_bytes(), None, Preset::MKgS, crate::reader::ReadLimits::default())
+                    .unwrap();
+            assert_eq!(imported.units, Preset::InLbfS);
+            assert_eq!(imported.units_source, crate::reader::UnitsSource::Header);
+            assert_eq!(imported.model.nodes().len(), 8);
+            assert_eq!(imported.model.elements().len(), 1);
+            assert_eq!(imported.model.element(1).unwrap().kind, ElementKind::Hex8);
+            assert!(imported.model.material(expected_mat).is_some(), "missing material `{expected_mat}` on round-trip");
+            assert!(imported.model.sections().values().any(|s| s.material == expected_mat));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+    fn warp3d_ident_live_smoke() {
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicBool;
+
+        let cancel = AtomicBool::new(false);
+        let require_warp3d = std::env::var_os("FIELDCRAFT_REQUIRE_WARP3D").is_some();
+        let run_or_skip = |m: &Model, step_name: &str| -> Option<crate::Warp3dSolution> {
+            match crate::runner::run_warp3d(m, step_name, None, 2, None, &cancel) {
+                Ok(sol) => Some(sol),
+                Err(Warp3dError::BinaryNotFound(msg)) if !require_warp3d => {
+                    eprintln!("warp3d_ident_live_smoke: skipping cleanly ({msg})");
+                    None
+                }
+                Err(Warp3dError::SolverFailed { ref log_tail, .. }) if log_tail.contains("libimf.so") => {
+                    let win_bin = PathBuf::from(std::env::var_os("WARP3D_HOME").unwrap()).join("run_windows").join("warp3d.exe");
+                    Some(crate::runner::run_warp3d_with_bin(m, step_name, None, 2, None, &cancel, &win_bin).unwrap())
+                }
+                Err(e) => panic!("WARP3D ident smoke failed for `{step_name}`: {e}"),
+            }
+        };
+
+        let top_w_disps = |sol: &crate::Warp3dSolution| -> Vec<f64> {
+            [5u32, 6, 7, 8]
+                .into_iter()
+                .map(|nid| {
+                    let pos = sol.static_result.nodes.iter().position(|&id| id == nid).unwrap();
+                    sol.static_result.displacement[pos][2]
+                })
+                .collect()
+        };
+
+        let baseline_model = unit_tensile_hex8_model("Load", "Steel", true);
+        let Some(baseline) = run_or_skip(&baseline_model, "Load") else {
+            return;
+        };
+        let base_w = top_w_disps(&baseline);
+        assert!(base_w.iter().all(|&w| w > 0.0), "expected positive tensile displacement, got {base_w:?}");
+
+        for (step_name, mat_name) in
+            [("Pressurize", "Steel"), ("ConstraintsStep", "Steel"), ("Loading", "Steel"), ("Step", "Steel"), ("Load", "steel_alt")]
+        {
+            let m = unit_tensile_hex8_model(step_name, mat_name, true);
+            let sol = run_or_skip(&m, step_name).unwrap();
+            let got_w = top_w_disps(&sol);
+            for (g, b) in got_w.iter().zip(base_w.iter()) {
+                let rel = (g - b).abs() / b.abs().max(1.0e-30);
+                assert!(rel < 1.0e-12, "step `{step_name}` mat `{mat_name}` w={g} vs baseline={b} (rel={rel})");
+            }
+        }
+
+        // Case-colliding materials `Steel` and `steel` in one model must deduplicate and solve cleanly.
+        let mut two_mat = unit_tensile_hex8_model("Load", "Steel", true);
+        for (id, xyz) in [(9, [2.0, 0.0, 0.0]), (10, [2.0, 1.0, 0.0]), (11, [2.0, 0.0, 1.0]), (12, [2.0, 1.0, 1.0])] {
+            two_mat.set_node(id, xyz).unwrap();
+        }
+        two_mat.set_element(2, ElementKind::Hex8, vec![2, 9, 10, 3, 6, 11, 12, 7]).unwrap();
+        two_mat.add_material("steel", Material { elastic: Some(Elastic::Isotropic { young: 2.0e11, poisson: 0.3 }), ..Default::default() }).unwrap();
+        two_mat.add_set("e2", Set { elements: vec![2], ..Set::default() }).unwrap();
+        two_mat
+            .add_section(
+                "solid2",
+                Section { set: "e2".into(), material: "steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            )
+            .unwrap();
+        let sol_two = run_or_skip(&two_mat, "Load").unwrap();
+        let two_w = top_w_disps(&sol_two);
+        assert!(two_w.iter().all(|&w| w > 0.0), "case-colliding materials failed to load cleanly: {two_w:?}");
     }
 }

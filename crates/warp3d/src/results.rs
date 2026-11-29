@@ -3097,4 +3097,18 @@ domain id: cf_0001
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn scan_inp_units_reads_line_3_before_many_provenance_comments() {
+        let dir = temp_dir("scan-units-provenance");
+        let inp_path = dir.join("job.inp");
+        let mut deck = String::from("! FieldCraft WARP3D v18.5.0 Input Deck\n! fieldcraft-step: LongStep\n! fieldcraft-units: mm-t-s-N-MPa\n");
+        for i in 0..160 {
+            deck.push_str(&format!("! fieldcraft-ident: LongMaterialName_{i:03} -> LongMaterialName_{i:03}\n"));
+        }
+        deck.push_str("!\nstructure fc_model\nstop\n");
+        fs::write(&inp_path, deck).unwrap();
+        assert_eq!(scan_inp_units(&inp_path), Some(Preset::MmTonneS));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
