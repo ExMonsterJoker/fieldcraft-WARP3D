@@ -99,16 +99,7 @@ pub fn summary_in(command: &str, v: &Value, units: Option<&DisplaySystem>) -> St
                 v["display_units"].as_str().unwrap_or("—")
             )
         }
-        "deck.read" => {
-            let elements: u64 = v["elements"].as_object().into_iter().flatten().filter_map(|(_, n)| n.as_u64()).sum();
-            format!(
-                "{}, {}, units {}, {}",
-                plural(v["nodes"].as_u64().unwrap_or(0), "node"),
-                plural(elements, "element"),
-                v["units"].as_str().unwrap_or("—"),
-                plural(v["unknown_count"].as_u64().unwrap_or(0), "unread keyword")
-            )
-        }
+        "deck.read" => deck_read_summary(v),
         "interaction.contact.find" => {
             format!("{} among {}", plural(count("touching") as u64, "touching pair"), plural(v["parts"].as_u64().unwrap_or(0), "part"))
         }
@@ -396,14 +387,27 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                         reply.value.get("loads").and_then(Value::as_u64).unwrap_or(0),
                     )
                 };
-                if reply.value.get("format").and_then(Value::as_str) == Some("warp3d")
-                    && app.session.model.steps().is_empty()
-                    && (bc_count > 0 || load_count > 0)
-                {
-                    let banner = if load_count > 0 {
+                let is_warp3d = reply.value.get("format").and_then(Value::as_str) == Some("warp3d");
+                let has_post_compute_issues = reply.value.get("post_compute").is_some_and(|pc| {
+                    pc.get("mutations").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                        || pc.get("unopened_includes").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                        || pc.get("truncated").and_then(Value::as_bool) == Some(true)
+                });
+                let show_incomplete = is_warp3d && has_post_compute_issues;
+                let show_create_step = is_warp3d && app.session.model.steps().is_empty() && (bc_count > 0 || load_count > 0);
+                if show_incomplete || show_create_step {
+                    let step_msg = if load_count > 0 {
                         "Imported WARP3D loads are unscaled patterns; create a step and activate the loads to apply before solving."
                     } else {
                         "Imported WARP3D boundary conditions have no active step yet; create a step before solving."
+                    };
+                    let incomplete_msg =
+                        "Imported model is an incomplete pre-compute snapshot; post-compute changes or unopened includes were not imported.";
+                    let banner = match (show_incomplete, show_create_step) {
+                        (true, true) => format!("{incomplete_msg} {step_msg}"),
+                        (true, false) => incomplete_msg.to_string(),
+                        (false, true) => step_msg.to_string(),
+                        (false, false) => String::new(),
                     };
                     ui.add_space(4.0);
                     egui::Frame::NONE
@@ -412,10 +416,12 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .corner_radius(4.0)
                         .show(ui, |ui| {
-                            kit::check_status_line(ui, "fc_deck_read_warp3d_banner", banner, kit::CheckStatus::Warning);
-                            ui.add_space(4.0);
-                            if kit::button(ui, "Create Step…", kit::Button::Normal).clicked() {
-                                acts.push(Act::CreateWarp3dStep);
+                            kit::check_status_line(ui, "fc_deck_read_warp3d_banner", &banner, kit::CheckStatus::Warning);
+                            if show_create_step {
+                                ui.add_space(4.0);
+                                if kit::button(ui, "Create Step…", kit::Button::Normal).clicked() {
+                                    acts.push(Act::CreateWarp3dStep);
+                                }
                             }
                         });
                     ui.add_space(4.0);
@@ -496,7 +502,33 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
+fn deck_read_summary(v: &Value) -> String {
+    let elements: u64 = v["elements"].as_object().into_iter().flatten().filter_map(|(_, n)| n.as_u64()).sum();
+    let nodes = plural(v["nodes"].as_u64().unwrap_or(0), "node");
+    let elems = plural(elements, "element");
+    let units = v["units"].as_str().unwrap_or("—");
+    let unknown = v["unknown_count"].as_u64().unwrap_or(0);
+    if let Some(pc) = v.get("post_compute").filter(|x| x.is_object()) {
+        let solves = pc["compute_count"].as_u64().unwrap_or(0);
+        let muts = pc["mutations"].as_array().map(Vec::len).unwrap_or(0);
+        let mut s = format!(
+            "{nodes}, {elems}, units {units}, {}, {} skipped",
+            plural(unknown, "pre-freeze unread keyword"),
+            plural(solves, "post-compute solve")
+        );
+        if muts > 0 {
+            s.push_str(&format!(", {}", plural(muts as u64, "post-compute mutation")));
+        }
+        s
+    } else {
+        format!("{nodes}, {elems}, units {units}, {}", plural(unknown, "unread keyword"))
+    }
+}
+
 fn deck_read_notice(reply: &Value) -> String {
+    if reply.get("post_compute").is_some_and(Value::is_object) {
+        return "Initial snapshot frozen at first compute. Post-compute history was not imported; review warnings before solving.".into();
+    }
     let steps = reply.get("steps").and_then(Value::as_u64).unwrap_or(0);
     if steps == 0 {
         "Model data only. Analysis history was not imported; review unread keywords and warnings before solving.".into()
@@ -1429,6 +1461,7 @@ fn value(ui: &mut egui::Ui, t: &Tokens, id: egui::Id, v: &Value, depth: usize) {
 fn inline(v: &Value) -> Option<String> {
     match v {
         Value::Null => Some("—".into()),
+        Value::Array(a) if a.is_empty() => Some("—".into()),
         Value::Array(a) if a.len() <= 4 && a.iter().all(|x| !x.is_object() && !x.is_array()) => {
             Some(a.iter().filter_map(scalar).collect::<Vec<_>>().join(", "))
         }
@@ -2227,5 +2260,121 @@ mod tests {
         let mut ready_texts = Vec::new();
         collect_texts(&ready_out.shapes, &mut ready_texts);
         assert!(ready_texts.iter().any(|s| s == "The model is ready to solve."), "{ready_texts:?}");
+    }
+
+    #[test]
+    fn post_compute_summary_notice_incomplete_banner_and_empty_array_inline() {
+        assert_eq!(inline(&json!([])), Some("—".into()));
+
+        let pc_val = json!({
+            "format": "warp3d",
+            "path": "pipe.inp",
+            "units": "m-kg-s-N-Pa",
+            "nodes": 10,
+            "elements": {"hex8": 2},
+            "boundary_conditions": 0,
+            "loads": 0,
+            "unknown": [],
+            "unknown_count": 2,
+            "warnings": [],
+            "post_compute": {
+                "compute_count": 65,
+                "output_count": 65,
+                "domain_count": 65,
+                "unopened_includes": [],
+                "unopened_include_count": 0,
+                "mutations": [],
+                "truncated": false
+            }
+        });
+        assert_eq!(
+            summary("deck.read", &pc_val),
+            "10 nodes, 2 elements, units m-kg-s-N-Pa, 2 pre-freeze unread keywords, 65 post-compute solves skipped"
+        );
+        assert_eq!(
+            deck_read_notice(&pc_val),
+            "Initial snapshot frozen at first compute. Post-compute history was not imported; review warnings before solving."
+        );
+
+        let pc_mut = json!({
+            "format": "warp3d",
+            "path": "staged.inp",
+            "units": "m-kg-s-N-Pa",
+            "nodes": 4,
+            "elements": {"tet4": 1},
+            "boundary_conditions": 0,
+            "loads": 0,
+            "unknown": [],
+            "unknown_count": 0,
+            "warnings": [],
+            "post_compute": {
+                "compute_count": 2,
+                "output_count": 0,
+                "domain_count": 0,
+                "unopened_includes": [],
+                "unopened_include_count": 0,
+                "mutations": [{"kind": "release_constraints", "line": 20, "count": 1}],
+                "truncated": false
+            }
+        });
+        assert_eq!(
+            deck_read_summary(&pc_mut),
+            "4 nodes, 1 element, units m-kg-s-N-Pa, 0 pre-freeze unread keywords, 2 post-compute solves skipped, 1 post-compute mutation"
+        );
+        assert_eq!(
+            summary("deck.read", &pc_mut),
+            "4 nodes, 1 element, units m-kg-s-N-Pa, 0 pre-freeze unread keywords, 2 post-compute solves skipped, 1 post-compute mutat…"
+        );
+
+        let ctx = egui::Context::default();
+        let t = Tokens::get(false);
+        let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 1200.0)));
+
+        // Loadless & BC-less WARP3D deck with post-compute mutations renders incomplete-snapshot banner without Create Step…,
+        // even when steps() is non-empty.
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        app.session.model.add_step(fieldcraft_model::Step::new("S1", fieldcraft_model::Procedure::Static {}), None).unwrap();
+        app.reply = Some(Reply { command: "deck.read".into(), label: "Read Deck".into(), params: json!({}), value: pc_mut });
+        let mut out_mut = ctx.run_ui(egui::RawInput { time: Some(1.0), screen_rect: screen, ..Default::default() }, |ui| show(&mut app, ui, &t));
+        out_mut.textures_delta.clear();
+        let mut texts_mut = Vec::new();
+        collect_texts(&out_mut.shapes, &mut texts_mut);
+        assert!(texts_mut.iter().any(|s| s.contains("incomplete pre-compute snapshot")), "{texts_mut:?}");
+        assert!(!texts_mut.iter().any(|s| s.contains("Create Step")), "{texts_mut:?}");
+
+        // Combined post_compute issues + unactivated loads renders combined sentence AND Create Step….
+        let mut app2 = ModelApp::new(fieldcraft_engine::Session::default());
+        app2.reply = Some(Reply {
+            command: "deck.read".into(),
+            label: "Read Deck".into(),
+            params: json!({}),
+            value: json!({
+                "format": "warp3d",
+                "path": "test87.inp",
+                "units": "in-lbf-s-psi",
+                "nodes": 8,
+                "elements": {"hex8": 1},
+                "boundary_conditions": 1,
+                "loads": 1,
+                "unknown": [],
+                "unknown_count": 0,
+                "warnings": [],
+                "post_compute": {
+                    "compute_count": 1,
+                    "output_count": 0,
+                    "domain_count": 0,
+                    "unopened_includes": ["domain_defs.inp"],
+                    "unopened_include_count": 1,
+                    "mutations": [],
+                    "truncated": false
+                }
+            }),
+        });
+        let mut out_comb = ctx.run_ui(egui::RawInput { time: Some(2.0), screen_rect: screen, ..Default::default() }, |ui| show(&mut app2, ui, &t));
+        out_comb.textures_delta.clear();
+        let mut texts_comb = Vec::new();
+        collect_texts(&out_comb.shapes, &mut texts_comb);
+        assert!(texts_comb.iter().any(|s| s.contains("incomplete pre-compute snapshot") && s.contains("unscaled")), "{texts_comb:?}");
+        assert!(texts_comb.iter().any(|s| s == "Create Step…"), "{texts_comb:?}");
     }
 }
