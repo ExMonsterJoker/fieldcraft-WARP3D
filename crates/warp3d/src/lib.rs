@@ -21,6 +21,7 @@ pub mod fracture;
 pub mod reader;
 pub mod results;
 pub mod runner;
+pub(crate) mod syntax;
 pub(crate) mod wedge6;
 
 use std::collections::BTreeMap;
