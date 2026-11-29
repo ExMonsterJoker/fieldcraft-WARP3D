@@ -16,6 +16,7 @@ use fieldcraft_solver::nonlinear::{Frame, History, Increment, MAX_FIELD_VALUES, 
 use fieldcraft_solver::{ElementStress, StaticResult, Stats};
 
 use crate::deck::{piecewise_load_factor, select_step};
+use crate::syntax::clamp_str_utf8;
 use crate::{DomainIntegralResult, InteractionStressState, LabelMap, MAX_RINGS_PER_DOMAIN, Result, RingIntegral, Warp3dError, Warp3dSolution};
 
 const MAX_STDOUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -31,17 +32,6 @@ const MAX_DOMAIN_WARNINGS: usize = 32;
 const STEP1_ELASTIC_PEEQ_TOL: f64 = 1e-12; // unit-factors: dimensionless plastic strain zero threshold
 pub(crate) const MIN_J_DENOM: f64 = 1e-12; // unit-factors: denominator floor for path-independence ring spread
 pub(crate) const MIN_VEC_NORM: f64 = 1e-15;
-
-pub(crate) fn clamp_str_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.get(..end).unwrap_or("")
-}
 
 /// Reads a single `\n`-delimited line bounded to `max_bytes`, draining any remainder to `\n`/EOF.
 pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, scratch: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<Option<(String, bool)>> {
