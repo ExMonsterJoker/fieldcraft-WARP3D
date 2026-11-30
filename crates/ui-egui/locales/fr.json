@@ -138,6 +138,8 @@
   "links.discord_hide_name": "Masquer le bouton Discord",
   "menu.view.reset_layout": "Réinitialiser la disposition",
   "panel.browser": "Arborescence",
+  "panel.fad": "FAD API 579",
+  "panel.ffs": "Évaluation FFS",
   "panel.history": "Historique",
   "panel.inspector": "Inspecteur",
   "panel.results": "Résultats",

@@ -370,7 +370,7 @@ fn project_window_to_floating(layout: &mut Layout, registry: &PanelRegistry) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panels::{PANEL_BROWSER, PANEL_HISTORY, PANEL_INSPECTOR, PANEL_RESULTS, build_registry};
+    use crate::panels::{PANEL_BROWSER, PANEL_FAD, PANEL_FFS, PANEL_HISTORY, PANEL_INSPECTOR, PANEL_RESULTS, build_registry};
     use crate::shell::HistoryDock;
     use serde_json::json;
     use solidcraft_panel_layout::{
@@ -383,9 +383,11 @@ mod tests {
         let prefs = Prefs::default();
         let (layout, store) = FieldCraftLayoutStore::load_from_prefs(&prefs, &reg, false).unwrap();
         assert!(!store.is_dirty());
-        assert_eq!(layout.instances.len(), 4);
+        assert_eq!(layout.instances.len(), 6);
         assert_eq!(layout.containing(&InstanceId::new(PANEL_BROWSER).unwrap()).unwrap().location.zone(), Zone::Left);
         assert_eq!(layout.containing(&InstanceId::new(PANEL_HISTORY).unwrap()).unwrap().location.zone(), Zone::Bottom);
+        assert!(!layout.instance(&InstanceId::new(PANEL_FFS).unwrap()).unwrap().requested_open);
+        assert!(!layout.instance(&InstanceId::new(PANEL_FAD).unwrap()).unwrap().requested_open);
         let insp = layout.containing(&InstanceId::new(PANEL_INSPECTOR).unwrap()).unwrap();
         let res = layout.containing(&InstanceId::new(PANEL_RESULTS).unwrap()).unwrap();
         assert_eq!(insp.location.zone(), Zone::Right);
@@ -587,5 +589,20 @@ mod tests {
 
         store.mark_dirty();
         assert!(store.take_preserved_native().is_none());
+    }
+
+    #[test]
+    fn legacy_four_panel_layout_falls_back_to_six_panel_default_without_panicking() {
+        let reg = build_registry().unwrap();
+        let seeded = seeded_default_layout(&reg, &Prefs::default()).unwrap();
+        let mut legacy_json = serde_json::to_value(LayoutEnvelope::new(seeded)).unwrap();
+        if let Some(instances) = legacy_json["layout"]["instances"].as_array_mut() {
+            instances.retain(|inst| inst["id"] != "ffs" && inst["id"] != "fad");
+        }
+        let raw = RawJson::from_json_string(legacy_json.to_string()).unwrap();
+        let (loaded, _) = FieldCraftLayoutStore::load_from_prefs(&Prefs { panel_layout: Some(raw), ..Prefs::default() }, &reg, false).unwrap();
+        assert_eq!(loaded.instances.len(), 6);
+        assert!(!loaded.instance(&InstanceId::new("ffs").unwrap()).unwrap().requested_open);
+        assert!(!loaded.instance(&InstanceId::new("fad").unwrap()).unwrap().requested_open);
     }
 }

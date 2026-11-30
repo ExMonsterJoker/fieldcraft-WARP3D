@@ -805,15 +805,17 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
         if let Some(domains) = app.session.fracture_results(&plot.view.step).filter(|d| !d.is_empty()) {
             let active_warp_step = app.ffs.as_ref().and_then(|f| f.report_for(&plot.view.step)).map(|r| r.active_warp_step);
             let mut show_ffs = app.ui.show_ffs;
-            if let Some(p) = fracture_section(ui, &app.session.model, domains, active_warp_step, &plot.units, &plot.view.step, &mut show_ffs, t) {
+            let mut show_fad = app.ui.show_fad;
+            if let Some(p) =
+                fracture_section(ui, &app.session.model, domains, active_warp_step, &plot.units, &plot.view.step, &mut show_ffs, &mut show_fad, t)
+            {
                 export = Some(p);
             }
             if show_ffs != app.ui.show_ffs {
-                if show_ffs {
-                    app.open_ffs();
-                } else {
-                    app.ui.show_ffs = false;
-                }
+                app.open_ffs();
+            }
+            if show_fad != app.ui.show_fad {
+                app.open_fad();
             }
         }
     }
@@ -1676,6 +1678,7 @@ fn fracture_section(
     units: &fieldcraft_model::DisplaySystem,
     step: &str,
     show_ffs: &mut bool,
+    show_fad: &mut bool,
     t: &Tokens,
 ) -> Option<Value> {
     let (all_profiles, _, _, _) = fieldcraft_engine::ffs::summarize_fracture_spread(model, domains, fieldcraft_engine::ffs::RingExclusion::Auto);
@@ -1775,15 +1778,21 @@ fn fracture_section(
                 })
                 .collect();
             crate::reply::text_table(ui, "fc_results_fracture_grid", &heading_refs, &table_rows);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 export = kit::button(ui, "Export CSV…", kit::Button::Normal)
                     .backing_on_hover_text("Write the fracture domain integrals to a CSV file")
                     .clicked();
                 if kit::button(ui, "FFS Assessment…", if *show_ffs { kit::Button::Primary } else { kit::Button::Normal })
-                    .backing_on_hover_text("Open the Fitness-for-Service crack-front profile and API 579 FAD panel")
+                    .backing_on_hover_text("Open the dockable Fitness-for-Service crack-front profile window")
                     .clicked()
                 {
                     *show_ffs = !*show_ffs;
+                }
+                if kit::button(ui, "FAD Curve…", if *show_fad { kit::Button::Primary } else { kit::Button::Normal })
+                    .backing_on_hover_text("Open the dockable API 579 Failure Assessment Diagram window")
+                    .clicked()
+                {
+                    *show_fad = !*show_fad;
                 }
             });
         });

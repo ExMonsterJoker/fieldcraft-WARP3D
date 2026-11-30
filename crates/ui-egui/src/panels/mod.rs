@@ -1,8 +1,8 @@
 //! Shared Craft-family panel host (`solidcraft_ui_kit::panel_runtime`).
 //!
-//! Owns the 4-panel registry (`browser`, `history`, `results`, `inspector`), `PanelRuntime`,
-//! `WorkspacePanelHost`, `FieldCraftLayoutStore` persistence, read-through `UiState` sync,
-//! `HistoryDock::Top` strip fallback, and `browser_float` translucency scoping.
+//! Owns the 6-panel registry (`browser`, `history`, `results`, `inspector`, `ffs`, `fad`),
+//! `PanelRuntime`, `WorkspacePanelHost`, `FieldCraftLayoutStore` persistence, read-through
+//! `UiState` sync, `HistoryDock::Top` strip fallback, and `browser_float` translucency scoping.
 
 pub mod content;
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,18 +41,26 @@ pub const PANEL_BROWSER: &str = "browser";
 pub const PANEL_HISTORY: &str = "history";
 pub const PANEL_RESULTS: &str = "results";
 pub const PANEL_INSPECTOR: &str = "inspector";
-pub const ALL_PANEL_IDS: [&str; 4] = [PANEL_BROWSER, PANEL_HISTORY, PANEL_RESULTS, PANEL_INSPECTOR];
+pub const PANEL_FFS: &str = "ffs";
+pub const PANEL_FAD: &str = "fad";
+pub const ALL_PANEL_IDS: [&str; 6] = [PANEL_BROWSER, PANEL_HISTORY, PANEL_RESULTS, PANEL_INSPECTOR, PANEL_FFS, PANEL_FAD];
 
 pub const KIND_BROWSER: &str = "fieldcraft.browser";
 pub const KIND_HISTORY: &str = "fieldcraft.history";
 pub const KIND_RESULTS: &str = "fieldcraft.results";
 pub const KIND_INSPECTOR: &str = "fieldcraft.inspector";
+pub const KIND_FFS: &str = "fieldcraft.ffs";
+pub const KIND_FAD: &str = "fieldcraft.fad";
 
 pub const MIN_PANEL_SIZE: f32 = 180.0;
 pub const DEFAULT_BROWSER_HEIGHT: f32 = 520.0;
 pub const DEFAULT_HISTORY_WIDTH: f32 = 640.0;
 pub const DEFAULT_RESULTS_HEIGHT: f32 = 420.0;
 pub const DEFAULT_INSPECTOR_HEIGHT: f32 = 360.0;
+pub const DEFAULT_FFS_WIDTH: f32 = 460.0;
+pub const DEFAULT_FFS_HEIGHT: f32 = 280.0;
+pub const DEFAULT_FAD_WIDTH: f32 = 420.0;
+pub const DEFAULT_FAD_HEIGHT: f32 = 280.0;
 pub const RIGHT_INSPECTOR_WEIGHT: f32 = 0.45;
 pub const RIGHT_RESULTS_WEIGHT: f32 = 0.55;
 
@@ -62,6 +70,8 @@ pub(crate) fn panel_kind(id: &str) -> &'static str {
         PANEL_HISTORY => KIND_HISTORY,
         PANEL_RESULTS => KIND_RESULTS,
         PANEL_INSPECTOR => KIND_INSPECTOR,
+        PANEL_FFS => KIND_FFS,
+        PANEL_FAD => KIND_FAD,
         _ => "",
     }
 }
@@ -79,11 +89,12 @@ fn to_egui_rect(r: LogicalRect) -> Rect {
     Rect::from_min_size(pos2(r.origin.x, r.origin.y), vec2(r.size.width, r.size.height))
 }
 
-/// Register FieldCraft's four persistent panels.
+/// Register FieldCraft's persistent and dockable panels.
 pub(crate) fn build_registry() -> PanelResult<PanelRegistry> {
     let mut registry = PanelRegistry::default();
     let side_zones: BTreeSet<Zone> = [Zone::Left, Zone::Right, Zone::Floating, Zone::Window].into_iter().collect();
     let history_zones: BTreeSet<Zone> = [Zone::Bottom, Zone::Floating, Zone::Window].into_iter().collect();
+    let ffs_zones: BTreeSet<Zone> = [Zone::Left, Zone::Right, Zone::Bottom, Zone::Floating, Zone::Window].into_iter().collect();
 
     let browser_kind = PanelKind::new(KIND_BROWSER)?;
     registry.register(PanelSpec {
@@ -175,6 +186,42 @@ pub(crate) fn build_registry() -> PanelResult<PanelRegistry> {
         text_heavy: false,
     })?;
 
+    registry.register(PanelSpec {
+        kind: PanelKind::new(KIND_FFS)?,
+        title_key: "panel.ffs".into(),
+        icon: "results.deformed".into(),
+        allowed_zones: ffs_zones.clone(),
+        default_zone: Zone::Bottom,
+        min_size: Size { width: MIN_PANEL_SIZE, height: MIN_PANEL_SIZE },
+        default_size: Size { width: DEFAULT_FFS_WIDTH, height: DEFAULT_FFS_HEIGHT },
+        max_size: Size { width: MAX_LOGICAL, height: MAX_LOGICAL },
+        edge_rule: EdgeRule::None,
+        surface: PanelSurface::Opaque,
+        features: PanelFeatures { collapsible: true, closable: true, hot_closable: true, popout: true, tabbable: true, ..Default::default() },
+        side_height_policy: SideHeightPolicy::Fill,
+        fixed_bottom_height: None,
+        header_actions: Vec::new(),
+        text_heavy: false,
+    })?;
+
+    registry.register(PanelSpec {
+        kind: PanelKind::new(KIND_FAD)?,
+        title_key: "panel.fad".into(),
+        icon: "results.deformed".into(),
+        allowed_zones: ffs_zones,
+        default_zone: Zone::Bottom,
+        min_size: Size { width: MIN_PANEL_SIZE, height: MIN_PANEL_SIZE },
+        default_size: Size { width: DEFAULT_FAD_WIDTH, height: DEFAULT_FAD_HEIGHT },
+        max_size: Size { width: MAX_LOGICAL, height: MAX_LOGICAL },
+        edge_rule: EdgeRule::None,
+        surface: PanelSurface::Opaque,
+        features: PanelFeatures { collapsible: true, closable: true, hot_closable: true, popout: true, tabbable: true, ..Default::default() },
+        side_height_policy: SideHeightPolicy::Fill,
+        fixed_bottom_height: None,
+        header_actions: Vec::new(),
+        text_heavy: false,
+    })?;
+
     Ok(registry)
 }
 
@@ -241,6 +288,7 @@ pub(crate) fn seeded_default_layout(registry: &PanelRegistry, prefs: &Prefs) -> 
         },
     ];
 
+    let entry_count = entries.len();
     for (section_index, entry) in entries.into_iter().enumerate() {
         let id = InstanceId::new(entry.id)?;
         let kind = PanelKind::new(panel_kind(entry.id))?;
@@ -275,6 +323,38 @@ pub(crate) fn seeded_default_layout(registry: &PanelRegistry, prefs: &Prefs) -> 
                 column_index: 0,
                 column_width,
                 weight: entry.weight,
+                preferred_extent: None,
+                extent_priority: 0,
+            },
+        });
+    }
+
+    // Seed FFS and FAD closed in layout.instances only (`requested_open == false` must not appear in `sections`).
+    for (offset, (id_str, sec_str, size)) in [
+        (PANEL_FFS, "sec-ffs", Size { width: DEFAULT_FFS_WIDTH, height: DEFAULT_FFS_HEIGHT }),
+        (PANEL_FAD, "sec-fad", Size { width: DEFAULT_FAD_WIDTH, height: DEFAULT_FAD_HEIGHT }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = InstanceId::new(id_str)?;
+        let kind = PanelKind::new(panel_kind(id_str))?;
+        let section = SectionId::new(sec_str)?;
+        layout.instances.push(PanelInstance {
+            id,
+            kind,
+            requested_open: false,
+            memory: PlacementMemory {
+                section,
+                location: SectionLocation::Dock { zone: Zone::Bottom },
+                section_index: entry_count + offset,
+                tab_index: 0,
+                size,
+                collapsed: false,
+                column: None,
+                column_index: 0,
+                column_width: None,
+                weight: 1.0,
                 preferred_extent: None,
                 extent_priority: 0,
             },
@@ -416,6 +496,8 @@ impl PanelHost {
             history_available: true,
             results_available: false,
             inspector_available: false,
+            ffs_available: false,
+            fad_available: false,
             inspector_heading: None,
             commands: Default::default(),
         }));
@@ -542,6 +624,8 @@ impl PanelHost {
         let results_active = crate::results::panel_active(app);
         let inspector_active = crate::context::inspector_active(app);
         let inspector_heading = crate::context::inspector_heading(app);
+        let show_ffs = app.ui.show_ffs;
+        let show_fad = app.ui.show_fad;
 
         // Publish current content availability before calling `ensure_open`, because
         // `PanelRuntime` rejects `Open` for a panel whose current availability is `false`.
@@ -550,6 +634,8 @@ impl PanelHost {
             shared.history_available = true;
             shared.results_available = results_active;
             shared.inspector_available = inspector_active;
+            shared.ffs_available = results_active;
+            shared.fad_available = results_active;
             shared.inspector_heading = inspector_heading.clone();
         }
         if let Err(err) = self.reconcile_runtime() {
@@ -570,6 +656,12 @@ impl PanelHost {
         if !self.omitted_native.contains(PANEL_INSPECTOR) && inspector_active && !self.is_open(PANEL_INSPECTOR) {
             let _ = self.ensure_open(PANEL_INSPECTOR, true, false);
         }
+        if !self.omitted_native.contains(PANEL_FFS) && (results_active || !show_ffs) {
+            let _ = self.ensure_open(PANEL_FFS, show_ffs, false);
+        }
+        if !self.omitted_native.contains(PANEL_FAD) && (results_active || !show_fad) {
+            let _ = self.ensure_open(PANEL_FAD, show_fad, false);
+        }
 
         let top_strip =
             !self.omitted_native.contains(PANEL_HISTORY) && show_timeline && self.history_dock == HistoryDock::Top && self.history_in_bottom_zone();
@@ -578,6 +670,8 @@ impl PanelHost {
             shared.history_available = !top_strip && !self.omitted_native.contains(PANEL_HISTORY);
             shared.results_available = results_active && !self.omitted_native.contains(PANEL_RESULTS);
             shared.inspector_available = inspector_active && !self.omitted_native.contains(PANEL_INSPECTOR);
+            shared.ffs_available = results_active && !self.omitted_native.contains(PANEL_FFS);
+            shared.fad_available = results_active && !self.omitted_native.contains(PANEL_FAD);
             shared.inspector_heading = inspector_heading;
         }
 
@@ -724,6 +818,12 @@ impl PanelHost {
                             app.place("context", merged);
                         }
                     }
+                    PANEL_FFS => {
+                        app.place("ffs", outer);
+                    }
+                    PANEL_FAD => {
+                        app.place("fad", outer);
+                    }
                     _ => {}
                 }
             }
@@ -825,9 +925,17 @@ impl PanelHost {
             shared.history_available = !top_strip;
             shared.results_available = results_active;
             shared.inspector_available = inspector_active;
+            shared.ffs_available = results_active;
+            shared.fad_available = results_active;
             shared.inspector_heading = inspector_heading;
         }
         let _ = self.reconcile_runtime();
+        if results_active || !app.ui.show_ffs {
+            let _ = self.ensure_open(PANEL_FFS, app.ui.show_ffs, false);
+        }
+        if results_active || !app.ui.show_fad {
+            let _ = self.ensure_open(PANEL_FAD, app.ui.show_fad, false);
+        }
         let mut coordinator = std::mem::take(&mut self.coordinator);
         let res =
             coordinator.show_desktop_windows(driver, app, ctx, &mut self.runtime, &mut self.host, &mut self.native, &mut self.store, &mut self.local);
@@ -1118,7 +1226,7 @@ impl PanelHost {
         self.store.to_prefs_value(self.runtime.layout().layout(), self.runtime.layout().registry())
     }
 
-    /// Deterministic `ui.inspect.panels` array sorted by `id` (`browser`, `history`, `inspector`, `results`).
+    /// Deterministic `ui.inspect.panels` array sorted by `id` (`browser`, `fad`, `ffs`, `history`, `inspector`, `results`).
     pub(crate) fn inspect_panels(&self, app: &ModelApp) -> Vec<Value> {
         let layout = self.runtime.layout().layout();
         let frame = self.host.frame();
@@ -1135,6 +1243,7 @@ impl PanelHost {
                     PANEL_HISTORY => true,
                     PANEL_RESULTS => crate::results::panel_active(app),
                     PANEL_INSPECTOR => crate::context::inspector_active(app),
+                    PANEL_FFS | PANEL_FAD => crate::results::shown(&app.session).is_some(),
                     _ => false,
                 };
                 let section = inst_id.as_ref().and_then(|i| layout.containing(i).ok());
@@ -1187,6 +1296,8 @@ impl PanelHost {
                     PANEL_HISTORY => tr("panel.history").to_string(),
                     PANEL_RESULTS => tr("panel.results").to_string(),
                     PANEL_INSPECTOR => crate::context::inspector_heading(app).map_or_else(|| tr("panel.inspector").to_string(), |(_, t)| t),
+                    PANEL_FFS => tr("panel.ffs").to_string(),
+                    PANEL_FAD => tr("panel.fad").to_string(),
                     _ => id.to_string(),
                 };
                 json!({
@@ -1331,7 +1442,7 @@ mod tests {
         let mut app = ModelApp::new(Session::default());
         let host = app.panels.as_ref().unwrap();
         let panels = host.inspect_panels(&app);
-        assert_eq!(panels.len(), 4);
+        assert_eq!(panels.len(), 6);
         assert!(panels.iter().all(|p| p["native_supported"] == json!(false)));
         // Force an unavailable panel open check does not crash.
         app.selected_mesh = true;
@@ -1560,5 +1671,83 @@ mod tests {
         assert_eq!(res_entry["has_content"], json!(true));
         assert_eq!(res_entry["host"], json!("hidden"));
         assert_eq!(res_entry["rect"], Value::Null);
+    }
+
+    #[test]
+    fn ffs_and_fad_panels_are_independently_dockable_tabbable_and_popout_capable() {
+        let mut host = PanelHost::from_prefs(&Prefs::default(), true).unwrap();
+        let ffs = InstanceId::new(PANEL_FFS).unwrap();
+        let fad = InstanceId::new(PANEL_FAD).unwrap();
+
+        // Both are seeded closed in Bottom zone.
+        assert!(!host.is_open(PANEL_FFS));
+        assert!(!host.is_open(PANEL_FAD));
+        assert_eq!(host.runtime.layout().layout().instance(&ffs).unwrap().memory.location.zone(), Zone::Bottom);
+        assert_eq!(host.runtime.layout().layout().instance(&fad).unwrap().memory.location.zone(), Zone::Bottom);
+
+        // Make both available and open independently.
+        {
+            let mut shared = host.shared.borrow_mut();
+            shared.ffs_available = true;
+            shared.fad_available = true;
+        }
+        host.reconcile_runtime().unwrap();
+        host.set_panel_visible(PANEL_FFS, true).unwrap();
+        host.set_panel_visible(PANEL_FAD, true).unwrap();
+        assert!(host.is_open(PANEL_FFS));
+        assert!(host.is_open(PANEL_FAD));
+
+        // Both allow Left, Right, Bottom, Floating, Window; move FAD to Right and join FFS as a tab.
+        host.apply_mutations(
+            vec![Mutation::Move {
+                instance: fad.clone(),
+                destination: Destination::NewSection {
+                    section: SectionId::new("sec-fad-right").unwrap(),
+                    index: 0,
+                    location: SectionLocation::Dock { zone: Zone::Right },
+                    size: Size { width: 320.0, height: 320.0 },
+                },
+            }],
+            true,
+        )
+        .unwrap();
+        assert_eq!(host.runtime.layout().layout().containing(&fad).unwrap().location.zone(), Zone::Right);
+
+        let fad_sec = host.runtime.layout().layout().containing(&fad).unwrap().id.clone();
+        host.apply_mutations(vec![Mutation::Move { instance: ffs.clone(), destination: Destination::JoinTab { section: fad_sec, index: 1 } }], true)
+            .unwrap();
+        assert_eq!(host.runtime.layout().layout().containing(&ffs).unwrap().tabs.len(), 2);
+
+        // Float FFS and pop out FAD into a native OS window.
+        host.apply_mutations(
+            vec![Mutation::Move {
+                instance: ffs.clone(),
+                destination: Destination::NewSection {
+                    section: SectionId::new("sec-ffs-float").unwrap(),
+                    index: 0,
+                    location: SectionLocation::Floating { origin: Point { x: 80.0, y: 120.0 } },
+                    size: Size { width: 460.0, height: 280.0 },
+                },
+            }],
+            true,
+        )
+        .unwrap();
+        assert_eq!(host.runtime.layout().layout().containing(&ffs).unwrap().location.zone(), Zone::Floating);
+
+        crate::panels::native::pop_out_panel(&mut host, PANEL_FAD, Point { x: 1800.0, y: 120.0 }).unwrap();
+        assert_eq!(host.runtime.layout().layout().containing(&fad).unwrap().location.zone(), Zone::Window);
+
+        // Headless snapshot omits native Window panels cleanly.
+        let snap = host.headless_snapshot(&Prefs::default()).unwrap();
+        assert!(!snap.is_open(PANEL_FAD));
+        assert!(snap.is_open(PANEL_FFS));
+
+        // Closing FAD emits SetShowFad(false) without closing FFS.
+        host.set_panel_visible(PANEL_FAD, false).unwrap();
+        let cmds = host.drain_commands();
+        assert!(cmds.iter().any(|c| matches!(c, PanelCommand::SetShowFad(false))), "{cmds:?}");
+        assert!(!cmds.iter().any(|c| matches!(c, PanelCommand::SetShowFfs(false))), "{cmds:?}");
+        assert!(host.is_open(PANEL_FFS));
+        assert!(!host.is_open(PANEL_FAD));
     }
 }

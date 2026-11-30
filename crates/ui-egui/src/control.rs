@@ -331,7 +331,7 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                 "recent": app.recent.paths,
                 "version": crate::VERSION,
                 "path_plot":app.path_editor.as_ref().map(|e|json!({"params":e.params(&app.session).ok(),"picking":e.picking,"selected":e.selected})),
-                "ffs": app.ffs.as_ref().map(|f| f.inspect_json(app.ui.show_ffs)),
+                "ffs": app.ffs.as_ref().map(|f| f.inspect_json(app.ui.show_ffs, app.ui.show_fad)),
             }))
         }
         "ui.toolbar" => ok(crate::toolbar::describe(app)),
@@ -390,11 +390,16 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                     let prev_ui = app.ui.clone();
                     let sync_show_tree = p.get("show_tree").is_some();
                     let sync_show_timeline = p.get("show_timeline").is_some();
+                    let sync_show_ffs = p.get("show_ffs").is_some();
+                    let sync_show_fad = p.get("show_fad").is_some();
                     let sync_width = p.get("browser_width").is_some();
                     let sync_collapsed = p.get("browser_collapsed").is_some();
                     let sync_history_dock = p.get("history_dock").is_some();
 
                     app.ui = u;
+                    if sync_show_fad && let Some(ffs) = &mut app.ffs {
+                        ffs.fad_enabled = app.ui.show_fad;
+                    }
                     if sync_width && !sync_show_tree {
                         let width_err = app.with_panels(|app, panels| panels.set_browser_width(app.ui.browser_width).err()).flatten();
                         if let Some(e) = width_err {
@@ -402,6 +407,7 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                             return err(format!("`browser_width`: {e}"));
                         }
                     }
+                    let has_results = crate::results::shown(&app.session).is_some();
                     let panel_err = app.with_panels(|app, panels| -> Result<(), String> {
                         if sync_history_dock && let Err(e) = panels.set_history_dock(app.ui.history_dock) {
                             app.ui.history_dock = panels.history_dock();
@@ -414,6 +420,12 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                         if sync_show_timeline && let Err(e) = panels.set_panel_visible(crate::panels::PANEL_HISTORY, app.ui.show_timeline) {
                             app.ui.show_timeline = panels.is_open(crate::panels::PANEL_HISTORY);
                             return Err(format!("`show_timeline`: {e}"));
+                        }
+                        if sync_show_ffs && (has_results || !app.ui.show_ffs) {
+                            let _ = panels.set_panel_visible(crate::panels::PANEL_FFS, app.ui.show_ffs);
+                        }
+                        if sync_show_fad && (has_results || !app.ui.show_fad) {
+                            let _ = panels.set_panel_visible(crate::panels::PANEL_FAD, app.ui.show_fad);
                         }
                         if sync_width
                             && sync_show_tree
@@ -1437,7 +1449,7 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         let panels = r["result"]["panels"].as_array().expect("ui.inspect.panels array");
         let ids: Vec<&str> = panels.iter().filter_map(|p| p["id"].as_str()).collect();
-        assert_eq!(ids, vec!["browser", "history", "inspector", "results"]);
+        assert_eq!(ids, vec!["browser", "fad", "ffs", "history", "inspector", "results"]);
         for panel in panels {
             for key in ["id", "visible", "has_content", "host", "zone", "rect", "active_title", "native_supported"] {
                 assert!(panel.get(key).is_some(), "missing {key} in {panel}");

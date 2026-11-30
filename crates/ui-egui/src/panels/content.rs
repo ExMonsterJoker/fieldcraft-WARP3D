@@ -13,7 +13,7 @@ use solidcraft_ui_kit::panel_runtime::{
 };
 use solidcraft_ui_text::tr;
 
-use super::{PANEL_BROWSER, PANEL_HISTORY, PANEL_INSPECTOR, PANEL_RESULTS};
+use super::{PANEL_BROWSER, PANEL_FAD, PANEL_FFS, PANEL_HISTORY, PANEL_INSPECTOR, PANEL_RESULTS};
 use crate::ModelApp;
 use crate::theme::Tokens;
 
@@ -25,6 +25,8 @@ const MAX_DEFERRED_COMMANDS: usize = 64;
 pub(crate) enum PanelCommand {
     SetShowTree(bool),
     SetShowTimeline(bool),
+    SetShowFfs(bool),
+    SetShowFad(bool),
     ClearResults,
     ClearInspectorTop,
     HistoryTransport(kit::HistoryTransport),
@@ -35,6 +37,8 @@ impl std::fmt::Debug for PanelCommand {
         match self {
             Self::SetShowTree(v) => f.debug_tuple("SetShowTree").field(v).finish(),
             Self::SetShowTimeline(v) => f.debug_tuple("SetShowTimeline").field(v).finish(),
+            Self::SetShowFfs(v) => f.debug_tuple("SetShowFfs").field(v).finish(),
+            Self::SetShowFad(v) => f.debug_tuple("SetShowFad").field(v).finish(),
             Self::ClearResults => f.write_str("ClearResults"),
             Self::ClearInspectorTop => f.write_str("ClearInspectorTop"),
             Self::HistoryTransport(_) => f.write_str("HistoryTransport(..)"),
@@ -48,6 +52,8 @@ pub(crate) struct PanelSharedState {
     pub(crate) history_available: bool,
     pub(crate) results_available: bool,
     pub(crate) inspector_available: bool,
+    pub(crate) ffs_available: bool,
+    pub(crate) fad_available: bool,
     pub(crate) inspector_heading: Option<(String, String)>,
     pub(crate) commands: VecDeque<PanelCommand>,
 }
@@ -90,6 +96,8 @@ impl PanelController for FieldCraftPanelController {
             PANEL_HISTORY => shared.history_available,
             PANEL_RESULTS => shared.results_available,
             PANEL_INSPECTOR => shared.inspector_available,
+            PANEL_FFS => shared.ffs_available,
+            PANEL_FAD => shared.fad_available,
             _ => false,
         };
         if available { Availability::Available } else { Availability::Unavailable { reason: tr("ui.panel_host.rule.availability").into() } }
@@ -122,6 +130,8 @@ impl PanelController for FieldCraftPanelController {
                 let (icon, title) = shared.inspector_heading.clone().unwrap_or_else(|| ("list".into(), tr("panel.inspector").into()));
                 presentation(title, icon, Vec::new())
             }
+            PANEL_FFS => presentation(tr("panel.ffs").into(), "results.deformed".into(), Vec::new()),
+            PANEL_FAD => presentation(tr("panel.fad").into(), "results.deformed".into(), Vec::new()),
             _ => presentation(self.id.into(), "list".into(), Vec::new()),
         }
     }
@@ -134,10 +144,14 @@ impl PanelController for FieldCraftPanelController {
         let cmd = match (event, self.id) {
             (LifecycleEvent::Close, PANEL_BROWSER) => Some(PanelCommand::SetShowTree(false)),
             (LifecycleEvent::Close, PANEL_HISTORY) => Some(PanelCommand::SetShowTimeline(false)),
+            (LifecycleEvent::Close, PANEL_FFS) => Some(PanelCommand::SetShowFfs(false)),
+            (LifecycleEvent::Close, PANEL_FAD) => Some(PanelCommand::SetShowFad(false)),
             (LifecycleEvent::Close, PANEL_RESULTS) => Some(PanelCommand::ClearResults),
             (LifecycleEvent::Close, PANEL_INSPECTOR) => Some(PanelCommand::ClearInspectorTop),
             (LifecycleEvent::Reopen, PANEL_BROWSER) => Some(PanelCommand::SetShowTree(true)),
             (LifecycleEvent::Reopen, PANEL_HISTORY) => Some(PanelCommand::SetShowTimeline(true)),
+            (LifecycleEvent::Reopen, PANEL_FFS) => Some(PanelCommand::SetShowFfs(true)),
+            (LifecycleEvent::Reopen, PANEL_FAD) => Some(PanelCommand::SetShowFad(true)),
             _ => None,
         };
         if let Some(cmd) = cmd {
@@ -228,6 +242,22 @@ impl FramePanelContent for FieldCraftFrameContent<'_> {
                     crate::context::inspector_body(self.app, ui, &t, outer, context.preview_geometry || context.native_host.is_some());
                 });
             }
+            PANEL_FFS => {
+                if !context.preview_geometry && context.native_host.is_none() {
+                    self.app.place("ffs", outer);
+                }
+                ui.push_id("fc_panel_ffs", |ui| {
+                    crate::ffs_panel::ffs_body(self.app, ui, &t);
+                });
+            }
+            PANEL_FAD => {
+                if !context.preview_geometry && context.native_host.is_none() {
+                    self.app.place("fad", outer);
+                }
+                ui.push_id("fc_panel_fad", |ui| {
+                    crate::ffs_panel::fad_body(self.app, ui, &t);
+                });
+            }
             _ => {}
         }
         Ok(())
@@ -252,6 +282,15 @@ pub(crate) fn execute_commands(app: &mut ModelApp, commands: Vec<PanelCommand>) 
             }
             PanelCommand::SetShowTimeline(open) => {
                 app.ui.show_timeline = open;
+            }
+            PanelCommand::SetShowFfs(open) => {
+                app.ui.show_ffs = open;
+            }
+            PanelCommand::SetShowFad(open) => {
+                app.ui.show_fad = open;
+                if let Some(ffs) = &mut app.ffs {
+                    ffs.fad_enabled = open;
+                }
             }
             PanelCommand::ClearResults => {
                 let command = if app.plot().is_some() { "results.clear" } else { "results.external.view" };
