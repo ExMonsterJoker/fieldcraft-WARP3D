@@ -153,8 +153,10 @@ pub struct UiState {
     /// The status bar along the window's bottom edge (Settings › General › Window; off by default,
     /// remembered per user).
     pub status_bar: bool,
-    /// The Fitness-for-Service (FFS / FAD) panel (bottom).
+    /// The dockable Fitness-for-Service (FFS) crack-front assessment panel.
     pub show_ffs: bool,
+    /// The dockable API 579 Failure Assessment Diagram (FAD) panel.
+    pub show_fad: bool,
     /// The mouse navigation preset ([`navigation::NAV_PRESETS`] id; remembered per user).
     pub nav_preset: String,
     /// The wheel zooms the other way (remembered per user).
@@ -196,6 +198,7 @@ impl Default for UiState {
             history_dock: shell::HistoryDock::default(),
             status_bar: false,
             show_ffs: false,
+            show_fad: false,
             nav_preset: navigation::DEFAULT_PRESET.into(),
             reverse_zoom: false,
             navigation: navigation::NavSettings::default(),
@@ -1017,6 +1020,8 @@ impl ModelApp {
         if id == "results.clear" && r.is_ok() {
             self.ffs = None;
             self.ui.show_ffs = false;
+            self.ui.show_fad = false;
+            self.sync_ffs_panel_visibility();
         }
         if id == "results.ffs"
             && params.get("path").is_none()
@@ -3156,6 +3161,11 @@ impl ModelApp {
         self.ui.browser_float = false;
         self.ui.show_tree = true;
         self.ui.show_timeline = true;
+        self.ui.show_ffs = false;
+        self.ui.show_fad = false;
+        if let Some(ffs) = &mut self.ffs {
+            ffs.fad_enabled = false;
+        }
         if self.panels.is_none() {
             self.ui.browser_width = browser::WIDTH;
             self.ui.browser_collapsed = false;
@@ -3189,7 +3199,6 @@ impl ModelApp {
         let rest = ui.available_rect_before_wrap();
         let prepared = self.with_panels(|app, panels| panels.prepare(app, ui, rest)).unwrap_or(false);
         let mut over = ui.new_child(egui::UiBuilder::new().id_salt("fc_shell_cards").max_rect(rest));
-        ffs_panel::panel(self, &mut over);
         context::panel(self, &mut over);
         let view = over.available_rect_before_wrap();
         let mut viewport = ui.new_child(egui::UiBuilder::new().id_salt("fc_shell_view").max_rect(view));

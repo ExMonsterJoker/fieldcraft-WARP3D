@@ -133,6 +133,8 @@
   "links.discord_hide_name": "הסתר את כפתור Discord",
   "menu.view.reset_layout": "איפוס פריסה",
   "panel.browser": "דפדפן",
+  "panel.fad": "הערכת FAD (API 579)",
+  "panel.ffs": "הערכת FFS",
   "panel.history": "היסטוריה",
   "panel.inspector": "בוחן",
   "panel.results": "תוצאות",

@@ -133,6 +133,8 @@
   "links.discord_hide_name": "Hide the Discord button",
   "menu.view.reset_layout": "Reset Layout",
   "panel.browser": "Browser",
+  "panel.fad": "API 579 FAD",
+  "panel.ffs": "FFS Assessment",
   "panel.history": "History",
   "panel.inspector": "Inspector",
   "panel.results": "Results",

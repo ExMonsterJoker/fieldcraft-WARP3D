@@ -240,6 +240,7 @@ impl UiState {
             history_dock: _,
             status_bar: _,
             show_ffs,
+            show_fad,
             nav_preset: _,
             reverse_zoom: _,
             navigation: _,
@@ -251,6 +252,7 @@ impl UiState {
         } = self;
         *menu = None;
         *show_ffs = false;
+        *show_fad = false;
         if let Some(tab) = tab {
             self.select_tab(tab);
         }
