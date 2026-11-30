@@ -1,0 +1,47 @@
+# Build outputs, caches, and lockfiles
+target/
+graphify-out/
+Cargo.lock
+flake.lock
+flake.nix
+
+# Desktop/web app wrappers and UI/rendering (high node count, unrelated to solver porting)
+apps/
+crates/ui-egui/
+crates/render/
+crates/mcp/
+crates/update/
+
+# Fluid (LBM) and GPU crates (not needed for WARP3D solid/fracture porting)
+crates/lbm/
+crates/lbm-gpu/
+crates/gpu/
+crates/mesh-gpu/
+
+# Optional Tier-2 cuts (uncomment if still above 25,000 nodes)
+# crates/fcm/
+# crates/explicit/
+
+# Tests, fixtures, and benchmarks
+crates/testkit/
+tests/
+**/benches/
+
+# Docs, assets, packaging, scripts, and auxiliary tooling
+docs/
+assets/
+packaging/
+scripts/
+skills/
+tools/
+xtask/
+.github/
+.cargo/
+
+# Non-code / media / root markdown files (prevents semantic doc node bloat)
+*.md
+*.png
+*.jpg
+*.svg
+*.pdf
+*.wgsl
