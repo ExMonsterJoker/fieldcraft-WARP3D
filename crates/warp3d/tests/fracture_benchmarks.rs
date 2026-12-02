@@ -19,15 +19,17 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+use fieldcraft_mesh::crack::{CrackMesh, CrackParams, CrackTemplate, MidsidePosition, TipConnectivity, WallSide, generate_crack_mesh};
 use fieldcraft_model::units::Preset;
 use fieldcraft_model::{
-    BoundaryCondition, Elastic, ElementFace, ElementKind, Hardening, Load, Material, Model, NonlinearStatic, Plastic, Procedure, Section,
-    SectionKind, Set, Step, Symmetry, Target,
+    BoundaryCondition, Elastic, ElementFace, ElementKind, Formulation, Hardening, HardeningPoint, Integration, Load, Material, Model,
+    NonlinearStatic, Plastic, Procedure, Section, SectionKind, Set, Step, Symmetry, Target,
 };
 use fieldcraft_warp3d::{
-    CheckScope, CrackFrontSpec, CrackFunctionType, FadConfig, FadOption, FfsRequest, InteractionStressState, KrSource, LrInput, Option2Curve,
-    Option2Evaluator, RingExclusion, StationSelection, ToughnessInput, Warp3dError, Warp3dSolution, build_station_profiles, evaluate_fad_curve,
-    evaluate_step_ffs_detailed, reserve_factor, run_warp3d, run_warp3d_with_override, validate_model, write_deck,
+    CheckScope, CrackFrontSpec, CrackFunctionType, ElasticReference, FadConfig, FadOption, FfsRequest, InteractionStressState, KrSource, LrInput,
+    Option2Curve, Option2Evaluator, RingExclusion, StationSelection, ToughnessInput, Warp3dError, Warp3dSolution, build_station_profiles,
+    evaluate_fad_curve, evaluate_step_ffs_detailed, evaluate_step_ffs_with_elastic, reserve_factor, run_warp3d, run_warp3d_with_override,
+    validate_model, write_deck,
 };
 
 const E_STEEL: f64 = 2.0e11;
@@ -1409,4 +1411,711 @@ fn live_nonlinear_epfm_sparse_rings_step1_guard_and_api579_fad() {
     assert!(rep_empty.active_profiles.is_empty());
     assert_eq!(rep_empty.evaluated_steps.len(), 3);
     assert_eq!(rep_empty.step_history.len(), 3);
+}
+
+// ---------------------------------------------------------------------------
+// API TR 579-A / API 579-1 Hex20 crack-tube benchmarks & Option 3 FAD (PR 8)
+// ---------------------------------------------------------------------------
+
+const E_API579A: f64 = 206.843e9;
+const NU_API579A: f64 = 0.30;
+const SIGMA_YS_API579A: f64 = 413.685e6;
+const N_API579A: f64 = 7.0;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bench_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4)
+}
+
+fn api579a_steel_material() -> Material {
+    let mut points = Vec::with_capacity(55);
+    points.push(HardeningPoint { strain: 0.0, stress: 0.10 * SIGMA_YS_API579A });
+    for i in 1..55 {
+        let frac = 0.15 + (2.50 - 0.15) * ((i - 1) as f64) / 53.0;
+        let sigma = frac * SIGMA_YS_API579A;
+        let eps_p = 0.002 * frac.powf(N_API579A);
+        points.push(HardeningPoint { strain: eps_p, stress: sigma });
+    }
+    Material {
+        elastic: Some(Elastic::Isotropic { young: E_API579A, poisson: NU_API579A }),
+        plastic: Some(Plastic::Table { points }),
+        ..Default::default()
+    }
+}
+
+fn crack_mesh_to_model(mesh: &CrackMesh, template: CrackTemplate, mat: Material) -> Model {
+    let mut model = Model::default();
+    for (idx, &xyz) in mesh.points.iter().enumerate() {
+        model.set_node((idx + 1) as u32, xyz).unwrap();
+    }
+    for (idx, conn) in mesh.elements.iter().enumerate() {
+        let nodes: Vec<u32> = conn.iter().map(|&nid| nid + 1).collect();
+        model.set_element((idx + 1) as u32, ElementKind::Hex20, nodes).unwrap();
+    }
+
+    let mut sets: std::collections::BTreeMap<String, Set> = std::collections::BTreeMap::new();
+    for (name, nodes) in &mesh.sets.node_sets {
+        sets.entry(name.clone()).or_default().nodes = nodes.iter().map(|&n| n + 1).collect();
+    }
+    for (name, elems) in &mesh.sets.element_sets {
+        sets.entry(name.clone()).or_default().elements = elems.iter().map(|&e| e + 1).collect();
+    }
+    for (name, faces) in &mesh.sets.face_sets {
+        sets.entry(name.clone()).or_default().faces = faces.iter().map(|&(e, f)| ElementFace { element: e + 1, face: f }).collect();
+    }
+    for (name, set) in sets {
+        model.add_set(&name, set).unwrap();
+    }
+    let all_elems: Vec<u32> = (1..=mesh.elements.len() as u32).collect();
+    model.add_set("all", Set { elements: all_elems, ..Set::default() }).unwrap();
+
+    model.add_material("Steel", mat).unwrap();
+    model
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "Steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation { integration: Integration::Reduced, ..Default::default() },
+            },
+        )
+        .unwrap();
+
+    let (crack_plane, mid_plane, rigid_vals) = match template {
+        CrackTemplate::PlateSurface | CrackTemplate::PipeAxial => (Symmetry::Y, Symmetry::X, [None, None, Some(0.0), None, None, None]),
+        CrackTemplate::PipeCircumferential => (Symmetry::X, Symmetry::Y, [None, None, Some(0.0), None, None, None]),
+        CrackTemplate::PlateThrough => (Symmetry::Y, Symmetry::Z, [Some(0.0), None, None, None, None, None]),
+    };
+    model
+        .add_boundary_condition("crack_sym_plane", BoundaryCondition::Symmetry { target: Target::Set("sym_crack_plane".into()), plane: crack_plane })
+        .unwrap();
+    model
+        .add_boundary_condition("crack_sym_midplane", BoundaryCondition::Symmetry { target: Target::Set("sym_midplane".into()), plane: mid_plane })
+        .unwrap();
+    model
+        .add_boundary_condition("crack_fix_rigid", BoundaryCondition::Displacement { target: Target::Set("fix_rigid_z".into()), values: rigid_vals })
+        .unwrap();
+    model
+}
+
+fn add_paired_steps(model: &mut Model, el_loads: &[&str], ep_loads: &[&str], n_ep_steps: usize) {
+    let mut s_el = Step::new("Elastic", Procedure::Static {});
+    for bc in ["crack_sym_plane", "crack_sym_midplane", "crack_fix_rigid"] {
+        s_el.boundary_conditions.insert(bc.into());
+    }
+    for &ld in el_loads {
+        s_el.loads.insert(ld.into());
+    }
+    model.add_step(s_el, None).unwrap();
+
+    let mut s_ep = Step::new(
+        "EPFM",
+        Procedure::NonlinearStatic(NonlinearStatic {
+            nonlinear_geometry: false,
+            initial_increment: 1.0 / (n_ep_steps as f64),
+            max_increments: n_ep_steps as u32,
+            max_iterations: 25,
+            ..NonlinearStatic::default()
+        }),
+    );
+    for bc in ["crack_sym_plane", "crack_sym_midplane", "crack_fix_rigid"] {
+        s_ep.boundary_conditions.insert(bc.into());
+    }
+    for &ld in ep_loads {
+        s_ep.loads.insert(ld.into());
+    }
+    model.add_step(s_ep, None).unwrap();
+}
+
+/// Fits API TR 579-A Eq. (18) `(H, beta)` by minimizing trapezoid-`dL_r`-weighted RMSE over
+/// `(sigma_ratio, kr)` data, returning `(H, beta, F, wrmse)` with Eq. (22) `F`.
+fn fit_api579a_eq18(sigma_ratio: &[f64], kr: &[f64], n: f64) -> (f64, f64, f64, f64) {
+    assert_eq!(sigma_ratio.len(), kr.len());
+    assert!(sigma_ratio.len() >= 3);
+
+    let eval_wrmse = |h: f64, beta: f64| -> f64 {
+        let len = sigma_ratio.len();
+        let mut weights = vec![0.0_f64; len];
+        let mut w_sum = 0.0_f64;
+        for i in 0..len {
+            let dl = if i == 0 {
+                h * (sigma_ratio[1] - sigma_ratio[0]).abs() * 0.5
+            } else if i + 1 == len {
+                h * (sigma_ratio[i] - sigma_ratio[i - 1]).abs() * 0.5
+            } else {
+                h * (sigma_ratio[i + 1] - sigma_ratio[i - 1]).abs() * 0.5
+            };
+            weights[i] = dl.max(1e-12);
+            w_sum += weights[i];
+        }
+        let mut sse = 0.0_f64;
+        for i in 0..len {
+            let lr = (h * sigma_ratio[i]).max(0.0);
+            let lr_nm1 = lr.powf(n - 1.0);
+            let pred = (1.0 + lr_nm1 + (beta * lr * lr) / (1.0 + lr_nm1)).powf(-0.5);
+            let diff = pred - kr[i];
+            sse += (weights[i] / w_sum) * diff * diff;
+        }
+        sse.sqrt()
+    };
+
+    let mut best_h = 1.2_f64;
+    let mut best_b = 0.1_f64;
+    let mut best_err = f64::INFINITY;
+    for ih in 0..=80 {
+        let h = 0.6 + (2.4 * (ih as f64)) / 80.0;
+        for ib in 0..=80 {
+            let b = (2.5 * (ib as f64)) / 80.0;
+            let e = eval_wrmse(h, b);
+            if e < best_err {
+                best_err = e;
+                best_h = h;
+                best_b = b;
+            }
+        }
+    }
+
+    let mut step_h = 0.05_f64;
+    let mut step_b = 0.05_f64;
+    for _ in 0..48 {
+        let mut improved = false;
+        for &(dh, db) in &[
+            (step_h, 0.0),
+            (-step_h, 0.0),
+            (0.0, step_b),
+            (0.0, -step_b),
+            (step_h, step_b),
+            (-step_h, -step_b),
+            (step_h, -step_b),
+            (-step_h, step_b),
+        ] {
+            let nh = (best_h + dh).clamp(0.1, 10.0);
+            let nb = (best_b + db).max(0.0);
+            let e = eval_wrmse(nh, nb);
+            if e < best_err {
+                best_err = e;
+                best_h = nh;
+                best_b = nb;
+                improved = true;
+            }
+        }
+        if !improved {
+            step_h *= 0.5;
+            step_b *= 0.5;
+        }
+    }
+
+    let f = best_h * (0.9507 + 0.3525 * best_b + 0.1202 * best_b * best_b - 0.0422 * best_b.powi(3));
+    (best_h, best_b, f, best_err)
+}
+
+fn build_api579a_flat_plate_model() -> (Model, CrackParams) {
+    let t = 0.0254_f64;
+    let a = 0.4 * t;
+    let c = 4.0 * a;
+    let params = CrackParams {
+        template: CrackTemplate::PlateSurface,
+        a,
+        c: Some(c),
+        t,
+        width: Some(8.0 * t),
+        height: Some(16.0 * t),
+        n_rings: 6,
+        n_sectors: 8,
+        n_phi: 12,
+        tip_connectivity: TipConnectivity::Untied,
+        midside_position: MidsidePosition::Midpoint,
+        ..Default::default()
+    };
+    let mesh = generate_crack_mesh(&params).unwrap();
+    let mut model = crack_mesh_to_model(&mesh, params.template, api579a_steel_material());
+    model.add_load("tension_el", Load::Pressure { set: "load_end".into(), magnitude: -SIGMA_YS_API579A }).unwrap();
+    model.add_load("tension_ep", Load::Pressure { set: "load_end".into(), magnitude: -1.25 * SIGMA_YS_API579A }).unwrap();
+    add_paired_steps(&mut model, &["tension_el"], &["tension_ep"], 99);
+    (model, params)
+}
+
+fn build_api579a_pipe_external_model() -> (Model, CrackParams, bool) {
+    let t = 0.0254_f64;
+    let r_i = 20.0 * t;
+    let r_o = r_i + t;
+    let a = 0.60 * t;
+    let c = a / 0.0625;
+    let params = CrackParams {
+        template: CrackTemplate::PipeAxial,
+        wall_side: WallSide::Od,
+        a,
+        c: Some(c),
+        t,
+        width: None,
+        height: None,
+        r_i: Some(r_i),
+        length: Some(40.0 * t),
+        n_rings: 6,
+        n_sectors: 8,
+        n_phi: 20,
+        tip_connectivity: TipConnectivity::Untied,
+        midside_position: MidsidePosition::Midpoint,
+        ..Default::default()
+    };
+    let mesh = generate_crack_mesh(&params).unwrap();
+    let clamped = mesh.summary.curvature_clamped;
+    let mut model = crack_mesh_to_model(&mesh, params.template, api579a_steel_material());
+
+    // Thin-wall hoop relation sigma_h = p * R_i / t -> p = sigma_h * (t / R_i), closed-end axial sigma_z = p * R_i^2 / (R_o^2 - R_i^2).
+    let p_el = 0.50 * SIGMA_YS_API579A * (t / r_i);
+    let sz_el = p_el * r_i * r_i / (r_o * r_o - r_i * r_i);
+    let p_ep = 1.05 * SIGMA_YS_API579A * (t / r_i);
+    let sz_ep = p_ep * r_i * r_i / (r_o * r_o - r_i * r_i);
+
+    model.add_load("bore_el", Load::Pressure { set: "bore_wall".into(), magnitude: p_el }).unwrap();
+    model.add_load("end_el", Load::Pressure { set: "load_end".into(), magnitude: -sz_el }).unwrap();
+    model.add_load("bore_ep", Load::Pressure { set: "bore_wall".into(), magnitude: p_ep }).unwrap();
+    model.add_load("end_ep", Load::Pressure { set: "load_end".into(), magnitude: -sz_ep }).unwrap();
+    add_paired_steps(&mut model, &["bore_el", "end_el"], &["bore_ep", "end_ep"], 65);
+    (model, params, clamped)
+}
+
+fn build_api579a_pipe_internal_model() -> (Model, CrackParams) {
+    let t = 0.0254_f64;
+    let r_i = 20.0 * t;
+    let r_o = r_i + t;
+    let a = 0.40 * t;
+    let c = 4.0 * a;
+    let params = CrackParams {
+        template: CrackTemplate::PipeAxial,
+        wall_side: WallSide::Id,
+        a,
+        c: Some(c),
+        t,
+        width: None,
+        height: None,
+        r_i: Some(r_i),
+        length: Some(20.0 * t),
+        n_rings: 6,
+        n_sectors: 8,
+        n_phi: 12,
+        tip_connectivity: TipConnectivity::Untied,
+        midside_position: MidsidePosition::Midpoint,
+        ..Default::default()
+    };
+    let mesh = generate_crack_mesh(&params).unwrap();
+    let mut model = crack_mesh_to_model(&mesh, params.template, api579a_steel_material());
+
+    let p_el = 0.25 * SIGMA_YS_API579A * (t / r_i);
+    let sz_el = p_el * r_i * r_i / (r_o * r_o - r_i * r_i);
+    let p_ep = 1.00 * SIGMA_YS_API579A * (t / r_i);
+    let sz_ep = p_ep * r_i * r_i / (r_o * r_o - r_i * r_i);
+
+    model.add_load("bore_el", Load::Pressure { set: "bore_wall".into(), magnitude: p_el }).unwrap();
+    model.add_load("cface_el", Load::Pressure { set: "crack_face".into(), magnitude: p_el }).unwrap();
+    model.add_load("end_el", Load::Pressure { set: "load_end".into(), magnitude: -sz_el }).unwrap();
+
+    model.add_load("bore_ep", Load::Pressure { set: "bore_wall".into(), magnitude: p_ep }).unwrap();
+    model.add_load("cface_ep", Load::Pressure { set: "crack_face".into(), magnitude: p_ep }).unwrap();
+    model.add_load("end_ep", Load::Pressure { set: "load_end".into(), magnitude: -sz_ep }).unwrap();
+
+    add_paired_steps(&mut model, &["bore_el", "cface_el", "end_el"], &["bore_ep", "cface_ep", "end_ep"], 25);
+    (model, params)
+}
+
+#[test]
+fn crack_mesher_benchmarks_preflight_and_eq18_fitter() {
+    // 1. Verify Eq. (18) fitter recovers exact synthetic parameters.
+    let h_true = 1.47915_f64;
+    let b_true = 1.19638_f64;
+    let f_true = h_true * (0.9507 + 0.3525 * b_true + 0.1202 * b_true * b_true - 0.0422 * b_true.powi(3));
+    let sig_ratios: Vec<f64> = (1..=40).map(|i| (i as f64) * 0.025).collect();
+    let krs: Vec<f64> = sig_ratios
+        .iter()
+        .map(|&s| {
+            let lr = h_true * s;
+            let lr_nm1 = lr.powf(N_API579A - 1.0);
+            (1.0 + lr_nm1 + (b_true * lr * lr) / (1.0 + lr_nm1)).powf(-0.5)
+        })
+        .collect();
+    let (h_fit, b_fit, f_fit, wrmse) = fit_api579a_eq18(&sig_ratios, &krs, N_API579A);
+    assert!((h_fit - h_true).abs() < 1e-4, "h_fit={h_fit} vs {h_true}");
+    assert!((b_fit - b_true).abs() < 1e-4, "b_fit={b_fit} vs {b_true}");
+    assert!((f_fit - f_true).abs() < 1e-4, "f_fit={f_fit} vs {f_true}");
+    assert!(wrmse < 1e-5, "wrmse={wrmse}");
+
+    // 2. Verify all 3 Hex20 crack-tube benchmark models pass preflight and emit valid 72-char decks.
+    let (plate, _) = build_api579a_flat_plate_model();
+    let (pipe_ext, _, clamped) = build_api579a_pipe_external_model();
+    let (pipe_int, _) = build_api579a_pipe_internal_model();
+    assert!(clamped, "slender external pipe a/c=0.0625 must trigger curvature clamping");
+
+    let crack_ep = CrackFrontSpec {
+        set: "crack_front".into(),
+        normal: None,
+        symmetric: Some(true),
+        rings: Some(5),
+        ring_start: None,
+        interaction_integral: Some(false),
+        interaction_stress_state: None,
+        function_type: CrackFunctionType::Pointwise,
+        every_step: Some(true),
+        increment_interval: None,
+    };
+
+    for (name, m) in [("plate", &plate), ("pipe_ext", &pipe_ext), ("pipe_int", &pipe_int)] {
+        let rep_el = validate_model(m, Some("Elastic"), Some(&crack_ep), None, CheckScope::Solve { want_nonlinear: false });
+        assert!(rep_el.ready && rep_el.errors == 0, "{name} Elastic preflight: {rep_el:?}");
+        let rep_ep = validate_model(m, Some("EPFM"), Some(&crack_ep), None, CheckScope::Solve { want_nonlinear: true });
+        assert!(rep_ep.ready && rep_ep.errors == 0, "{name} EPFM preflight: {rep_ep:?}");
+
+        let d_el = write_deck(m, Some("Elastic"), Some(&crack_ep), Preset::MKgS).unwrap();
+        assert!(!d_el.text.contains("stress-strain curve"), "{name} Elastic deck must be linear");
+        let d_ep = write_deck(m, Some("EPFM"), Some(&crack_ep), Preset::MKgS).unwrap();
+        assert!(d_ep.text.contains("stress-strain curve 1"), "{name} EPFM deck must emit curve");
+        for line in d_ep.text.lines() {
+            if !line.starts_with("! ") && line != "!" {
+                assert!(line.len() <= 72, "{name} line exceeded 72 chars ({}): {line}", line.len());
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+fn live_api579a_flat_plate_surface_crack_option3_fad() {
+    let (model, params) = build_api579a_flat_plate_model();
+    let crack_el = CrackFrontSpec {
+        set: "crack_front".into(),
+        normal: None,
+        symmetric: Some(true),
+        rings: Some(5),
+        ring_start: None,
+        interaction_integral: Some(true),
+        interaction_stress_state: None,
+        function_type: CrackFunctionType::Pointwise,
+        every_step: None,
+        increment_interval: None,
+    };
+    let crack_ep = CrackFrontSpec { interaction_integral: Some(false), every_step: Some(true), ..crack_el.clone() };
+
+    let threads = bench_threads();
+    let Some(sol_el) = run_warp3d_or_skip(&model, "Elastic", &crack_el, threads) else {
+        return;
+    };
+    let sol_ep = run_warp3d_or_skip(&model, "EPFM", &crack_ep, threads).expect("Flat plate EPFM run");
+
+    let (el_profs, el_spread, _, _) = build_station_profiles(&model, &sol_el.fracture, RingExclusion::Auto, None);
+    assert_eq!(el_profs.len(), params.n_phi + 1);
+    let deep_el = el_profs.last().unwrap();
+    let ki_nr_90 = newman_raju_1981_ki(SIGMA_YS_API579A, params.a, params.c.unwrap(), params.t, params.width.unwrap(), PI * 0.5);
+    let kj_el_90 = deep_el.k_j_plane_strain.unwrap();
+    let err_nr_90 = (kj_el_90 - ki_nr_90).abs() / ki_nr_90;
+    println!(
+        "Flat Plate Elastic (phi=90deg): K_J={:.4} MPa*sqrt(m), NR81={:.4} MPa*sqrt(m), err={:+.2}%, max_spread={:.3}%",
+        kj_el_90 / 1e6,
+        ki_nr_90 / 1e6,
+        (kj_el_90 - ki_nr_90) / ki_nr_90 * 100.0,
+        el_spread * 100.0
+    );
+    assert!(err_nr_90 <= 0.02, "Flat plate NR81 err {err_nr_90} > 2%");
+    assert!(deep_el.ring_spread <= 0.01, "Flat plate elastic ring spread {} > 1%", deep_el.ring_spread);
+
+    let k_mat = 120.0e6_f64;
+    let e_prime = E_API579A / (1.0 - NU_API579A * NU_API579A);
+    let req = FfsRequest {
+        step: "EPFM".into(),
+        ring_exclusion: RingExclusion::Auto,
+        active_frame: None,
+        domain_id: Some(deep_el.domain_id.clone()),
+        step1_is_elastic: sol_ep.step1_is_elastic,
+        fad: Some(FadConfig {
+            option: FadOption::Option3,
+            option2_curve: Option2Curve::ModelMaterial,
+            elastic_step: Some("Elastic".into()),
+            elastic_load_scale: None,
+            lr_input: LrInput::DirectLoadRatio { l_r_full: 1.25 },
+            toughness: ToughnessInput::KMat { value: k_mat },
+            kr_source: KrSource::Auto,
+            station_selection: StationSelection::DomainId { domain_id: deep_el.domain_id.clone() },
+            sigma_ys: Some(SIGMA_YS_API579A),
+            sigma_uts: Some(600.0e6),
+            l_r_max: Some(2.0),
+            young: Some(E_API579A),
+            poisson: Some(NU_API579A),
+        }),
+    };
+    let rep = evaluate_step_ffs_with_elastic(
+        &model,
+        &sol_ep.static_result,
+        &sol_ep.fracture,
+        &sol_ep.step_numbers,
+        sol_ep.domains_truncated,
+        &req,
+        Some(ElasticReference { domains: &sol_el.fracture, load_scale: 1.25 }),
+    )
+    .unwrap();
+    let fad = rep.fad.as_ref().unwrap();
+    assert_eq!(fad.trajectory.len(), 99);
+    assert_eq!(rep.step_history.len(), 99);
+    assert!(rep.step_history.windows(2).all(|w| w[1].j_mean >= w[0].j_mean));
+
+    for (pt, hist) in fad.trajectory.iter().zip(rep.step_history.iter()) {
+        assert_eq!(pt.kr_source_used, KrSource::ElasticJe);
+        let kj = (e_prime * hist.j_mean).sqrt();
+        if pt.k_r_allow <= 0.0 {
+            assert!(!pt.acceptable);
+        } else if pt.k_r_allow < 1.0 - 1e-12 {
+            assert!(((pt.k_r / pt.k_r_allow) - (kj / k_mat)).abs() <= 1e-9);
+            assert_eq!(pt.acceptable, kj <= k_mat);
+        } else {
+            assert!(pt.k_r + 1e-9 >= kj / k_mat);
+            assert_eq!(pt.acceptable, pt.k_r <= 1.0);
+        }
+    }
+
+    let sig_ratios: Vec<f64> = fad.trajectory.iter().map(|pt| 1.25 * pt.load_factor).collect();
+    let krs: Vec<f64> = fad.trajectory.iter().map(|pt| pt.k_r_allow).collect();
+    let (h_fit, b_fit, f_fit, wrmse) = fit_api579a_eq18(&sig_ratios, &krs, N_API579A);
+    println!(
+        "Flat Plate Eq.(18) Fit (phi=90deg, 99 steps): H={h_fit:.4} (ref 1.1950, err={:+.2}%), beta={b_fit:.4} (ref 0.0541), F_m={f_fit:.4} (ref 1.1593, err={:+.2}%), wRMSE={wrmse:.5}",
+        (h_fit - 1.1950) / 1.1950 * 100.0,
+        (f_fit - 1.1593) / 1.1593 * 100.0
+    );
+    assert!((h_fit - 1.1950).abs() / 1.1950 <= 0.025, "H={h_fit}");
+    assert!((b_fit - 0.0541).abs() <= 0.03, "beta={b_fit}");
+    assert!((f_fit - 1.1593).abs() / 1.1593 <= 0.02, "F_m={f_fit}");
+    assert!(wrmse < 0.01, "wRMSE={wrmse}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+fn live_api579a_pipe_axial_external_pressurized_option3_fad() {
+    let (model, params, clamped) = build_api579a_pipe_external_model();
+    assert!(clamped);
+    let crack_el = CrackFrontSpec {
+        set: "crack_front".into(),
+        normal: Some([0.0, -1.0, 0.0]),
+        symmetric: Some(true),
+        rings: Some(5),
+        ring_start: None,
+        interaction_integral: Some(false),
+        interaction_stress_state: None,
+        function_type: CrackFunctionType::Pointwise,
+        every_step: None,
+        increment_interval: None,
+    };
+    let crack_ep = CrackFrontSpec { every_step: Some(true), ..crack_el.clone() };
+
+    let threads = bench_threads();
+    let Some(sol_el) = run_warp3d_or_skip(&model, "Elastic", &crack_el, threads) else {
+        return;
+    };
+    let sol_ep = run_warp3d_or_skip(&model, "EPFM", &crack_ep, threads).expect("External pipe EPFM run");
+
+    let (el_profs, el_spread, _, _) = build_station_profiles(&model, &sol_el.fracture, RingExclusion::Auto, None);
+    assert_eq!(el_profs.len(), params.n_phi + 1);
+    let q = 1.0 + 1.464 * (params.a / params.c.unwrap()).powf(1.65);
+    let sigma_h_el = 0.50 * SIGMA_YS_API579A;
+    let denom = sigma_h_el * (PI * params.a / q).sqrt();
+    let g_0 = el_profs.first().unwrap().k_j_plane_strain.unwrap() / denom;
+    let deep_el = el_profs.last().unwrap();
+    let g_90 = deep_el.k_j_plane_strain.unwrap() / denom;
+    let err_g90 = (g_90 - 2.74746).abs() / 2.74746;
+    println!(
+        "External Pipe Elastic (Annex 9B.5.10): G_eff(90deg)={g_90:.5} (ref 2.74746, err={:+.2}%), G_eff(0deg)={g_0:.5} (ref 0.36558), max_spread={:.3}%",
+        (g_90 - 2.74746) / 2.74746 * 100.0,
+        el_spread * 100.0
+    );
+    assert!(err_g90 <= 0.025, "G_eff(90deg)={g_90} err={err_g90}");
+
+    let k_mat = 150.0e6_f64;
+    let e_prime = E_API579A / (1.0 - NU_API579A * NU_API579A);
+    let load_scale = 1.05 / 0.50;
+    let req = FfsRequest {
+        step: "EPFM".into(),
+        ring_exclusion: RingExclusion::Auto,
+        active_frame: None,
+        domain_id: Some(deep_el.domain_id.clone()),
+        step1_is_elastic: sol_ep.step1_is_elastic,
+        fad: Some(FadConfig {
+            option: FadOption::Option3,
+            option2_curve: Option2Curve::ModelMaterial,
+            elastic_step: Some("Elastic".into()),
+            elastic_load_scale: None,
+            lr_input: LrInput::DirectLoadRatio { l_r_full: 1.05 },
+            toughness: ToughnessInput::KMat { value: k_mat },
+            kr_source: KrSource::Auto,
+            station_selection: StationSelection::DomainId { domain_id: deep_el.domain_id.clone() },
+            sigma_ys: Some(SIGMA_YS_API579A),
+            sigma_uts: Some(600.0e6),
+            l_r_max: Some(2.0),
+            young: Some(E_API579A),
+            poisson: Some(NU_API579A),
+        }),
+    };
+    let rep = evaluate_step_ffs_with_elastic(
+        &model,
+        &sol_ep.static_result,
+        &sol_ep.fracture,
+        &sol_ep.step_numbers,
+        sol_ep.domains_truncated,
+        &req,
+        Some(ElasticReference { domains: &sol_el.fracture, load_scale }),
+    )
+    .unwrap();
+    let fad = rep.fad.as_ref().unwrap();
+    assert_eq!(fad.trajectory.len(), 65);
+    assert_eq!(rep.step_history.len(), 65);
+
+    for (pt, hist) in fad.trajectory.iter().zip(rep.step_history.iter()) {
+        assert_eq!(pt.kr_source_used, KrSource::ElasticJe);
+        let kj = (e_prime * hist.j_mean).sqrt();
+        if pt.k_r_allow <= 0.0 {
+            assert!(!pt.acceptable);
+        } else if pt.k_r_allow < 1.0 - 1e-12 {
+            assert!(((pt.k_r / pt.k_r_allow) - (kj / k_mat)).abs() <= 1e-9);
+            assert_eq!(pt.acceptable, kj <= k_mat);
+        } else {
+            assert!(pt.k_r + 1e-9 >= kj / k_mat);
+            assert_eq!(pt.acceptable, pt.k_r <= 1.0);
+        }
+    }
+
+    // Operating-pressure (~0.53 sigma_YS, step ~33 of 65) ring spread <= 2%.
+    let op_pt = &rep.step_history[32];
+    let op_domains: Vec<_> = sol_ep.fracture.iter().filter(|d| d.step == op_pt.warp_step).cloned().collect();
+    let (op_profs, _, _, _) = build_station_profiles(&model, &op_domains, RingExclusion::Auto, None);
+    let op_deep = op_profs.last().unwrap();
+    println!("External Pipe Operating (~0.53 sigma_YS): step={}, spread={:.3}%", op_pt.warp_step, op_deep.ring_spread * 100.0);
+    assert!(op_deep.ring_spread <= 0.02, "Operating ring spread {} > 2%", op_deep.ring_spread);
+
+    let sig_ratios: Vec<f64> = fad.trajectory.iter().map(|pt| 1.05 * pt.load_factor).collect();
+    let krs: Vec<f64> = fad.trajectory.iter().map(|pt| pt.k_r_allow).collect();
+    let (h_fit, b_fit, f_fit, wrmse) = fit_api579a_eq18(&sig_ratios, &krs, N_API579A);
+    println!(
+        "External Pipe Eq.(18) Fit (phi=90deg, 65 steps): H={h_fit:.5} (ref 1.47915, err={:+.2}%), beta={b_fit:.5} (ref 1.19638, err={:+.2}%), F={f_fit:.5} (ref 2.17761, err={:+.2}%), wRMSE={wrmse:.5}",
+        (h_fit - 1.47915) / 1.47915 * 100.0,
+        (b_fit - 1.19638) / 1.19638 * 100.0,
+        (f_fit - 2.17761) / 2.17761 * 100.0
+    );
+    assert!((h_fit - 1.47915).abs() / 1.47915 <= 0.03, "H={h_fit}");
+    assert!((b_fit - 1.19638).abs() / 1.19638 <= 0.10, "beta={b_fit}");
+    assert!((f_fit - 2.17761).abs() / 2.17761 <= 0.03, "F={f_fit}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+fn live_api579a_pipe_axial_internal_pressurized_elastic_je_equivalence() {
+    let (model, _params) = build_api579a_pipe_internal_model();
+    let crack_el = CrackFrontSpec {
+        set: "crack_front".into(),
+        normal: None,
+        symmetric: Some(true),
+        rings: Some(5),
+        ring_start: None,
+        interaction_integral: Some(true),
+        interaction_stress_state: None,
+        function_type: CrackFunctionType::Pointwise,
+        every_step: None,
+        increment_interval: None,
+    };
+    let crack_ep = CrackFrontSpec { interaction_integral: Some(false), every_step: Some(true), ..crack_el.clone() };
+
+    let threads = bench_threads();
+    let Some(sol_el) = run_warp3d_or_skip(&model, "Elastic", &crack_el, threads) else {
+        return;
+    };
+    let sol_ep = run_warp3d_or_skip(&model, "EPFM", &crack_ep, threads).expect("Internal pipe EPFM run");
+
+    let (el_profs, _, _, _) = build_station_profiles(&model, &sol_el.fracture, RingExclusion::Auto, None);
+    let deep_el = el_profs.last().unwrap();
+    let ki_ii8 = deep_el.k_i_mean.unwrap();
+    let kj_el = deep_el.k_j_plane_strain.unwrap();
+    println!(
+        "Internal Pressurized Pipe Elastic (phi=90deg): Method-1 II8 K_I={:.4} MPa*sqrt(m) vs K_J={:.4} MPa*sqrt(m) (II8 deficit={:.1}%)",
+        ki_ii8 / 1e6,
+        kj_el / 1e6,
+        (kj_el - ki_ii8) / kj_el * 100.0
+    );
+    assert!(ki_ii8 < kj_el, "expected II8 K_I ({ki_ii8}) < K_J ({kj_el}) due to omitted crack-face pressure traction");
+
+    let e_prime = E_API579A / (1.0 - NU_API579A * NU_API579A);
+    let base_fad = FadConfig {
+        option: FadOption::Option3,
+        option2_curve: Option2Curve::ModelMaterial,
+        elastic_step: Some("Elastic".into()),
+        elastic_load_scale: None,
+        lr_input: LrInput::DirectLoadRatio { l_r_full: 1.0 },
+        toughness: ToughnessInput::KMat { value: 120.0e6 },
+        kr_source: KrSource::ElasticKi,
+        station_selection: StationSelection::DomainId { domain_id: deep_el.domain_id.clone() },
+        sigma_ys: Some(SIGMA_YS_API579A),
+        sigma_uts: Some(600.0e6),
+        l_r_max: Some(2.0),
+        young: Some(E_API579A),
+        poisson: Some(NU_API579A),
+    };
+
+    for bad_kr in [KrSource::ElasticKi, KrSource::KjPlaneStrain] {
+        let mut req_bad = FfsRequest {
+            step: "EPFM".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            domain_id: Some(deep_el.domain_id.clone()),
+            step1_is_elastic: sol_ep.step1_is_elastic,
+            fad: Some(FadConfig { kr_source: bad_kr, ..base_fad.clone() }),
+        };
+        let err = evaluate_step_ffs_with_elastic(
+            &model,
+            &sol_ep.static_result,
+            &sol_ep.fracture,
+            &sol_ep.step_numbers,
+            sol_ep.domains_truncated,
+            &req_bad,
+            Some(ElasticReference { domains: &sol_el.fracture, load_scale: 4.0 }),
+        )
+        .unwrap_err();
+        assert_eq!(err.path, Some("fad/kr_source"));
+        req_bad.fad = None;
+    }
+
+    // Check exact Option 3 equivalence across two K_mat thresholds (high safe vs low failing).
+    let peak_j = build_station_profiles(&model, &sol_ep.fracture, RingExclusion::Auto, None).0.last().unwrap().j_mean;
+    let peak_kj = (e_prime * peak_j).sqrt();
+    for (k_mat, expect_ok) in [(peak_kj * 1.25, true), (peak_kj * 0.75, false)] {
+        let req = FfsRequest {
+            step: "EPFM".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            domain_id: Some(deep_el.domain_id.clone()),
+            step1_is_elastic: sol_ep.step1_is_elastic,
+            fad: Some(FadConfig { kr_source: KrSource::Auto, toughness: ToughnessInput::KMat { value: k_mat }, ..base_fad.clone() }),
+        };
+        let rep = evaluate_step_ffs_with_elastic(
+            &model,
+            &sol_ep.static_result,
+            &sol_ep.fracture,
+            &sol_ep.step_numbers,
+            sol_ep.domains_truncated,
+            &req,
+            Some(ElasticReference { domains: &sol_el.fracture, load_scale: 4.0 }),
+        )
+        .unwrap();
+        let fad = rep.fad.as_ref().unwrap();
+        for (pt, hist) in fad.trajectory.iter().zip(rep.step_history.iter()) {
+            assert_eq!(pt.kr_source_used, KrSource::ElasticJe);
+            let kj = (e_prime * hist.j_mean).sqrt();
+            if pt.k_r_allow <= 0.0 {
+                assert!(!pt.acceptable);
+            } else if pt.k_r_allow < 1.0 - 1e-12 {
+                assert!(((pt.k_r / pt.k_r_allow) - (kj / k_mat)).abs() <= 1e-9);
+                assert_eq!(pt.acceptable, kj <= k_mat);
+            } else {
+                assert!(pt.k_r + 1e-9 >= kj / k_mat);
+                assert_eq!(pt.acceptable, pt.k_r <= 1.0);
+            }
+        }
+        assert_eq!(fad.active_verdict.as_ref().unwrap().acceptable, expect_ok);
+    }
 }
