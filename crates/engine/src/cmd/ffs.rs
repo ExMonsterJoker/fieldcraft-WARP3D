@@ -1,13 +1,17 @@
-//! `results.ffs`: crack-front fracture profiles, ring-exclusion diagnostics, API 579 Option 1/2
+//! `results.ffs`: crack-front fracture profiles, ring-exclusion diagnostics, API 579 Option 1/2/3
 //! Failure Assessment Diagram (FAD) evaluation, and RFC 4180 CSV export.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use fieldcraft_io::roots::Access;
 use fieldcraft_model::units::Quantity;
+use fieldcraft_model::{BoundaryCondition, Load, Model, Procedure, Step, Target};
+use fieldcraft_warp3d::DiagnosticSeverity;
 use fieldcraft_warp3d::ffs::{
-    FadConfig, FadOption, FadPoint, FfsReport, FfsRequest, KrSource, LimitingMode, LrInput, Option2Curve, ReactionComponent, RingExclusion,
-    SpreadStatus, StationProfile, StationSelection, ToughnessInput, build_station_profiles, evaluate_step_ffs_detailed,
+    ElasticReference, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource, LimitingMode, LrInput, MAX_DIAGNOSTICS,
+    Option2Curve, ReactionComponent, RingExclusion, SpreadStatus, StationProfile, StationSelection, ToughnessInput, build_station_profiles,
+    evaluate_step_ffs_with_elastic,
 };
 use serde_json::{Map, Value, json};
 
@@ -18,7 +22,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const FFS: CommandSpec = CommandSpec {
     id: "results.ffs",
     label: "Fitness-for-Service (FAD)",
-    params: r#"{"step": "Load", "frame": null, "domain_id": "cf_0001", "exclude_inner_rings": "auto", "fad": {"option": "option1", "option2_source": "model_material", "ramberg_alpha": 1.0, "ramberg_n": 5.0, "lr_mode": "reference_stress", "sigma_ref_full": 150.0, "l_r_full": 0.5, "bc_set": "clamp", "reaction_component": "magnitude", "limit_load": 100000.0, "toughness_mode": "k_mat", "k_mat": 100.0, "j_ic": 45.0, "j_ic_plane_strain": true, "kr_source": "auto", "station_mode": "governing", "domain_id": "cf_0001", "sigma_ys": 400.0, "sigma_uts": 550.0, "l_r_max": 1.18, "young": 210000.0, "poisson": 0.3}, "path": "ffs_report.csv"} — evaluate ring-filtered WARP3D crack-front fracture profiles (J, K_J, K_I, K_II, K_III, T-stress, ring spread, active-step rings), single-station `step_history`, `evaluated_steps`, `step1_is_elastic`, and optional API 579-1 / ASME FFS-1 Option 1 or Option 2 Failure Assessment Diagram trajectory and active-frame station verdicts in display units. Optional `path` writes an RFC 4180 CSV report (`trajectory` rows across increments followed by `station` rows at the active frame) in display units. Replies with the FfsReport (plus `path`, `rows`, `columns` when CSV is written)."#,
+    params: r#"{"step": "Load", "frame": null, "domain_id": "cf_0001", "exclude_inner_rings": "auto", "fad": {"option": "option1", "option2_source": "model_material", "ramberg_alpha": 1.0, "ramberg_n": 5.0, "elastic_step": null, "elastic_load_scale": null, "lr_mode": "reference_stress", "sigma_ref_full": 150.0, "l_r_full": 0.5, "bc_set": "clamp", "reaction_component": "magnitude", "limit_load": 100000.0, "toughness_mode": "k_mat", "k_mat": 100.0, "j_ic": 45.0, "j_ic_plane_strain": true, "kr_source": "auto", "station_mode": "governing", "domain_id": "cf_0001", "sigma_ys": 400.0, "sigma_uts": 550.0, "l_r_max": 1.18, "young": 210000.0, "poisson": 0.3}, "path": "ffs_report.csv"} — evaluate ring-filtered WARP3D crack-front fracture profiles (J, K_J, K_I, K_II, K_III, T-stress, ring spread, active-step rings), single-station `step_history`, `evaluated_steps`, `step1_is_elastic`, and optional API 579-1 / ASME FFS-1 Option 1, Option 2, or Option 3 Failure Assessment Diagram trajectory and active-frame station verdicts in display units. Optional `path` writes an RFC 4180 CSV report (`trajectory` rows across increments followed by `station` rows at the active frame) in display units. Replies with the FfsReport (plus `path`, `rows`, `columns` when CSV is written)."#,
     form: Some(super::forms::RESULTS_FFS),
     kind: CommandKind::Session,
     requires: &[crate::requirement::Requirement::Result],
@@ -26,12 +30,17 @@ pub const FFS: CommandSpec = CommandSpec {
 };
 
 const MAX_FRAME_INDEX: usize = 1_000_000_000;
+const LOAD_SCALE_REL_TOL: f64 = 1.0e-9; // unit-factors: dimensionless proportionality tolerance
+const ZERO_VAL_TOL: f64 = 1.0e-15;
+const NORMAL_CMP_TOL: f64 = 1.0e-12; // unit-factors: dimensionless unit-normal comparison tolerance
 
 const ALLOWED_FAD_KEYS: &[&str] = &[
     "option",
     "option2_source",
     "ramberg_alpha",
     "ramberg_n",
+    "elastic_step",
+    "elastic_load_scale",
     "lr_mode",
     "sigma_ref_full",
     "l_r_full",
@@ -159,11 +168,79 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let req = FfsRequest { step: step_name.clone(), ring_exclusion, active_frame, fad, domain_id, step1_is_elastic: fdata.step1_is_elastic };
-    let report =
-        evaluate_step_ffs_detailed(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req).map_err(|e| match e.path {
-            Some(path) => EngineError::invalid(path, e.message),
-            None => EngineError::Params(e.message),
-        })?;
+
+    let mut manual_override_scale: Option<f64> = None;
+    let mut report = if let Some(fad_cfg) = req.fad.as_ref().filter(|f| f.option == FadOption::Option3) {
+        if let Some(elastic_name) = fad_cfg.elastic_step.as_deref() {
+            if elastic_name == step_name {
+                return Err(EngineError::invalid("fad/elastic_step", "Option 3 `elastic_step` cannot be the same as `step`"));
+            }
+            let Some(elastic_step_def) = s.model.step(elastic_name) else {
+                return Err(EngineError::invalid("fad/elastic_step", format!("elastic reference step `{elastic_name}` does not exist")));
+            };
+            if !matches!(elastic_step_def.procedure, Procedure::Static {}) {
+                return Err(EngineError::invalid(
+                    "fad/elastic_step",
+                    format!("elastic reference step `{elastic_name}` must be a linear-elastic `static` step"),
+                ));
+            }
+            let Some(epfm_step_def) = s.model.step(&step_name) else {
+                return Err(EngineError::invalid("fad/elastic_step", format!("EPFM step `{step_name}` does not exist in model")));
+            };
+            if s.result(elastic_name).is_none() || s.fracture_data(elastic_name).is_none_or(|d| d.domains.is_empty()) {
+                if s.fracture_results.contains_key(elastic_name) {
+                    return Err(EngineError::invalid(
+                        "fad/elastic_step",
+                        format!("the fracture result of elastic step `{elastic_name}` is stale; solve it again"),
+                    ));
+                }
+                return Err(EngineError::invalid(
+                    "fad/elastic_step",
+                    format!("no WARP3D fracture results are stored for elastic step `{elastic_name}`"),
+                ));
+            }
+            let Some(elastic_fdata) = s.fracture_data(elastic_name) else {
+                return Err(EngineError::invalid(
+                    "fad/elastic_step",
+                    format!("no WARP3D fracture results are stored for elastic step `{elastic_name}`"),
+                ));
+            };
+            let load_scale = verify_elastic_step_load_scale(&s.model, epfm_step_def, elastic_step_def, fad_cfg.elastic_load_scale)?;
+            if fad_cfg.elastic_load_scale.is_some() {
+                manual_override_scale = Some(load_scale);
+            }
+            evaluate_step_ffs_with_elastic(
+                &s.model,
+                sr,
+                &fdata.domains,
+                &fdata.step_numbers,
+                fdata.domains_truncated,
+                &req,
+                Some(ElasticReference { domains: &elastic_fdata.domains, load_scale }),
+            )
+        } else {
+            if fad_cfg.elastic_load_scale.is_some() {
+                return Err(EngineError::invalid("fad/elastic_load_scale", "`elastic_load_scale` requires `fad/elastic_step`"));
+            }
+            evaluate_step_ffs_with_elastic(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req, None)
+        }
+    } else {
+        evaluate_step_ffs_with_elastic(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req, None)
+    }
+    .map_err(|e| match e.path {
+        Some(path) => EngineError::invalid(path, e.message),
+        None => EngineError::Params(e.message),
+    })?;
+
+    if let Some(scale) = manual_override_scale
+        && report.diagnostics.len() < MAX_DIAGNOSTICS
+    {
+        report.diagnostics.push(FfsDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: Cow::Borrowed("ffs.option3_manual_load_scale"),
+            message: format!("using manual Option 3 elastic load scale s = {scale} (automatic load proportionality check overridden)"),
+        });
+    }
 
     let mut out = serde_json::to_value(&report).map_err(|e| EngineError::Params(format!("failed to serialize FFS report: {e}")))?;
 
@@ -297,8 +374,23 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
     let option = match opt_str(fobj, "option", "fad/option")? {
         None | Some("option1") => FadOption::Option1,
         Some("option2") => FadOption::Option2,
+        Some("option3") => FadOption::Option3,
         Some(_) => return Err(EngineError::param("fad/option", ProblemKind::NotAChoice)),
     };
+
+    let elastic_step = match fobj.get("elastic_step") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(EngineError::invalid("fad/elastic_step", "`elastic_step` must not be empty"));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err(EngineError::param("fad/elastic_step", ProblemKind::NotText)),
+    };
+    let elastic_load_scale =
+        opt_f64(fobj, "elastic_load_scale", "fad/elastic_load_scale")?.map(|v| check_gt(v, 0.0, "fad/elastic_load_scale")).transpose()?;
 
     let option2_source_str = opt_str(fobj, "option2_source", "fad/option2_source")?.unwrap_or("model_material");
     let option2_curve = match option2_source_str {
@@ -373,6 +465,7 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         Some("linear_scaled_step1_ki") => KrSource::LinearScaledStep1Ki,
         Some("kj_plane_strain") => KrSource::KjPlaneStrain,
         Some("kj_plane_stress") => KrSource::KjPlaneStress,
+        Some("elastic_je") => KrSource::ElasticJe,
         Some(_) => return Err(EngineError::param("fad/kr_source", ProblemKind::NotAChoice)),
     };
 
@@ -401,7 +494,247 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         Some(nu) => Some(nu),
     };
 
-    Ok(Some(FadConfig { option, option2_curve, lr_input, toughness, kr_source, station_selection, sigma_ys, sigma_uts, l_r_max, young, poisson }))
+    Ok(Some(FadConfig {
+        option,
+        option2_curve,
+        elastic_step,
+        elastic_load_scale,
+        lr_input,
+        toughness,
+        kr_source,
+        station_selection,
+        sigma_ys,
+        sigma_uts,
+        l_r_max,
+        young,
+        poisson,
+    }))
+}
+
+fn canonical_sym_normal(n: [f64; 3]) -> [f64; 3] {
+    let sign = if n[0].abs() > NORMAL_CMP_TOL {
+        n[0].signum()
+    } else if n[1].abs() > NORMAL_CMP_TOL {
+        n[1].signum()
+    } else if n[2].abs() > NORMAL_CMP_TOL {
+        n[2].signum()
+    } else {
+        1.0
+    };
+    [n[0] * sign, n[1] * sign, n[2] * sign]
+}
+
+fn record_scale_ratio(expected_scale: &mut Option<f64>, epfm_val: f64, elastic_val: f64, context: &str) -> Result<()> {
+    if !epfm_val.is_finite() || !elastic_val.is_finite() {
+        return Err(EngineError::invalid("fad/elastic_step", format!("{context} has non-finite load/displacement value")));
+    }
+    if elastic_val.abs() <= ZERO_VAL_TOL {
+        if epfm_val.abs() <= ZERO_VAL_TOL {
+            return Ok(());
+        }
+        return Err(EngineError::invalid("fad/elastic_step", format!("{context} is zero in elastic step but non-zero in EPFM step")));
+    }
+    if epfm_val.abs() <= ZERO_VAL_TOL {
+        return Err(EngineError::invalid("fad/elastic_step", format!("{context} is non-zero in elastic step but zero in EPFM step")));
+    }
+    let ratio = epfm_val / elastic_val;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(EngineError::invalid(
+            "fad/elastic_step",
+            format!("{context} has non-positive scale ratio ({ratio:.4e}) between EPFM and elastic steps"),
+        ));
+    }
+    match *expected_scale {
+        None => *expected_scale = Some(ratio),
+        Some(s) => {
+            let rel = (ratio - s).abs() / s.abs().max(ZERO_VAL_TOL);
+            if rel > LOAD_SCALE_REL_TOL {
+                return Err(EngineError::invalid(
+                    "fad/elastic_step",
+                    format!(
+                        "{context} scale ratio {ratio:.8e} differs from {s:.8e} (relative diff {rel:.2e} > {LOAD_SCALE_REL_TOL:.1e}); pass `fad/elastic_load_scale` to override"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_elastic_step_load_scale(model: &Model, epfm_step: &Step, elastic_step: &Step, manual_scale: Option<f64>) -> Result<f64> {
+    if let Some(s) = manual_scale
+        && (!s.is_finite() || s <= 0.0)
+    {
+        return Err(EngineError::invalid("fad/elastic_load_scale", "`elastic_load_scale` must be a positive finite number"));
+    }
+
+    #[derive(Default)]
+    struct StepBcSummary<'a> {
+        fixed: Vec<&'a Target>,
+        symmetry: Vec<(&'a Target, [f64; 3])>,
+        zero_disp: Vec<(&'a Target, usize)>,
+        nonzero_disp: BTreeMap<(&'a Target, usize), f64>,
+        other_count: usize,
+    }
+
+    let collect_bcs = |step: &Step| -> Result<StepBcSummary<'_>> {
+        let mut out = StepBcSummary::default();
+        for bc_name in &step.boundary_conditions {
+            let Some(bc) = model.boundary_condition(bc_name) else {
+                continue;
+            };
+            match bc {
+                BoundaryCondition::Fixed { target } => out.fixed.push(target),
+                BoundaryCondition::Symmetry { target, plane } => {
+                    let Some(n) = plane.unit_normal() else {
+                        return Err(EngineError::invalid("fad/elastic_step", format!("symmetry BC `{bc_name}` has invalid normal")));
+                    };
+                    out.symmetry.push((target, canonical_sym_normal(n)));
+                }
+                BoundaryCondition::Displacement { target, values } => {
+                    for (dof, val_opt) in values.iter().take(3).enumerate() {
+                        if let Some(val) = *val_opt {
+                            if val.abs() <= ZERO_VAL_TOL {
+                                out.zero_disp.push((target, dof));
+                            } else {
+                                out.nonzero_disp.insert((target, dof), val);
+                            }
+                        }
+                    }
+                }
+                _ => out.other_count += 1,
+            }
+        }
+        out.fixed.sort();
+        out.fixed.dedup();
+        out.zero_disp.sort();
+        out.zero_disp.dedup();
+        out.symmetry.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1[0].total_cmp(&b.1[0])));
+        Ok(out)
+    };
+
+    let ep_bcs = collect_bcs(epfm_step)?;
+    let el_bcs = collect_bcs(elastic_step)?;
+
+    if ep_bcs.fixed != el_bcs.fixed || ep_bcs.zero_disp != el_bcs.zero_disp || ep_bcs.other_count != el_bcs.other_count {
+        return Err(EngineError::invalid(
+            "fad/elastic_step",
+            format!("boundary conditions on `{}` and `{}` do not match structurally", epfm_step.name, elastic_step.name),
+        ));
+    }
+    if ep_bcs.symmetry.len() != el_bcs.symmetry.len()
+        || ep_bcs.symmetry.iter().zip(el_bcs.symmetry.iter()).any(|((t1, n1), (t2, n2))| {
+            t1 != t2 || (0..3).any(|i| (n1.get(i).copied().unwrap_or(0.0) - n2.get(i).copied().unwrap_or(0.0)).abs() > NORMAL_CMP_TOL)
+        })
+    {
+        return Err(EngineError::invalid(
+            "fad/elastic_step",
+            format!("symmetry boundary conditions on `{}` and `{}` do not match structurally", epfm_step.name, elastic_step.name),
+        ));
+    }
+
+    if let Some(s) = manual_scale {
+        return Ok(s);
+    }
+
+    let mut scale: Option<f64> = None;
+
+    if ep_bcs.nonzero_disp.len() != el_bcs.nonzero_disp.len() {
+        return Err(EngineError::invalid(
+            "fad/elastic_step",
+            format!("non-zero prescribed displacements on `{}` and `{}` do not match 1:1", epfm_step.name, elastic_step.name),
+        ));
+    }
+    for ((k, ep_v), (ek, el_v)) in ep_bcs.nonzero_disp.iter().zip(el_bcs.nonzero_disp.iter()) {
+        if k != ek {
+            return Err(EngineError::invalid(
+                "fad/elastic_step",
+                format!("non-zero prescribed displacement targets on `{}` and `{}` do not match", epfm_step.name, elastic_step.name),
+            ));
+        }
+        record_scale_ratio(&mut scale, *ep_v, *el_v, "prescribed displacement")?;
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum LoadKey {
+        Force(Target, u8),
+        Moment(Target, u8),
+        Traction(String),
+        Pressure(String),
+        BodyForce(String),
+        Gravity(Option<String>),
+    }
+
+    let dist_tag = |d: fieldcraft_model::Distribution| -> u8 {
+        match d {
+            fieldcraft_model::Distribution::Total => 0,
+            fieldcraft_model::Distribution::PerNode => 1,
+        }
+    };
+
+    let collect_loads = |step: &Step| -> Result<BTreeMap<LoadKey, Vec<[f64; 3]>>> {
+        let mut map: BTreeMap<LoadKey, Vec<[f64; 3]>> = BTreeMap::new();
+        for load_name in &step.loads {
+            let Some(load) = model.load(load_name) else {
+                continue;
+            };
+            let (key, vec) = match load {
+                Load::Force { target, vector, distribution } => (LoadKey::Force(target.clone(), dist_tag(*distribution)), *vector),
+                Load::Moment { target, vector, distribution } => (LoadKey::Moment(target.clone(), dist_tag(*distribution)), *vector),
+                Load::Traction { set, vector } => (LoadKey::Traction(set.clone()), *vector),
+                Load::Pressure { set, magnitude } => (LoadKey::Pressure(set.clone()), [*magnitude, 0.0, 0.0]),
+                Load::BodyForce { set, vector } => (LoadKey::BodyForce(set.clone()), *vector),
+                Load::Gravity { acceleration, set } => (LoadKey::Gravity(set.clone()), *acceleration),
+                _ => {
+                    return Err(EngineError::invalid(
+                        "fad/elastic_step",
+                        format!("load `{load_name}` is not supported for automatic Option 3 load-scale verification"),
+                    ));
+                }
+            };
+            map.entry(key).or_default().push(vec);
+        }
+        for vecs in map.values_mut() {
+            vecs.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])).then_with(|| a[2].total_cmp(&b[2])));
+        }
+        Ok(map)
+    };
+
+    let ep_loads = collect_loads(epfm_step)?;
+    let el_loads = collect_loads(elastic_step)?;
+
+    if ep_loads.len() != el_loads.len() {
+        return Err(EngineError::invalid("fad/elastic_step", format!("loads on `{}` and `{}` do not match 1:1", epfm_step.name, elastic_step.name)));
+    }
+
+    for ((ep_k, ep_vecs), (el_k, el_vecs)) in ep_loads.iter().zip(el_loads.iter()) {
+        if ep_k != el_k || ep_vecs.len() != el_vecs.len() {
+            return Err(EngineError::invalid(
+                "fad/elastic_step",
+                format!("loads on `{}` and `{}` do not match 1:1", epfm_step.name, elastic_step.name),
+            ));
+        }
+        for (ep_v, el_v) in ep_vecs.iter().zip(el_vecs.iter()) {
+            let ep_nonzero = ep_v.iter().any(|c| c.abs() > ZERO_VAL_TOL);
+            let el_nonzero = el_v.iter().any(|c| c.abs() > ZERO_VAL_TOL);
+            if !ep_nonzero && !el_nonzero {
+                return Err(EngineError::invalid("fad/elastic_step", "zero-magnitude load pairs cannot establish an Option 3 load scale"));
+            }
+            for i in 0..3 {
+                record_scale_ratio(&mut scale, ep_v[i], el_v[i], "load")?;
+            }
+        }
+    }
+
+    scale.ok_or_else(|| {
+        EngineError::invalid(
+            "fad/elastic_step",
+            format!(
+                "could not determine positive load scale between `{}` and `{}`; add proportional loads/displacements or pass `fad/elastic_load_scale`",
+                epfm_step.name, elastic_step.name
+            ),
+        )
+    })
 }
 
 fn spread_status_str(s: SpreadStatus) -> &'static str {
@@ -859,6 +1192,8 @@ mod tests {
             "option2_source",
             "ramberg_alpha",
             "ramberg_n",
+            "elastic_step",
+            "elastic_load_scale",
             "lr_mode",
             "sigma_ref_full",
             "l_r_full",
@@ -904,6 +1239,18 @@ mod tests {
             (
                 json!({"lr_mode": "direct_load_ratio", "l_r_full": 0.5, "toughness_mode": "k_mat", "k_mat": 100.0e6, "sigma_ys": 500.0e6, "sigma_uts": 400.0e6}),
                 "fad/sigma_uts",
+            ),
+            (
+                json!({"option": "option3", "elastic_load_scale": 2.0, "lr_mode": "direct_load_ratio", "l_r_full": 0.5, "toughness_mode": "k_mat", "k_mat": 100.0e6}),
+                "fad/elastic_load_scale",
+            ),
+            (
+                json!({"option": "option3", "elastic_step": "Load", "lr_mode": "direct_load_ratio", "l_r_full": 0.5, "toughness_mode": "k_mat", "k_mat": 100.0e6}),
+                "fad/elastic_step",
+            ),
+            (
+                json!({"option": "option3", "kr_source": "kj_plane_strain", "lr_mode": "direct_load_ratio", "l_r_full": 0.5, "toughness_mode": "k_mat", "k_mat": 100.0e6}),
+                "fad/kr_source",
             ),
         ] {
             let err = s.execute("results.ffs", &json!({"fad": fad})).unwrap_err();
@@ -1043,5 +1390,301 @@ mod tests {
         let p_bad = json!({"crack_front": {"set": "front", "every_step": "yes"}});
         let err = crate::cmd::deck::parse_crack_front(&p_bad).unwrap_err();
         assert!(matches!(err, EngineError::Param(ref pr) if pr.path == "crack_front/every_step"), "{err:?}");
+    }
+
+    #[test]
+    fn results_ffs_option3_paired_mode_a_load_scale_csv_and_mode_b() {
+        let mut s = seeded_fracture_session(true);
+        // Add a paired linear-elastic Static step `Elastic` with 1/25th of `Load`'s force (s = 25.0).
+        s.run_script(&json!([
+            {"command": "model.load.create", "params": {"name": "pull_unit", "type": "force", "target": {"set": "load_face"}, "vector": [0.0, 0.0, 4.0e3]}},
+            {"command": "model.step.create", "params": {"name": "Elastic", "procedure": {"type": "static"}, "boundary_conditions": ["fix"], "loads": ["pull_unit"]}}
+        ]))
+        .unwrap();
+        // Re-solve `Load`? No, adding a step doesn't invalidate `Load`'s definition_hash, only `Load` stays valid.
+        // Store StaticResult + fracture data for `Elastic`:
+        let nodes = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let e_sr = StaticResult {
+            step: "Elastic".into(),
+            nodes,
+            displacement: vec![[0.0; 3]; 8],
+            rotation: vec![[0.0; 3]; 8],
+            reaction: vec![[0.0, 0.0, -1.0e3]; 4].into_iter().chain(vec![[0.0; 3]; 4]).collect(),
+            reaction_moment: vec![],
+            stress: vec![],
+            von_mises: vec![],
+            elements: vec![],
+            shells: vec![],
+            beams: vec![],
+            reference_points: vec![],
+            applied_total: [0.0, 0.0, 4.0e3],
+            reaction_total: [0.0, 0.0, -4.0e3],
+            stats: Default::default(),
+            warnings: vec![],
+            temperature: None,
+            nonlinear: None,
+            contacts: vec![],
+            table_ranges: vec![],
+        };
+        let make_e_dom = |domain_id: &str, node: u32, j_val: f64| DomainIntegralResult {
+            domain_id: domain_id.into(),
+            step: 1,
+            front_nodes: vec![node],
+            s_position: None,
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0],
+            advance: [0.0, 0.0, 1.0],
+            area_aq: 1.0e-4,
+            rings: vec![
+                RingIntegral { ring: 1, j: j_val * 0.85, k_i: None, k_ii: None, k_iii: None, t_11: None, t_33: None },
+                RingIntegral { ring: 2, j: j_val, k_i: None, k_ii: None, k_iii: None, t_11: None, t_33: None },
+                RingIntegral { ring: 3, j: j_val * 1.02, k_i: None, k_ii: None, k_iii: None, t_11: None, t_33: None },
+            ],
+            j_mean: j_val,
+            j_min: j_val * 0.85,
+            j_max: j_val * 1.02,
+            ring_spread: 0.17,
+            j_total: None,
+            k_j_plane_strain: None,
+            k_j_plane_stress: None,
+            k_i_mean: None,
+            k_ii_mean: None,
+            k_iii_mean: None,
+            t_11_mean: None,
+            t_33_mean: None,
+            interaction_stress_state: None,
+        };
+        s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr)));
+        // J_e(1.0) = (25.0 * 1.0)^2 * J_unit => choose J_unit = 16.0 -> J_e(1.0) = 10_000.0 (< J_ep = 15_000 / 22_000)
+        s.store_fracture_results(
+            "Elastic".into(),
+            vec![make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
+            vec![1],
+            false,
+            Some(true),
+            Some("front"),
+        );
+
+        // Helper discovers `Elastic` for `Load`, and excludes `Elastic` when queried for `Elastic`.
+        assert_eq!(crate::ffs::elastic_reference_steps(&s, "Load"), vec!["Elastic".to_string()]);
+        assert!(crate::ffs::elastic_reference_steps(&s, "Elastic").is_empty());
+
+        let dir = std::env::temp_dir().join(format!("fieldcraft-ffs-opt3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Mode A across Preset::ALL with CSV export.
+        for preset in Preset::ALL {
+            let sys_name = preset.label();
+            s.execute("model.units", &json!({"system": sys_name})).unwrap();
+            let display = DisplaySystem::new(preset);
+            let si = DisplaySystem::new(Preset::MKgS);
+            let (k_scale, _) = stress_sqrt_length_scale(&si, &display);
+            let csv_path = dir.join(format!("opt3_{sys_name}.csv"));
+            let k_mat_display = 100.0e6 * k_scale;
+
+            let rep = s
+                .execute(
+                    "results.ffs",
+                    &json!({
+                        "step": "Load",
+                        "fad": {
+                            "option": "option3",
+                            "elastic_step": "Elastic",
+                            "lr_mode": "direct_load_ratio",
+                            "l_r_full": 0.9,
+                            "toughness_mode": "k_mat",
+                            "k_mat": k_mat_display
+                        },
+                        "path": csv_path
+                    }),
+                )
+                .unwrap();
+            assert_eq!(rep["fad"]["option"], "option3");
+            assert_eq!(rep["fad"]["active_verdict"]["kr_source_used"], "elastic_je");
+            let env = rep["fad"]["envelope"].as_array().unwrap();
+            assert_eq!(env[0], json!([0.0, 1.0]));
+            assert_eq!(rep["rows"], 4);
+            let csv = std::fs::read_to_string(&csv_path).unwrap();
+            assert!(csv.contains("trajectory,Load,2,"));
+            assert!(csv.contains("station,Load,2,"));
+        }
+
+        // Mode B (elastic_step = null) works when step1_is_elastic == Some(true), fails when Some(false).
+        let rep_b = s
+            .execute(
+                "results.ffs",
+                &json!({
+                    "step": "Load",
+                    "fad": {
+                        "option": "option3",
+                        "lr_mode": "direct_load_ratio",
+                        "l_r_full": 0.9,
+                        "toughness_mode": "k_mat",
+                        "k_mat": 100.0
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(rep_b["fad"]["option"], "option3");
+
+        if let Some((_, fd)) = s.fracture_results.get_mut("Load") {
+            fd.step1_is_elastic = Some(false);
+        }
+        let err_b = s
+            .execute(
+                "results.ffs",
+                &json!({
+                    "step": "Load",
+                    "fad": {
+                        "option": "option3",
+                        "lr_mode": "direct_load_ratio",
+                        "l_r_full": 0.9,
+                        "toughness_mode": "k_mat",
+                        "k_mat": 100.0
+                    }
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err_b, EngineError::Param(ref p) if p.path == "fad/elastic_step"), "{err_b:?}");
+
+        // Mode A still works when step1_is_elastic == Some(false), and manual `elastic_load_scale` emits warning.
+        let rep_override = s
+            .execute(
+                "results.ffs",
+                &json!({
+                    "step": "Load",
+                    "fad": {
+                        "option": "option3",
+                        "elastic_step": "Elastic",
+                        "elastic_load_scale": 25.0,
+                        "lr_mode": "direct_load_ratio",
+                        "l_r_full": 0.9,
+                        "toughness_mode": "k_mat",
+                        "k_mat": 100.0
+                    }
+                }),
+            )
+            .unwrap();
+        assert!(
+            rep_override["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "ffs.option3_manual_load_scale"),
+            "{:?}",
+            rep_override["diagnostics"]
+        );
+
+        // Non-proportional load (extra load on Elastic) refused unless overridden, and mismatched fixed BC refused even with override.
+        s.run_script(&json!([
+            {"command": "model.load.create", "params": {"name": "pull_extra", "type": "force", "target": {"set": "load_face"}, "vector": [1.0e3, 0.0, 0.0]}},
+            {"command": "model.step.edit", "params": {"name": "Elastic", "loads": ["pull_unit", "pull_extra"]}}
+        ]))
+        .unwrap();
+        // Refresh Elastic result so it isn't stale:
+        let e_sr2 = StaticResult {
+            step: "Elastic".into(),
+            nodes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            displacement: vec![[0.0; 3]; 8],
+            rotation: vec![[0.0; 3]; 8],
+            reaction: vec![[0.0; 3]; 8],
+            reaction_moment: vec![],
+            stress: vec![],
+            von_mises: vec![],
+            elements: vec![],
+            shells: vec![],
+            beams: vec![],
+            reference_points: vec![],
+            applied_total: [0.0; 3],
+            reaction_total: [0.0; 3],
+            stats: Default::default(),
+            warnings: vec![],
+            temperature: None,
+            nonlinear: None,
+            contacts: vec![],
+            table_ranges: vec![],
+        };
+        s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr2)));
+        s.store_fracture_results(
+            "Elastic".into(),
+            vec![make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
+            vec![1],
+            false,
+            Some(true),
+            Some("front"),
+        );
+
+        let err_nonprop = s
+            .execute(
+                "results.ffs",
+                &json!({
+                    "step": "Load",
+                    "fad": {
+                        "option": "option3",
+                        "elastic_step": "Elastic",
+                        "lr_mode": "direct_load_ratio",
+                        "l_r_full": 0.9,
+                        "toughness_mode": "k_mat",
+                        "k_mat": 100.0
+                    }
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err_nonprop, EngineError::Param(ref p) if p.path == "fad/elastic_step"), "{err_nonprop:?}");
+
+        // Mismatched fixed BCs refused even when elastic_load_scale is provided.
+        s.run_script(&json!([
+            {"command": "model.boundary_condition.create", "params": {"name": "fix2", "type": "fixed", "target": {"set": "load_face"}}},
+            {"command": "model.step.edit", "params": {"name": "Elastic", "boundary_conditions": ["fix", "fix2"]}}
+        ]))
+        .unwrap();
+        let e_sr3 = StaticResult {
+            step: "Elastic".into(),
+            nodes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            displacement: vec![[0.0; 3]; 8],
+            rotation: vec![[0.0; 3]; 8],
+            reaction: vec![[0.0; 3]; 8],
+            reaction_moment: vec![],
+            stress: vec![],
+            von_mises: vec![],
+            elements: vec![],
+            shells: vec![],
+            beams: vec![],
+            reference_points: vec![],
+            applied_total: [0.0; 3],
+            reaction_total: [0.0; 3],
+            stats: Default::default(),
+            warnings: vec![],
+            temperature: None,
+            nonlinear: None,
+            contacts: vec![],
+            table_ranges: vec![],
+        };
+        s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr3)));
+        s.store_fracture_results(
+            "Elastic".into(),
+            vec![make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
+            vec![1],
+            false,
+            Some(true),
+            Some("front"),
+        );
+        let err_bc = s
+            .execute(
+                "results.ffs",
+                &json!({
+                    "step": "Load",
+                    "fad": {
+                        "option": "option3",
+                        "elastic_step": "Elastic",
+                        "elastic_load_scale": 25.0,
+                        "lr_mode": "direct_load_ratio",
+                        "l_r_full": 0.9,
+                        "toughness_mode": "k_mat",
+                        "k_mat": 100.0
+                    }
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err_bc, EngineError::Param(ref p) if p.path == "fad/elastic_step"), "{err_bc:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

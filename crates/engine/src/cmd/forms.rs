@@ -4051,9 +4051,9 @@ pub const RESULTS_PATH: &[Field] = &[
     path("path", "CSV file", true).help("Optional distance,x,y,z,value CSV in display units; gaps have empty values."),
 ];
 const FAD_CONFIG: &[Field] = &[
-    choice("option", "FAD option", &[("option1", "API 579 Option 1"), ("option2", "API 579 Option 2")])
+    choice("option", "FAD option", &[("option1", "API 579 Option 1"), ("option2", "API 579 Option 2"), ("option3", "API 579 Option 3")])
         .def("\"option1\"")
-        .help("API 579-1 / ASME FFS-1 Part 9 assessment curve: material-independent Option 1 or stress-strain curve Option 2."),
+        .help("API 579-1 / ASME FFS-1 Part 9 assessment curve: Option 1, Option 2, or component-specific Option 3."),
     choice("option2_source", "Option 2 curve", &[("model_material", "Crack-zone model material"), ("ramberg_osgood", "Ramberg-Osgood parameters")])
         .def("\"model_material\"")
         .help("True stress-strain curve source when `option` is `option2`."),
@@ -4061,6 +4061,10 @@ const FAD_CONFIG: &[Field] = &[
         .help("Ramberg-Osgood plastic offset constant α (> 0), required when `option2_source` is `ramberg_osgood`."),
     greater_than("ramberg_n", "Ramberg-Osgood n", D::None, 1.0)
         .help("Ramberg-Osgood hardening exponent n (> 1), required when `option2_source` is `ramberg_osgood`."),
+    reference("elastic_step", "Elastic reference step", C::SolvedStep)
+        .help("Optional solved linear-elastic `Static` step with WARP3D fracture results for Option 3 Mode A; leave empty for single-run Step-1 scaling (Mode B)."),
+    greater_than("elastic_load_scale", "Elastic load scale s", D::None, 0.0)
+        .help("Optional positive scalar ratio s = F_epfm(λ=1) / F_elastic(λ=1) overriding automatic BC/load proportionality verification under Option 3 Mode A."),
     choice(
         "lr_mode",
         "Load ratio mode",
@@ -4099,6 +4103,7 @@ const FAD_CONFIG: &[Field] = &[
             ("linear_scaled_step1_ki", "Linear-scaled Step-1 K_I"),
             ("kj_plane_strain", "Equivalent K_J (plane strain)"),
             ("kj_plane_stress", "Equivalent K_J (plane stress)"),
+            ("elastic_je", "Elastic J_e (Option 3)"),
         ],
     )
     .def("\"auto\"")
@@ -4130,7 +4135,7 @@ pub const RESULTS_FFS: &[Field] = &[
     )
     .def("\"auto\"")
     .help("Inner q-domain rings discarded before computing mean J and ring spread."),
-    group("fad", "FAD assessment", FAD_CONFIG).help("Optional API 579-1 / ASME FFS-1 Option 1 or Option 2 Failure Assessment Diagram inputs."),
+    group("fad", "FAD assessment", FAD_CONFIG).help("Optional API 579-1 / ASME FFS-1 Option 1, Option 2, or Option 3 Failure Assessment Diagram inputs."),
     path("path", "CSV file", true).help("Optional RFC 4180 CSV report path in display units (`trajectory` followed by `station` rows)."),
 ];
 pub const RESULTS_LINEARIZE: &[Field] = &[

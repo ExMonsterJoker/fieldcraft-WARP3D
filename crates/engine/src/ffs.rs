@@ -5,9 +5,9 @@ pub use fieldcraft_warp3d::DiagnosticSeverity;
 use fieldcraft_warp3d::DomainIntegralResult;
 pub use fieldcraft_warp3d::InteractionStressState;
 pub use fieldcraft_warp3d::ffs::{
-    EvaluatedStep, FAD_CURVE_POINTS, FadConfig, FadOption, FadPoint, FadSummary, FfsDiagnostic, FfsMaterialDefaults, FfsReport, FfsRequest, KrSource,
-    LimitingMode, LrInput, MAX_RING_EXCLUSION, Option2Curve, ReactionComponent, RingExclusion, SpreadStatus, StationProfile, StationSelection,
-    StepStationPoint, ToughnessInput, build_station_profiles, evaluate_fad_curve, extract_material_defaults, reserve_factor,
+    ElasticReference, EvaluatedStep, FAD_CURVE_POINTS, FadConfig, FadOption, FadPoint, FadSummary, FfsDiagnostic, FfsMaterialDefaults, FfsReport,
+    FfsRequest, KrSource, LimitingMode, LrInput, MAX_RING_EXCLUSION, Option2Curve, ReactionComponent, RingExclusion, SpreadStatus, StationProfile,
+    StationSelection, StepStationPoint, ToughnessInput, build_station_profiles, evaluate_fad_curve, extract_material_defaults, reserve_factor,
 };
 
 use crate::Session;
@@ -42,4 +42,19 @@ pub fn reaction_bc_sets(session: &Session, step: &str) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// Sorted names of non-stale `Procedure::Static` steps with non-empty WARP3D fracture results,
+/// excluding `exclude_step`, for Option 3 FAD elastic-step pairing.
+pub fn elastic_reference_steps(session: &Session, exclude_step: &str) -> Vec<String> {
+    session
+        .unpersisted_fracture_steps()
+        .into_iter()
+        .filter(|name| {
+            *name != exclude_step
+                && session.result(name).is_some()
+                && session.model.step(name).is_some_and(|st| matches!(st.procedure, fieldcraft_model::Procedure::Static {}))
+        })
+        .map(str::to_string)
+        .collect()
 }
