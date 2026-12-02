@@ -312,6 +312,54 @@ impl Form<'_> {
     }
 
     fn each_field(&mut self, ui: &mut Ui, fields: &'static [Field], common: &[Field], obj: &mut Map<String, Value>, prefix: &str, depth: usize) {
+        let is_crack_form = depth == 0
+            && prefix.is_empty()
+            && fields.first().is_some_and(|f| f.key == "template")
+            && fields.iter().any(|f| f.key == "tube_radius_ratio");
+        if is_crack_form {
+            let tpl = obj.get("template").and_then(Value::as_str).unwrap_or("plate_surface");
+            let is_pipe = matches!(tpl, "pipe_axial" | "pipe_circumferential");
+            let is_plate = !is_pipe;
+            let is_through = tpl == "plate_through";
+            const ADVANCED_KEYS: &[&str] = &[
+                "tip_connectivity",
+                "midside_position",
+                "tube_radius_ratio",
+                "n_rings",
+                "ring_grading",
+                "n_sectors",
+                "n_phi",
+                "phi_clustering",
+                "apply_symmetry_bcs",
+            ];
+            let mut advanced: Vec<&'static Field> = Vec::new();
+            for f in fields {
+                if ADVANCED_KEYS.contains(&f.key) {
+                    advanced.push(f);
+                    continue;
+                }
+                let visible = match f.key {
+                    "wall_side" | "r_i" | "length" => is_pipe,
+                    "width" | "height" => is_plate,
+                    "c" => !is_through,
+                    _ => true,
+                };
+                if visible {
+                    self.field(ui, f, obj, prefix, depth);
+                }
+            }
+            if !advanced.is_empty() {
+                egui::CollapsingHeader::new("Advanced Tube & Ring Settings")
+                    .id_salt(self.id("advanced_tube_ring_settings"))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for f in advanced {
+                            self.field(ui, f, obj, prefix, depth);
+                        }
+                    });
+            }
+            return;
+        }
         for f in fields {
             if let Kind::Variants { tag, variants } = f.kind
                 && f.key.is_empty()

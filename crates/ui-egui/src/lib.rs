@@ -1933,8 +1933,15 @@ impl ModelApp {
         if !is_warp3d {
             return None;
         }
-        let payload =
-            json!([params.get("format"), params.get("backend"), params.get("step"), params.get("steps"), params.get("crack_front"),]).to_string();
+        let payload = json!([
+            params.get("format"),
+            params.get("backend"),
+            params.get("step"),
+            params.get("steps"),
+            params.get("crack_front"),
+            params.get("auto_crack_front"),
+        ])
+        .to_string();
         let key = Warp3dNoteKey { command: d.command, payload };
         let mut cache = self.warp3d_note.borrow_mut();
         if cache.0.as_ref().is_none_or(|(rev, prev)| *rev != self.revision || prev != &key) {
@@ -1942,6 +1949,17 @@ impl ModelApp {
             *cache = (Some((self.revision, key)), note);
         }
         cache.1.clone()
+    }
+
+    /// Constant-time ($O(1)$) live preview note for the `mesh.crack` form: dimensionless ratios
+    /// ($a/t$, $a/c$, $R_i/t$, $R_{\text{box}}/a$), curvature clamping, and estimated element count.
+    pub fn crack_note(&self) -> Option<(String, Option<String>)> {
+        let d = self.dialog.as_ref()?;
+        if d.command != "mesh.crack" {
+            return None;
+        }
+        let params: Value = serde_json::from_str(&d.text).ok()?;
+        fieldcraft_engine::crack_preview_note(&self.session, &params)
     }
 
     /// Open `model.step.create` prefilled with all WARP3D-supported structural BCs and loads
@@ -5681,5 +5699,46 @@ mod tests {
         assert_eq!(parsed["boundary_conditions"], json!(["fix"]));
         assert_eq!(parsed["loads"], json!(["force", "grav"]));
         assert_eq!(parsed["procedure"], json!({"type": "static"}));
+    }
+
+    #[test]
+    fn crack_form_preview_icon_replacement_prompt_and_auto_crack_front_note() {
+        let mut s = Session::default();
+        let mut app = ModelApp::new(s.clone());
+        app.open_form("mesh.crack", json!({"template": "plate_surface", "a": 10.0, "c": 25.0, "t": 25.0, "width": 100.0, "height": 100.0}));
+        let (summary, warn) = app.crack_note().expect("crack_note must render");
+        assert!(summary.contains("a/t = 0.400"), "{summary}");
+        assert!(summary.contains("a/c = 0.400"), "{summary}");
+        assert!(summary.contains("R_box/a ="), "{summary}");
+        assert!(warn.is_none(), "{warn:?}");
+
+        // Curvature-clamped dense mesh reports clamping and exact element count.
+        app.open_form(
+            "mesh.crack",
+            json!({"template": "plate_surface", "a": 1.0, "c": 25.0, "t": 25.0, "width": 200.0, "height": 200.0, "n_rings": 12, "n_sectors": 16, "n_phi": 40}),
+        );
+        let (big_sum, big_warn) = app.crack_note().expect("crack_note for dense mesh");
+        assert!(big_sum.contains("curvature-clamped"), "{big_sum}");
+        assert!(big_sum.contains("~19440 Hex20 elements"), "{big_sum}");
+        assert!(big_warn.is_none(), "{big_warn:?}");
+
+        // Icon resolves in SET.
+        assert!(crate::icons::SET.doc_for("mesh.crack", 64).is_some(), "mesh.crack icon must resolve");
+
+        // Existing mesh triggers ReplaceMesh confirmation for mesh.crack.
+        s.execute("mesh.crack", &json!({"template": "plate_surface", "a": 10.0, "c": 25.0, "t": 25.0, "width": 100.0, "height": 100.0})).unwrap();
+        let mut app2 = ModelApp::new(s);
+        app2.open_form("mesh.crack", json!({"template": "plate_surface", "a": 10.0, "c": 25.0, "t": 25.0, "width": 100.0, "height": 100.0}));
+        app2.submit_dialog();
+        assert!(matches!(app2.prompt, Some(crate::files::Prompt::ReplaceMesh(_))), "expected ReplaceMesh prompt");
+
+        // warp3d_note reflects auto_crack_front and invalidates cache when toggled.
+        app2.prompt = None;
+        app2.open_form("solve.static", json!({"backend": "warp3d"}));
+        let note_auto = app2.warp3d_note().unwrap();
+        assert!(note_auto.0.contains("auto-bound crack_front"), "{note_auto:?}");
+        app2.dialog.as_mut().unwrap().text = json!({"backend": "warp3d", "auto_crack_front": false}).to_string();
+        let note_off = app2.warp3d_note().unwrap();
+        assert!(!note_off.0.contains("auto-bound crack_front"), "{note_off:?}");
     }
 }
