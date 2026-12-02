@@ -23,6 +23,15 @@ fn check_mesh_invariants(mesh: &CrackMesh, expected_tied: bool, n_rings: usize, 
     assert!(!mesh.elements.is_empty());
     assert_eq!(mesh.elements.len(), mesh.summary.estimated_elements);
 
+    // Every generated node must be referenced by at least one Hex20 element (zero orphan nodes).
+    let mut referenced = vec![false; mesh.points.len()];
+    for conn in &mesh.elements {
+        for &nid in conn {
+            referenced[nid as usize] = true;
+        }
+    }
+    assert!(referenced.iter().all(|&r| r), "found {} orphan nodes unreferenced by any Hex20 element", referenced.iter().filter(|&&r| !r).count());
+
     // Every Ring-1 element must have 20 distinct node IDs.
     let ring1 = &mesh.sets.element_sets["crack_ring_1"];
     assert!(!ring1.is_empty());
