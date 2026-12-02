@@ -9,6 +9,7 @@
 
 pub mod block;
 pub mod cdt;
+pub mod crack;
 pub mod delaunay;
 pub mod hex;
 pub mod join;
