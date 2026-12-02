@@ -32,7 +32,7 @@ pub use cmd::replace::{MESHERS, Replacement, replacement, thousands};
 pub use cmd::spacemouse_driver::use_installed_driver_folder;
 pub use cmd::update::enable_checks as enable_update_checks;
 pub use cmd::{DeckFormatInfo, deck_format_info};
-pub use cmd::{effective_structural_backend, warp3d_binary_status, warp3d_check_preview, warp3d_quick_note};
+pub use cmd::{crack_preview_note, effective_structural_backend, warp3d_binary_status, warp3d_check_preview, warp3d_quick_note};
 /// Write an output (a picture, an export) where a user named, never over a model or design.
 pub use fieldcraft_io::fs::write_output;
 pub use fieldcraft_io::{Item as ViewItem, ItemKind};

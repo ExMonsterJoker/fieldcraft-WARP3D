@@ -144,6 +144,7 @@ pub fn frame(id: &str) -> Frame {
         "mesh.renumber",
         "mesh.tag",
         "mesh.tag.clear",
+        "mesh.crack",
     ];
     if INPUT.contains(&id) {
         Frame::Input

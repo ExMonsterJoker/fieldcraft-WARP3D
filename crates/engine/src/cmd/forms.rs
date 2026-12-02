@@ -3546,6 +3546,62 @@ pub const EDIT_JOURNAL_STEP: &[Field] = &[
     group("params", "Parameters", &[]).req().help("Replacement parameters for that step, in the session's input units (display units interactively, or the script header's units inside a script)."),
 ];
 
+pub const CRACK: &[Field] = &[
+    choice(
+        "template",
+        "Crack template",
+        &[
+            ("plate_surface", "Plate surface semi-elliptical"),
+            ("plate_through", "Plate through-thickness"),
+            ("pipe_axial", "Pipe axial semi-elliptical"),
+            ("pipe_circumferential", "Pipe circumferential semi-elliptical"),
+        ],
+    )
+    .req()
+    .def("\"plate_surface\"")
+    .help("Parametric Hex20 crack-tube geometry template."),
+    choice("wall_side", "Pipe wall side", &[("id", "Internal (ID)"), ("od", "External (OD)")])
+        .def("\"id\"")
+        .help("Pipe wall containing the surface crack (pipe templates only)."),
+    greater_than("a", "Crack depth / half-length a", D::Length, 0.0)
+        .req()
+        .help("Crack depth (surface/pipe) or half-length (through-wall)."),
+    greater_than("c", "Surface half-length c", D::Length, 0.0)
+        .help("Semi-elliptical half-length along the surface (unused for plate_through)."),
+    greater_than("t", "Wall / plate thickness t", D::Length, 0.0).req().help("Plate or pipe wall thickness."),
+    greater_than("width", "Plate half-width W", D::Length, 0.0).help("Plate half-width (plate templates only)."),
+    greater_than("height", "Plate half-height H", D::Length, 0.0).help("Plate half-height (plate templates only)."),
+    greater_than("r_i", "Pipe inner radius R_i", D::Length, 0.0).help("Pipe inner radius (pipe templates only)."),
+    greater_than("length", "Pipe half-length L", D::Length, 0.0).help("Pipe half-length (pipe templates only)."),
+    choice("tip_connectivity", "Tip connectivity", &[("untied", "Untied (blunting, solver-neutral)"), ("tied", "Tied (WARP3D Fig. 4.8b)")])
+        .def("\"untied\"")
+        .help("Untied keeps 20 distinct nodes in Model for plastic blunting; tied emits `crack_tip_tied` and collapses coincident tip nodes on WARP3D export only."),
+    choice("midside_position", "Ring-1 midside position", &[("midpoint", "Midpoint (0.5)"), ("quarter_point", "Quarter-point (0.25)")])
+        .def("\"midpoint\"")
+        .help("Midpoint (0.5) for elastic-plastic analysis; quarter-point (0.25) for 1/sqrt(r) LEFM singularity."),
+    range("tube_radius_ratio", "Tube radius ratio R_box/a", D::None, 0.01, 0.25)
+        .def("0.05")
+        .help("Target tube radius relative to crack depth a (automatically clamped by curvature and ligament bounds)."),
+    int("n_rings", "Concentric rings", 3, 12)
+        .def("6")
+        .help("Concentric polar rings around the crack front inside the focused tube."),
+    range("ring_grading", "Ring grading ratio", D::None, 1.0, 3.0)
+        .def("1.8")
+        .help("Geometric progression ratio r_{k+1}/r_k between adjacent polar rings."),
+    int("n_sectors", "Angular sectors", 4, 16)
+        .def("8")
+        .help("Even number of angular sectors over 180 degrees (4 to 16)."),
+    int("n_phi", "Front divisions", 8, 40)
+        .def("20")
+        .help("Even number of Hex20 elements along the crack front (8 to 40)."),
+    range("phi_clustering", "Front clustering", D::None, 1.0, 3.0)
+        .def("1.75")
+        .help("Free-surface front clustering exponent (1.0 = uniform, 1.75 = standard)."),
+    flag("apply_symmetry_bcs", "Apply symmetry BCs")
+        .def("true")
+        .help("Create default symmetry boundary conditions respecting the single-node Ring-1 ang_slot == 0 rule."),
+];
+
 pub const CRACK_FRONT: &[Field] = &[
     reference("set", "Crack front set", C::Set).req().help("Ordered or unordered node set lying along the 3D Hex8/Hex20/Wedge6 crack front."),
     xyz("normal", "Crack plane normal", D::None)

@@ -51,7 +51,7 @@ confirmation.
   its field's quantity (the form schema knows it, `schema::Dim`); `"210 GPa"` or
   `{"value": 210, "unit": "GPa"}` carries its own unit. The parameters are converted field by
   field into the system the command works in ([`Frame`](../crates/engine/src/units.rs)): SI for
-  the model and the solvers, millimetres for the geometry commands and the meshers. A value of the
+  the model, the solvers, and SI-frame analytic mesh templates (`mesh.crack`), millimetres for the geometry commands and the other meshers. A value of the
   wrong dimension or an unknown unit is refused, naming the field. Numbers inside a JSON-valued
   field (a polygon, a block grid, a mesh plan object) are described by the field's `numbers` and
   converted alike. Only `Dim::Degree` fields have a fixed unit.

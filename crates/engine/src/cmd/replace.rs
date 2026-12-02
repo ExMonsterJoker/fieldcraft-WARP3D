@@ -219,6 +219,23 @@ pub struct Replacement {
 /// What `command` with `params` would replace: `None` when it is not a mesher, its parameters
 /// do not name bodies, or none of its bodies has a mesh.
 pub fn replacement(s: &Session, command: &str, params: &Value) -> Option<Replacement> {
+    if command == "mesh.crack" {
+        if s.model.elements().is_empty() {
+            return None;
+        }
+        let mut counts: BTreeMap<ElementKind, usize> = BTreeMap::new();
+        for e in s.model.elements().values() {
+            *counts.entry(e.kind).or_default() += 1;
+        }
+        let kinds: Vec<String> = ElementKind::ALL.iter().filter_map(|k| counts.get(k).map(|n| format!("{} {}", thousands(*n), k.name()))).collect();
+        let question = format!("The model already has a mesh ({}). Replace it?", kinds.join(", "));
+        let mut warnings = Vec::new();
+        let results: Vec<&str> = s.solved_steps().collect();
+        if !results.is_empty() {
+            warnings.push(format!("The results of {} will be cleared.", results.join(", ")));
+        }
+        return Some(Replacement { question, warnings });
+    }
     let targets = MESHERS.iter().find(|(id, _)| *id == command)?.1;
     let bodies = targets(s, params).ok()?;
     let mut meshed = Vec::new();

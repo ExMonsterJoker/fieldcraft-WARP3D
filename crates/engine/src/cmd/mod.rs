@@ -4,6 +4,7 @@ mod block;
 pub(crate) mod bond_find;
 mod cells;
 mod contact;
+mod crack;
 pub(crate) mod datum;
 pub(crate) mod deck;
 mod defeature;
@@ -25,6 +26,7 @@ mod linearize;
 pub(crate) mod mesh;
 mod step;
 
+pub use crack::crack_preview_note;
 pub use datum::edit_params as datum_edit_params;
 pub use datum::preview as datum_preview;
 pub use deck::{DeckFormatInfo, deck_format_info};
@@ -155,6 +157,7 @@ pub static ALL: &[CommandSpec] = &[
     octree::HEX_OCTREE,
     block::BLOCK,
     hex::HEX_GENERATE,
+    crack::CRACK,
     hex::HEX_SWEEP,
     hex::HEX_MAPPED,
     hex::HEX_BLOCKS,

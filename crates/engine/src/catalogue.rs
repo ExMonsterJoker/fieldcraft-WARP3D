@@ -463,6 +463,13 @@ pub static CATALOGUE: &[Capability] = &[
         "Automatic Hex",
         "Unstructured all-hex mesh of any part: adaptive grid, boundary layers on every sharp edge, untangled and proven valid",
     ),
+    ready(
+        "mesh.crack",
+        "Crack Mesh Template",
+        Mesh,
+        "Automatic Hex",
+        "Curvature-safe 20-node hexahedral (Hex20) crack-tube mesh for plate and pipe cracks",
+    ),
     soon("mesh.hex.dominant", "Hex-Dominant", Mesh, "Automatic Hex", "M6", "Hex-dominant mesh by recombining tets"),
     soon("mesh.hex.polycube", "Polycube", Mesh, "Automatic Hex", "M6", "Polycube hex mesh of blocky parts"),
     soon("mesh.smooth", "Smooth", Mesh, "Improve", "M6", "Smooth node positions, keeping every element valid"),
