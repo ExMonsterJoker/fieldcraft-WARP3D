@@ -1460,6 +1460,15 @@ multi-sweeping.
 
 ---
 
+### B5. Focused `Hex20` crack-tube meshing (implemented in `fieldcraft-mesh::crack`)
+
+- **WARP3D 18.5.0 User Manual §3.1.8, §3.4, §4.4.5** (University of Illinois Fracture Mechanics Group).
+  - *Ring-1 collapsed `Hex20` (`q3disop`) wedges:* For incremental $J_2$ plasticity and crack-tip blunting, Ring 1 uses collapsed 20-node hexahedra with 20 distinct node IDs per element (WARP3D Fig. 4.8c untied tip; midpoint `0.5` midsides). For linear-elastic $1/\sqrt{r}$ singularity studies, optional quarter-point (`0.25`) midsides and tied-tip collapse (WARP3D Fig. 4.8b via canonical `crack_tip_tied` export collapse) are supported.
+  - *Curvature-safe `safe_blend` orthogonal tube:* For semi-elliptical surface and pipe cracks, the tube box radius is bounded by $R_{\text{box}} \le \min(r_{\text{ratio}}\,a,\; 0.768\,\rho_{\min},\; 0.45(t - a))$ (where $\rho_{\min}$ is the minimum radius of curvature of the crack front in the crack plane, and $(W - a)$ replaces $(t - a)$ for through-wall plate cracks). Inside $[-R_{\text{box}}, +R_{\text{box}}]$, points offset along the exact outward unit normal to the front; across $[R_{\text{box}}, \xi_{\text{out}}]$, a $C^1$ cubic Hermite blend $s(t) = 3t^2 - 2t^3$ transitions to radial offset, followed by monotonic geometric progressions to the outer domain and analytical cylindrical projection on pipe ID/OD walls.
+  - *Quality gate:* Regular `Hex20` elements are certified by the full-element Bernstein Jacobian check (Johnen et al. 2013); collapsed Ring-1 crack-tip wedges (whose collapsed $r = 0$ edge has $\det J = 0$) are classified by `is_collapsed_hex20_wedge` and validated at both $2\times 2\times 2$ and $3\times 3\times 3$ interior Gauss points against `fieldcraft_model::MIN_NORMALIZED_JACOBIAN`.
+
+---
+
 ## Licence summary of associated code (metadata only; no source read)
 
 | Repo / code | Licence | Status |
