@@ -469,6 +469,9 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
                         let ang_slot = 2 * s + iv;
                         let theta = (ang_slot as f64) * PI / ((2 * n_sectors) as f64);
                         for (iw, slot) in g_uv.iter_mut().enumerate() {
+                            if (iu == 1) as u8 + (iv == 1) as u8 + (iw == 1) as u8 > 1 {
+                                continue;
+                            }
                             let phi_slot = 2 * j + iw;
                             let phi = phi_at(phi_slot);
                             *slot = if ring_idx == 0 {
@@ -525,6 +528,9 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
                     for (iu, g_u) in g.iter_mut().enumerate() {
                         for (iv, g_uv) in g_u.iter_mut().enumerate() {
                             for (iw, slot) in g_uv.iter_mut().enumerate() {
+                                if (iu == 1) as u8 + (iv == 1) as u8 + (iw == 1) as u8 > 1 {
+                                    continue;
+                                }
                                 *slot = interner.intern(coord(2 * i + iu, 2 * j + iv, 2 * k + iw));
                             }
                         }
@@ -863,6 +869,9 @@ pub(crate) fn build_plate_through(params: &CrackParams, layout: ValidatedLayout,
                         let ang_slot = 2 * s + iv;
                         let theta = (ang_slot as f64) * PI / ((2 * n_sectors) as f64);
                         for (iw, slot) in g_uv.iter_mut().enumerate() {
+                            if (iu == 1) as u8 + (iv == 1) as u8 + (iw == 1) as u8 > 1 {
+                                continue;
+                            }
                             let phi_slot = 2 * j + iw;
                             let z = z_at(phi_slot);
                             *slot = if ring_idx == 0 {
@@ -940,6 +949,9 @@ pub(crate) fn build_plate_through(params: &CrackParams, layout: ValidatedLayout,
                         for (iv, g_uv) in g_u.iter_mut().enumerate() {
                             let y = at_grid(y_grid, 2 * j + iv);
                             for (iw, slot) in g_uv.iter_mut().enumerate() {
+                                if (iu == 1) as u8 + (iv == 1) as u8 + (iw == 1) as u8 > 1 {
+                                    continue;
+                                }
                                 *slot = interner.intern([x, y, z_at(2 * k + iw)]);
                             }
                         }
