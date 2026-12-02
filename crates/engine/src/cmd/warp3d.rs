@@ -9,7 +9,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const CHECK: CommandSpec = CommandSpec {
     id: "warp3d.check",
     label: "Check WARP3D Model",
-    params: r#"{"step"?: "Step-1", "crack_front"?: {"set": "crack_front", "normal"?: [0, 1, 0], "symmetric"?: true, "ring_start"?: 1, "rings"?: 4, "interaction_integral"?: true, "interaction_stress_state"?: "plane_strain", "function_type"?: "pointwise", "increment_interval"?: 2}, "crack_face"?: "crack_face"}"#,
+    params: r#"{"step"?: "Step-1", "crack_front"?: {"set": "crack_front", "normal"?: [0, 1, 0], "symmetric"?: true, "ring_start"?: 1, "rings"?: 4, "interaction_integral"?: true, "interaction_stress_state"?: "plane_strain", "function_type"?: "pointwise", "increment_interval"?: 2}, "auto_crack_front"?: true, "crack_face"?: "crack_face"}"#,
     form: Some(forms::WARP3D_CHECK),
     kind: CommandKind::Session,
     requires: &[],
@@ -26,22 +26,22 @@ pub fn effective_structural_backend(p: &Value) -> bool {
     super::solve::effective_structural_backend_is_warp3d(p)
 }
 
-fn extract_check_inputs(p: &Value, allow_empty_crack_set: bool) -> Result<(Option<String>, Option<CrackFrontSpec>, Option<String>)> {
+fn extract_check_inputs(s: &Session, p: &Value, allow_empty_crack_set: bool) -> Result<(Option<String>, Option<CrackFrontSpec>, Option<String>)> {
     let step = opt::<Option<String>>(p, "step")?.flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let crack_face = opt::<Option<String>>(p, "crack_face")?.flatten().map(|s| s.trim().to_string());
-    let crack_front = super::deck::parse_crack_front_with(p, allow_empty_crack_set)?;
+    let (crack_front, _) = super::deck::resolve_auto_crack_front(s, p, true, allow_empty_crack_set)?;
     Ok((step, crack_front, crack_face))
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
-    let (step, crack_front, crack_face) = extract_check_inputs(p, true)?;
+    let (step, crack_front, crack_face) = extract_check_inputs(s, p, true)?;
     let report = fieldcraft_warp3d::validate_model(&s.model, step.as_deref(), crack_front.as_ref(), crack_face.as_deref(), CheckScope::Export);
     serde_json::to_value(report).map_err(|e| EngineError::Params(format!("unable to serialize WARP3D check report: {e}")))
 }
 
 /// Preview WARP3D readiness on a command payload without rejecting unrelated command keys.
 pub fn warp3d_check_preview(s: &Session, p: &Value, scope: CheckScope) -> Result<Warp3dCheckReport> {
-    let (step, crack_front, crack_face) = extract_check_inputs(p, true)?;
+    let (step, crack_front, crack_face) = extract_check_inputs(s, p, true)?;
     Ok(fieldcraft_warp3d::validate_model(&s.model, step.as_deref(), crack_front.as_ref(), crack_face.as_deref(), scope))
 }
 
@@ -74,15 +74,25 @@ pub fn warp3d_quick_note(s: &Session, command: &str, p: &Value) -> Option<Warp3d
         _ => return None,
     };
 
+    let auto_enabled = p.get("auto_crack_front").and_then(Value::as_bool).unwrap_or(true);
+    let mut auto_bound = false;
     let (crack_set, crack_set_omitted) = match p.get("crack_front") {
         Some(Value::Object(obj)) => match obj.get("set").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             Some(name) => (Some(name), false),
             None => (None, true),
         },
+        _ if auto_enabled && s.model.set("crack_front").is_some_and(|set| !set.nodes.is_empty()) => {
+            auto_bound = true;
+            (Some("crack_front"), false)
+        }
         _ => (None, false),
     };
 
-    fieldcraft_warp3d::quick_note(&s.model, step, crack_set, crack_set_omitted, scope)
+    let mut note = fieldcraft_warp3d::quick_note(&s.model, step, crack_set, crack_set_omitted, scope)?;
+    if auto_bound {
+        note.summary.push_str(" (auto-bound crack_front)");
+    }
+    Some(note)
 }
 
 #[cfg(test)]
@@ -203,5 +213,70 @@ mod tests {
         let preview = warp3d_check_preview(&s, &json!({"step": "NL1", "path": "/ignored/for/preview.inp"}), CheckScope::Export).unwrap();
         assert!(preview.ready);
         assert_eq!(preview.step.as_deref(), Some("NL1"));
+    }
+
+    #[test]
+    fn canonical_crack_front_auto_binds_and_honors_opt_out_and_explicit_override() {
+        let mut s = Session::default();
+        s.execute(
+            "mesh.crack",
+            &json!({"template": "plate_surface", "a": 10.0, "c": 25.0, "t": 25.0, "width": 100.0, "height": 100.0, "n_rings": 5}),
+        )
+        .unwrap();
+        s.model.add_set("all", Set { elements: s.model.elements().keys().copied().collect(), ..Set::default() }).unwrap();
+        s.model.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 2.0e11, poisson: 0.3 }), ..Default::default() }).unwrap();
+        s.model
+            .add_section(
+                "solid",
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            )
+            .unwrap();
+        s.model.add_load("pull", Load::Pressure { set: "load_end".into(), magnitude: -10.0e6 }).unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.insert("crack_sym_plane".into());
+        step.boundary_conditions.insert("crack_sym_midplane".into());
+        step.boundary_conditions.insert("crack_fix_rigid".into());
+        step.loads.insert("pull".into());
+        s.model.add_step(step, None).unwrap();
+
+        // Auto-bound note in quick_note.
+        let qn = warp3d_quick_note(&s, "solve.static", &json!({"backend": "warp3d"})).unwrap();
+        assert!(qn.summary.contains("auto-bound crack_front"), "{}", qn.summary);
+        let qn_opt_out = warp3d_quick_note(&s, "solve.static", &json!({"backend": "warp3d", "auto_crack_front": false})).unwrap();
+        assert!(!qn_opt_out.summary.contains("auto-bound crack_front"), "{}", qn_opt_out.summary);
+
+        // Auto-bound deck write emits domain commands with ring_start=2, rings=5, symmetric=true.
+        let dir = std::env::temp_dir().join(format!("fieldcraft-auto-cf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auto_path = dir.join("auto.inp");
+        let off_path = dir.join("off.inp");
+        let exp_path = dir.join("explicit.inp");
+
+        s.execute("deck.write", &json!({"format": "warp3d", "path": auto_path})).unwrap();
+        let auto_txt = std::fs::read_to_string(&auto_path).unwrap();
+        assert!(auto_txt.contains("domain cf_0001"), "expected auto-bound domain commands");
+        assert!(auto_txt.contains("q-values automatic rings 2-5"));
+        assert!(auto_txt.contains("compute domain integral"));
+
+        // Opt-out via auto_crack_front: false omits domain commands.
+        s.execute("deck.write", &json!({"format": "warp3d", "path": off_path, "auto_crack_front": false})).unwrap();
+        let off_txt = std::fs::read_to_string(&off_path).unwrap();
+        assert!(!off_txt.contains("compute domain integral"), "expected no domain commands when auto_crack_front=false");
+
+        // Explicit crack_front overrides auto-discovery.
+        s.execute(
+            "deck.write",
+            &json!({"format": "warp3d", "path": exp_path, "crack_front": {"set": "crack_front", "rings": 3, "ring_start": 1, "function_type": "front_average"}}),
+        )
+        .unwrap();
+        let exp_txt = std::fs::read_to_string(&exp_path).unwrap();
+        assert!(exp_txt.contains("q-values automatic rings 1-3"));
+        assert!(exp_txt.contains("function type d"));
+
+        // Invalid non-bool auto_crack_front is refused with path "auto_crack_front".
+        let err = s.execute("warp3d.check", &json!({"auto_crack_front": "no"})).unwrap_err();
+        assert!(matches!(&err, EngineError::Param(p) if p.path == "auto_crack_front"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

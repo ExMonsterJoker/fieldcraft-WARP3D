@@ -39,7 +39,7 @@ pub fn deck_format_info(name: &str) -> Option<DeckFormatInfo> {
 pub const WRITE: CommandSpec = CommandSpec {
     id: "deck.write",
     label: "Write Solver Deck",
-    params: r#"{"format": "abaqus|nastran|lsdyna|warp3d", "path": "part.inp", "steps": ["Load"], "units": "mm-t-s-N-MPa|m-kg-s-N-Pa|mm-kg-ms-kN-GPa|mm-g-ms-N-MPa|in-lbf-s-psi", "crack_front": {"set": "front"}} — writes the model as a solver deck in one consistent unit system, stated in its header (default: the display system's, ignoring its overrides) (formats: fieldcraft_decks::FORMATS, plus warp3d); `steps` (optional) writes only those steps, as a Nastran or WARP3D run needs (WARP3D runs a single structural step); LS-DYNA writes several steps as *CASE analyses (run it with CASE); fails naming every error of the model check and everything the format cannot express"#,
+    params: r#"{"format": "abaqus|nastran|lsdyna|warp3d", "path": "part.inp", "steps": ["Load"], "units": "mm-t-s-N-MPa|m-kg-s-N-Pa|mm-kg-ms-kN-GPa|mm-g-ms-N-MPa|in-lbf-s-psi", "crack_front": {"set": "front"}, "auto_crack_front"?: true} — writes the model as a solver deck in one consistent unit system, stated in its header (default: the display system's, ignoring its overrides) (formats: fieldcraft_decks::FORMATS, plus warp3d); `steps` (optional) writes only those steps, as a Nastran or WARP3D run needs (WARP3D runs a single structural step); `auto_crack_front` (default true) auto-binds canonical `crack_front`/`crack_ring_*` sets on WARP3D decks when `crack_front` is omitted; LS-DYNA writes several steps as *CASE analyses (run it with CASE); fails naming every error of the model check and everything the format cannot express"#,
     form: Some(super::forms::DECK),
     kind: CommandKind::Session,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection],
@@ -490,6 +490,65 @@ pub(super) fn parse_crack_front_with(p: &Value, allow_empty_set: bool) -> Result
     }))
 }
 
+/// Resolve `crack_front`, synthesizing a canonical [`fieldcraft_warp3d::CrackFrontSpec`] from
+/// L0 sets (`crack_front`, `crack_ring_*`, `sym_crack_plane`) when `crack_front` is omitted,
+/// `is_warp3d` is true, and `auto_crack_front` is true (default).
+///
+/// Returns `(spec, was_auto_bound)`.
+pub(super) fn resolve_auto_crack_front(
+    s: &Session,
+    p: &Value,
+    is_warp3d: bool,
+    allow_empty_set: bool,
+) -> Result<(Option<fieldcraft_warp3d::CrackFrontSpec>, bool)> {
+    let explicit = parse_crack_front_with(p, allow_empty_set)?;
+    let auto_crack_front = match p.get("auto_crack_front") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| EngineError::invalid("auto_crack_front", "must be true or false"))?,
+    };
+    if explicit.is_some() {
+        return Ok((explicit, false));
+    }
+    if !is_warp3d || !auto_crack_front {
+        return Ok((None, false));
+    }
+    let Some(front_set) = s.model.set("crack_front") else {
+        return Ok((None, false));
+    };
+    if front_set.nodes.is_empty() {
+        return Ok((None, false));
+    }
+
+    let ring_count = s
+        .model
+        .sets()
+        .iter()
+        .filter(|(name, set)| {
+            !set.elements.is_empty()
+                && name.strip_prefix("crack_ring_").is_some_and(|rest| !rest.is_empty() && rest.parse::<usize>().is_ok_and(|n| n >= 1))
+        })
+        .count();
+    let rings = if ring_count == 0 { 4 } else { ring_count.clamp(1, 64) };
+    let ring_start = if rings >= 2 { 2 } else { 1 };
+    let symmetric = s.model.set("sym_crack_plane").is_some();
+
+    Ok((
+        Some(fieldcraft_warp3d::CrackFrontSpec {
+            set: "crack_front".to_string(),
+            normal: None,
+            symmetric: Some(symmetric),
+            rings: Some(rings),
+            ring_start: Some(ring_start),
+            interaction_integral: None,
+            interaction_stress_state: None,
+            function_type: Default::default(),
+            every_step: None,
+            increment_interval: None,
+        }),
+        true,
+    ))
+}
+
 fn write(s: &mut Session, p: &Value) -> Result<Value> {
     let name: &str = req(p, "format")?;
     // WARP3D lives at L2 (`fieldcraft-warp3d`) alongside solvers rather than in L1
@@ -513,7 +572,7 @@ fn write(s: &mut Session, p: &Value) -> Result<Value> {
             EngineError::invalid("units", format!("must be one of {}", known.join(", ")))
         })?,
     };
-    let crack_front = parse_crack_front(p)?;
+    let (crack_front, _) = resolve_auto_crack_front(s, p, deck_format.is_none(), false)?;
 
     let Some(format) = deck_format else {
         let step_name = match steps.as_deref() {

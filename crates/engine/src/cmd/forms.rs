@@ -3654,6 +3654,7 @@ pub const DECK: &[Field] = &[
     .help("The consistent unit system the deck is written in, stated in its header.")
     .hint("the display system's"),
     group("crack_front", "Crack front (WARP3D)", CRACK_FRONT).help("Optional 3D fracture mechanics domain integral specification for WARP3D decks."),
+    AUTO_CRACK_FRONT,
 ];
 
 pub const DECK_READ: &[Field] = &[
@@ -3811,16 +3812,20 @@ const DECK_PATH: Field =
     path("deck_path", "Deck file", true).help("Optional path where the generated WARP3D input deck is also saved (WARP3D backend only).");
 const CRACK_FRONT_FIELD: Field = group("crack_front", "Crack front (WARP3D)", CRACK_FRONT)
     .help("Optional 3D fracture mechanics domain integral specification (WARP3D backend only).");
+const AUTO_CRACK_FRONT: Field = flag("auto_crack_front", "Auto-bind canonical crack_front")
+    .def("true")
+    .help("Automatically bind canonical `crack_front` and `crack_ring_*` sets when `crack_front` is omitted (set false to opt out).");
 
 pub const WARP3D_CHECK: &[Field] = &[
     reference("step", "Step", C::Step).help("The step to check; the only one when empty.").hint("the only one"),
     group("crack_front", "Crack front (WARP3D)", CRACK_FRONT).help("Optional 3D fracture mechanics domain integral set and parameters to validate."),
+    AUTO_CRACK_FRONT,
     reference("crack_face", "Crack face set", C::Set)
         .help("Optional crack-face node or face set checked against active constraints outside the crack front."),
 ];
 
 pub const SOLVE_HEAT: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
-pub const SOLVE_STATIC: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS, SOLVER_BACKEND, DECK_PATH, CRACK_FRONT_FIELD];
+pub const SOLVE_STATIC: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS, SOLVER_BACKEND, DECK_PATH, CRACK_FRONT_FIELD, AUTO_CRACK_FRONT];
 pub const SOLVE_NONLINEAR: &[Field] = &[
     STEP,
     MAX_DOFS,
@@ -3830,6 +3835,7 @@ pub const SOLVE_NONLINEAR: &[Field] = &[
     SOLVER_BACKEND,
     DECK_PATH,
     CRACK_FRONT_FIELD,
+    AUTO_CRACK_FRONT,
 ];
 pub const SOLVE_FREQUENCY: &[Field] = &[
     STEP,

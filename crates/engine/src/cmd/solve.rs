@@ -33,7 +33,7 @@ pub const RUN: CommandSpec = CommandSpec {
 pub const STATIC: CommandSpec = CommandSpec {
     id: "solve.static",
     label: "Solve Static Step",
-    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result; `backend` defaults to `"native"` (or `"warp3d"` when `FIELDCRAFT_STRUCTURAL_BACKEND=warp3d`); `deck_path` and `crack_front` (only with `"backend": "warp3d"`) save the generated WARP3D input deck and evaluate 3D domain/interaction integrals (returning `"fracture"`)"#,
+    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: true} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result; `backend` defaults to `"native"` (or `"warp3d"` when `FIELDCRAFT_STRUCTURAL_BACKEND=warp3d`); `deck_path`, `crack_front`, and `auto_crack_front` (default true, auto-binding canonical `crack_front`/`crack_ring_*` sets when `crack_front` is omitted) apply with `"backend": "warp3d"` and save the generated WARP3D input deck and evaluate 3D domain/interaction integrals (returning `"fracture"`)"#,
     form: Some(super::forms::SOLVE_STATIC),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -43,7 +43,7 @@ pub const STATIC: CommandSpec = CommandSpec {
 pub const NONLINEAR: CommandSpec = CommandSpec {
     id: "solve.nonlinear",
     label: "Solve Nonlinear Static Step",
-    params: r#"{"step": "Inflate", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_newton_iterations": 100000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}} — solves a nonlinear static step (the only one when `step` is left out) in load increments with Newton–Raphson iterations and keeps the result in the session: the final displacements, reactions, Cauchy stresses and logarithmic strains (small strains without nonlinear geometry), the equivalent plastic strain of plastic materials (the largest in the summary), every increment's load factor, iterations and residuals (force, displacement and energy, relative to their tolerances' scales), and a frame per converged increment (its displacements, reactions and contact states, and its nodal stresses when the step's `output` requests stress, for results.frame), and with contact pairs (interaction.contact.pair: mortar contact by augmented Lagrangian, Coulomb friction by a return map) each contact's force, normal force, largest pressure, closed and slipping nodes, deepest penetration and augmentations (solve.probe gives each secondary node's pressure, gap and status, and with friction its shear traction and slip); `max_dofs` and `max_newton_iterations` may only be lowered (the latter over the whole step); `max_factor_entries`, `threads`, `backend`, `deck_path` and `crack_front` as for solve.static"#,
+    params: r#"{"step": "Inflate", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_newton_iterations": 100000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: true} — solves a nonlinear static step (the only one when `step` is left out) in load increments with Newton–Raphson iterations and keeps the result in the session: the final displacements, reactions, Cauchy stresses and logarithmic strains (small strains without nonlinear geometry), the equivalent plastic strain of plastic materials (the largest in the summary), every increment's load factor, iterations and residuals (force, displacement and energy, relative to their tolerances' scales), and a frame per converged increment (its displacements, reactions and contact states, and its nodal stresses when the step's `output` requests stress, for results.frame), and with contact pairs (interaction.contact.pair: mortar contact by augmented Lagrangian, Coulomb friction by a return map) each contact's force, normal force, largest pressure, closed and slipping nodes, deepest penetration and augmentations (solve.probe gives each secondary node's pressure, gap and status, and with friction its shear traction and slip); `max_dofs` and `max_newton_iterations` may only be lowered (the latter over the whole step); `max_factor_entries`, `threads`, `backend`, `deck_path`, `crack_front`, and `auto_crack_front` as for solve.static"#,
     form: Some(super::forms::SOLVE_NONLINEAR),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -440,11 +440,12 @@ fn optional_deck_path(s: &Session, p: &Value, backend: StructuralBackend) -> Res
     }
 }
 
-fn optional_crack_front(p: &Value, backend: StructuralBackend) -> Result<Option<fieldcraft_warp3d::CrackFrontSpec>> {
-    let crack = super::deck::parse_crack_front(p)?;
-    if crack.is_some() && backend == StructuralBackend::Native {
+fn optional_crack_front(s: &Session, p: &Value, backend: StructuralBackend) -> Result<Option<fieldcraft_warp3d::CrackFrontSpec>> {
+    let explicit = super::deck::parse_crack_front(p)?;
+    if explicit.is_some() && backend == StructuralBackend::Native {
         return Err(EngineError::invalid("crack_front", "`crack_front` is only supported with `backend: \"warp3d\"`"));
     }
+    let (crack, _) = super::deck::resolve_auto_crack_front(s, p, backend == StructuralBackend::Warp3d, false)?;
     Ok(crack)
 }
 
@@ -686,7 +687,7 @@ pub(super) fn nonlinear_summary(r: &StaticResult, display: &DisplaySystem) -> Va
 fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     let backend = structural_backend(p)?;
     let deck_path = optional_deck_path(s, p, backend)?;
-    let crack_front = optional_crack_front(p, backend)?;
+    let crack_front = optional_crack_front(s, p, backend)?;
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
     let thread_count = threads(s, p)?;
