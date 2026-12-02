@@ -3813,7 +3813,7 @@ const DECK_PATH: Field =
 const CRACK_FRONT_FIELD: Field = group("crack_front", "Crack front (WARP3D)", CRACK_FRONT)
     .help("Optional 3D fracture mechanics domain integral specification (WARP3D backend only).");
 const AUTO_CRACK_FRONT: Field = flag("auto_crack_front", "Auto-bind canonical crack_front")
-    .def("true")
+    .hint("true")
     .help("Automatically bind canonical `crack_front` and `crack_ring_*` sets when `crack_front` is omitted (set false to opt out).");
 
 pub const WARP3D_CHECK: &[Field] = &[

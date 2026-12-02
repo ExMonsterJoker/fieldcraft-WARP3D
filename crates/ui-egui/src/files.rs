@@ -285,6 +285,7 @@ pub const BACKGROUND: &[&str] = &[
     "mesh.hex.blocks",
     "mesh.hex.octree",
     "mesh.hex.project",
+    "mesh.crack",
     "mesh.node.relax",
     "mesh.plan.apply",
     "mesh.cells",

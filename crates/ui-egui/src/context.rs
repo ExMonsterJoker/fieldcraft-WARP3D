@@ -415,6 +415,7 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
     let fluid_note = app.fluid_note();
     let contact_linear_steps = app.contact_linear_steps();
     let warp3d_note = app.warp3d_note();
+    let crack_note = app.crack_note();
     let cached_crack_front = app.valid_crack_front_json();
     let units = app.session.units().clone();
     // Escape closes an open menu or the command search, not the form under it.
@@ -625,6 +626,13 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
             kit::status_line(ui, note, kit::StatusTone::Dim);
             if let Some(problem) = problem {
                 kit::status_line(ui, problem, kit::StatusTone::Error);
+            }
+        }
+        if let Some((note, problem)) = &crack_note {
+            kit::status_line(ui, note, kit::StatusTone::Dim);
+            if let Some(problem) = problem {
+                let tone = if problem.starts_with("Estimated mesh has") { kit::StatusTone::Dim } else { kit::StatusTone::Error };
+                kit::status_line(ui, problem, tone);
             }
         }
         let crack_front_notice = serde_json::from_str::<Value>(&d.text).ok().is_some_and(|cur| {
