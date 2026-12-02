@@ -222,7 +222,12 @@ Three checks keep the pin current:
    for valid Jacobians and conserved volume before it reaches the model. Validity is one
    criterion shared with both solvers (`fieldcraft_model::admissible_jacobian`: normalized
    Jacobian above 1e-12): the gate proves it on the whole element, the solvers check it at their
-   integration points, so a mesh the gate accepts is never refused by a solver.
+   integration points, so a mesh the gate accepts is never refused by a solver. The one
+   documented exception is a collapsed `Hex20` crack-tip wedge (`is_collapsed_hex20_wedge`),
+   whose collapsed edge has `det J = 0` at $r = 0$ on the reference cube boundary; it is
+   classified and validated at both $2\times 2\times 2$ and $3\times 3\times 3$ interior Gauss
+   points against `MIN_NORMALIZED_JACOBIAN`, preserving the guarantee that every gate-accepted
+   element passes both solvers.
 
 ## Model definition
 
