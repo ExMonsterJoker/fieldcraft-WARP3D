@@ -376,8 +376,18 @@ pub(crate) fn validate_internal(params: &CrackParams) -> Result<(CrackSummary, V
 
     let n_blend = 4usize;
     let n_lig = 4usize;
-    let n_far = 6usize;
-    let n_top = 6usize;
+    // INVARIANT (Pressurized Pipe Circumferential Mesh & Crack-Tube Transition):
+    // Keep circumferential element spans <= 10-15 deg around the 180-deg half-pipe
+    // (16-24 elements) and include graded circumferential transition layers
+    // outside the crack tube (growth ratio <= 2-3x).
+    let n_far = match params.template {
+        CrackTemplate::PipeCircumferential => 18usize,
+        _ => 6usize,
+    };
+    let n_top = match params.template {
+        CrackTemplate::PipeAxial => 24usize,
+        _ => 6usize,
+    };
     let n_rad = 2usize;
 
     let (n_v, n_h) = tube::sector_split(params.n_sectors);

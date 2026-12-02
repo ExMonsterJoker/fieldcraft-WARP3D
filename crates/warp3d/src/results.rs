@@ -1490,6 +1490,15 @@ fn read_results_dir_inner(
     let step_nums: Vec<usize> = step_files.keys().copied().collect();
     let total_steps = step_nums.len();
     let is_nonlinear = matches!(step_ref.procedure, Procedure::NonlinearStatic(_)) || total_steps > 1;
+    let planned_steps = match &step_ref.procedure {
+        Procedure::NonlinearStatic(_) => crate::deck::step_increment_count(step_ref),
+        _ => total_steps.max(1),
+    };
+    let max_step_no = step_nums.last().copied().unwrap_or(0);
+    let effective_total = planned_steps.max(max_step_no);
+    if matches!(step_ref.procedure, Procedure::NonlinearStatic(_)) && total_steps < planned_steps {
+        warnings.push(format!("WARP3D completed {total_steps} of {planned_steps} planned increments for step `{}`", step_ref.name));
+    }
     let frame_stress = step_ref.output.contains(&OutputVariable::Stress);
 
     let mut history = History::default();
@@ -1539,7 +1548,7 @@ fn read_results_dir_inner(
             continue;
         };
 
-        let load_factor = step_load_factor(step_ref, idx, total_steps);
+        let load_factor = step_load_factor(step_ref, step_no, effective_total);
         if !is_nonlinear && !is_last {
             continue;
         }
@@ -2274,8 +2283,20 @@ fn mask_reactions(reactions: &mut [[f64; 3]], constrained: &[[bool; 3]], mpc_nod
     }
 }
 
-fn step_load_factor(step: &Step, idx: usize, total_steps: usize) -> f64 {
-    let t = if total_steps == 0 { 1.0 } else { (idx + 1) as f64 / total_steps as f64 };
+// INVARIANT (API 579-1 Option 3 FAD — Load Factor on Partial Convergence):
+// NEVER compute `lf = step_index / completed_steps`.
+//
+// Historical bug (Dec 2026, IntPipe & ExtPipe benchmarks):
+// `06_int_pipe_epfm.inp` planned 25 steps (increment 0.04/step), but WARP3D
+// stopped after step 18 (`04_ext_pipe_epfm.inp` stopped at 40/65). Dividing by
+// `completed_steps` (18) instead of `planned_steps` (25) inflated `lf`, `L_r`,
+// and `K_r` by 25/18 = 1.3889x (and `J_e` by 1.929x) on every step, causing
+// `ffs.option3_je_exceeds_jep` from step 1 and false `ok = false` verdicts.
+//
+// Always derive `lf` from `step_index * deck_step_increment` (or WARP3D's
+// reported load multiplier) and surface a diagnostic if `completed_steps < planned_steps`.
+fn step_load_factor(step: &Step, step_no: usize, planned_steps: usize) -> f64 {
+    let t = if planned_steps == 0 { 1.0 } else { (step_no as f64) / (planned_steps as f64) };
     match &step.procedure {
         Procedure::NonlinearStatic(nl) => match &nl.load_path {
             Some(pts) => piecewise_load_factor(pts, t),

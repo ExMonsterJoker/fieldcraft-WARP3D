@@ -66,15 +66,31 @@ pub enum SpreadStatus {
 /// Policy for excluding innermost singular crack-tip rings before computing mean `J`, `K_J`,
 /// and `ring_spread`.
 ///
-/// Note on nonlinear EPFM ring dependence (WARP3D 18.5.0 Manual §3.4): under incremental `mises`
-/// ($J_2$ flow) plasticity, contained-yielding increments can exhibit genuine outward radial
-/// `J`-drift across concentric rings (unlike `deformation` plasticity, which is path-independent).
-/// Keep nonlinear crack tubes tight ($r \le 0.05a$, typically 4–5 rings with Ring 1 excluded);
-/// this enum filters inner rings only, so pass the desired outer ring count in `CrackFrontSpec::rings`.
+/// INVARIANT (EPFM Domain Integral Ring Extent):
+/// Do NOT cap EPFM runs at `q-values automatic rings 1-5` or average `r2..r5`
+/// when the crack tube is tightly graded (e.g. r_tube = 0.05*a).
+///
+/// Historical bug (Dec 2026, Flat Plate API TR 579-A Eq. 18 benchmark):
+/// Kinematics (`q3disop linear`), integration (`order 2x2x2 bbar`), midside
+/// nodes (0.50), and untied collapsed tip nodes (17 coincident nodes) were all
+/// correct, yet `r5` sat at only 0.296 mm (0.029*a) — completely inside the
+/// near-tip plastic/blunting core even at L_r = 0.316 (r_p ~ 0.5-0.8 mm).
+/// Rings r1..r5 climbed monotonically with 5.0-7.5% spread and never plateaued,
+/// under-predicting J_ep by ~5-8% (dipping 4.75% below J_e at step 25), which
+/// clamped K_r_allow = 1.0, drove beta -> 0.0000 (ref 0.0541), and depressed
+/// H (-4.61%) and F_m (-6.52%).
+///
+/// For EPFM, request enough outer rings (e.g. rings 1-10, r ~ 0.20-0.25*a) to
+/// reach a <1-2% far-field plateau and compute `j_mean` from those outer rings.
+/// When `RingExclusion::Auto` sees >= 7 rings, it automatically selects the
+/// widest outer plateau suffix (at least 3 rings) where consecutive rings agree
+/// within < 1-2% instead of hardcoding `excl=[1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RingExclusion {
-    /// Exclude innermost sorted ring when total rings >= 3; otherwise keep all rings.
+    /// Exclude innermost distorted/plastic-core rings automatically:
+    /// - For <= 6 rings: exclude Ring 1 when total >= 3 and Ring 1 is present.
+    /// - For >= 7 rings: select the widest outer plateau suffix (>= 3 rings) within < 1.5-2% spread.
     #[default]
     Auto,
     /// Exclude the innermost `count` sorted rings, clamped to keep at least 1 ring.
@@ -344,6 +360,10 @@ pub struct FfsReport {
     pub step_history_domain_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step1_is_elastic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_steps: Option<usize>,
 }
 
 /// Runtime evaluator for API 579 Option 2 uniaxial true stress–true strain curves.
@@ -568,6 +588,65 @@ fn spread_rank(s: SpreadStatus) -> u8 {
     }
 }
 
+fn auto_ring_skip(sorted_rings: &[RingIntegral]) -> usize {
+    let total = sorted_rings.len();
+    let min_skip = usize::from(total >= 3 && sorted_rings.first().is_some_and(|r| r.ring == 1));
+    if total < 7 {
+        return min_skip;
+    }
+
+    let min_kept = 3usize;
+    let max_skip = total.saturating_sub(min_kept);
+    if max_skip <= min_skip {
+        return min_skip;
+    }
+
+    let window_metrics = |start: usize| -> Option<(f64, f64)> {
+        let slice = sorted_rings.get(start..)?;
+        if slice.len() < min_kept || slice.iter().any(|r| !r.j.is_finite()) {
+            return None;
+        }
+        let mut sum = 0.0;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for r in slice {
+            sum += r.j;
+            lo = lo.min(r.j);
+            hi = hi.max(r.j);
+        }
+        let mean = sum / (slice.len() as f64);
+        let denom = mean.abs().max(MIN_J_DENOM);
+        let spread = (hi - lo).abs() / denom;
+        let max_step = slice.windows(2).map(|w| (w[1].j - w[0].j).abs() / denom).fold(0.0_f64, f64::max);
+        Some((spread, max_step))
+    };
+
+    for (spread_tol, step_tol) in [(0.015, 0.010), (0.020, 0.015)] {
+        for start in min_skip..=max_skip {
+            if let Some((spread, max_step)) = window_metrics(start)
+                && spread <= spread_tol
+                && max_step <= step_tol
+            {
+                return start;
+            }
+        }
+    }
+
+    // Fallback in deep plasticity / free-surface oscillation: pick tightest outer window (>= 3..=4 rings).
+    let outer_floor = total.saturating_sub(4).max(min_skip);
+    let mut best_start = outer_floor;
+    let mut best_spread = f64::INFINITY;
+    for start in outer_floor..=max_skip {
+        if let Some((spread, _)) = window_metrics(start)
+            && spread <= best_spread
+        {
+            best_spread = spread;
+            best_start = start;
+        }
+    }
+    best_start
+}
+
 /// Build ring-filtered [`StationProfile`]s and path-independence spread diagnostics in SI.
 ///
 /// Groups domains by `d.step` so cumulative chord length `s_length` and `s_norm` stay normalized
@@ -698,7 +777,7 @@ pub fn build_station_profiles(
             } else {
                 let total = sorted_rings.len();
                 let skip = match ring_exclusion {
-                    RingExclusion::Auto => usize::from(total >= 3 && sorted_rings.first().is_some_and(|r| r.ring == 1)),
+                    RingExclusion::Auto => auto_ring_skip(&sorted_rings),
                     RingExclusion::Count { count } => {
                         let capped_count = count.min(MAX_RING_EXCLUSION);
                         let clamped = capped_count.min(total.saturating_sub(1));
@@ -1384,6 +1463,14 @@ pub fn evaluate_step_ffs_with_elastic(
     let max_ring_spread = active_profiles.iter().map(|p| p.ring_spread).filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
     let worst_spread_status = active_profiles.iter().map(|p| p.spread_status).max_by_key(|&s| spread_rank(s)).unwrap_or(SpreadStatus::Unverified);
 
+    let (planned_steps, completed_steps) = match (model.step(&static_result.step), history) {
+        (Some(step_def), Some(hist)) if matches!(step_def.procedure, Procedure::NonlinearStatic(_)) => {
+            (Some(crate::deck::step_increment_count(step_def)), Some(hist.increments.len()))
+        }
+        (Some(_), None) => (Some(1), Some(usize::from(!matched_steps.is_empty()))),
+        _ => (None, history.map(|h| h.increments.len())),
+    };
+
     // Optional FAD evaluation.
     let fad_summary = if let Some(fad) = &req.fad {
         let Some((young, poisson)) = elastic_override else {
@@ -1802,6 +1889,30 @@ pub fn evaluate_step_ffs_with_elastic(
         let mut option3_envelope: Option<Vec<[f64; 2]>> = None;
 
         if fad.option == FadOption::Option3 {
+            // INVARIANT (API 579-1 Option 3 FAD — Load Factor on Partial Convergence):
+            // NEVER compute `lf = step_index / completed_steps`.
+            //
+            // Historical bug (Dec 2026, IntPipe & ExtPipe benchmarks):
+            // `06_int_pipe_epfm.inp` planned 25 steps (increment 0.04/step), but WARP3D
+            // stopped after step 18 (`04_ext_pipe_epfm.inp` stopped at 40/65). Dividing by
+            // `completed_steps` (18) instead of `planned_steps` (25) inflated `lf`, `L_r`,
+            // and `K_r` by 25/18 = 1.3889x (and `J_e` by 1.929x) on every step, causing
+            // `ffs.option3_je_exceeds_jep` from step 1 and false `ok = false` verdicts.
+            //
+            // Always derive `lf` from `step_index * deck_step_increment` (or WARP3D's
+            // reported load multiplier) and surface a diagnostic if `completed_steps < planned_steps`.
+            if let (Some(planned), Some(completed)) = (planned_steps, completed_steps)
+                && completed < planned
+            {
+                push_diag(
+                    &mut diags,
+                    DiagnosticSeverity::Warning,
+                    "ffs.option3_partial_convergence",
+                    format!(
+                        "Option 3 FAD evaluated on partial nonlinear convergence ({completed} of {planned} planned increments completed); preserving deck load factors"
+                    ),
+                );
+            }
             if matched_steps.is_empty() {
                 return Err(FfsError::other("Option 3 FAD requires at least one matched fracture increment"));
             }
@@ -2239,6 +2350,8 @@ pub fn evaluate_step_ffs_with_elastic(
         evaluated_steps,
         step_history_domain_id,
         step1_is_elastic: req.step1_is_elastic,
+        planned_steps,
+        completed_steps,
     })
 }
 
@@ -3248,5 +3361,104 @@ mod tests {
         let dedup_curve = build_option3_curve(&[(0.5, 0.9), (0.5, 0.7), (1.0, 0.6)], 1.0);
         assert_eq!(dedup_curve.len(), 3);
         assert!((dedup_curve[1][1] - 0.7).abs() < 1e-12);
+    }
+
+    #[test]
+    fn option3_partial_convergence_preserves_deck_load_factors() {
+        let mut model = hex8_test_model(Some(Plastic::Bilinear {
+            yield_stress: 400.0e6,
+            hardening_modulus: 2.0e9,
+            hardening: Hardening::Isotropic,
+        }));
+        model.add_set("top", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
+        model
+            .add_load("pull", fieldcraft_model::Load::Force { target: Target::Set("top".into()), vector: [0.0, 0.0, 100.0], distribution: Default::default() })
+            .unwrap();
+        let mut nl_step = Step::new(
+            "EPFM",
+            Procedure::NonlinearStatic(NonlinearStatic {
+                nonlinear_geometry: false,
+                initial_increment: 0.04,
+                max_increments: 25,
+                ..NonlinearStatic::default()
+            }),
+        );
+        nl_step.boundary_conditions.insert("clamp".into());
+        nl_step.loads.insert("pull".into());
+        model.add_step(nl_step, None).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("fc-opt3-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("job.inp"), "! fieldcraft-units: m-kg-s-N-Pa\n").unwrap();
+        let wnd = "0.0 0.0 0.0\n".repeat(8);
+        let wnr = "0.0 0.0 0.0\n".repeat(8);
+        let wns = format!("{}\n", vec!["0.0"; 26].join(" ")).repeat(8);
+        for s in 1..=18 {
+            std::fs::write(dir.join(format!("wnd{s:05}_text")), &wnd).unwrap();
+            std::fs::write(dir.join(format!("wnr{s:05}_text")), &wnr).unwrap();
+            std::fs::write(dir.join(format!("wns{s:05}_text")), &wns).unwrap();
+        }
+
+        let sol = crate::results::read_results_dir(&model, "EPFM", &dir, Some(fieldcraft_model::units::Preset::MKgS)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let target_lr = 1.0_f64;
+        let load_scale = 4.0_f64;
+        let j_el_ref = 100.0_f64;
+        let e_domains = vec![sample_domain("cf_0001", 1, vec![1], &[(2, j_el_ref), (3, j_el_ref)], None)];
+        let ep_domains: Vec<DomainIntegralResult> = (1..=18)
+            .map(|s| {
+                let lf = (s as f64) * 0.04;
+                let j_e = (load_scale * lf).powi(2) * j_el_ref;
+                let j_ep = j_e * (1.0 + 0.2 * lf * lf);
+                sample_domain("cf_0001", s, vec![1], &[(2, j_ep), (3, j_ep)], None)
+            })
+            .collect();
+
+        let req = FfsRequest {
+            step: "EPFM".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            domain_id: Some("cf_0001".into()),
+            step1_is_elastic: Some(true),
+            fad: Some(FadConfig {
+                option: FadOption::Option3,
+                option2_curve: Option2Curve::ModelMaterial,
+                elastic_step: Some("Load".into()),
+                elastic_load_scale: None,
+                lr_input: LrInput::DirectLoadRatio { l_r_full: target_lr },
+                toughness: ToughnessInput::KMat { value: 120.0e6 },
+                kr_source: KrSource::Auto,
+                station_selection: StationSelection::DomainId { domain_id: "cf_0001".into() },
+                sigma_ys: None,
+                sigma_uts: Some(600.0e6),
+                l_r_max: Some(2.0),
+                young: None,
+                poisson: None,
+            }),
+        };
+
+        let rep = evaluate_step_ffs_with_elastic(
+            &model,
+            &sol.static_result,
+            &ep_domains,
+            &sol.step_numbers,
+            sol.domains_truncated,
+            &req,
+            Some(ElasticReference { domains: &e_domains, load_scale }),
+        )
+        .unwrap();
+
+        assert_eq!(rep.planned_steps, Some(25));
+        assert_eq!(rep.completed_steps, Some(18));
+        assert!(rep.diagnostics.iter().any(|d| d.code == "ffs.option3_partial_convergence"), "{:?}", rep.diagnostics);
+        assert!(!rep.diagnostics.iter().any(|d| d.code == "ffs.option3_je_exceeds_jep"), "{:?}", rep.diagnostics);
+
+        let fad = rep.fad.as_ref().unwrap();
+        assert_eq!(fad.trajectory.len(), 18);
+        assert!((fad.trajectory[0].load_factor - 0.04).abs() < 1e-12, "got {}", fad.trajectory[0].load_factor);
+        assert!((fad.trajectory[17].load_factor - 0.72).abs() < 1e-12, "got {}", fad.trajectory[17].load_factor);
+        assert!((fad.effective_lr_max - 0.72 * target_lr).abs() < 1e-12, "got {}", fad.effective_lr_max);
     }
 }

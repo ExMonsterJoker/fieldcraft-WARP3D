@@ -716,11 +716,16 @@ fn validate_crack_front_spec_fields(spec: &CrackFrontSpec, step_ref: Option<&Ste
         }
         _ => true,
     };
-    if rings_ok && ring_start_ok && spec.ring_start.unwrap_or(1) > spec.rings.unwrap_or(4) {
+    let default_rings = if step_ref.is_some_and(|s| matches!(s.procedure, Procedure::NonlinearStatic(_))) {
+        crate::DEFAULT_EPFM_DOMAIN_RINGS.1
+    } else {
+        crate::DEFAULT_ELASTIC_DOMAIN_RINGS.1
+    };
+    if rings_ok && ring_start_ok && spec.ring_start.unwrap_or(1) > spec.rings.unwrap_or(default_rings) {
         diags.error(
             "warp3d.invalid_crack_front",
             subj.clone(),
-            format!("crack front `ring_start` ({}) must be <= `rings` ({})", spec.ring_start.unwrap_or(1), spec.rings.unwrap_or(4)),
+            format!("crack front `ring_start` ({}) must be <= `rings` ({})", spec.ring_start.unwrap_or(1), spec.rings.unwrap_or(default_rings)),
         );
     }
 

@@ -386,6 +386,38 @@ pub fn evaluated_increments(spec: &CrackFrontSpec, n_steps: usize) -> Vec<usize>
     vec![n_steps]
 }
 
+fn topological_ring_depth(model: &Model, front_nodes: &[u32], max_depth: usize) -> usize {
+    if front_nodes.is_empty() || max_depth == 0 {
+        return 0;
+    }
+    let mut visited_nodes: BTreeSet<u32> = front_nodes.iter().copied().collect();
+    let elems: Vec<&fieldcraft_model::Element> = model.elements().values().collect();
+    let mut visited_elems = vec![false; elems.len()];
+    for depth in 1..=max_depth {
+        let mut next_nodes = BTreeSet::new();
+        for (idx, elem) in elems.iter().enumerate() {
+            if visited_elems.get(idx).copied().unwrap_or(true) {
+                continue;
+            }
+            if elem.nodes.iter().any(|n| visited_nodes.contains(n)) {
+                if let Some(slot) = visited_elems.get_mut(idx) {
+                    *slot = true;
+                }
+                for &n in &elem.nodes {
+                    if !visited_nodes.contains(&n) {
+                        next_nodes.insert(n);
+                    }
+                }
+            }
+        }
+        if next_nodes.is_empty() {
+            return depth - 1;
+        }
+        visited_nodes.extend(next_nodes);
+    }
+    max_depth
+}
+
 /// Emit WARP3D `domain`, `compute domain integral`, and optional `compute domain interaction integrals`
 /// commands for `spec` onto `out`.
 pub fn emit_domain_commands(
@@ -396,7 +428,42 @@ pub fn emit_domain_commands(
     label_map: &LabelMap,
     spec: &CrackFrontSpec,
 ) -> Result<()> {
-    let rings = spec.rings.unwrap_or(4);
+    let interaction = spec.interaction_integral.unwrap_or(false);
+    if spec.interaction_stress_state.is_some() && !interaction {
+        return Err(Warp3dError::Unsupported("crack front `interaction_stress_state` requires `interaction_integral: true`".into()));
+    }
+
+    let rset = resolved.sets.get(&spec.set).ok_or_else(|| Warp3dError::Unsupported(format!("crack front node set `{}` not found", spec.set)))?;
+    let ordered = order_crack_front(model, &spec.set, &rset.nodes)?;
+
+    // INVARIANT (EPFM Domain Integral Ring Extent):
+    // Do NOT cap EPFM runs at `q-values automatic rings 1-5` or average `r2..r5`
+    // when the crack tube is tightly graded (e.g. r_tube = 0.05*a).
+    //
+    // Historical bug (Dec 2026, Flat Plate API TR 579-A Eq. 18 benchmark):
+    // Kinematics (`q3disop linear`), integration (`order 2x2x2 bbar`), midside
+    // nodes (0.50), and untied collapsed tip nodes (17 coincident nodes) were all
+    // correct, yet `r5` sat at only 0.296 mm (0.029*a) — completely inside the
+    // near-tip plastic/blunting core even at L_r = 0.316 (r_p ~ 0.5-0.8 mm).
+    // Rings r1..r5 climbed monotonically with 5.0-7.5% spread and never plateaued,
+    // under-predicting J_ep by ~5-8% (dipping 4.75% below J_e at step 25), which
+    // clamped K_r_allow = 1.0, drove beta -> 0.0000 (ref 0.0541), and depressed
+    // H (-4.61%) and F_m (-6.52%).
+    //
+    // For EPFM, request enough outer rings (e.g. rings 1-10, r ~ 0.20-0.25*a) to
+    // reach a <1-2% far-field plateau and compute `j_mean` from those outer rings.
+    let is_nonlinear = matches!(step.procedure, fieldcraft_model::Procedure::NonlinearStatic(_));
+    let rings = match spec.rings {
+        Some(r) => r,
+        None if is_nonlinear => {
+            if topological_ring_depth(model, &ordered.corners, crate::DEFAULT_EPFM_DOMAIN_RINGS.1) >= crate::DEFAULT_EPFM_DOMAIN_RINGS.1 {
+                crate::DEFAULT_EPFM_DOMAIN_RINGS.1
+            } else {
+                crate::DEFAULT_ELASTIC_DOMAIN_RINGS.1
+            }
+        }
+        None => crate::DEFAULT_ELASTIC_DOMAIN_RINGS.1,
+    };
     if !(1..=MAX_RINGS_PER_DOMAIN).contains(&rings) {
         return Err(Warp3dError::Unsupported(format!("crack front domain `rings` must be in 1..={MAX_RINGS_PER_DOMAIN}, got {rings}")));
     }
@@ -408,13 +475,6 @@ pub fn emit_domain_commands(
         return Err(Warp3dError::Unsupported(format!("crack front domain `ring_start` ({ring_start}) must be <= `rings` ({rings})")));
     }
 
-    let interaction = spec.interaction_integral.unwrap_or(false);
-    if spec.interaction_stress_state.is_some() && !interaction {
-        return Err(Warp3dError::Unsupported("crack front `interaction_stress_state` requires `interaction_integral: true`".into()));
-    }
-
-    let rset = resolved.sets.get(&spec.set).ok_or_else(|| Warp3dError::Unsupported(format!("crack front node set `{}` not found", spec.set)))?;
-    let ordered = order_crack_front(model, &spec.set, &rset.nodes)?;
     let (normal, symmetric) = resolve_crack_normal_and_symmetry(model, resolved, step, spec, &ordered.corners)?;
 
     let order_kw = if ordered.is_quadratic { "quadratic" } else { "linear" };

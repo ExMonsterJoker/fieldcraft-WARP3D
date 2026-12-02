@@ -299,6 +299,9 @@ pub enum CrackFunctionType {
     FrontAverage,
 }
 
+pub const DEFAULT_ELASTIC_DOMAIN_RINGS: (usize, usize) = (1, 4);
+pub const DEFAULT_EPFM_DOMAIN_RINGS: (usize, usize) = (1, 10);
+
 /// Optional 3D fracture-mechanics domain integral specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CrackFrontSpec {
@@ -310,7 +313,7 @@ pub struct CrackFrontSpec {
     /// Whether only half the crack geometry is modeled across a symmetry plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symmetric: Option<bool>,
-    /// Outer element ring to integrate (`1..=64`, default `4`).
+    /// Outer element ring to integrate (`1..=64`, default `4` for linear static, `10` for EPFM when mesh depth allows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rings: Option<usize>,
     /// Starting element ring to integrate (`1..=rings`, default `1`).
@@ -331,6 +334,22 @@ pub struct CrackFrontSpec {
     /// Evaluate domain integrals every `k` nonlinear increments, always anchoring Increment 1 and the final increment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub increment_interval: Option<usize>,
+}
+
+impl CrackFrontSpec {
+    /// Configure explicit `(ring_start, rings)` domain-integral ring bounds.
+    pub fn with_domain_rings(mut self, ring_start: usize, rings: usize) -> Self {
+        self.ring_start = Some(ring_start);
+        self.rings = Some(rings);
+        self
+    }
+
+    /// Configured `(ring_start, rings)` pair, falling back to `DEFAULT_EPFM_DOMAIN_RINGS` for
+    /// nonlinear steps or `DEFAULT_ELASTIC_DOMAIN_RINGS` for linear steps when unset.
+    pub fn domain_rings(&self, is_nonlinear: bool) -> (usize, usize) {
+        let default = if is_nonlinear { DEFAULT_EPFM_DOMAIN_RINGS } else { DEFAULT_ELASTIC_DOMAIN_RINGS };
+        (self.ring_start.unwrap_or(default.0), self.rings.unwrap_or(default.1))
+    }
 }
 
 /// Values extracted for one ring of a WARP3D domain integral evaluation.

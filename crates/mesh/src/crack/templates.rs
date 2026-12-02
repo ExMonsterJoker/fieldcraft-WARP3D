@@ -35,6 +35,10 @@ trait SurfaceDomain {
     fn interior_b2(&self, rad_f: f64, s_f: f64, phi_s: f64, p_c: [f64; 2]) -> [f64; 2];
     /// Outer `(u_out(phi), w_out(phi))` at `xi = xi_out`, plus `(u_box, w_max)` and `u_far_end`.
     fn outer_bounds(&self) -> (f64, f64, f64);
+    /// Normalized `[0, 1]` fractions along the `top` extrusion (`n_top + 1` values).
+    fn top_frags(&self, n_top: usize, _n_v: usize) -> Vec<f64> {
+        graded_1d(0.0, 1.0, n_top, 0.08)
+    }
     /// Classifies boundary sets for a node `[x, y, z]`.
     fn is_sym_midplane(&self, xyz: [f64; 3]) -> bool;
     fn is_sym_crack_plane(&self, xyz: [f64; 3]) -> bool;
@@ -169,6 +173,69 @@ impl PipeAxialDomain {
     }
 }
 
+// INVARIANT (Pressurized Pipe Circumferential Mesh & Crack-Tube Transition):
+// Keep circumferential element spans <= 10-15 deg around the 180-deg half-pipe
+// (16-24 elements) and include 2-3+ graded circumferential transition layers
+// outside the crack tube (growth ratio <= 2-3x).
+//
+// Historical bug (Dec 2026, ExtPipe & IntPipe benchmarks):
+// Outside the 0.04-deg crack-tube slice (r7 = 1.03 mm), the 180-deg pipe had
+// only 6 circumferential elements (up to 51.8 deg/element) and a 127x jump
+// from r7 (1.03 mm) to r8 (131.2 mm). This artificially stiffened cylindrical
+// shell bulging (ExtPipe elastic G_eff(90deg) = -5.70% vs Annex 9B.5.10),
+// inflated 0deg spread to 22.12%, prevented extending EPFM rings past r7, and
+// caused early EPFM stops (ExtPipe 40/65, IntPipe 18/25).
+//
+// Note for IntPipe: elements at the ID-bore / crack-mouth intersection carry
+// pressure on two faces (ID + crack face), which triggers WARP3D's benign
+// "has 2 loaded faces" warning; deepest-point (90deg) K_I/K_J is unaffected
+// (~0.4% II8 deficit).
+fn pipe_circumferential_frags(psi_start: f64, r_box: f64, r_mouth: f64, n_v: usize, n_top: usize) -> Vec<f64> {
+    if n_top <= 1 {
+        return vec![0.0, 1.0];
+    }
+    let span_arc = ((PI - psi_start) * r_mouth).max(r_box);
+    let tube_step = r_box / (n_v.max(1) as f64);
+    let trans_growth = 2.1_f64;
+    let max_trans_layers = 6usize.min(n_top.saturating_sub(1));
+    let trans_arc_cap = 0.25 * span_arc;
+
+    let mut arcs = Vec::with_capacity(n_top + 1);
+    arcs.push(0.0);
+    let mut step = (2.0 * tube_step).min(0.05 * span_arc);
+    let mut acc = 0.0;
+    let mut last_step = step;
+    for _ in 0..max_trans_layers {
+        let rem_layers = n_top - (arcs.len() - 1);
+        if rem_layers <= 1 {
+            break;
+        }
+        let rem_arc = span_arc - acc;
+        let rem_avg = rem_arc / (rem_layers as f64);
+        if acc + step > trans_arc_cap || step >= 0.65 * rem_avg {
+            break;
+        }
+        acc += step;
+        arcs.push(acc);
+        last_step = step;
+        step *= trans_growth;
+    }
+
+    let n_rem = n_top - (arcs.len() - 1);
+    let first_rem = (2.0 * last_step).min((span_arc - acc) / (n_rem.max(1) as f64));
+    let tail = graded_1d(acc, span_arc, n_rem, first_rem);
+    arcs.extend_from_slice(&tail[1..]);
+
+    let mut frags: Vec<f64> = arcs.into_iter().map(|s| (s / span_arc).clamp(0.0, 1.0)).collect();
+    if let Some(first) = frags.first_mut() {
+        *first = 0.0;
+    }
+    if let Some(last) = frags.last_mut() {
+        *last = 1.0;
+    }
+    frags
+}
+
 impl SurfaceDomain for PipeAxialDomain {
     fn char_len(&self) -> f64 {
         self.a.min(self.t).min(self.r_i).min(self.length)
@@ -233,6 +300,12 @@ impl SurfaceDomain for PipeAxialDomain {
 
     fn outer_bounds(&self) -> (f64, f64, f64) {
         (self.u_box, self.t, self.length)
+    }
+
+    fn top_frags(&self, n_top: usize, n_v: usize) -> Vec<f64> {
+        let r_mouth = self.r_of_w(0.0);
+        let psi_start = self.r_box / r_mouth;
+        pipe_circumferential_frags(psi_start, self.r_box, r_mouth, n_v, n_top)
     }
 
     fn is_sym_midplane(&self, xyz: [f64; 3]) -> bool {
@@ -622,7 +695,7 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
     });
 
     // 6. Top extrusion (`eta` from `r_box` to `height`/`PI`/`length`) over ALL 2D regions!
-    let top_frags = graded_1d(0.0, 1.0, layout.n_top, 0.08);
+    let top_frags = dom.top_frags(layout.n_top, n_v);
     let top_f = |iw: usize| -> f64 {
         let idx = iw / 2;
         if iw.is_multiple_of(2) { top_frags[idx] } else { 0.5 * (top_frags[idx] + top_frags[idx + 1]) }
