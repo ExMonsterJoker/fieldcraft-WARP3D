@@ -90,16 +90,27 @@ pub(crate) fn select_step<'a>(model: &'a Model, requested: Option<&str>) -> std:
 }
 
 fn format_element_spec(kind: ElementKind, nlgeom: bool, integration: Integration, mat_ident: &str) -> (&'static str, String) {
+    // INVARIANT (WARP3D Kinematics vs. Plasticity):
+    // `linear` vs. `nonlinear` on `elements` controls *geometric* kinematics (small-strain vs.
+    // finite-strain `nlgeom`), NOT material plasticity. API TR 579-A EPFM / Eq. (18) benchmarks
+    // must use `linear` (small-strain) with `mises` plasticity; `nonlinear` causes severe
+    // inner-ring blunting droop and geometric stiffening on sharp collapsed crack tips.
     let nl_kw = if nlgeom { "nonlinear" } else { "linear" };
     match kind {
         ElementKind::Hex8 | ElementKind::Wedge6 => {
             let order = match integration {
+                // `l3disop` (8-node) needs B-bar with full 2x2x2 integration to avoid volumetric locking.
                 Integration::Full => "order 2x2x2 bbar",
                 Integration::Reduced => "order 1x1x1",
             };
             ("l3disop", format!("type l3disop {nl_kw} material {mat_ident} {order} center_output short"))
         }
-        ElementKind::Hex20 => ("q3disop", format!("type q3disop {nl_kw} material {mat_ident} order 2x2x2 bbar center_output short")),
+        // INVARIANT (Hex20 / q3disop Reduced Integration):
+        // Do NOT add `bbar` to `q3disop order 2x2x2` (nor switch to `order 3x3x3` without `bbar`).
+        // Reduced 2x2x2 integration on 20-node quadratic bricks already prevents incompressible J2
+        // locking; adding `bbar` on collapsed crack-tip Hex20 wedges alters the near-tip pressure
+        // field and diverges from the proven API TR 579-A flat-plate deck (`order 2x2x2` only).
+        ElementKind::Hex20 => ("q3disop", format!("type q3disop {nl_kw} material {mat_ident} order 2x2x2 center_output short")),
         ElementKind::Tet4 => ("tet4", format!("type tet4 {nl_kw} material {mat_ident} order 1pt center_output short")),
         ElementKind::Tet10 => ("tet10", format!("type tet10 {nl_kw} material {mat_ident} order 4pt center_output short")),
         _ => ("unknown", String::new()),
@@ -590,12 +601,18 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
     push_wrapped(&mut out, "  time step 1.0e06");
     push_wrapped(&mut out, "  trace solution on");
     push_wrapped(&mut out, "  extrapolate on");
+    push_wrapped(&mut out, "  adaptive on");
 
     let eval_steps: BTreeSet<usize> =
         crack.map(|spec| crate::fracture::evaluated_increments(spec, n_steps).into_iter().collect()).unwrap_or_default();
 
     for k in 1..=n_steps {
         push_wrapped(&mut out, &format!("compute displacements for loading {step_ident} step {k}"));
+        // NOTE (Benchmark I/O Cost):
+        // Domain-integral (`J`, `K_I`) and Option 3 FAD evaluation read the `dump` output emitted by
+        // `emit_domain_commands`, not these 4 flat-text field dumps. Emitting all 4 on every step
+        // writes ~400 text files on a 99-step EPFM run; keep them gated/optional if adding a
+        // fast-benchmark mode, while preserving them when full-field post-processing is needed.
         push_wrapped(&mut out, "output flat text nodal displacements");
         push_wrapped(&mut out, "output flat text nodal stresses");
         push_wrapped(&mut out, "output flat text nodal reactions");
@@ -928,7 +945,7 @@ mod tests {
         let written = write_deck(&model, Some("Load"), None, Preset::MKgS).unwrap();
         assert_eq!(written.label_map.warp_elem_to_fc, vec![100, 200]);
         let logical = written.text.replace(" ,\n  ", " ");
-        assert!(logical.contains("1 type q3disop linear material Steel order 2x2x2 bbar center_output short"), "{logical}");
+        assert!(logical.contains("1 type q3disop linear material Steel order 2x2x2 center_output short"), "{logical}");
         assert!(logical.contains("2 type tet10 linear material Steel order 4pt center_output short"), "{logical}");
         assert!(logical.contains("1 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20"), "{logical}");
         assert!(logical.contains("2 21 22 23 24 25 26 27 28 29 30"), "{logical}");

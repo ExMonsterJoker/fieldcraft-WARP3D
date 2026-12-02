@@ -3,6 +3,14 @@
 //!
 //! All values inside this module are strictly SI (`m`, `N`, `Pa`, `J/m^2`, `Pa·√m`). Boundary
 //! conversions into user display systems happen exclusively in `crates/engine`.
+//
+// API TR 579-A Benchmark 1 (Flat Plate, a/t=0.40, a/c=0.25, n=7, phi=90 deg):
+// - Load scaling: factor = 1.00 -> sigma_m = 75 ksi (517.11 MPa) = 1.25 * sigma_YS (L_r,API = 1.494), NOT L_r = 1.00.
+// - Formulation: small-strain incremental J2 (nlgeom OFF); nlgeom degrades H to -3.55% and halts early.
+// - J-integral: average rings R2..R5 (excludes tip ring R1 and outer ring R6); moderate mid-load spread is normal
+//   under incremental mises as long as high-load spread collapses (~1.2% at Step 99).
+// - Convergence: mesh, material table, and step count are converged (<0.06% on H; tail slope 7.98 vs n+1=8.00).
+//   Residual H offset (-0.50% at W=8t, -1.42% at W=16t) is due to unpublished API W/c and Eq. (18) fit-window/weighting.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
