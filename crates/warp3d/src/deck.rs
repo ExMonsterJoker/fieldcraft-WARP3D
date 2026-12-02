@@ -145,7 +145,8 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
 
     let step_ref = select_step(&expressed, step).map_err(Warp3dError::Unsupported)?;
     let is_linear_static = matches!(step_ref.procedure, Procedure::Static {});
-    let label_map = LabelMap::from_model(&expressed);
+    let collapse_map = crate::compute_tied_tip_collapse(model, &si_resolved);
+    let label_map = LabelMap::from_model_with_collapse(&expressed, &collapse_map);
 
     let mut loading_ns = IdentNamespace::new(IdentSlot::Loading);
     let step_ident = loading_ns.alloc(&step_ref.name)?;
@@ -196,6 +197,7 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
     // Assemble constraints per WARP3D node and inclined MPC lines.
     let mut nodal_bcs: BTreeMap<u32, [Option<f64>; 3]> = BTreeMap::new();
     let mut mpc_lines: Vec<String> = Vec::new();
+    let mut seen_mpc_lines: BTreeSet<String> = BTreeSet::new();
     for bc_name in &step_ref.boundary_conditions {
         let Some(bc) = expressed.boundary_condition(bc_name) else {
             continue;
@@ -240,7 +242,10 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
                     } else if let Some(n) = plane.unit_normal() {
                         for fc_node in &rset.nodes {
                             if let Some(&wn) = label_map.fc_node_to_warp.get(fc_node) {
-                                mpc_lines.push(format!("  {wn} u {:.8e} + {wn} v {:.8e} + {wn} w {:.8e} = 0.0", n[0], n[1], n[2]));
+                                let line = format!("  {wn} u {:.8e} + {wn} v {:.8e} + {wn} w {:.8e} = 0.0", n[0], n[1], n[2]);
+                                if seen_mpc_lines.insert(line.clone()) {
+                                    mpc_lines.push(line);
+                                }
                             }
                         }
                     }
@@ -419,7 +424,7 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
         }
     }
 
-    push_wrapped(&mut out, &format!("number of nodes {} elements {}", expressed.nodes().len(), expressed.elements().len()));
+    push_wrapped(&mut out, &format!("number of nodes {} elements {}", label_map.warp_node_to_fc.len(), expressed.elements().len()));
 
     // Elements grouped contiguously by (kind, section_name) matching LabelMap order.
     push_wrapped(&mut out, "elements");
@@ -1701,5 +1706,82 @@ mod tests {
         let sol_two = run_or_skip(&two_mat, "Load").unwrap();
         let two_w = top_w_disps(&sol_two);
         assert!(two_w.iter().all(|&w| w > 0.0), "case-colliding materials failed to load cleanly: {two_w:?}");
+    }
+
+    #[test]
+    fn write_deck_collapses_tied_tip_nodes_and_deduplicates_mpcs() {
+        let mut model = Model::default();
+        // 20-node Hex20 with node 21 coincident with node 1 (tip) and node 22 coincident with node 4 (tip).
+        let base_hex20 = [
+            (1u32, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+            (9, [0.5, 0.0, 0.0]),
+            (10, [1.0, 0.5, 0.0]),
+            (11, [0.5, 1.0, 0.0]),
+            (12, [0.0, 0.5, 0.0]),
+            (13, [0.5, 0.0, 1.0]),
+            (14, [1.0, 0.5, 1.0]),
+            (15, [0.5, 1.0, 1.0]),
+            (16, [0.0, 0.5, 1.0]),
+            (17, [0.0, 0.0, 0.5]),
+            (18, [1.0, 0.0, 0.5]),
+            (19, [1.0, 1.0, 0.5]),
+            (20, [0.0, 1.0, 0.5]),
+            (21, [0.0, 0.0, 0.0]),
+            (22, [0.0, 1.0, 0.0]),
+        ];
+        for (id, xyz) in base_hex20 {
+            model.set_node(id, xyz).unwrap();
+        }
+        // Element 1 uses nodes 21, 22 in place of 1, 4 (distinct in L0, coincident in coordinates).
+        model.set_element(1, ElementKind::Hex20, vec![21, 2, 3, 22, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("crack_front", Set { nodes: vec![1, 4], ..Set::default() }).unwrap();
+        model.add_set("crack_tip_tied", Set { nodes: vec![1, 4, 21, 22], ..Set::default() }).unwrap();
+        model.add_set("fix_inclined", Set { nodes: vec![1, 21], ..Set::default() }).unwrap();
+        model.add_set("fix_base", Set { nodes: vec![2, 3], ..Set::default() }).unwrap();
+        model.add_set("top", Set { nodes: vec![6, 7], ..Set::default() }).unwrap();
+        model.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 2.0e11, poisson: 0.3 }), ..Default::default() }).unwrap();
+        model
+            .add_section(
+                "solid",
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            )
+            .unwrap();
+        model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix_base".into()) }).unwrap();
+        model
+            .add_boundary_condition(
+                "mpc_sym",
+                BoundaryCondition::Symmetry {
+                    target: Target::Set("fix_inclined".into()),
+                    plane: fieldcraft_model::Symmetry::Normal([1.0, 1.0, 0.0]),
+                },
+            )
+            .unwrap();
+        model
+            .add_load("pull", Load::Force { target: Target::Set("top".into()), vector: [0.0, 0.0, 100.0], distribution: Default::default() })
+            .unwrap();
+
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.insert("clamp".into());
+        step.boundary_conditions.insert("mpc_sym".into());
+        step.loads.insert("pull".into());
+        model.add_step(step, None).unwrap();
+
+        let deck = write_deck(&model, Some("Load"), None, Preset::MKgS).unwrap();
+        assert_eq!(deck.label_map.warp_node_to_fc.len(), 20);
+        assert!(deck.text.contains("number of nodes 20 elements 1"), "{}", deck.text);
+        // Nodes 21 and 22 collapsed onto canonical nodes 1 and 4 -> incidences contain 1 and 4.
+        let inc_section = deck.text.split("incidences").nth(1).unwrap().split("blocking").next().unwrap();
+        assert!(inc_section.contains(" 1 2 3 4 "), "expected Fig. 4.8b collapsed incidence, got:\n{inc_section}");
+        // MPC line for node 1 (from both 1 and 21) is emitted once.
+        let mpc_count = deck.text.lines().filter(|l| l.contains(" u ") && l.contains(" v ") && l.contains("= 0.0")).count();
+        assert_eq!(mpc_count, 1, "expected deduplicated MPC line, got:\n{}", deck.text);
     }
 }

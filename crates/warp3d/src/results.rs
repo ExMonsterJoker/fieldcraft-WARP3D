@@ -1473,7 +1473,8 @@ fn read_results_dir_inner(
     let preset = detect_preset(&dir, explicit_file, model, units, &mut warnings);
     let display = DisplaySystem::new(preset);
 
-    let label_map = LabelMap::from_model(model);
+    let collapse_map = crate::compute_tied_tip_collapse(model, &si_resolved);
+    let label_map = LabelMap::from_model_with_collapse(model, &collapse_map);
     let n_nodes = label_map.warp_node_to_fc.len();
     let n_elems = label_map.warp_elem_to_fc.len();
     if n_nodes == 0 || n_elems == 0 {
@@ -1697,9 +1698,66 @@ fn read_results_dir_inner(
 
     let total_dofs = n_nodes.saturating_mul(3);
     let equations = total_dofs.saturating_sub(constrained_dofs);
+
+    // Fan out nodal results from active WARP3D nodes back to all FieldCraft node labels when
+    // `crack_tip_tied` collapsed coincident tip nodes onto `crack_front` on export.
+    let result_nodes = if label_map.collapsed_to_canonical.is_empty() {
+        label_map.warp_node_to_fc.clone()
+    } else {
+        let all_fc_nodes: Vec<u32> = model.nodes().keys().copied().collect();
+        let warp_indices: Vec<usize> = all_fc_nodes
+            .iter()
+            .filter_map(|fc| label_map.fc_node_to_warp.get(fc).and_then(|&wid| usize::try_from(wid).ok()?.checked_sub(1)))
+            .collect();
+        if warp_indices.len() == all_fc_nodes.len() {
+            let mut warp_to_all_fc: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+            for (all_idx, &w_idx) in warp_indices.iter().enumerate() {
+                if let Some(slot) = warp_to_all_fc.get_mut(w_idx) {
+                    slot.push(all_idx);
+                }
+            }
+            let fan_out = |src: &[[f64; 3]]| -> Vec<[f64; 3]> {
+                if src.len() != n_nodes {
+                    return Vec::new();
+                }
+                warp_indices.iter().filter_map(|&w| src.get(w).copied()).collect()
+            };
+            let fan_out_stress = |src: &[[f64; 6]]| -> Vec<[f64; 6]> {
+                if src.len() != n_nodes {
+                    return Vec::new();
+                }
+                warp_indices.iter().filter_map(|&w| src.get(w).copied()).collect()
+            };
+            final_disp = fan_out(&final_disp);
+            final_rx = fan_out(&final_rx);
+            final_stress = fan_out_stress(&final_stress);
+            if final_vm.len() == n_nodes {
+                final_vm = warp_indices.iter().filter_map(|&w| final_vm.get(w).copied()).collect();
+            }
+            for frame in &mut history.frames {
+                frame.displacement = fan_out(&frame.displacement);
+                frame.stress = fan_out_stress(&frame.stress);
+                if !frame.reaction.is_empty() {
+                    let mut expanded = Vec::new();
+                    for &(w_idx, rx_val) in &frame.reaction {
+                        if let Some(targets) = warp_to_all_fc.get(w_idx) {
+                            for &all_idx in targets {
+                                expanded.push((all_idx, rx_val));
+                            }
+                        }
+                    }
+                    frame.reaction = expanded;
+                }
+            }
+            all_fc_nodes
+        } else {
+            label_map.warp_node_to_fc.clone()
+        }
+    };
+
     let static_result = StaticResult {
         step: step_ref.name.clone(),
-        nodes: label_map.warp_node_to_fc.clone(),
+        nodes: result_nodes,
         displacement: final_disp,
         rotation: Vec::new(),
         reaction: final_rx,
@@ -3109,6 +3167,74 @@ domain id: cf_0001
         deck.push_str("!\nstructure fc_model\nstop\n");
         fs::write(&inp_path, deck).unwrap();
         assert_eq!(scan_inp_units(&inp_path), Some(Preset::MmTonneS));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tied_tip_results_fan_out_to_collapsed_nodes_without_double_counting_reactions() {
+        let mut model = Model::default();
+        for (id, x, y, z) in [
+            (1u32, 0.0, 0.0, 0.0),
+            (2, 1.0, 0.0, 0.0),
+            (3, 1.0, 1.0, 0.0),
+            (4, 0.0, 1.0, 0.0),
+            (5, 0.0, 0.0, 1.0),
+            (6, 1.0, 0.0, 1.0),
+            (7, 1.0, 1.0, 1.0),
+            (8, 0.0, 1.0, 1.0),
+            (9, 0.0, 0.0, 0.0),
+        ] {
+            model.set_node(id, [x, y, z]).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, vec![9, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 210e9, poisson: 0.3 }), ..Default::default() }).unwrap();
+        model.add_set("All", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("crack_front", Set { nodes: vec![1, 4], ..Set::default() }).unwrap();
+        model.add_set("crack_tip_tied", Set { nodes: vec![1, 4, 9], ..Set::default() }).unwrap();
+        model.add_set("Fix", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model.add_set("Top", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
+        model
+            .add_section(
+                "Solid",
+                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            )
+            .unwrap();
+        model.add_boundary_condition("Clamp", BoundaryCondition::Fixed { target: Target::Set("Fix".into()) }).unwrap();
+        model
+            .add_load("Pull", Load::Force { target: Target::Set("Top".into()), vector: [0.0, 0.0, 100.0], distribution: Default::default() })
+            .unwrap();
+        let mut step = Step::new("Pull", Procedure::Static {});
+        step.boundary_conditions.insert("Clamp".into());
+        step.loads.insert("Pull".into());
+        model.add_step(step, None).unwrap();
+
+        let dir = temp_dir("tied-tip-fanout");
+        // Compacted WARP3D mesh has 8 active nodes (node 9 collapsed onto node 1).
+        let mut wnd = String::from("#\n# disp\n#\n");
+        let mut wnr = String::from("#\n# rx\n#\n");
+        let mut wns = String::from("#\n# stress\n#\n");
+        for w in 1..=8 {
+            wnd.push_str(&format!("{:.6e}  0.0  0.0\n", w as f64 * 0.01));
+            let rz = if w <= 4 { -25.0 } else { 0.0 };
+            wnr.push_str(&format!("0.0  0.0  {rz:.6e}\n"));
+            wns.push_str(&format_26col_row(w as f64 * 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, w as f64 * 10.0, 0.0));
+            wns.push('\n');
+        }
+        fs::write(dir.join("wnd00001_text"), wnd).unwrap();
+        fs::write(dir.join("wnr00001_text"), wnr).unwrap();
+        fs::write(dir.join("wns00001_text"), wns).unwrap();
+        fs::write(dir.join("job.inp"), "! fieldcraft-units: m-kg-s-N-Pa\n").unwrap();
+
+        let sol = read_results_dir(&model, "Pull", &dir, Some(Preset::MKgS)).unwrap();
+        assert_eq!(sol.static_result.nodes, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(sol.static_result.displacement.len(), 9);
+        assert_eq!(sol.static_result.displacement[0], sol.static_result.displacement[8]);
+        assert_eq!(sol.static_result.stress[0], sol.static_result.stress[8]);
+        assert_eq!(sol.static_result.von_mises[0], sol.static_result.von_mises[8]);
+        assert_eq!(sol.static_result.reaction[0], sol.static_result.reaction[8]);
+        // Reaction total must sum over the 8 active WARP3D nodes (-100.0), not double-count node 9.
+        assert!((sol.static_result.reaction_total[2] + 100.0).abs() < 1e-12, "{:?}", sol.static_result.reaction_total);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

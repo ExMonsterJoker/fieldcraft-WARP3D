@@ -831,6 +831,17 @@ fn check_resolved_step_and_crack(
     let mut suppressed_no_load_warning = false;
     let crack_front_nodes: BTreeSet<u32> =
         crack.and_then(|spec| resolved.sets.get(&spec.set)).map(|rset| rset.nodes.iter().copied().collect()).unwrap_or_default();
+    let collapse_map = crate::compute_tied_tip_collapse(model, resolved);
+    if !collapse_map.is_empty() {
+        diags.warning(
+            "warp3d.tied_tip_export_only",
+            set_subject("crack_tip_tied"),
+            format!(
+                "canonical set `crack_tip_tied` collapses {} coincident crack-tip node(s) onto `crack_front` (WARP3D Fig. 4.8b) during WARP3D export only",
+                collapse_map.len()
+            ),
+        );
+    }
 
     if let Some(st) = step_ref {
         // Symmetric displacement conflict check across Fixed, Displacement, and axis-aligned Symmetry.
@@ -847,16 +858,17 @@ fn check_resolved_step_and_crack(
                 BoundaryCondition::Fixed { target: Target::Set(set_name) } => {
                     if let Some(rset) = resolved.sets.get(set_name) {
                         for &fc_node in &rset.nodes {
+                            let eff_node = collapse_map.get(&fc_node).copied().unwrap_or(fc_node);
                             has_constraints = true;
                             for dof in 0..3 {
-                                if let Some(&(prev, first_bc)) = assigned.get(&(fc_node, dof)) {
+                                if let Some(&(prev, first_bc)) = assigned.get(&(eff_node, dof)) {
                                     if (prev - 0.0).abs() > DISPLACEMENT_CONFLICT_TOL {
                                         let entry = conflicts_by_bc.entry(bc_name.as_str()).or_default();
-                                        entry.0.insert((fc_node, dof));
+                                        entry.0.insert((eff_node, dof));
                                         entry.1.insert(first_bc);
                                     }
                                 } else {
-                                    assigned.insert((fc_node, dof), (0.0, bc_name.as_str()));
+                                    assigned.insert((eff_node, dof), (0.0, bc_name.as_str()));
                                 }
                             }
                         }
@@ -875,17 +887,18 @@ fn check_resolved_step_and_crack(
                     }
                     if let Some(rset) = resolved.sets.get(set_name) {
                         for &fc_node in &rset.nodes {
+                            let eff_node = collapse_map.get(&fc_node).copied().unwrap_or(fc_node);
                             for dof in 0..3 {
                                 if let Some(val) = values.get(dof).and_then(|v| *v) {
                                     has_constraints = true;
-                                    if let Some(&(prev, first_bc)) = assigned.get(&(fc_node, dof)) {
+                                    if let Some(&(prev, first_bc)) = assigned.get(&(eff_node, dof)) {
                                         if (prev - val).abs() > DISPLACEMENT_CONFLICT_TOL {
                                             let entry = conflicts_by_bc.entry(bc_name.as_str()).or_default();
-                                            entry.0.insert((fc_node, dof));
+                                            entry.0.insert((eff_node, dof));
                                             entry.1.insert(first_bc);
                                         }
                                     } else {
-                                        assigned.insert((fc_node, dof), (val, bc_name.as_str()));
+                                        assigned.insert((eff_node, dof), (val, bc_name.as_str()));
                                     }
                                 }
                             }
@@ -896,15 +909,16 @@ fn check_resolved_step_and_crack(
                     if let Some(rset) = resolved.sets.get(set_name) {
                         if let Some(axis) = plane.axis() {
                             for &fc_node in &rset.nodes {
+                                let eff_node = collapse_map.get(&fc_node).copied().unwrap_or(fc_node);
                                 has_constraints = true;
-                                if let Some(&(prev, first_bc)) = assigned.get(&(fc_node, axis)) {
+                                if let Some(&(prev, first_bc)) = assigned.get(&(eff_node, axis)) {
                                     if (prev - 0.0).abs() > DISPLACEMENT_CONFLICT_TOL {
                                         let entry = conflicts_by_bc.entry(bc_name.as_str()).or_default();
-                                        entry.0.insert((fc_node, axis));
+                                        entry.0.insert((eff_node, axis));
                                         entry.1.insert(first_bc);
                                     }
                                 } else {
-                                    assigned.insert((fc_node, axis), (0.0, bc_name.as_str()));
+                                    assigned.insert((eff_node, axis), (0.0, bc_name.as_str()));
                                 }
                             }
                         } else if plane.unit_normal().is_some() && !rset.nodes.is_empty() {
@@ -2064,5 +2078,76 @@ mod tests {
         let r_budget = validate_model(&model, Some("NLBig"), Some(&budget_crack), None, CheckScope::Export);
         assert!(r_budget.ready, "{r_budget:?}");
         assert!(r_budget.diagnostics.iter().any(|d| d.code == "warp3d.domain_budget_exceeded"), "{r_budget:?}");
+    }
+
+    #[test]
+    fn tied_tip_collapse_warns_and_detects_conflicting_collapsed_bcs() {
+        let mut model = Model::default();
+        // Minimal Hex8 with a coincident duplicate node 9 at node 1's coordinates.
+        for (id, xyz) in [
+            (1u32, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+            (9, [0.0, 0.0, 0.0]),
+        ] {
+            model.set_node(id, xyz).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("crack_front", Set { nodes: vec![1, 5], ..Set::default() }).unwrap();
+        model.add_set("crack_tip_tied", Set { nodes: vec![1, 5, 9], ..Set::default() }).unwrap();
+        model.add_set("fix_canon", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model.add_set("disp_dup", Set { nodes: vec![9], ..Set::default() }).unwrap();
+        model.add_set("top", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
+        model.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 2.0e11, poisson: 0.3 }), ..Default::default() }).unwrap();
+        model
+            .add_section(
+                "solid",
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            )
+            .unwrap();
+        model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix_canon".into()) }).unwrap();
+        model
+            .add_boundary_condition(
+                "dup_match",
+                BoundaryCondition::Displacement { target: Target::Set("disp_dup".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "dup_conflict",
+                BoundaryCondition::Displacement { target: Target::Set("disp_dup".into()), values: [Some(0.01), None, None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_load("pull", Load::Force { target: Target::Set("top".into()), vector: [0.0, 0.0, 100.0], distribution: Default::default() })
+            .unwrap();
+
+        let mut step_ok = Step::new("Match", Procedure::Static {});
+        step_ok.boundary_conditions.insert("clamp".into());
+        step_ok.boundary_conditions.insert("dup_match".into());
+        step_ok.loads.insert("pull".into());
+        model.add_step(step_ok, None).unwrap();
+
+        let mut step_bad = Step::new("Conflict", Procedure::Static {});
+        step_bad.boundary_conditions.insert("clamp".into());
+        step_bad.boundary_conditions.insert("dup_conflict".into());
+        step_bad.loads.insert("pull".into());
+        model.add_step(step_bad, None).unwrap();
+
+        // Matching BC on collapsed node is ready and emits export-only warning even with crack=None.
+        let r_ok = validate_model(&model, Some("Match"), None, None, CheckScope::Export);
+        assert!(r_ok.ready, "{r_ok:?}");
+        assert!(r_ok.diagnostics.iter().any(|d| d.code == "warp3d.tied_tip_export_only"), "{r_ok:?}");
+
+        // Conflicting prescribed displacement on collapsed duplicate node is rejected.
+        let r_bad = validate_model(&model, Some("Conflict"), None, None, CheckScope::Export);
+        assert!(!r_bad.ready, "{r_bad:?}");
+        assert!(r_bad.diagnostics.iter().any(|d| d.code == "warp3d.conflicting_displacement"), "{r_bad:?}");
     }
 }

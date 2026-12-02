@@ -27,7 +27,7 @@ pub(crate) mod wedge6;
 use std::collections::BTreeMap;
 
 use fieldcraft_model::units::Preset;
-use fieldcraft_model::{ElementKind, Model};
+use fieldcraft_model::{ElementKind, Model, Resolved};
 use fieldcraft_solver::StaticResult;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -89,6 +89,8 @@ pub struct LabelMap {
     pub fc_elem_to_warp: BTreeMap<u32, u32>,
     /// 0-indexed lookup: `warp_elem_to_fc[(warp_id - 1) as usize] == fc_label`.
     pub warp_elem_to_fc: Vec<u32>,
+    /// Collapsed duplicate FieldCraft node label -> canonical `crack_front` FieldCraft node label.
+    pub collapsed_to_canonical: BTreeMap<u32, u32>,
 }
 
 fn kind_rank(kind: ElementKind) -> u8 {
@@ -109,12 +111,45 @@ impl LabelMap {
     /// Elements are grouped by `(kind_rank, section_name, fc_label)` so elements sharing a type
     /// and section form contiguous 1..=E ranges for WARP3D's `blocking automatic`.
     pub fn from_model(model: &Model) -> Self {
+        Self::from_model_with_collapse(model, &BTreeMap::new())
+    }
+
+    /// Build a deterministic label mapping for `model`, collapsing duplicate FieldCraft nodes in
+    /// `collapse_map` (`dup_fc -> canon_fc`) onto their canonical `crack_front` WARP3D node ID.
+    ///
+    /// Active (non-collapsed) nodes receive contiguous 1-based WARP3D IDs `1..=N_active`.
+    pub fn from_model_with_collapse(model: &Model, collapse_map: &BTreeMap<u32, u32>) -> Self {
         let mut fc_node_to_warp = BTreeMap::new();
         let mut warp_node_to_fc = Vec::with_capacity(model.nodes().len());
-        for (idx, &fc_label) in model.nodes().keys().enumerate() {
-            let warp_id = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        let mut collapsed_to_canonical = BTreeMap::new();
+
+        // First pass: assign contiguous WARP3D IDs to active (non-collapsed) nodes, or nodes whose
+        // canonical target is missing/self-referential.
+        let mut deferred: Vec<(u32, u32)> = Vec::new();
+        for &fc_label in model.nodes().keys() {
+            if let Some(&canon_fc) = collapse_map.get(&fc_label)
+                && canon_fc != fc_label
+                && model.node(canon_fc).is_some()
+                && !collapse_map.contains_key(&canon_fc)
+            {
+                deferred.push((fc_label, canon_fc));
+                continue;
+            }
+            let warp_id = u32::try_from(warp_node_to_fc.len() + 1).unwrap_or(u32::MAX);
             fc_node_to_warp.insert(fc_label, warp_id);
             warp_node_to_fc.push(fc_label);
+        }
+
+        // Second pass: map collapsed duplicate nodes to their canonical node's WARP3D ID.
+        for (dup_fc, canon_fc) in deferred {
+            if let Some(&canon_warp) = fc_node_to_warp.get(&canon_fc) {
+                fc_node_to_warp.insert(dup_fc, canon_warp);
+                collapsed_to_canonical.insert(dup_fc, canon_fc);
+            } else {
+                let warp_id = u32::try_from(warp_node_to_fc.len() + 1).unwrap_or(u32::MAX);
+                fc_node_to_warp.insert(dup_fc, warp_id);
+                warp_node_to_fc.push(dup_fc);
+            }
         }
 
         let mut elem_to_section: BTreeMap<u32, &str> = BTreeMap::new();
@@ -144,8 +179,101 @@ impl LabelMap {
             warp_elem_to_fc.push(fc_label);
         }
 
-        Self { fc_node_to_warp, warp_node_to_fc, fc_elem_to_warp, warp_elem_to_fc }
+        Self { fc_node_to_warp, warp_node_to_fc, fc_elem_to_warp, warp_elem_to_fc, collapsed_to_canonical }
     }
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Compute the deterministic `dup_fc -> canon_fc` collapse map for WARP3D Fig. 4.8b tied-tip export.
+///
+/// Active whenever both canonical sets `crack_tip_tied` and `crack_front` exist and are non-empty,
+/// regardless of whether `crack_front` domain output is requested. Coincident nodes in
+/// `crack_tip_tied` within `1e-12 * L_edge` of a `crack_front` node are mapped onto that
+/// canonical `crack_front` node.
+pub fn compute_tied_tip_collapse(model: &Model, resolved: &Resolved) -> BTreeMap<u32, u32> {
+    let (Some(tied_set), Some(front_set)) = (resolved.sets.get("crack_tip_tied"), resolved.sets.get("crack_front")) else {
+        return BTreeMap::new();
+    };
+    if tied_set.nodes.is_empty() || front_set.nodes.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let front_unique: std::collections::BTreeSet<u32> = front_set.nodes.iter().copied().collect();
+    let front_coords: Vec<(u32, [f64; 3])> = front_unique.iter().filter_map(|&nid| model.node(nid).map(|n| (nid, n.xyz))).collect();
+    if front_coords.is_empty() {
+        return BTreeMap::new();
+    }
+
+    // Minimum positive distance between distinct crack-front nodes; fall back to element edges
+    // touching `crack_front` if the front has fewer than 2 distinct positions.
+    let mut l_edge = f64::INFINITY;
+    for i in 0..front_coords.len() {
+        for j in (i + 1)..front_coords.len() {
+            let d = dist3(front_coords[i].1, front_coords[j].1);
+            if d.is_finite() && d > 0.0 && d < l_edge {
+                l_edge = d;
+            }
+        }
+    }
+    if !l_edge.is_finite() {
+        for elem in model.elements().values() {
+            if elem.nodes.iter().any(|nid| front_unique.contains(nid)) {
+                for i in 0..elem.nodes.len() {
+                    let Some(pi) = model.node(elem.nodes[i]).map(|n| n.xyz) else {
+                        continue;
+                    };
+                    for &nj in elem.nodes.iter().skip(i + 1) {
+                        let Some(pj) = model.node(nj).map(|n| n.xyz) else {
+                            continue;
+                        };
+                        let d = dist3(pi, pj);
+                        if d.is_finite() && d > 0.0 && d < l_edge {
+                            l_edge = d;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !l_edge.is_finite() || l_edge <= 0.0 {
+        return BTreeMap::new();
+    }
+
+    /// Relative coincidence tolerance for tied-tip node collapse onto `crack_front`.
+    const TIED_TIP_REL_TOL: f64 = 1.0e-12; // unit-factors: relative coincidence tolerance scaled by L_edge
+    let tol = TIED_TIP_REL_TOL * l_edge;
+    let mut collapse = BTreeMap::new();
+    for &dup_fc in &tied_set.nodes {
+        if front_unique.contains(&dup_fc) {
+            continue;
+        }
+        let Some(dup_xyz) = model.node(dup_fc).map(|n| n.xyz) else {
+            continue;
+        };
+        let mut best: Option<(u32, f64)> = None;
+        for &(canon_fc, canon_xyz) in &front_coords {
+            let d = dist3(dup_xyz, canon_xyz);
+            if d.is_finite() && d <= tol {
+                match best {
+                    None => best = Some((canon_fc, d)),
+                    Some((prev_fc, prev_d)) if d < prev_d || (d == prev_d && canon_fc < prev_fc) => {
+                        best = Some((canon_fc, d));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((canon_fc, _)) = best {
+            collapse.insert(dup_fc, canon_fc);
+        }
+    }
+    collapse
 }
 
 /// Maximum rings allowed per WARP3D crack-front domain (`1..=64`).
@@ -349,5 +477,53 @@ mod tests {
         assert_eq!(map.fc_elem_to_warp.get(&30), Some(&2));
         assert_eq!(map.fc_elem_to_warp.get(&25), Some(&3));
         assert_eq!(map.fc_elem_to_warp.get(&20), Some(&4));
+    }
+
+    #[test]
+    fn tied_tip_collapse_compacts_ids_and_maps_duplicates_to_canonical_front() {
+        let mut model = Model::default();
+        // Front nodes 1 (z=0), 2 (z=1); coincident duplicates 10 (at z=0), 20 (at z=1); non-tip nodes 30, 31.
+        model.set_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.set_node(2, [0.0, 0.0, 1.0]).unwrap();
+        model.set_node(10, [0.0, 0.0, 0.0]).unwrap();
+        model.set_node(20, [0.0, 0.0, 1.0]).unwrap();
+        model.set_node(30, [1.0, 0.0, 0.0]).unwrap();
+        model.set_node(31, [0.0, 1.0, 0.0]).unwrap();
+        model.set_element(1, ElementKind::Tet4, vec![1, 30, 31, 2]).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("crack_front", Set { nodes: vec![1, 2], ..Set::default() }).unwrap();
+        model.add_set("crack_tip_tied", Set { nodes: vec![1, 2, 10, 20], ..Set::default() }).unwrap();
+        model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 2.0e11, poisson: 0.3 }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "solid",
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            )
+            .unwrap();
+        model.add_step(fieldcraft_model::Step::new("Load", fieldcraft_model::Procedure::Static {}), None).unwrap();
+
+        let resolved = model.resolve().unwrap();
+        let collapse = compute_tied_tip_collapse(&model, &resolved);
+        assert_eq!(collapse.get(&10), Some(&1));
+        assert_eq!(collapse.get(&20), Some(&2));
+        assert_eq!(collapse.len(), 2);
+
+        let map = LabelMap::from_model_with_collapse(&model, &collapse);
+        assert_eq!(map.warp_node_to_fc, vec![1, 2, 30, 31]);
+        assert_eq!(map.fc_node_to_warp.get(&1), Some(&1));
+        assert_eq!(map.fc_node_to_warp.get(&10), Some(&1));
+        assert_eq!(map.fc_node_to_warp.get(&2), Some(&2));
+        assert_eq!(map.fc_node_to_warp.get(&20), Some(&2));
+        assert_eq!(map.fc_node_to_warp.get(&30), Some(&3));
+        assert_eq!(map.fc_node_to_warp.get(&31), Some(&4));
+        assert_eq!(map.collapsed_to_canonical, collapse);
     }
 }
