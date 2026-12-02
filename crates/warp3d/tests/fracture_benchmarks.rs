@@ -1362,6 +1362,8 @@ fn live_nonlinear_epfm_sparse_rings_step1_guard_and_api579_fad() {
         fad: Some(FadConfig {
             option: FadOption::Option1,
             option2_curve: Option2Curve::ModelMaterial,
+            elastic_step: None,
+            elastic_load_scale: None,
             lr_input: LrInput::DirectLoadRatio { l_r_full: 0.72 },
             toughness: ToughnessInput::KMat { value: 120.0e6 },
             kr_source: KrSource::Auto,
