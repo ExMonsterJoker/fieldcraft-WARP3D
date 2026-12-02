@@ -279,6 +279,7 @@ struct FfsTextBuffers {
     j_ic: String,
     ramberg_alpha: String,
     ramberg_n: String,
+    elastic_load_scale: String,
     sigma_ys: String,
     sigma_uts: String,
     l_r_max: String,
@@ -303,6 +304,8 @@ pub struct FfsState {
     pub option2_source: Option2SourceChoice,
     pub ramberg_alpha: Option<f64>,
     pub ramberg_n: Option<f64>,
+    pub elastic_step: Option<String>,
+    pub elastic_load_scale: Option<f64>,
     pub lr_mode: LrModeChoice,
     pub sigma_ref_full_si: Option<f64>,
     pub l_r_full: Option<f64>,
@@ -342,6 +345,8 @@ impl Default for FfsState {
             option2_source: Option2SourceChoice::ModelMaterial,
             ramberg_alpha: Some(1.0),
             ramberg_n: Some(5.0),
+            elastic_step: None,
+            elastic_load_scale: None,
             lr_mode: LrModeChoice::ReferenceStress,
             sigma_ref_full_si: None,
             l_r_full: None,
@@ -413,6 +418,7 @@ impl FfsState {
         self.buffers.j_ic = fmt_qty(Quantity::ForcePerLength, self.j_ic_si);
         self.buffers.ramberg_alpha = fmt_opt(self.ramberg_alpha);
         self.buffers.ramberg_n = fmt_opt(self.ramberg_n);
+        self.buffers.elastic_load_scale = fmt_opt(self.elastic_load_scale);
         self.buffers.sigma_ys = fmt_qty(Quantity::Pressure, self.sigma_ys_si);
         self.buffers.sigma_uts = fmt_qty(Quantity::Pressure, self.sigma_uts_si);
         self.buffers.l_r_max = fmt_opt(self.l_r_max);
@@ -446,6 +452,7 @@ impl FfsState {
             json!(match self.fad_option {
                 FadOption::Option1 => "option1",
                 FadOption::Option2 => "option2",
+                FadOption::Option3 => "option3",
             }),
         );
         fad.insert("option2_source".into(), json!(self.option2_source.as_str()));
@@ -456,6 +463,14 @@ impl FfsState {
                     fad.insert("ramberg_n".into(), json!(n));
                 }
                 _ => incomplete = true,
+            }
+        }
+        if self.fad_option == FadOption::Option3
+            && let Some(es) = self.elastic_step.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            fad.insert("elastic_step".into(), json!(es));
+            if let Some(scale) = self.elastic_load_scale.filter(|x| x.is_finite()) {
+                fad.insert("elastic_load_scale".into(), json!(scale));
             }
         }
 
@@ -503,7 +518,14 @@ impl FfsState {
             },
         }
 
-        fad.insert("kr_source".into(), json!(kr_source_str(self.kr_source)));
+        let kr_src_effective = if self.fad_option == FadOption::Option3 {
+            KrSource::ElasticJe
+        } else if self.kr_source == KrSource::ElasticJe {
+            KrSource::Auto
+        } else {
+            self.kr_source
+        };
+        fad.insert("kr_source".into(), json!(kr_source_str(kr_src_effective)));
         match self.station_mode {
             StationModeChoice::Governing => {
                 fad.insert("station_mode".into(), json!("governing"));
@@ -658,6 +680,7 @@ fn kr_source_str(k: KrSource) -> &'static str {
         KrSource::LinearScaledStep1Ki => "linear_scaled_step1_ki",
         KrSource::KjPlaneStrain => "kj_plane_strain",
         KrSource::KjPlaneStress => "kj_plane_stress",
+        KrSource::ElasticJe => "elastic_je",
     }
 }
 
@@ -668,6 +691,7 @@ fn kr_source_label(k: KrSource) -> &'static str {
         KrSource::LinearScaledStep1Ki => "Scaled Step-1 K_I",
         KrSource::KjPlaneStrain => "K_J (plane strain)",
         KrSource::KjPlaneStress => "K_J (plane stress)",
+        KrSource::ElasticJe => "Elastic J_e (Option 3)",
     }
 }
 
@@ -727,7 +751,7 @@ fn prepare_and_evaluate(
     plot: &Plot,
     state: &mut FfsState,
     require_fad: bool,
-) -> (Option<FfsMaterialDefaults>, Vec<String>, Value, bool) {
+) -> (Option<FfsMaterialDefaults>, Vec<String>, Vec<String>, Value, bool) {
     state.sync_buffers(&plot.units);
     if require_fad || app.ui.show_fad {
         state.fad_enabled = true;
@@ -741,6 +765,12 @@ fn prepare_and_evaluate(
 
     let defaults = fieldcraft_engine::ffs::material_defaults(&app.session, &plot.view.step);
     let bc_sets = fieldcraft_engine::ffs::reaction_bc_sets(&app.session, &plot.view.step);
+    let elastic_steps = fieldcraft_engine::ffs::elastic_reference_steps(&app.session, &plot.view.step);
+    if let Some(es) = state.elastic_step.as_deref()
+        && !elastic_steps.iter().any(|s| s == es)
+    {
+        state.elastic_step = None;
+    }
     if state.bc_set.is_empty()
         && let Some(first) = bc_sets.first()
     {
@@ -786,7 +816,7 @@ fn prepare_and_evaluate(
     }
 
     let session_export_params = app.session.params_with_units("results.ffs", &params);
-    (defaults, bc_sets, session_export_params, fad_incomplete)
+    (defaults, bc_sets, elastic_steps, session_export_params, fad_incomplete)
 }
 
 fn draw_jump_banner(ui: &mut egui::Ui, report: &FfsReport, t: &Tokens, sync_frame: &mut Option<usize>) {
@@ -884,7 +914,7 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
         }
 
         let mut state = app.ffs.take().unwrap_or_default();
-        let (_, _, session_export_params, _) = prepare_and_evaluate(app, &plot, &mut state, false);
+        let (_, _, _, session_export_params, _) = prepare_and_evaluate(app, &plot, &mut state, false);
 
         let mut export_params: Option<Value> = None;
         let mut clicked_station: Option<StationProfile> = None;
@@ -983,7 +1013,7 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
-/// Dockable API 579-1 Option 1 / Option 2 Failure Assessment Diagram (FAD) panel body.
+/// Dockable API 579-1 Option 1 / 2 / 3 Failure Assessment Diagram (FAD) panel body.
 pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
     let Some(plot) = app.plot() else { return };
     egui::ScrollArea::vertical().id_salt("fc_fad_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -992,7 +1022,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
         }
 
         let mut state = app.ffs.take().unwrap_or_default();
-        let (defaults, bc_sets, session_export_params, fad_incomplete) = prepare_and_evaluate(app, &plot, &mut state, true);
+        let (defaults, bc_sets, elastic_steps, session_export_params, fad_incomplete) = prepare_and_evaluate(app, &plot, &mut state, true);
 
         let mut export_params: Option<Value> = None;
         let mut clicked_station: Option<StationProfile> = None;
@@ -1031,7 +1061,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 if wide {
                     ui.columns(2, |cols| {
                         if let Some((left, right)) = cols.split_first_mut() {
-                            draw_fad_inputs(left, &mut state, defaults.as_ref(), &bc_sets, &plot.units, t);
+                            draw_fad_inputs(left, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                             if let Some(right) = right.first_mut() {
                                 draw_fad_chart_pane(
                                     right,
@@ -1048,7 +1078,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                         }
                     });
                 } else {
-                    draw_fad_inputs(ui, &mut state, defaults.as_ref(), &bc_sets, &plot.units, t);
+                    draw_fad_inputs(ui, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                     ui.separator();
                     draw_fad_chart_pane(ui, &mut state, report, &plot.units, fad_incomplete, chart_height, t, &mut clicked_station, &mut sync_frame);
                 }
@@ -1701,6 +1731,7 @@ fn draw_fad_inputs(
     state: &mut FfsState,
     defaults: Option<&FfsMaterialDefaults>,
     bc_sets: &[String],
+    elastic_steps: &[String],
     units: &DisplaySystem,
     t: &Tokens,
 ) {
@@ -1709,13 +1740,14 @@ fn draw_fad_inputs(
     let f_unit = units.symbol(Quantity::Force);
     let j_unit = units.symbol(Quantity::ForcePerLength);
 
-    ui.label(RichText::new("API 579-1 Option 1 / Option 2 FAD").strong());
+    ui.label(RichText::new("API 579-1 Option 1 / 2 / 3 FAD").strong());
 
     egui::Grid::new("fc_ffs_fad_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
         ui.label(RichText::new("Option").small().color(t.text_dim));
         ui.horizontal(|ui| {
             ui.selectable_value(&mut state.fad_option, FadOption::Option1, "Option 1");
             ui.selectable_value(&mut state.fad_option, FadOption::Option2, "Option 2");
+            ui.selectable_value(&mut state.fad_option, FadOption::Option3, "Option 3");
         });
         ui.end_row();
 
@@ -1733,6 +1765,24 @@ fn draw_fad_inputs(
                     plain_num_input(ui, "α", &mut state.buffers.ramberg_alpha, &mut state.ramberg_alpha, 56.0);
                     plain_num_input(ui, "n", &mut state.buffers.ramberg_n, &mut state.ramberg_n, 56.0);
                 });
+                ui.end_row();
+            }
+        }
+
+        if state.fad_option == FadOption::Option3 {
+            ui.label(RichText::new("Elastic step").small().color(t.text_dim));
+            let estep_label = state.elastic_step.as_deref().unwrap_or("(Single-run Step 1)");
+            egui::ComboBox::from_id_salt("fc_ffs_opt3_estep").selected_text(estep_label).width(156.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.elastic_step, None, "(Single-run Step 1)");
+                for step_name in elastic_steps {
+                    ui.selectable_value(&mut state.elastic_step, Some(step_name.clone()), step_name.as_str());
+                }
+            });
+            ui.end_row();
+
+            if state.elastic_step.is_some() {
+                ui.label(RichText::new("Load scale s").small().color(t.text_dim));
+                plain_num_input(ui, "auto", &mut state.buffers.elastic_load_scale, &mut state.elastic_load_scale, 120.0);
                 ui.end_row();
             }
         }
@@ -1806,11 +1856,28 @@ fn draw_fad_inputs(
         |ui| {
             egui::Grid::new("fc_ffs_adv_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
                 ui.label(RichText::new("K_r source").small().color(t.text_dim));
-                egui::ComboBox::from_id_salt("fc_ffs_kr_src").selected_text(kr_source_label(state.kr_source)).width(168.0).show_ui(ui, |ui| {
-                    for ks in [KrSource::Auto, KrSource::ElasticKi, KrSource::LinearScaledStep1Ki, KrSource::KjPlaneStrain, KrSource::KjPlaneStress] {
-                        ui.selectable_value(&mut state.kr_source, ks, kr_source_label(ks));
-                    }
-                });
+                if state.fad_option == FadOption::Option3 {
+                    ui.add_enabled_ui(false, |ui| {
+                        let mut locked = KrSource::ElasticJe;
+                        egui::ComboBox::from_id_salt("fc_ffs_kr_src_opt3").selected_text(kr_source_label(KrSource::ElasticJe)).width(168.0).show_ui(
+                            ui,
+                            |ui| {
+                                ui.selectable_value(&mut locked, KrSource::ElasticJe, kr_source_label(KrSource::ElasticJe));
+                            },
+                        );
+                    })
+                    .response
+                    .on_disabled_hover_text("Option 3 FAD locks K_r to sqrt(E' J_e) / K_mat so K_r <= sqrt(J_e / J_ep) <=> J_ep <= J_mat");
+                } else {
+                    let display_kr = if state.kr_source == KrSource::ElasticJe { KrSource::Auto } else { state.kr_source };
+                    egui::ComboBox::from_id_salt("fc_ffs_kr_src").selected_text(kr_source_label(display_kr)).width(168.0).show_ui(ui, |ui| {
+                        for ks in
+                            [KrSource::Auto, KrSource::ElasticKi, KrSource::LinearScaledStep1Ki, KrSource::KjPlaneStrain, KrSource::KjPlaneStress]
+                        {
+                            ui.selectable_value(&mut state.kr_source, ks, kr_source_label(ks));
+                        }
+                    });
+                }
                 ui.end_row();
 
                 ui.label(RichText::new("Station mode").small().color(t.text_dim));
@@ -2382,7 +2449,7 @@ mod tests {
             let mut texts = Vec::new();
             collect_texts(&out.shapes, &mut texts);
             assert!(texts.iter().any(|t| t.contains("FFS Assessment")), "ffs={:?} {texts:?}", app.layout.get("ffs"));
-            assert!(texts.iter().any(|t| t.contains("API 579-1 Option 1 / Option 2 FAD")), "{texts:?}");
+            assert!(texts.iter().any(|t| t.contains("API 579-1 Option 1 / 2 / 3 FAD")), "{texts:?}");
             if w >= 1280.0 {
                 assert!(texts.iter().any(|t| t.contains("J-integral along crack front")), "{texts:?}");
             }
@@ -3041,5 +3108,116 @@ mod tests {
         );
         ex_click.textures_delta.clear();
         assert_eq!(app_outer.ffs.as_ref().unwrap().ring_exclusion, RingExclusionChoice::Auto);
+    }
+
+    #[test]
+    fn option3_fad_ui_controls_build_params_and_paired_step_evaluation() {
+        let (mut app, n_a, n_b) = build_fracture_app();
+        // `build_fracture_app` has `Pull` (NonlinearStatic) and `Other` (Static, without fracture data).
+        // Add a paired linear-elastic Static fracture step `Elastic` matching `Pull`'s BCs and loads.
+        app.session
+            .run_script(&json!([
+                {"command": "model.step.create", "params": {"name": "Elastic", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["pull"]}}
+            ]))
+            .unwrap();
+
+        let dir = scratch_dir("opt3-elastic");
+        let n_count = app.session.model.nodes().len();
+        let e_count = app.session.model.elements().len();
+        std::fs::write(dir.join("model.inp"), "! fieldcraft-units: mm-t-s-N-MPa\n").unwrap();
+        let row26 = vec!["0.0"; 26].join(" ");
+        std::fs::write(dir.join("wnd0000001_text"), format!("#\n{}", vec!["0.0 0.0 0.0"; n_count].join("\n"))).unwrap();
+        std::fs::write(dir.join("wnr0000001_text"), format!("#\n{}", vec!["0.0 0.0 0.0"; n_count].join("\n"))).unwrap();
+        std::fs::write(dir.join("wns0000001_text"), format!("#\n{}", vec![row26.as_str(); n_count].join("\n"))).unwrap();
+        std::fs::write(dir.join("wes0000001_text"), format!("#\n{}", vec![row26.as_str(); e_count].join("\n"))).unwrap();
+        let elastic_dom = |id: &str, node: u32, j_val: f64| -> String {
+            let (j1, j2, j3) = (j_val * 0.85, j_val, j_val * 1.02);
+            format!(
+                "\
+ loading: pull  step: 1
+     Domain definition:  {id}
+
+        Number of front nodes:    1 Nodes on front:
+              {node}
+        Direction cosines:   0.000000  1.000000  0.000000
+        Tangent vector direction cosines:   0.000000  0.000000  1.000000
+        Front order:  1     Verify front: T Domain type:  4
+     ** end of domain definition **
+
+                         domain-integral post-processing
+                         -------------------------------
+ step:     1
+ domain id: {id}
+ area under q along front:        2.500000E+01
+
+                                             J-integral components
+                                          ===========================
+ domain        dm1          dm2          dm3          dm4          dm5          dm6          dm7          dm8       total J   killed ele
+     1     {j1:.4E}   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   {j1:.4E}   (  0)
+     2     {j2:.4E}   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   {j2:.4E}   (  0)
+     3     {j3:.4E}   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   0.0000E+00   {j3:.4E}   (  0)
+
+    average:  {j2:.4E}   minimum:  {j1:.4E}   maximum: {j3:.4E}     ({id})
+"
+            )
+        };
+        std::fs::write(dir.join("warp3d.out"), [elastic_dom("cf_0001", n_a, 10.0), elastic_dom("cf_0002", n_b, 16.0)].join("\n")).unwrap();
+        app.session.execute("results.read", &json!({"format": "warp3d", "step": "Elastic", "path": dir.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let plot = app.plot().unwrap();
+        let mut st = FfsState {
+            fad_enabled: true,
+            fad_option: FadOption::Option3,
+            kr_source: KrSource::KjPlaneStrain,
+            sigma_ref_full_si: Some(200.0e6),
+            k_mat_si: Some(120.0e6),
+            ..Default::default()
+        };
+
+        // Mode B (elastic_step = None): locks kr_source to elastic_je and omits elastic_step.
+        let (p_b, inc_b) = st.build_params("Pull", None, &plot.units, true);
+        assert!(!inc_b);
+        assert_eq!(p_b["fad"]["option"], "option3");
+        assert_eq!(p_b["fad"]["kr_source"], "elastic_je");
+        assert!(p_b["fad"].get("elastic_step").is_none());
+
+        // Mode A (elastic_step = Some("Elastic"), elastic_load_scale = Some(1.0)).
+        st.elastic_step = Some("Elastic".into());
+        st.elastic_load_scale = Some(1.0);
+        let (p_a, inc_a) = st.build_params("Pull", None, &plot.units, true);
+        assert!(!inc_a);
+        assert_eq!(p_a["fad"]["elastic_step"], "Elastic");
+        assert_eq!(p_a["fad"]["elastic_load_scale"], 1.0);
+        assert_eq!(p_a["fad"]["kr_source"], "elastic_je");
+
+        // Switching back to Option 1 never leaks `elastic_je` even if kr_source held ElasticJe.
+        st.fad_option = FadOption::Option1;
+        st.kr_source = KrSource::ElasticJe;
+        let (p_1, _) = st.build_params("Pull", None, &plot.units, true);
+        assert_eq!(p_1["fad"]["kr_source"], "auto");
+
+        // Render fad_body under Option 3 Mode A and verify verdict renders cleanly.
+        app.open_fad();
+        {
+            let ffs = app.ffs.as_mut().unwrap();
+            ffs.fad_option = FadOption::Option3;
+            ffs.elastic_step = Some("Elastic".into());
+            ffs.sigma_ref_full_si = Some(200.0e6);
+            ffs.k_mat_si = Some(120.0e6);
+        }
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &Tokens::dark()),
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        collect_texts(&out.shapes, &mut texts);
+        assert!(texts.iter().any(|s| s.contains("ACCEPTABLE") || s.contains("UNACCEPTABLE")), "{texts:?}");
+        let ffs = app.ffs.as_ref().unwrap();
+        assert!(ffs.last_error.is_none(), "{:?}", ffs.last_error);
+        let rep = ffs.report_for("Pull").unwrap();
+        assert_eq!(rep.fad.as_ref().unwrap().option, FadOption::Option3);
     }
 }
