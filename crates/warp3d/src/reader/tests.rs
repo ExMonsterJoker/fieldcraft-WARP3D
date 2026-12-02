@@ -167,7 +167,7 @@ fn roundtrip_hex20_tet4_tet10_bilinear_and_table_mises() {
         )
         .unwrap();
     model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();
-    let mut step = Step::new("Load", Procedure::Static {});
+    let mut step = Step::new("Load", Procedure::NonlinearStatic(fieldcraft_model::NonlinearStatic::default()));
     step.boundary_conditions.insert("clamp".into());
     model.add_step(step, None).unwrap();
 

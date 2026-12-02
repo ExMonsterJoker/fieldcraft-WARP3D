@@ -424,28 +424,33 @@ fn check_sections_and_materials(
                     diags.error("warp3d.unsupported_material", mat_subj.clone(), format!("material `{}` has no elastic properties", sec.material));
                 }
             }
-            match &mat.plastic {
-                None => {}
-                Some(Plastic::Bilinear { hardening, .. }) => {
-                    if *hardening == Hardening::Kinematic {
+            if !is_linear_static {
+                match &mat.plastic {
+                    None => {}
+                    Some(Plastic::Bilinear { hardening, .. }) => {
+                        if *hardening == Hardening::Kinematic {
+                            diags.error(
+                                "warp3d.unsupported_material",
+                                mat_subj,
+                                format!(
+                                    "material `{}` uses kinematic hardening; WARP3D bilinear plasticity supports isotropic hardening",
+                                    sec.material
+                                ),
+                            );
+                        }
+                    }
+                    Some(Plastic::Table { points }) => {
+                        if points.is_empty() {
+                            diags.error("warp3d.unsupported_material", mat_subj, format!("material `{}` has an empty hardening table", sec.material));
+                        }
+                    }
+                    Some(Plastic::JohnsonCook { .. }) => {
                         diags.error(
                             "warp3d.unsupported_material",
                             mat_subj,
-                            format!("material `{}` uses kinematic hardening; WARP3D bilinear plasticity supports isotropic hardening", sec.material),
+                            format!("material `{}` uses Johnson-Cook plasticity, which is not supported in WARP3D static decks", sec.material),
                         );
                     }
-                }
-                Some(Plastic::Table { points }) => {
-                    if points.is_empty() {
-                        diags.error("warp3d.unsupported_material", mat_subj, format!("material `{}` has an empty hardening table", sec.material));
-                    }
-                }
-                Some(Plastic::JohnsonCook { .. }) => {
-                    diags.error(
-                        "warp3d.unsupported_material",
-                        mat_subj,
-                        format!("material `{}` uses Johnson-Cook plasticity, which is not supported in WARP3D static decks", sec.material),
-                    );
                 }
             }
         }
@@ -458,7 +463,7 @@ fn check_sections_and_materials(
                     "warp3d.plasticity_in_static",
                     material_subject(mat_name),
                     format!(
-                        "material `{mat_name}` defines plasticity on mesh elements in linear static step; WARP3D solves only 1 increment without load stepping (consider nonlinear_static)"
+                        "material `{mat_name}` defines plasticity on mesh elements, which is ignored in linear static step (use `nonlinear_static` for elastic-plastic response)"
                     ),
                 );
             }
@@ -1407,7 +1412,9 @@ pub fn quick_note(model: &Model, step: Option<&str>, crack_set: Option<&str>, cr
 
     let step_tag = step_name.map(|n| format!("step `{n}`")).unwrap_or_else(|| "no resolved step".into());
     let summary = if has_plastic_in_static && problems.is_empty() {
-        format!("WARP3D ({step_tag}): plastic material runs 1 increment in `Static`; run Check WARP3D Model for full mesh check")
+        format!(
+            "WARP3D ({step_tag}): plasticity is ignored in linear `Static` (use `nonlinear_static` for elastic-plastic response); run Check WARP3D Model for full mesh check"
+        )
     } else {
         format!("WARP3D ({step_tag}): run Check WARP3D Model for full mesh and crack-front checks")
     };
@@ -1683,7 +1690,50 @@ mod tests {
             )
             .unwrap();
         let report_used = validate_model(&model, None, None, None, CheckScope::Export);
-        assert!(report_used.diagnostics.iter().any(|d| d.code == "warp3d.plasticity_in_static" && d.subject == "material `Steel`"));
+        let warn = report_used.diagnostics.iter().find(|d| d.code == "warp3d.plasticity_in_static" && d.subject == "material `Steel`").unwrap();
+        assert!(warn.message.contains("ignored") && warn.message.contains("nonlinear_static"), "{}", warn.message);
+    }
+
+    #[test]
+    fn static_step_allows_unsupported_plasticity_variants_with_warning() {
+        let variants = [
+            Plastic::Bilinear { yield_stress: 2.0e8, hardening_modulus: 1.0e9, hardening: Hardening::Kinematic },
+            Plastic::JohnsonCook {
+                a: 2.0e8,
+                b: 1.0e8,
+                n: 0.2,
+                c: 0.0,
+                m: 1.0,
+                reference_strain_rate: 1.0,
+                room_temperature: 293.15,
+                melt_temperature: 1700.0,
+                specific_heat: None,
+                taylor_quinney: 0.9,
+            },
+        ];
+
+        for plastic in variants {
+            let mut model = unit_hex8_base();
+            model
+                .replace_material(
+                    "Steel",
+                    Material { elastic: Some(Elastic::Isotropic { young: 2.0e11, poisson: 0.3 }), plastic: Some(plastic), ..Default::default() },
+                )
+                .unwrap();
+            let mut nl = Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic::default()));
+            nl.boundary_conditions.insert("clamp".into());
+            nl.loads.insert("pull".into());
+            model.add_step(nl, None).unwrap();
+
+            let r_static = validate_model(&model, Some("Pull"), None, None, CheckScope::Export);
+            assert!(r_static.ready, "{r_static:?}");
+            assert!(!r_static.diagnostics.iter().any(|d| d.code == "warp3d.unsupported_material"), "{r_static:?}");
+            assert!(r_static.diagnostics.iter().any(|d| d.code == "warp3d.plasticity_in_static"), "{r_static:?}");
+
+            let r_nl = validate_model(&model, Some("NL"), None, None, CheckScope::Export);
+            assert!(!r_nl.ready, "{r_nl:?}");
+            assert!(r_nl.diagnostics.iter().any(|d| d.code == "warp3d.unsupported_material"), "{r_nl:?}");
+        }
     }
 
     #[test]
