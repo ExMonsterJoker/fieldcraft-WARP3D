@@ -528,8 +528,26 @@ pub(super) fn resolve_auto_crack_front(
                 && name.strip_prefix("crack_ring_").is_some_and(|rest| !rest.is_empty() && rest.parse::<usize>().is_ok_and(|n| n >= 1))
         })
         .count();
-    let rings = if ring_count == 0 { 4 } else { ring_count.clamp(1, 64) };
-    let ring_start = if rings >= 2 { 2 } else { 1 };
+    let target_step_name = p
+        .get("step")
+        .and_then(|v| v.as_str())
+        .or_else(|| p.get("steps").and_then(|v| v.as_array()).and_then(|arr| arr.first()).and_then(|v| v.as_str()));
+    let is_nonlinear = match target_step_name {
+        Some(name) => s.model.step(name).is_some_and(|st| matches!(st.procedure, fieldcraft_model::Procedure::NonlinearStatic(_))),
+        None if s.model.steps().len() == 1 => {
+            s.model.steps().first().is_some_and(|st| matches!(st.procedure, fieldcraft_model::Procedure::NonlinearStatic(_)))
+        }
+        None => false,
+    };
+    let (rings, ring_start) = if is_nonlinear && ring_count >= 5 {
+        // Leave `rings`/`ring_start` unset so `fieldcraft_warp3d` expands EPFM domains to 1-10
+        // when mesh depth allows, keeping inner near-tip rings excluded at evaluation time.
+        (None, Some(1))
+    } else {
+        let rings = if ring_count == 0 { 4 } else { ring_count.clamp(1, 64) };
+        let ring_start = if rings >= 2 { 2 } else { 1 };
+        (Some(rings), Some(ring_start))
+    };
     let symmetric = s.model.set("sym_crack_plane").is_some();
 
     Ok((
@@ -537,8 +555,8 @@ pub(super) fn resolve_auto_crack_front(
             set: "crack_front".to_string(),
             normal: None,
             symmetric: Some(symmetric),
-            rings: Some(rings),
-            ring_start: Some(ring_start),
+            rings,
+            ring_start,
             interaction_integral: None,
             interaction_stress_state: None,
             function_type: Default::default(),

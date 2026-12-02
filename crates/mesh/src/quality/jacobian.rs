@@ -495,10 +495,7 @@ pub fn is_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> bool {
     if xyz.len() != 20 {
         return false;
     }
-    let l_edge = HEX_EDGES
-        .iter()
-        .map(|&(a, b)| dist3(xyz[a], xyz[b]))
-        .fold(0.0_f64, f64::max);
+    let l_edge = HEX_EDGES.iter().map(|&(a, b)| dist3(xyz[a], xyz[b])).fold(0.0_f64, f64::max);
     if !l_edge.is_finite() || l_edge <= 0.0 {
         return false;
     }
@@ -530,11 +527,7 @@ pub fn is_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> bool {
         }
         let d02 = [o2[0] - o0[0], o2[1] - o0[1], o2[2] - o0[2]];
         let d13 = [o3[0] - o1[0], o3[1] - o1[1], o3[2] - o1[2]];
-        let cross = [
-            d02[1] * d13[2] - d02[2] * d13[1],
-            d02[2] * d13[0] - d02[0] * d13[2],
-            d02[0] * d13[1] - d02[1] * d13[0],
-        ];
+        let cross = [d02[1] * d13[2] - d02[2] * d13[1], d02[2] * d13[0] - d02[0] * d13[2], d02[0] * d13[1] - d02[1] * d13[0]];
         let area = 0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
         if area > tol * tol {
             return true;
