@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_model::{Element, ElementKind, Model, check_coordinates};
 
-use super::{ElementQuality, JacobianCheck, Metric, Validity, element_quality, element_validity, is_measured};
+use super::{ElementQuality, JacobianCheck, Metric, Validity, element_quality, element_validity, is_collapsed_hex20_wedge, is_measured};
 use crate::{Error, Result};
 
 /// The volume gate's tolerance: the mesh's volume matches the boundary's within this fraction.
@@ -38,6 +38,8 @@ pub struct QualityReport {
     pub skipped: Vec<(ElementKind, usize)>,
     /// Solids proven valid.
     pub valid: usize,
+    /// Valid collapsed `Hex20` crack-tip wedges (subset of `valid`).
+    pub collapsed_wedges: usize,
     pub invalid: Vec<u32>,
     pub undetermined: Vec<u32>,
     /// Total signed volume of the solids and total area of the shells.
@@ -80,6 +82,7 @@ pub fn quality_report(model: &Model, labels: Option<&[u32]>, bins: usize) -> Res
         measured: 0,
         skipped: Vec::new(),
         valid: 0,
+        collapsed_wedges: 0,
         invalid: Vec::new(),
         undetermined: Vec::new(),
         volume: 0.0,
@@ -93,10 +96,16 @@ pub fn quality_report(model: &Model, labels: Option<&[u32]>, bins: usize) -> Res
             *skipped.entry(element.kind).or_insert(0) += 1;
             continue;
         }
-        let q: ElementQuality = element_quality(element.kind, &coordinates(model, label, element)?)?;
+        let xyz = coordinates(model, label, element)?;
+        let q: ElementQuality = element_quality(element.kind, &xyz)?;
         report.measured += 1;
         match q.validity() {
-            Some(Validity::Valid) => report.valid += 1,
+            Some(Validity::Valid) => {
+                report.valid += 1;
+                if element.kind == ElementKind::Hex20 && is_collapsed_hex20_wedge(&xyz) {
+                    report.collapsed_wedges += 1;
+                }
+            }
             Some(Validity::Invalid) => report.invalid.push(label),
             Some(Validity::Undetermined) => report.undetermined.push(label),
             None => {}
@@ -187,6 +196,9 @@ pub fn mark_elements(model: &Model, labels: Option<&[u32]>, limits: &[(Metric, f
         let xyz = coordinates(model, label, element)?;
         let q = element_quality(element.kind, &xyz)?;
         measured += 1;
+        if element.kind == ElementKind::Hex20 && q.validity() == Some(Validity::Valid) && is_collapsed_hex20_wedge(&xyz) {
+            continue;
+        }
         let failed: Vec<(Metric, f64, f64)> = limits
             .iter()
             .filter_map(|&(metric, limit)| {

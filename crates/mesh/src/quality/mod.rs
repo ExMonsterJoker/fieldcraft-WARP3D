@@ -36,7 +36,7 @@ pub(crate) mod shape;
 use fieldcraft_model::{ElementKind, admissible_jacobian, check_coordinates, tet4_jacobian};
 
 pub use conformity::{Conformity, conformity};
-pub use jacobian::{JacobianCheck, Validity};
+pub use jacobian::{JacobianCheck, Validity, is_collapsed_hex20_wedge};
 pub use report::{
     GateOptions, GateReport, Marked, MetricStats, QualityReport, VOLUME_TOLERANCE, enclosed_volume, mark_elements, quality_report, validity_gate,
     validity_gate_checks, validity_gate_elements,
@@ -205,6 +205,10 @@ fn checked(kind: ElementKind, xyz: &[[f64; 3]], p: &[[f64; 3]]) -> Result<(Optio
         };
         return Ok((None, JacobianCheck { validity, ratio, volume }));
     }
+    if kind == ElementKind::Hex20 && jacobian::is_collapsed_hex20_wedge(p) {
+        let (check, _) = jacobian::check_collapsed_hex20_wedge(p)?;
+        return Ok((None, check));
+    }
     let jacobian::Jacobian { columns, det } = jacobian::jacobian(kind, p)?;
     let floor = jacobian::admissible_floor(&columns);
     let volume = if kind == ElementKind::Pyramid13 {
@@ -308,6 +312,11 @@ fn generic_quality(kind: ElementKind, xyz: &[[f64; 3]], p: &[[f64; 3]]) -> Resul
         }
         ElementKind::Hex8 | ElementKind::Hex20 => vec![(Metric::EdgeRatio, shape::edge_ratio(&corners::<8>(p)?, &jacobian::HEX_EDGES))],
     };
+    if kind == ElementKind::Hex20 && jacobian::is_collapsed_hex20_wedge(p) {
+        let (check, min_norm_j) = jacobian::check_collapsed_hex20_wedge(p)?;
+        metrics.extend([(Metric::ScaledJacobian, min_norm_j), (Metric::JacobianRatio, check.ratio)]);
+        return Ok(ElementQuality { kind, size: check.volume, jacobian: Some(check), metrics });
+    }
     let (columns, check) = checked(kind, xyz, p)?;
     if let Some(columns) = columns.as_ref().filter(|_| matches!(kind, ElementKind::Hex8 | ElementKind::Hex20)) {
         let (scaled, knupp) = hex_metrics(columns);

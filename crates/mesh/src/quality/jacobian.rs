@@ -480,3 +480,162 @@ pub(crate) fn certify(det: Bernstein, floor: f64) -> Result<JacobianCheck> {
     }
     Ok(JacobianCheck { validity: Validity::Valid, ratio: ratio_of(lower), volume })
 }
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Returns `true` if `xyz` (20 nodes in `Hex20` order) is a collapsed crack-tip wedge: on any
+/// one quad face, two opposite edges collapse to points forming a non-degenerate crack-front
+/// segment while the opposite quad face is non-degenerate.
+pub fn is_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> bool {
+    if xyz.len() != 20 {
+        return false;
+    }
+    let l_edge = HEX_EDGES
+        .iter()
+        .map(|&(a, b)| dist3(xyz[a], xyz[b]))
+        .fold(0.0_f64, f64::max);
+    if !l_edge.is_finite() || l_edge <= 0.0 {
+        return false;
+    }
+    let tol = 1e-12 * l_edge; // unit-factors: relative tolerance on collapsed wedge edge lengths
+    let faces = ElementKind::Hex20.faces();
+    const OPPOSITE_PAIRS: [(usize, usize); 6] = [(0, 1), (1, 0), (2, 4), (4, 2), (3, 5), (5, 3)];
+    for &(fi, oi) in &OPPOSITE_PAIRS {
+        let f = faces[fi];
+        let o = faces[oi];
+        let [c0, c1, c2, c3, m01, m12, m23, m30] = [xyz[f[0]], xyz[f[1]], xyz[f[2]], xyz[f[3]], xyz[f[4]], xyz[f[5]], xyz[f[6]], xyz[f[7]]];
+        let pairing_a = dist3(c0, c1) <= tol
+            && dist3(c0, m01) <= tol
+            && dist3(c2, c3) <= tol
+            && dist3(c2, m23) <= tol
+            && dist3(m12, m30) <= tol
+            && dist3(c0, c2) > tol;
+        let pairing_b = dist3(c1, c2) <= tol
+            && dist3(c1, m12) <= tol
+            && dist3(c3, c0) <= tol
+            && dist3(c3, m30) <= tol
+            && dist3(m01, m23) <= tol
+            && dist3(c1, c3) > tol;
+        if !(pairing_a || pairing_b) {
+            continue;
+        }
+        let [o0, o1, o2, o3] = [xyz[o[0]], xyz[o[1]], xyz[o[2]], xyz[o[3]]];
+        if dist3(o0, o1) <= tol || dist3(o1, o2) <= tol || dist3(o2, o3) <= tol || dist3(o3, o0) <= tol {
+            continue;
+        }
+        let d02 = [o2[0] - o0[0], o2[1] - o0[1], o2[2] - o0[2]];
+        let d13 = [o3[0] - o1[0], o3[1] - o1[1], o3[2] - o1[2]];
+        let cross = [
+            d02[1] * d13[2] - d02[2] * d13[1],
+            d02[2] * d13[0] - d02[0] * d13[2],
+            d02[0] * d13[1] - d02[1] * d13[0],
+        ];
+        let area = 0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        if area > tol * tol {
+            return true;
+        }
+    }
+    false
+}
+
+/// Jacobian matrix `J[a] = ∂x/∂ξ_a` of a 20-node serendipity hexahedron at `xi ∈ [-1, 1]^3`.
+pub(crate) fn hex20_jacobian_at(xi: [f64; 3], xyz: &[[f64; 3]]) -> [[f64; 3]; 3] {
+    let mut j = [[0.0; 3]; 3];
+    for (k, p) in xyz.iter().take(8).enumerate() {
+        let c = hex_corner(k);
+        let t = [1.0 + xi[0] * c[0], 1.0 + xi[1] * c[1], 1.0 + xi[2] * c[2]];
+        let s = xi[0] * c[0] + xi[1] * c[1] + xi[2] * c[2] - 2.0;
+        let d0 = 0.125 * c[0] * t[1] * t[2] * (s + t[0]);
+        let d1 = 0.125 * c[1] * t[0] * t[2] * (s + t[1]);
+        let d2 = 0.125 * c[2] * t[0] * t[1] * (s + t[2]);
+        for (row, d) in j.iter_mut().zip([d0, d1, d2]) {
+            row[0] += d * p[0];
+            row[1] += d * p[1];
+            row[2] += d * p[2];
+        }
+    }
+    for (e, &(a, b)) in HEX_EDGES.iter().enumerate() {
+        let Some(p) = xyz.get(8 + e) else {
+            continue;
+        };
+        let r = mid(hex_corner(a), hex_corner(b));
+        let f = [0, 1, 2].map(|i| if r[i] == 0.0 { 1.0 - xi[i] * xi[i] } else { 1.0 + xi[i] * r[i] });
+        let df = [0, 1, 2].map(|i| if r[i] == 0.0 { -2.0 * xi[i] } else { r[i] });
+        let d0 = 0.25 * df[0] * f[1] * f[2];
+        let d1 = 0.25 * f[0] * df[1] * f[2];
+        let d2 = 0.25 * f[0] * f[1] * df[2];
+        for (row, d) in j.iter_mut().zip([d0, d1, d2]) {
+            row[0] += d * p[0];
+            row[1] += d * p[1];
+            row[2] += d * p[2];
+        }
+    }
+    j
+}
+
+fn mat3_det(m: &[[f64; 3]; 3]) -> f64 {
+    let [a, b, c] = m;
+    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+}
+
+/// Validates a collapsed `Hex20` crack-tip wedge at both 2×2×2 and 3×3×3 interior Gauss points
+/// against [`fieldcraft_model::admissible_jacobian`], returning the `JacobianCheck` and minimum
+/// normalized Jacobian across all 35 quadrature points.
+pub(crate) fn check_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> Result<(JacobianCheck, f64)> {
+    let g2 = 1.0 / 3.0_f64.sqrt();
+    let pts2 = [-g2, g2];
+    let g3 = (3.0_f64 / 5.0).sqrt();
+    let pts3 = [-g3, 0.0, g3];
+    let w3 = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+
+    let mut min_norm_j = f64::INFINITY;
+    let mut min_det = f64::INFINITY;
+    let mut max_abs_det = 0.0_f64;
+    let mut all_admissible = true;
+
+    for &xi0 in &pts2 {
+        for &xi1 in &pts2 {
+            for &xi2 in &pts2 {
+                let j = hex20_jacobian_at([xi0, xi1, xi2], xyz);
+                let det = mat3_det(&j);
+                let nq = fieldcraft_model::normalized_jacobian(&j);
+                if !fieldcraft_model::admissible_jacobian(&j) {
+                    all_admissible = false;
+                }
+                min_norm_j = min_norm_j.min(nq);
+                min_det = min_det.min(det);
+                max_abs_det = max_abs_det.max(det.abs());
+            }
+        }
+    }
+
+    let mut volume = 0.0;
+    for (&xi0, &w0) in pts3.iter().zip(&w3) {
+        for (&xi1, &w1) in pts3.iter().zip(&w3) {
+            for (&xi2, &w2) in pts3.iter().zip(&w3) {
+                let j = hex20_jacobian_at([xi0, xi1, xi2], xyz);
+                let det = mat3_det(&j);
+                let nq = fieldcraft_model::normalized_jacobian(&j);
+                if !fieldcraft_model::admissible_jacobian(&j) {
+                    all_admissible = false;
+                }
+                min_norm_j = min_norm_j.min(nq);
+                min_det = min_det.min(det);
+                max_abs_det = max_abs_det.max(det.abs());
+                volume += w0 * w1 * w2 * det;
+            }
+        }
+    }
+
+    if !volume.is_finite() || !max_abs_det.is_finite() || !min_det.is_finite() || !min_norm_j.is_finite() {
+        return Err(Error::Invalid("the collapsed hex20 wedge's Jacobian is not a finite number".into()));
+    }
+    let validity = if all_admissible && volume > 0.0 { Validity::Valid } else { Validity::Invalid };
+    let ratio = if max_abs_det > 0.0 { (min_det / max_abs_det).clamp(-1.0, 1.0) } else { 0.0 };
+    Ok((JacobianCheck { validity, ratio, volume }, min_norm_j))
+}

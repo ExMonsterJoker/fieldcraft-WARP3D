@@ -455,3 +455,90 @@ fn marks_elements_below_their_limits() {
     assert_eq!(Metric::parse("min_dihedral"), Some(Metric::MinDihedral));
     assert!(Metric::ALL.iter().all(|m| Metric::parse(m.name()) == Some(*m)));
 }
+
+/// Builds a collapsed Hex20 crack-tip wedge in the `(r, theta, z)` sector `[0, 1] x [0, pi/4] x [0, 1]`
+/// with face `3` (corners 1-2-6-5) or face `0` (corners 0-3-2-1) collapsed along edges 0-3 / 4-7.
+fn collapsed_hex20_wedge(midside_frac: f64, inverted: bool) -> Vec<[f64; 3]> {
+    let r = 1.0_f64;
+    let th = std::f64::consts::FRAC_PI_4;
+    let z_hi = if inverted { -1.0 } else { 1.0 };
+    // Face 1-2-3-4 at z = 0: 0=(0,0,0), 1=(r,0,0), 2=(r cos th, r sin th, 0), 3=(0,0,0)
+    // Face 5-6-7-8 at z = z_hi: 4=(0,0,z_hi), 5=(r,0,z_hi), 6=(r cos th, r sin th, z_hi), 7=(0,0,z_hi)
+    let c = [
+        [0.0, 0.0, 0.0],
+        [r, 0.0, 0.0],
+        [r * th.cos(), r * th.sin(), 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, z_hi],
+        [r, 0.0, z_hi],
+        [r * th.cos(), r * th.sin(), z_hi],
+        [0.0, 0.0, z_hi],
+    ];
+    let lerp = |a: [f64; 3], b: [f64; 3], t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])];
+    let mut nodes = c.to_vec();
+    for &(a, b) in &jacobian::HEX_EDGES {
+        let p = match (a, b) {
+            (0, 1) | (3, 2) | (4, 5) | (7, 6) => lerp(c[a], c[b], midside_frac),
+            (1, 2) | (5, 6) => {
+                let z = c[a][2];
+                [r * (0.5 * th).cos(), r * (0.5 * th).sin(), z]
+            }
+            (2, 3) => lerp(c[3], c[2], midside_frac),
+            (6, 7) => lerp(c[7], c[6], midside_frac),
+            _ => lerp(c[a], c[b], 0.5),
+        };
+        nodes.push(p);
+    }
+    nodes
+}
+
+#[test]
+fn collapsed_hex20_wedge_validation_and_reporting() {
+    for frac in [0.5, 0.25] {
+        let wedge = collapsed_hex20_wedge(frac, false);
+        assert!(is_collapsed_hex20_wedge(&wedge), "frac={frac}");
+        let check = element_validity(ElementKind::Hex20, &wedge).unwrap();
+        assert_eq!(check.validity, Validity::Valid, "frac={frac}");
+        assert!(check.volume > 0.0);
+
+        let m = model_of(&[(ElementKind::Hex20, wedge)]);
+        let rep = quality_report(&m, None, 10).unwrap();
+        assert_eq!(rep.measured, 1);
+        assert_eq!(rep.valid, 1);
+        assert_eq!(rep.collapsed_wedges, 1);
+        assert!(rep.invalid.is_empty());
+
+        let (measured, marked) = mark_elements(&m, None, &[(Metric::ScaledJacobian, 0.99), (Metric::EdgeRatio, 1.0)]).unwrap();
+        assert_eq!(measured, 1);
+        assert!(marked.is_empty());
+
+        let gate = validity_gate(&m, &GateOptions::default()).unwrap();
+        assert!(gate.passed());
+    }
+
+    // Inverted collapsed wedge is still caught and reported invalid.
+    let inv = collapsed_hex20_wedge(0.5, true);
+    assert!(is_collapsed_hex20_wedge(&inv));
+    let inv_check = element_validity(ElementKind::Hex20, &inv).unwrap();
+    assert_eq!(inv_check.validity, Validity::Invalid);
+
+    let m_inv = model_of(&[(ElementKind::Hex20, inv)]);
+    let rep_inv = quality_report(&m_inv, None, 10).unwrap();
+    assert_eq!(rep_inv.valid, 0);
+    assert_eq!(rep_inv.collapsed_wedges, 0);
+    assert_eq!(rep_inv.invalid, vec![1]);
+
+    let (_, marked_inv) = mark_elements(&m_inv, None, &[]).unwrap();
+    assert_eq!(marked_inv.len(), 1);
+    assert!(marked_inv[0].is_invalid());
+    assert!(!validity_gate(&m_inv, &GateOptions::default()).unwrap().passed());
+
+    // Fully degenerate hex (opposite face also collapsed) is NOT a valid collapsed wedge.
+    let mut flat = collapsed_hex20_wedge(0.5, false);
+    flat[1] = [0.0, 0.0, 0.0];
+    flat[2] = [0.0, 0.0, 0.0];
+    flat[5] = [0.0, 0.0, 1.0];
+    flat[6] = [0.0, 0.0, 1.0];
+    assert!(!is_collapsed_hex20_wedge(&flat));
+    assert_eq!(element_validity(ElementKind::Hex20, &flat).unwrap().validity, Validity::Invalid);
+}
