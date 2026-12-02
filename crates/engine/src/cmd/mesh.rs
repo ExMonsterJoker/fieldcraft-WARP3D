@@ -769,6 +769,7 @@ fn report_json(r: &QualityReport) -> serde_json::Map<String, Value> {
         ("measured", json!(r.measured)),
         ("skipped", Value::Object(skipped)),
         ("valid", json!(r.valid)),
+        ("collapsed_wedges", json!(r.collapsed_wedges)),
         ("invalid", listed(&r.invalid)),
         ("undetermined", listed(&r.undetermined)),
         ("volume", json!(r.volume)),
