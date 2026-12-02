@@ -712,12 +712,12 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
 
     for (nid_usize, &xyz) in points.iter().enumerate() {
         let nid = nid_usize as u32;
+        if dom.is_sym_midplane(xyz) {
+            sym_midplane.push(nid);
+        }
         let is_non_front_tip = tip_set.contains(&nid) && !front_set.contains(&nid);
         if is_non_front_tip {
             continue;
-        }
-        if dom.is_sym_midplane(xyz) {
-            sym_midplane.push(nid);
         }
         if dom.is_sym_crack_plane(xyz) && !crack_face_interior_nodes.contains(&nid) {
             sym_crack_plane.push(nid);
@@ -986,11 +986,11 @@ pub(crate) fn build_plate_through(params: &CrackParams, layout: ValidatedLayout,
     let mut crack_ligament = Vec::new();
     for (nid_usize, &xyz) in points.iter().enumerate() {
         let nid = nid_usize as u32;
-        if tip_set.contains(&nid) && !front_set.contains(&nid) {
-            continue;
-        }
         if xyz[2].abs() <= tol {
             sym_midplane.push(nid);
+        }
+        if tip_set.contains(&nid) && !front_set.contains(&nid) {
+            continue;
         }
         if xyz[1].abs() <= tol && !crack_face_interior_nodes.contains(&nid) {
             sym_crack_plane.push(nid);

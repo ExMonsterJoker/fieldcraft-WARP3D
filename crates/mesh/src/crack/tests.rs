@@ -17,7 +17,8 @@ fn to_model(mesh: &CrackMesh) -> Model {
     m
 }
 
-fn check_mesh_invariants(mesh: &CrackMesh, expected_tied: bool, n_rings: usize, n_phi: usize, is_circ: bool) {
+fn check_mesh_invariants(mesh: &CrackMesh, expected_tied: bool, n_rings: usize, n_phi: usize, template: CrackTemplate) {
+    let is_circ = template == CrackTemplate::PipeCircumferential;
     assert!(!mesh.points.is_empty());
     assert!(!mesh.elements.is_empty());
     assert_eq!(mesh.elements.len(), mesh.summary.estimated_elements);
@@ -37,6 +38,40 @@ fn check_mesh_invariants(mesh: &CrackMesh, expected_tied: bool, n_rings: usize, 
     assert!(!mesh.sets.node_sets["sym_midplane"].is_empty());
     assert_eq!(mesh.sets.node_sets["fix_rigid_z"].len(), 1);
     assert_eq!(mesh.sets.node_sets.contains_key("crack_tip_tied"), expected_tied);
+
+    // All coincident Ring-1 tip nodes on the symmetry midplane must be in `sym_midplane`,
+    // whereas `sym_crack_plane` must contain only `ang_slot == 0` front nodes (excluding non-front tip nodes).
+    let front_set: BTreeSet<u32> = mesh.sets.node_sets["crack_front"].iter().copied().collect();
+    let sym_mid_set: BTreeSet<u32> = mesh.sets.node_sets["sym_midplane"].iter().copied().collect();
+    let sym_crack_set: BTreeSet<u32> = mesh.sets.node_sets["sym_crack_plane"].iter().copied().collect();
+    let front_coords: Vec<[f64; 3]> = front_set.iter().map(|&nid| mesh.points[nid as usize]).collect();
+    let midplane_axis = match template {
+        CrackTemplate::PlateSurface | CrackTemplate::PipeAxial => 0,
+        CrackTemplate::PipeCircumferential => 1,
+        CrackTemplate::PlateThrough => 2,
+    };
+    let mut coincident_midplane_tips = 0usize;
+    for &eid in ring1 {
+        for &nid in &mesh.elements[eid as usize] {
+            let xyz = mesh.points[nid as usize];
+            let on_front = front_coords.iter().any(|fc| {
+                let dx = xyz[0] - fc[0];
+                let dy = xyz[1] - fc[1];
+                let dz = xyz[2] - fc[2];
+                dx * dx + dy * dy + dz * dz < 1e-24
+            });
+            if on_front {
+                if xyz[midplane_axis].abs() < 1e-12 {
+                    assert!(sym_mid_set.contains(&nid), "midplane coincident tip node {nid} missing from sym_midplane");
+                    coincident_midplane_tips += 1;
+                }
+                if !front_set.contains(&nid) {
+                    assert!(!sym_crack_set.contains(&nid), "non-front tip node {nid} must not be in sym_crack_plane");
+                }
+            }
+        }
+    }
+    assert!(coincident_midplane_tips > 1, "expected multiple coincident tip nodes on sym_midplane");
 
     for r in 1..=n_rings {
         assert!(!mesh.sets.element_sets[&format!("crack_ring_{r}")].is_empty());
@@ -181,7 +216,7 @@ fn all_four_templates_generate_valid_meshes() {
 
     for p in &cases {
         let mesh = generate_crack_mesh(p).unwrap_or_else(|e| panic!("failed for {:?} {:?}: {e}", p.template, p.wall_side));
-        check_mesh_invariants(&mesh, false, p.n_rings, p.n_phi, p.template == CrackTemplate::PipeCircumferential);
+        check_mesh_invariants(&mesh, false, p.n_rings, p.n_phi, p.template);
     }
 }
 
@@ -200,7 +235,7 @@ fn tip_connectivity_midside_and_custom_tube_params() {
                 ..Default::default()
             };
             let mesh = generate_crack_mesh(&p).unwrap();
-            check_mesh_invariants(&mesh, tip == TipConnectivity::Tied, 4, 12, false);
+            check_mesh_invariants(&mesh, tip == TipConnectivity::Tied, 4, 12, CrackTemplate::PlateSurface);
         }
     }
 }
@@ -225,7 +260,7 @@ fn slender_deep_and_thick_pipe_curvature_bounds() {
     };
     let m_slender = generate_crack_mesh(&slender).unwrap();
     assert!(m_slender.summary.curvature_clamped);
-    check_mesh_invariants(&m_slender, false, 3, 10, false);
+    check_mesh_invariants(&m_slender, false, 3, 10, CrackTemplate::PipeAxial);
 
     // Deep crack (a/t = 0.75) in thick pipe (R_i/t = 5).
     let deep = CrackParams {
@@ -244,7 +279,7 @@ fn slender_deep_and_thick_pipe_curvature_bounds() {
         ..Default::default()
     };
     let m_deep = generate_crack_mesh(&deep).unwrap();
-    check_mesh_invariants(&m_deep, false, 4, 12, false);
+    check_mesh_invariants(&m_deep, false, 4, 12, CrackTemplate::PipeAxial);
 }
 
 #[test]
