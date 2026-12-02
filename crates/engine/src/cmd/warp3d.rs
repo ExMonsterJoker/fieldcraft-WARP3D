@@ -195,7 +195,7 @@ mod tests {
         assert!(multi.problem.as_deref().unwrap_or_default().contains("one structural step"));
 
         let st_note = warp3d_quick_note(&s, "solve.static", &json!({"backend": "warp3d"})).unwrap();
-        assert!(st_note.summary.contains("plastic material"), "unexpected summary: {}", st_note.summary);
+        assert!(st_note.summary.contains("plasticity is ignored"), "unexpected summary: {}", st_note.summary);
 
         let nl_missing_cf = warp3d_quick_note(&s, "solve.nonlinear", &json!({"backend": "warp3d", "crack_front": {"set": "missing"}})).unwrap();
         assert!(nl_missing_cf.problem.as_deref().unwrap_or_default().contains("does not exist"));

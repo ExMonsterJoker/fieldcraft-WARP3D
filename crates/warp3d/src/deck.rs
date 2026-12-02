@@ -144,6 +144,7 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
     }
 
     let step_ref = select_step(&expressed, step).map_err(Warp3dError::Unsupported)?;
+    let is_linear_static = matches!(step_ref.procedure, Procedure::Static {});
     let label_map = LabelMap::from_model(&expressed);
 
     let mut loading_ns = IdentNamespace::new(IdentSlot::Loading);
@@ -162,7 +163,8 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
     for mat_name in &used_materials {
         let ident = material_ns.alloc(mat_name)?;
         mat_idents.insert(mat_name.clone(), ident);
-        if let Some(mat) = expressed.material(mat_name)
+        if !is_linear_static
+            && let Some(mat) = expressed.material(mat_name)
             && let (Some(elastic), Some(Plastic::Table { points })) = (&mat.elastic, &mat.plastic)
         {
             let cid = stress_strain_curves.len() + 1;
@@ -394,24 +396,26 @@ pub fn write_deck(model: &Model, step: Option<&str>, crack: Option<&CrackFrontSp
         };
         push_wrapped(&mut out, &format!("material {m_ident}"));
         // Set `rho 0.0` so quasi-static equilibrium omits inertial forces (gravity is emitted as body forces).
-        match &mat.plastic {
-            None => {
-                push_wrapped(&mut out, &format!("  properties mises e {young:.8e} nu {poisson:.8} yld_pt 1.0e20 n_power 1.0 alpha 0.0 rho 0.0"));
-            }
-            Some(Plastic::Bilinear { yield_stress, hardening_modulus, .. }) => {
-                // Convert FieldCraft plastic hardening modulus H to WARP3D total-strain tangent modulus E_t.
-                let tan_e = if *hardening_modulus <= 0.0 { 0.0 } else { (young * hardening_modulus) / (young + hardening_modulus) };
-                push_wrapped(
-                    &mut out,
-                    &format!("  properties bilinear e {young:.8e} nu {poisson:.8} yld_pt {yield_stress:.8e} tan_e {tan_e:.8e} alpha 0.0 rho 0.0"),
-                );
-            }
-            Some(Plastic::Table { .. }) => {
-                if let Some(&cid) = mat_curve_ids.get(mat_name) {
-                    push_wrapped(&mut out, &format!("  properties mises e {young:.8e} nu {poisson:.8} curve {cid} alpha 0.0 rho 0.0"));
+        if is_linear_static || mat.plastic.is_none() {
+            push_wrapped(&mut out, &format!("  properties mises e {young:.8e} nu {poisson:.8} yld_pt 1.0e20 n_power 1.0 alpha 0.0 rho 0.0"));
+        } else {
+            match &mat.plastic {
+                None => {}
+                Some(Plastic::Bilinear { yield_stress, hardening_modulus, .. }) => {
+                    // Convert FieldCraft plastic hardening modulus H to WARP3D total-strain tangent modulus E_t.
+                    let tan_e = if *hardening_modulus <= 0.0 { 0.0 } else { (young * hardening_modulus) / (young + hardening_modulus) };
+                    push_wrapped(
+                        &mut out,
+                        &format!("  properties bilinear e {young:.8e} nu {poisson:.8} yld_pt {yield_stress:.8e} tan_e {tan_e:.8e} alpha 0.0 rho 0.0"),
+                    );
                 }
+                Some(Plastic::Table { .. }) => {
+                    if let Some(&cid) = mat_curve_ids.get(mat_name) {
+                        push_wrapped(&mut out, &format!("  properties mises e {young:.8e} nu {poisson:.8} curve {cid} alpha 0.0 rho 0.0"));
+                    }
+                }
+                Some(Plastic::JohnsonCook { .. }) => {}
             }
-            Some(Plastic::JohnsonCook { .. }) => {}
         }
     }
 
@@ -789,8 +793,12 @@ mod tests {
         };
         // `fix` forms a quad loop [1,4,8,5], check open edge subset instead:
         model.add_set("front_edge", Set { nodes: vec![1, 5], ..Set::default() }).unwrap();
+        let mut nl_step = Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic::default()));
+        nl_step.boundary_conditions.insert("clamp".into());
+        nl_step.loads.insert("pull".into());
+        model.add_step(nl_step, None).unwrap();
         let valid_crack = CrackFrontSpec { set: "front_edge".into(), ..crack };
-        let written = write_deck(&model, None, Some(&valid_crack), Preset::MKgS).unwrap();
+        let written = write_deck(&model, Some("NL"), Some(&valid_crack), Preset::MKgS).unwrap();
         let logical = written.text.replace(" ,\n  ", " ");
         assert!(logical.contains("stress-strain curve 1"));
         assert!(logical.contains("curve 1 alpha 0.0 rho 0.0"));
@@ -801,6 +809,51 @@ mod tests {
             if !line.starts_with("! ") && line != "!" {
                 assert!(line.len() <= 72, "line exceeded 72 chars ({}): {line}", line.len());
             }
+        }
+    }
+
+    #[test]
+    fn write_deck_static_step_ignores_material_plasticity() {
+        let variants = [
+            Plastic::Bilinear { yield_stress: 2.5e8, hardening_modulus: 2.0e9, hardening: Hardening::Isotropic },
+            Plastic::Bilinear { yield_stress: 2.5e8, hardening_modulus: 2.0e9, hardening: Hardening::Kinematic },
+            Plastic::Table { points: vec![HardeningPoint { strain: 0.0, stress: 2.5e8 }, HardeningPoint { strain: 0.05, stress: 4.0e8 }] },
+            Plastic::JohnsonCook {
+                a: 2.5e8,
+                b: 1.0e8,
+                n: 0.2,
+                c: 0.0,
+                m: 1.0,
+                reference_strain_rate: 1.0,
+                room_temperature: 293.15,
+                melt_temperature: 1700.0,
+                specific_heat: None,
+                taylor_quinney: 0.9,
+            },
+        ];
+
+        for plastic in variants {
+            let mut model = unit_hex8_model();
+            model
+                .replace_material(
+                    "Steel",
+                    Material { elastic: Some(Elastic::Isotropic { young: 2.1e11, poisson: 0.3 }), plastic: Some(plastic), ..Default::default() },
+                )
+                .unwrap();
+
+            let written = write_deck(&model, Some("Pull"), None, Preset::MKgS).unwrap();
+            let logical = written.text.replace(" ,\n  ", " ");
+            assert!(
+                logical.contains("properties mises e 2.10000000e11 nu 0.30000000 yld_pt 1.0e20 n_power 1.0 alpha 0.0 rho 0.0"),
+                "expected linear-elastic mises card in Static step: {logical}"
+            );
+            assert!(!logical.contains("stress-strain curve"), "Static step must omit stress-strain curves: {logical}");
+            assert!(!logical.contains("properties bilinear"), "Static step must omit bilinear properties: {logical}");
+            assert!(
+                written.warnings.iter().any(|w| w.contains("ignored") && w.contains("nonlinear_static")),
+                "expected plasticity-ignored warning, got {:?}",
+                written.warnings
+            );
         }
     }
 
