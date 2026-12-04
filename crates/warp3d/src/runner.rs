@@ -40,6 +40,24 @@ const LOG_TAIL_LINES: usize = 40;
 const LOG_TAIL_CHARS: usize = 4096;
 #[cfg(not(target_arch = "wasm32"))]
 const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SAMPLE_NOTICES: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SAMPLE_NOTICE_BYTES: usize = 256;
+
+/// Fork-only subprocess execution telemetry captured alongside [`Warp3dSolution`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Warp3dRunTelemetry {
+    pub adaptive_cutbacks: usize,
+    pub non_convergence_notices: usize,
+    pub total_stdout_lines: usize,
+    pub elapsed_secs: f64,
+    /// High-water mark RSS (KiB) of the child process on Linux/WSL2 via `/proc/<pid>/status` (`VmHWM`).
+    pub peak_rss_kib: Option<u64>,
+    /// Up to 8 bounded sample lines (`<= 256` bytes each) that triggered cutback/non-convergence counts.
+    pub sample_notices: Vec<String>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn candidate_binary_names() -> &'static [&'static str] {
@@ -321,17 +339,106 @@ fn detect_warp3d_step(line: &str) -> Option<usize> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn stream_stderr(stream: Option<std::process::ChildStderr>) -> String {
+fn push_sample_notice(telemetry: &mut Warp3dRunTelemetry, line: &str) {
+    if telemetry.sample_notices.len() < MAX_SAMPLE_NOTICES {
+        let trimmed = line.trim();
+        let clamped = crate::syntax::clamp_str_utf8(trimmed, MAX_SAMPLE_NOTICE_BYTES);
+        telemetry.sample_notices.push(clamped.to_string());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn classify_output_line(line: &str, seen_loading_step: &mut bool, telemetry: &mut Warp3dRunTelemetry, count_stdout_line: bool) {
+    if count_stdout_line {
+        telemetry.total_stdout_lines = telemetry.total_stdout_lines.saturating_add(1);
+    }
+    let lower = line.trim().to_ascii_lowercase();
+    if detect_warp3d_step(line).is_some()
+        || lower.starts_with("newton convergence tests step:")
+        || lower.contains("updating strains/stress/forces step,")
+    {
+        *seen_loading_step = true;
+        return;
+    }
+    if !*seen_loading_step {
+        return;
+    }
+
+    let is_cutback = lower.contains("cutback")
+        || lower.contains("cutting step")
+        || lower.contains("cut step")
+        || lower.contains("reducing step")
+        || lower.contains("step size reduced")
+        || lower.contains("subdividing step")
+        || lower.contains("adaptive sub-increment")
+        || lower.contains("sub-increment")
+        || (lower.contains("adaptive")
+            && (lower.contains("substep")
+                || lower.contains("sub-step")
+                || lower.contains("reduc")
+                || lower.contains("cut")
+                || lower.contains("halv")
+                || lower.contains("restart")));
+    let is_nonconv = lower.contains("did not converge")
+        || lower.contains("failed to converge")
+        || lower.contains("not converged")
+        || lower.contains("non-converg")
+        || lower.contains("nonconverg")
+        || lower.contains("diverging")
+        || lower.contains("divergence detected")
+        || lower.contains("iteration limit exceeded")
+        || lower.contains("exceeded maximum iterations")
+        || lower.contains("maximum iterations reached")
+        || lower.contains("analysis terminated")
+        || lower.contains("solution failed");
+
+    if is_cutback {
+        telemetry.adaptive_cutbacks = telemetry.adaptive_cutbacks.saturating_add(1);
+    }
+    if is_nonconv {
+        telemetry.non_convergence_notices = telemetry.non_convergence_notices.saturating_add(1);
+    }
+    if is_cutback || is_nonconv {
+        push_sample_notice(telemetry, line);
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "linux")))]
+fn parse_proc_status_vmhwm_kib(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let mut parts = rest.split_whitespace();
+            let val = parts.next()?.parse::<u64>().ok()?;
+            let unit = parts.next().unwrap_or("kB");
+            if unit.eq_ignore_ascii_case("kb") {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+fn sample_process_vmhwm_kib(pid: u32) -> Option<u64> {
+    let contents = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_proc_status_vmhwm_kib(&contents)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_stderr(stream: Option<std::process::ChildStderr>) -> (String, Warp3dRunTelemetry) {
+    let mut telemetry = Warp3dRunTelemetry::default();
     let Some(s) = stream else {
-        return String::new();
+        return (String::new(), telemetry);
     };
     let mut reader = std::io::BufReader::new(s);
     let mut scratch = Vec::new();
     let mut tail = LogTail::new(LOG_TAIL_LINES, LOG_TAIL_CHARS);
+    let mut seen_loading_step = true;
     while let Ok(Some((line, _truncated))) = crate::results::read_bounded_line(&mut reader, &mut scratch, crate::results::MAX_LINE_BYTES) {
+        classify_output_line(&line, &mut seen_loading_step, &mut telemetry, false);
         tail.push_line(line);
     }
-    tail.into_string()
+    (tail.into_string(), telemetry)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -340,16 +447,19 @@ fn stream_stdout(
     label_map: &crate::LabelMap,
     step_count: usize,
     progress: Option<std::sync::Arc<fieldcraft_model::progress::Progress>>,
-) -> (crate::results::ParsedDomainOutput, String) {
+) -> (crate::results::ParsedDomainOutput, String, Warp3dRunTelemetry) {
     let mut parser = crate::results::DomainIntegralParser::new(label_map);
+    let mut telemetry = Warp3dRunTelemetry::default();
     let Some(s) = stream else {
-        return (parser.finish(), String::new());
+        return (parser.finish(), String::new(), telemetry);
     };
     let mut tail = LogTail::new(LOG_TAIL_LINES, LOG_TAIL_CHARS);
+    let mut seen_loading_step = false;
     fieldcraft_model::progress::scoped(progress, || {
         let mut reader = std::io::BufReader::new(s);
         let mut scratch = Vec::new();
         while let Ok(Some((line, _truncated))) = crate::results::read_bounded_line(&mut reader, &mut scratch, crate::results::MAX_LINE_BYTES) {
+            classify_output_line(&line, &mut seen_loading_step, &mut telemetry, true);
             if let Some(step_no) = detect_warp3d_step(&line) {
                 let capped = if step_count > 0 { step_no.min(step_count) } else { step_no };
                 fieldcraft_model::progress::count(capped as f64);
@@ -358,7 +468,7 @@ fn stream_stdout(
             tail.push_line(line);
         }
     });
-    (parser.finish(), tail.into_string())
+    (parser.finish(), tail.into_string(), telemetry)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -404,6 +514,24 @@ pub fn run_warp3d_with_override(
     bin_override: Option<&Path>,
 ) -> Result<Warp3dSolution> {
     run_warp3d_inner(model, step, crack, threads, deck_path, cancel, bin_override, std::time::Duration::from_secs(DEFAULT_SOLVER_TIMEOUT_SECS))
+        .map(|(sol, _)| sol)
+}
+
+/// Generate a WARP3D deck in SI (`Preset::MKgS`), run the external WARP3D solver, and return
+/// both the parsed [`Warp3dSolution`] and subprocess [`Warp3dRunTelemetry`].
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments, reason = "matches run_warp3d_with_override plus telemetry return")]
+pub fn run_warp3d_with_telemetry(
+    model: &Model,
+    step: &str,
+    crack: Option<&CrackFrontSpec>,
+    threads: usize,
+    deck_path: Option<&Path>,
+    cancel: &AtomicBool,
+    bin_override: Option<&Path>,
+) -> Result<(Warp3dSolution, Warp3dRunTelemetry)> {
+    run_warp3d_inner(model, step, crack, threads, deck_path, cancel, bin_override, std::time::Duration::from_secs(DEFAULT_SOLVER_TIMEOUT_SECS))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -417,6 +545,7 @@ pub(crate) fn run_warp3d_with_bin(
     bin: &Path,
 ) -> Result<Warp3dSolution> {
     run_warp3d_inner(model, step, crack, threads, deck_path, cancel, Some(bin), std::time::Duration::from_secs(DEFAULT_SOLVER_TIMEOUT_SECS))
+        .map(|(sol, _)| sol)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -430,7 +559,7 @@ pub(crate) fn run_warp3d_with_bin_and_timeout(
     bin: &Path,
     timeout: std::time::Duration,
 ) -> Result<Warp3dSolution> {
-    run_warp3d_inner(model, step, crack, threads, deck_path, cancel, Some(bin), timeout)
+    run_warp3d_inner(model, step, crack, threads, deck_path, cancel, Some(bin), timeout).map(|(sol, _)| sol)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -444,8 +573,7 @@ fn run_warp3d_inner(
     cancel: &AtomicBool,
     bin_override: Option<&Path>,
     timeout: std::time::Duration,
-) -> Result<Warp3dSolution> {
-    use std::io::Write;
+) -> Result<(Warp3dSolution, Warp3dRunTelemetry)> {
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -486,14 +614,16 @@ fn run_warp3d_inner(
     std::fs::create_dir_all(&workdir)?;
     let _guard = TempDirGuard(workdir.clone());
 
-    std::fs::write(workdir.join("model.inp"), written.text.as_bytes())?;
+    let model_inp_path = workdir.join("model.inp");
+    std::fs::write(&model_inp_path, written.text.as_bytes())?;
+    let stdin_file = std::fs::File::open(&model_inp_path)?;
 
     let thread_str = threads.max(1).to_string();
     let mut cmd = Command::new(&bin);
     cmd.current_dir(&workdir)
         .env("OMP_NUM_THREADS", &thread_str)
         .env("MKL_NUM_THREADS", &thread_str)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(stdin_file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -506,20 +636,12 @@ fn run_warp3d_inner(
     }
 
     let mut child = cmd.spawn()?;
-    let stdin_handle = child.stdin.take();
     let stdout_handle = child.stdout.take();
     let stderr_handle = child.stderr.take();
 
     let progress = fieldcraft_model::progress::current();
     fieldcraft_model::progress::stage("warp3d", (written.step_count > 0).then_some(written.step_count as f64), "steps");
 
-    let deck_bytes = written.text.into_bytes();
-    let writer_thread = std::thread::spawn(move || {
-        if let Some(mut stdin) = stdin_handle {
-            let _ = stdin.write_all(&deck_bytes);
-            let _ = stdin.flush();
-        }
-    });
     let label_map = written.label_map;
     let step_count = written.step_count;
     let progress_stdout = progress;
@@ -534,7 +656,18 @@ fn run_warp3d_inner(
     }
 
     let started = std::time::Instant::now();
+    #[cfg(target_os = "linux")]
+    let child_pid = child.id();
+    #[cfg(target_os = "linux")]
+    let mut peak_rss_kib: Option<u64> = sample_process_vmhwm_kib(child_pid);
+    #[cfg(not(target_os = "linux"))]
+    let peak_rss_kib: Option<u64> = None;
+
     let outcome = loop {
+        #[cfg(target_os = "linux")]
+        if let Some(rss) = sample_process_vmhwm_kib(child_pid) {
+            peak_rss_kib = Some(peak_rss_kib.map_or(rss, |prev| prev.max(rss)));
+        }
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
@@ -556,10 +689,20 @@ fn run_warp3d_inner(
         }
         std::thread::sleep(CANCEL_POLL_INTERVAL);
     };
+    let elapsed_secs = started.elapsed().as_secs_f64();
 
-    let _ = writer_thread.join();
-    let (preparsed_fracture, stdout_tail) = stdout_thread.join().unwrap_or_default();
-    let stderr_tail = stderr_thread.join().unwrap_or_default();
+    let (preparsed_fracture, stdout_tail, mut telemetry) = stdout_thread.join().unwrap_or_default();
+    let (stderr_tail, stderr_telemetry) = stderr_thread.join().unwrap_or_default();
+    telemetry.adaptive_cutbacks = telemetry.adaptive_cutbacks.saturating_add(stderr_telemetry.adaptive_cutbacks);
+    telemetry.non_convergence_notices = telemetry.non_convergence_notices.saturating_add(stderr_telemetry.non_convergence_notices);
+    for notice in stderr_telemetry.sample_notices {
+        if telemetry.sample_notices.len() >= MAX_SAMPLE_NOTICES {
+            break;
+        }
+        telemetry.sample_notices.push(notice);
+    }
+    telemetry.elapsed_secs = elapsed_secs;
+    telemetry.peak_rss_kib = peak_rss_kib;
 
     match outcome {
         ChildOutcome::Cancelled => return Err(Warp3dError::Cancelled),
@@ -574,7 +717,7 @@ fn run_warp3d_inner(
         }
     }
 
-    crate::results::read_results_dir_with_preparsed_fracture(
+    let sol = crate::results::read_results_dir_with_preparsed_fracture(
         model,
         &written.step_name,
         &workdir,
@@ -582,7 +725,8 @@ fn run_warp3d_inner(
         stdout_tail,
         preparsed_fracture,
         written.warnings,
-    )
+    )?;
+    Ok((sol, telemetry))
 }
 
 /// Generate a WARP3D deck and run the external WARP3D solver (unsupported on wasm32 targets).
@@ -610,6 +754,22 @@ pub fn run_warp3d_with_override(
     _cancel: &AtomicBool,
     _bin_override: Option<&Path>,
 ) -> Result<Warp3dSolution> {
+    Err(Warp3dError::Unsupported("external WARP3D execution is not available on wasm targets".into()))
+}
+
+/// Generate a WARP3D deck and run the external WARP3D solver with telemetry (unsupported on wasm32 targets).
+#[doc(hidden)]
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments, reason = "matches run_warp3d_with_override plus telemetry return")]
+pub fn run_warp3d_with_telemetry(
+    _model: &Model,
+    _step: &str,
+    _crack: Option<&CrackFrontSpec>,
+    _threads: usize,
+    _deck_path: Option<&Path>,
+    _cancel: &AtomicBool,
+    _bin_override: Option<&Path>,
+) -> Result<(Warp3dSolution, Warp3dRunTelemetry)> {
     Err(Warp3dError::Unsupported("external WARP3D execution is not available on wasm targets".into()))
 }
 
@@ -1237,5 +1397,56 @@ printf "WARP3D late domain complete\n"
         assert!(!deck_out.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_classifier_ignores_echoed_banners_and_caps_notices() {
+        let mut seen_step = false;
+        let mut telem = Warp3dRunTelemetry::default();
+
+        // Echoed deck banners before first loading step must NOT trigger cutback/nonconv counts.
+        for banner in ["  adaptive on", "  adaptive solution on", "  divergence check on", "  nonconvergent solutions", "  cutback allowed"] {
+            classify_output_line(banner, &mut seen_step, &mut telem, true);
+        }
+        assert_eq!(telem.total_stdout_lines, 5);
+        assert_eq!(telem.adaptive_cutbacks, 0);
+        assert_eq!(telem.non_convergence_notices, 0);
+        assert!(telem.sample_notices.is_empty());
+
+        // Step marker flips seen_loading_step.
+        classify_output_line(" loading: Pull  step: 1", &mut seen_step, &mut telem, true);
+        assert!(seen_step);
+
+        // Real WARP3D 18.5.0 iteration-limit & adaptive sub-increment notices.
+        classify_output_line(" >> iteration limit exceeded for current step:      2", &mut seen_step, &mut telem, true);
+        classify_output_line("    (or adaptive sub-increment) or the solution appears to be diverging....", &mut seen_step, &mut telem, true);
+        assert_eq!(telem.non_convergence_notices, 2);
+        assert_eq!(telem.adaptive_cutbacks, 1);
+
+        // Post-step notices count accurately and sample_notices is capped at 8 lines <= 256 UTF-8 bytes.
+        let long_utf8 = format!("  did not converge: {}", "α".repeat(200));
+        for i in 0..10 {
+            if i % 2 == 0 {
+                classify_output_line(&format!("  adaptive cutback reducing step size #{i}"), &mut seen_step, &mut telem, true);
+            } else {
+                classify_output_line(&long_utf8, &mut seen_step, &mut telem, true);
+            }
+        }
+        assert_eq!(telem.adaptive_cutbacks, 6);
+        assert_eq!(telem.non_convergence_notices, 7);
+        assert_eq!(telem.sample_notices.len(), MAX_SAMPLE_NOTICES);
+        for notice in &telem.sample_notices {
+            assert!(notice.len() <= MAX_SAMPLE_NOTICE_BYTES);
+            assert!(std::str::from_utf8(notice.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn parse_proc_status_vmhwm_handles_valid_and_malformed_inputs() {
+        let valid = "Name:\twarp3d\nVmPeak:\t123456 kB\nVmHWM:\t  987654 kB\nVmRSS:\t900000 kB\n";
+        assert_eq!(parse_proc_status_vmhwm_kib(valid), Some(987_654));
+        assert_eq!(parse_proc_status_vmhwm_kib("Name:\twarp3d\nVmRSS:\t100 kB\n"), None);
+        assert_eq!(parse_proc_status_vmhwm_kib("VmHWM:\tnot_a_num kB\n"), None);
+        assert_eq!(parse_proc_status_vmhwm_kib(""), None);
     }
 }
