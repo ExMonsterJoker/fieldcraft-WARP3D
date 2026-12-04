@@ -4,7 +4,7 @@ use std::f64::consts::PI;
 
 use super::tube::{
     NodeInterner, TipRegistry, blended_circumferential_outer, blended_outer_ellipse, circumferential_normal_offset, find_hex20_face, graded_1d,
-    hex20_from_3x3x3, normal_offset_ellipse, outer_square_point, phi_knot, ring_radii, sector_split,
+    hex20_from_3x3x3, normal_offset_ellipse, outer_square_point, phi_knot, ring_radii, sector_split, smooth_graded_1d, uniform_ring_radii,
 };
 use super::{CrackMesh, CrackParams, CrackSets, CrackSummary, TipConnectivity, ValidatedLayout, WallSide};
 use crate::Result;
@@ -501,19 +501,87 @@ impl SurfaceDomain for PipeCircDomain {
     }
 }
 
+struct GridProfile {
+    n_rings: usize,
+    n_trans: usize,
+    n_sectors: usize,
+    n_phi: usize,
+    n_rad: usize,
+    n_blend: usize,
+    n_lig: usize,
+    n_far: usize,
+    n_top: usize,
+    ring_radii: Vec<f64>,
+    xi_grid: Vec<f64>,
+    lig_frags: Vec<f64>,
+    u_far_grid: Vec<f64>,
+    top_frags: Vec<f64>,
+}
+
+impl GridProfile {
+    fn legacy<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout: ValidatedLayout) -> Self {
+        let (n_v, _) = sector_split(params.n_sectors);
+        let (u_box, _, u_far_end) = dom.outer_bounds();
+        Self {
+            n_rings: params.n_rings,
+            n_trans: layout.n_trans,
+            n_sectors: params.n_sectors,
+            n_phi: params.n_phi,
+            n_rad: layout.n_rad,
+            n_blend: layout.n_blend,
+            n_lig: layout.n_lig,
+            n_far: layout.n_far,
+            n_top: layout.n_top,
+            ring_radii: ring_radii(layout.r_box, params.n_rings, params.ring_grading),
+            xi_grid: graded_1d(layout.r_box, layout.xi_out, layout.n_blend, layout.r_box / (n_v as f64)),
+            lig_frags: graded_1d(0.0, 1.0, layout.n_lig, 0.15),
+            u_far_grid: graded_1d(u_box, u_far_end, layout.n_far, (u_box - layout.c) / (layout.n_lig as f64)),
+            top_frags: dom.top_frags(layout.n_top, n_v),
+        }
+    }
+
+    fn uniform_plate_surface(layout: ValidatedLayout, level: usize) -> Self {
+        let k = level;
+        let n_rings = 3 * k;
+        Self {
+            n_rings,
+            n_trans: k,
+            n_sectors: 4 * k,
+            n_phi: 4 * k,
+            n_rad: k,
+            n_blend: k,
+            n_lig: k,
+            n_far: k,
+            n_top: 2 * k,
+            ring_radii: uniform_ring_radii(layout.r_box, n_rings),
+            xi_grid: smooth_graded_1d(layout.r_box, layout.xi_out, k, 1.0, 1.0),
+            lig_frags: smooth_graded_1d(0.0, 1.0, k, 0.45, 1.6),
+            u_far_grid: smooth_graded_1d(layout.u_box, layout.width, k, 0.35, 1.8),
+            top_frags: smooth_graded_1d(0.0, 1.0, 2 * k, 0.25, 2.0),
+        }
+    }
+}
+
 /// Shared 3D builder for all three semi-elliptical surface-crack templates.
-fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout: ValidatedLayout, summary: CrackSummary) -> Result<CrackMesh> {
+fn build_surface_domain<D: SurfaceDomain>(
+    dom: &D,
+    params: &CrackParams,
+    layout: ValidatedLayout,
+    summary: CrackSummary,
+    profile: &GridProfile,
+) -> Result<CrackMesh> {
     let mut interner = NodeInterner::new(dom.char_len());
     let mut tip_reg = TipRegistry::new();
     let mut elements: Vec<[u32; 20]> = Vec::with_capacity(summary.estimated_elements);
     let mut sets = CrackSets::default();
 
-    let n_phi = params.n_phi;
+    let n_phi = profile.n_phi;
     let k_split = n_phi / 2;
-    let n_sectors = params.n_sectors;
+    let n_sectors = profile.n_sectors;
     let (n_v, n_h) = sector_split(n_sectors);
-    let n_rings = params.n_rings;
-    let radii = ring_radii(layout.r_box, n_rings, params.ring_grading);
+    let n_rings = profile.n_rings;
+    let n_trans = profile.n_trans;
+    let radii = &profile.ring_radii;
     let mid_frac = params.midside_position.fraction();
 
     let phi_at = |slot: usize| -> f64 { phi_knot((slot as f64) / ((2 * n_phi) as f64), params.phi_clustering) };
@@ -528,11 +596,11 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
         interner.intern(dom.to_3d_tube_eta(p, eta))
     };
 
-    // 1. Tube elements (Ring 1..=n_rings + outer square transition Ring n_rings+1).
-    let mut tube_elem_ids = Vec::with_capacity((n_rings + 1) * n_sectors * n_phi);
+    // 1. Tube elements (Ring 1..=n_rings + outer square transition layers).
+    let mut tube_elem_ids = Vec::with_capacity((n_rings + n_trans) * n_sectors * n_phi);
     let mut crack_face_elems = Vec::new();
 
-    for ring_idx in 0..=n_rings {
+    for ring_idx in 0..(n_rings + n_trans) {
         let mut ring_elems = Vec::with_capacity(n_sectors * n_phi);
         for s in 0..n_sectors {
             for j in 0..n_phi {
@@ -563,11 +631,12 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
                                 let r = r0 + 0.5 * (iu as f64) * (r1 - r0);
                                 tube_polar(&mut interner, phi_slot, r, theta)
                             } else {
-                                // Outer transition ring from radii[n_rings - 1] to outer_square_point
+                                // Outer transition layers from radii[n_rings - 1] to outer_square_point
                                 let r0 = radii[n_rings - 1];
                                 let p_in = [r0 * libm::cos(theta), r0 * libm::sin(theta)];
                                 let p_out = outer_square_point(layout.r_box, n_sectors, 0.5 * (ang_slot as f64));
-                                let frac = 0.5 * (iu as f64);
+                                let t_idx = ring_idx - n_rings;
+                                let frac = (t_idx as f64 + 0.5 * (iu as f64)) / (n_trans as f64);
                                 let xi = p_in[0] + frac * (p_out[0] - p_in[0]);
                                 let eta = p_in[1] + frac * (p_out[1] - p_in[1]);
                                 let p = dom.tube_point(phi, xi);
@@ -620,7 +689,7 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
     };
 
     let eta_at = |k_eta: usize| -> f64 { layout.r_box * (k_eta as f64) / ((2 * n_v) as f64) };
-    let n_rad = 2usize;
+    let n_rad = profile.n_rad;
     let p_c = dom.interior_pc(phi_split);
 
     // 2. Interior 3-block quarter-disk (xi <= -r_box, eta in [0, r_box]).
@@ -644,19 +713,19 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
     });
 
     // 3. Safe-blend outer shell (xi in [r_box, xi_out], eta in [0, r_box]).
-    let xi_grid = graded_1d(layout.r_box, layout.xi_out, layout.n_blend, layout.r_box / (n_v as f64));
+    let xi_grid = &profile.xi_grid;
     let xi_at = |iu: usize| -> f64 {
         let idx = iu / 2;
         if iu.is_multiple_of(2) { xi_grid[idx] } else { 0.5 * (xi_grid[idx] + xi_grid[idx + 1]) }
     };
-    emit_block(layout.n_blend, n_phi, n_v, false, &|iu, iv, iw| {
+    emit_block(profile.n_blend, n_phi, n_v, false, &|iu, iv, iw| {
         let p = dom.blend_point(phi_at(iv), xi_at(iu));
         dom.to_3d_tube_eta(p, eta_at(iw))
     });
 
     // 4. Outer ligament blocks O1 (phi in [0, phi_split] -> u = u_box) and O2 (phi in [phi_split, PI/2] -> w = t).
-    let (u_box, w_max, u_far_end) = dom.outer_bounds();
-    let lig_frags: Vec<f64> = graded_1d(0.0, 1.0, layout.n_lig, 0.15);
+    let (u_box, w_max, _u_far_end) = dom.outer_bounds();
+    let lig_frags = &profile.lig_frags;
     let lig_f = |iu: usize| -> f64 {
         let idx = iu / 2;
         if iu.is_multiple_of(2) { lig_frags[idx] } else { 0.5 * (lig_frags[idx] + lig_frags[idx + 1]) }
@@ -665,7 +734,7 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
     // Parameter along outer box boundary at `xi = xi_out`:
     // For O1 (`s in [0, 1]`): `phi` goes `0..phi_split`, target goes `(u_box, 0) .. (u_box, w_max)`.
     // For O2 (`s in [0, 1]`): `phi` goes `PI/2..phi_split`, target goes `(0, w_max) .. (u_box, w_max)`.
-    emit_block(layout.n_lig, k_split, n_v, false, &|iu, iv, iw| {
+    emit_block(profile.n_lig, k_split, n_v, false, &|iu, iv, iw| {
         let f = lig_f(iu);
         let p0 = dom.blend_point(phi_at(iv), layout.xi_out);
         let t_s = (iv as f64) / ((2 * k_split) as f64);
@@ -673,7 +742,7 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
         let p = [p0[0] + f * (p1[0] - p0[0]), p0[1] + f * (p1[1] - p0[1])];
         dom.to_3d_tube_eta(p, eta_at(iw))
     });
-    emit_block(layout.n_lig, k_split, n_v, false, &|iu, iv, iw| {
+    emit_block(profile.n_lig, k_split, n_v, false, &|iu, iv, iw| {
         let f = lig_f(iu);
         let p0 = dom.blend_point(phi_at(2 * n_phi - iv), layout.xi_out);
         let t_s = (iv as f64) / ((2 * k_split) as f64);
@@ -683,38 +752,38 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
     });
 
     // 5. Far block u_far (`u in [u_box, u_far_end]`, `w in [0, w_max]`, `eta in [0, r_box]`).
-    let u_far_grid = graded_1d(u_box, u_far_end, layout.n_far, (u_box - layout.c) / (layout.n_lig as f64));
+    let u_far_grid = &profile.u_far_grid;
     let u_far_at = |iu: usize| -> f64 {
         let idx = iu / 2;
         if iu.is_multiple_of(2) { u_far_grid[idx] } else { 0.5 * (u_far_grid[idx] + u_far_grid[idx + 1]) }
     };
-    emit_block(layout.n_far, k_split, n_v, false, &|iu, iv, iw| {
+    emit_block(profile.n_far, k_split, n_v, false, &|iu, iv, iw| {
         let w = w_max * (iv as f64) / ((2 * k_split) as f64);
         let p = dom.outer_box_point(u_far_at(iu), w);
         dom.to_3d_tube_eta(p, eta_at(iw))
     });
 
     // 6. Top extrusion (`eta` from `r_box` to `height`/`PI`/`length`) over ALL 2D regions!
-    let top_frags = dom.top_frags(layout.n_top, n_v);
+    let top_frags = &profile.top_frags;
     let top_f = |iw: usize| -> f64 {
         let idx = iw / 2;
         if iw.is_multiple_of(2) { top_frags[idx] } else { 0.5 * (top_frags[idx] + top_frags[idx + 1]) }
     };
 
     // 6a. Top over Interior (B0, B1, B2)
-    emit_block(k_split, k_split, layout.n_top, false, &|iu, iv, iw| {
+    emit_block(k_split, k_split, profile.n_top, false, &|iu, iv, iw| {
         let i_f = (iu as f64) / ((2 * k_split) as f64);
         let j_f = (iv as f64) / ((2 * k_split) as f64);
         let p = dom.interior_b0(i_f, j_f, p_c, phi_split);
         dom.to_3d_top(p, top_f(iw))
     });
-    emit_block(n_rad, k_split, layout.n_top, false, &|iu, iv, iw| {
+    emit_block(n_rad, k_split, profile.n_top, false, &|iu, iv, iw| {
         let rad_f = (iu as f64) / ((2 * n_rad) as f64);
         let s_f = (iv as f64) / ((2 * k_split) as f64);
         let p = dom.interior_b1(rad_f, s_f, phi_at(iv), p_c);
         dom.to_3d_top(p, top_f(iw))
     });
-    emit_block(n_rad, k_split, layout.n_top, false, &|iu, iv, iw| {
+    emit_block(n_rad, k_split, profile.n_top, false, &|iu, iv, iw| {
         let rad_f = (iu as f64) / ((2 * n_rad) as f64);
         let s_f = (iv as f64) / ((2 * k_split) as f64);
         let p = dom.interior_b2(rad_f, s_f, phi_at(2 * n_phi - iv), p_c);
@@ -722,7 +791,7 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
     });
 
     // 6b. Top over Tube Side 2 (`xi` along top edge of square, `n_h` segments, `phi` along `n_phi`)
-    emit_block(n_h, n_phi, layout.n_top, false, &|iu, iv, iw| {
+    emit_block(n_h, n_phi, profile.n_top, false, &|iu, iv, iw| {
         let s_pos = (n_v as f64) + 0.5 * (iu as f64);
         let sq = outer_square_point(layout.r_box, n_sectors, s_pos);
         let p = dom.tube_point(phi_at(iv), sq[0]);
@@ -730,13 +799,13 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
     });
 
     // 6c. Top over Blend
-    emit_block(layout.n_blend, n_phi, layout.n_top, false, &|iu, iv, iw| {
+    emit_block(profile.n_blend, n_phi, profile.n_top, false, &|iu, iv, iw| {
         let p = dom.blend_point(phi_at(iv), xi_at(iu));
         dom.to_3d_top(p, top_f(iw))
     });
 
     // 6d. Top over O1 & O2
-    emit_block(layout.n_lig, k_split, layout.n_top, false, &|iu, iv, iw| {
+    emit_block(profile.n_lig, k_split, profile.n_top, false, &|iu, iv, iw| {
         let f = lig_f(iu);
         let p0 = dom.blend_point(phi_at(iv), layout.xi_out);
         let t_s = (iv as f64) / ((2 * k_split) as f64);
@@ -744,7 +813,7 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
         let p = [p0[0] + f * (p1[0] - p0[0]), p0[1] + f * (p1[1] - p0[1])];
         dom.to_3d_top(p, top_f(iw))
     });
-    emit_block(layout.n_lig, k_split, layout.n_top, false, &|iu, iv, iw| {
+    emit_block(profile.n_lig, k_split, profile.n_top, false, &|iu, iv, iw| {
         let f = lig_f(iu);
         let p0 = dom.blend_point(phi_at(2 * n_phi - iv), layout.xi_out);
         let t_s = (iv as f64) / ((2 * k_split) as f64);
@@ -754,7 +823,7 @@ fn build_surface_domain<D: SurfaceDomain>(dom: &D, params: &CrackParams, layout:
     });
 
     // 6e. Top over u_far
-    emit_block(layout.n_far, k_split, layout.n_top, false, &|iu, iv, iw| {
+    emit_block(profile.n_far, k_split, profile.n_top, false, &|iu, iv, iw| {
         let w = w_max * (iv as f64) / ((2 * k_split) as f64);
         let p = dom.outer_box_point(u_far_at(iu), w);
         dom.to_3d_top(p, top_f(iw))
@@ -869,7 +938,30 @@ pub(crate) fn build_plate_surface(params: &CrackParams, layout: ValidatedLayout,
         u_box: layout.u_box,
         tol: 1e-9 * layout.a.min(layout.t), // unit-factors: relative boundary tolerance
     };
-    build_surface_domain(&dom, params, layout, summary)
+    let profile = GridProfile::legacy(&dom, params, layout);
+    build_surface_domain(&dom, params, layout, summary, &profile)
+}
+
+pub(crate) fn build_plate_surface_uniform(
+    params: &CrackParams,
+    layout: ValidatedLayout,
+    summary: CrackSummary,
+    level: usize,
+) -> Result<(CrackMesh, Vec<f64>)> {
+    let dom = PlateSurfaceDomain {
+        a: layout.a,
+        c: layout.c,
+        t: layout.t,
+        width: layout.width,
+        height: layout.height,
+        r_box: layout.r_box,
+        xi_out: layout.xi_out,
+        u_box: layout.u_box,
+        tol: 1e-9 * layout.a.min(layout.t), // unit-factors: relative boundary tolerance
+    };
+    let profile = GridProfile::uniform_plate_surface(layout, level);
+    let mesh = build_surface_domain(&dom, params, layout, summary, &profile)?;
+    Ok((mesh, profile.ring_radii))
 }
 
 pub(crate) fn build_pipe_axial(params: &CrackParams, layout: ValidatedLayout, summary: CrackSummary) -> Result<CrackMesh> {
@@ -885,7 +977,8 @@ pub(crate) fn build_pipe_axial(params: &CrackParams, layout: ValidatedLayout, su
         u_box: layout.u_box,
         tol: 1e-9 * layout.a.min(layout.t).min(layout.r_i), // unit-factors: relative boundary tolerance
     };
-    build_surface_domain(&dom, params, layout, summary)
+    let profile = GridProfile::legacy(&dom, params, layout);
+    build_surface_domain(&dom, params, layout, summary, &profile)
 }
 
 pub(crate) fn build_pipe_circumferential(params: &CrackParams, layout: ValidatedLayout, summary: CrackSummary) -> Result<CrackMesh> {
@@ -905,7 +998,8 @@ pub(crate) fn build_pipe_circumferential(params: &CrackParams, layout: Validated
         psi_box: layout.u_box,
         tol: 1e-9 * layout.a.min(layout.t).min(layout.r_i), // unit-factors: relative boundary tolerance
     };
-    build_surface_domain(&dom, params, layout, summary)
+    let profile = GridProfile::legacy(&dom, params, layout);
+    build_surface_domain(&dom, params, layout, summary, &profile)
 }
 
 pub(crate) fn build_plate_through(params: &CrackParams, layout: ValidatedLayout, summary: CrackSummary) -> Result<CrackMesh> {

@@ -246,6 +246,44 @@ pub(crate) fn graded_1d(start: f64, end: f64, n_elems: usize, first_step: f64) -
     out
 }
 
+/// Smooth resolution-independent 1D coordinate map `s(u) = alpha * u + (1 - alpha) * u^gamma`
+/// evaluated at `u_i = i / n_elems`, pinned to exact `[start, end]`.
+pub(crate) fn smooth_graded_1d(start: f64, end: f64, n_elems: usize, alpha: f64, gamma: f64) -> Vec<f64> {
+    if n_elems == 0 {
+        return vec![start];
+    }
+    if n_elems == 1 {
+        return vec![start, end];
+    }
+    let span = end - start;
+    let mut out = Vec::with_capacity(n_elems + 1);
+    out.push(start);
+    for i in 1..n_elems {
+        let u = (i as f64) / (n_elems as f64);
+        let s = alpha * u + (1.0 - alpha) * libm::pow(u, gamma);
+        out.push(start + span * s);
+    }
+    out.push(end);
+    out
+}
+
+/// Uniform-refinement polar ring outer radii inside `0.792 * r_box`:
+/// `r(u_i) = 0.792 * r_box * (0.20 * u_i + 0.80 * u_i^2.2)` at `u_i = i / n_rings`.
+pub(crate) fn uniform_ring_radii(r_box: f64, n_rings: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(n_rings);
+    let max_r = 0.792 * r_box;
+    for i in 1..=n_rings {
+        let r = if i == n_rings {
+            max_r
+        } else {
+            let u = (i as f64) / (n_rings as f64);
+            max_r * (0.20 * u + 0.80 * libm::pow(u, 2.2))
+        };
+        out.push(r);
+    }
+    out
+}
+
 /// Deterministic coordinate-based node interner for non-tip nodes, with exact symmetry-plane
 /// snapping within `1e-14`.
 pub(crate) struct NodeInterner {

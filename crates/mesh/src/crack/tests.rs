@@ -370,3 +370,224 @@ fn hostile_params_never_panic() {
         assert!(generate_crack_mesh(p).is_err(), "expected error for {p:?}");
     }
 }
+
+fn fnv1a_hash_mesh(mesh: &CrackMesh) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut h, &(mesh.points.len() as u64).to_le_bytes());
+    for p in &mesh.points {
+        for &c in p {
+            mix(&mut h, &c.to_bits().to_le_bytes());
+        }
+    }
+    mix(&mut h, &(mesh.elements.len() as u64).to_le_bytes());
+    for conn in &mesh.elements {
+        for &nid in conn {
+            mix(&mut h, &nid.to_le_bytes());
+        }
+    }
+    mix(&mut h, &(mesh.sets.node_sets.len() as u64).to_le_bytes());
+    for (k, v) in &mesh.sets.node_sets {
+        mix(&mut h, k.as_bytes());
+        mix(&mut h, &(v.len() as u64).to_le_bytes());
+        for &id in v {
+            mix(&mut h, &id.to_le_bytes());
+        }
+    }
+    mix(&mut h, &(mesh.sets.element_sets.len() as u64).to_le_bytes());
+    for (k, v) in &mesh.sets.element_sets {
+        mix(&mut h, k.as_bytes());
+        mix(&mut h, &(v.len() as u64).to_le_bytes());
+        for &id in v {
+            mix(&mut h, &id.to_le_bytes());
+        }
+    }
+    mix(&mut h, &(mesh.sets.face_sets.len() as u64).to_le_bytes());
+    for (k, v) in &mesh.sets.face_sets {
+        mix(&mut h, k.as_bytes());
+        mix(&mut h, &(v.len() as u64).to_le_bytes());
+        for &(eid, f) in v {
+            mix(&mut h, &eid.to_le_bytes());
+            mix(&mut h, &[f]);
+        }
+    }
+    h
+}
+
+#[test]
+fn legacy_generate_crack_mesh_is_bit_for_bit_preserved() {
+    let cases = [
+        (
+            "plate_surface",
+            CrackParams {
+                template: CrackTemplate::PlateSurface,
+                a: 0.01,
+                c: Some(0.025),
+                t: 0.025,
+                width: Some(0.1),
+                height: Some(0.1),
+                ..Default::default()
+            },
+        ),
+        (
+            "plate_through",
+            CrackParams {
+                template: CrackTemplate::PlateThrough,
+                a: 0.02,
+                c: None,
+                t: 0.005,
+                width: Some(0.1),
+                height: Some(0.1),
+                ..Default::default()
+            },
+        ),
+        (
+            "pipe_axial_id",
+            CrackParams {
+                template: CrackTemplate::PipeAxial,
+                wall_side: WallSide::Id,
+                a: 0.01,
+                c: Some(0.025),
+                t: 0.025,
+                r_i: Some(0.2),
+                length: Some(0.2),
+                width: None,
+                height: None,
+                ..Default::default()
+            },
+        ),
+        (
+            "pipe_axial_od",
+            CrackParams {
+                template: CrackTemplate::PipeAxial,
+                wall_side: WallSide::Od,
+                a: 0.012,
+                c: Some(0.04),
+                t: 0.02,
+                r_i: Some(0.4),
+                length: Some(0.3),
+                width: None,
+                height: None,
+                ..Default::default()
+            },
+        ),
+        (
+            "pipe_circ_id",
+            CrackParams {
+                template: CrackTemplate::PipeCircumferential,
+                wall_side: WallSide::Id,
+                a: 0.01,
+                c: Some(0.03),
+                t: 0.025,
+                r_i: Some(0.2),
+                length: Some(0.2),
+                width: None,
+                height: None,
+                ..Default::default()
+            },
+        ),
+        (
+            "pipe_circ_od",
+            CrackParams {
+                template: CrackTemplate::PipeCircumferential,
+                wall_side: WallSide::Od,
+                a: 0.01,
+                c: Some(0.03),
+                t: 0.025,
+                r_i: Some(0.2),
+                length: Some(0.2),
+                width: None,
+                height: None,
+                ..Default::default()
+            },
+        ),
+    ];
+    let expected = [
+        ("plate_surface", 0xa777ce5a9a4922e8_u64, 20999_usize, 4480_usize),
+        ("plate_through", 0x1ce12db514606044, 15243, 3200),
+        ("pipe_axial_id", 0x699f7cc23492e5bf, 54875, 12400),
+        ("pipe_axial_od", 0x4bbcc772cd99be40, 54875, 12400),
+        ("pipe_circ_id", 0xcdc2bdb599030cf9, 25511, 5440),
+        ("pipe_circ_od", 0x7acc1d7d7b470e0f, 25511, 5440),
+    ];
+    for ((name, p), (exp_name, exp_hash, exp_pts, exp_elems)) in cases.iter().zip(expected.iter()) {
+        assert_eq!(name, exp_name);
+        let m = generate_crack_mesh(p).unwrap();
+        let hash = fnv1a_hash_mesh(&m);
+        assert_eq!(hash, *exp_hash, "legacy hash drifted for {name}");
+        assert_eq!(m.points.len(), *exp_pts);
+        assert_eq!(m.elements.len(), *exp_elems);
+    }
+}
+
+#[test]
+fn uniform_plate_surface_refinement_and_invariants() {
+    let t = 0.0254;
+    let a = 0.40 * t;
+    let c = a / 0.25;
+    let params = CrackParams {
+        template: CrackTemplate::PlateSurface,
+        a,
+        c: Some(c),
+        t,
+        width: Some(8.0 * t),
+        height: Some(8.0 * t),
+        tube_radius_ratio: 0.15,
+        tip_connectivity: TipConnectivity::Untied,
+        midside_position: MidsidePosition::Midpoint,
+        ..Default::default()
+    };
+
+    let mut r_one_third_ref: Option<f64> = None;
+    let mut r_one_ref: Option<f64> = None;
+
+    for (k, expected_elems) in [(2usize, 1_072usize), (3, 3_618), (4, 8_576)] {
+        let u = generate_uniform_crack_mesh(&params, k).unwrap();
+        assert_eq!(u.refinement_level, k);
+        assert_eq!(u.mesh.elements.len(), expected_elems);
+        assert_eq!(u.mesh.summary.estimated_elements, expected_elems);
+        assert!(!u.mesh.summary.curvature_clamped);
+        assert_eq!(u.ring_outer_radii.len(), 3 * k);
+        assert!(u.ring_outer_radii.windows(2).all(|w| w[1] > w[0]));
+
+        let r_third = u.ring_outer_radii[k - 1];
+        let r_outer = u.ring_outer_radii[3 * k - 1];
+        assert!((r_outer - 0.792 * u.mesh.summary.r_box).abs() <= 1e-15);
+        if let Some(prev) = r_one_third_ref {
+            assert!((r_third - prev).abs() <= 1e-15, "r(1/3) drifted at k={k}: {r_third} vs {prev}");
+        } else {
+            r_one_third_ref = Some(r_third);
+        }
+        if let Some(prev) = r_one_ref {
+            assert!((r_outer - prev).abs() <= 1e-15, "r(1.0) drifted at k={k}: {r_outer} vs {prev}");
+        } else {
+            r_one_ref = Some(r_outer);
+        }
+
+        check_mesh_invariants(&u.mesh, false, 3 * k, 4 * k, CrackTemplate::PlateSurface);
+
+        // Guaranteed unconstrained crack-mouth corner node [0, 0, 0].
+        let origin_nid = u
+            .mesh
+            .points
+            .iter()
+            .position(|&p| p[0].abs() < 1e-14 && p[1].abs() < 1e-14 && p[2].abs() < 1e-14)
+            .expect("missing crack-mouth corner node [0, 0, 0]") as u32;
+        assert!(!u.mesh.sets.node_sets["sym_crack_plane"].contains(&origin_nid));
+        assert!(u.mesh.sets.node_sets["sym_midplane"].contains(&origin_nid));
+    }
+
+    // Hostile-input rejections.
+    assert!(matches!(generate_uniform_crack_mesh(&params, 0), Err(Error::Invalid(_))));
+    assert!(matches!(generate_uniform_crack_mesh(&params, 1), Err(Error::Invalid(_))));
+    assert!(matches!(generate_uniform_crack_mesh(&params, 200), Err(Error::Limit(_))));
+    for bad_tpl in [CrackTemplate::PlateThrough, CrackTemplate::PipeAxial, CrackTemplate::PipeCircumferential] {
+        let bad = CrackParams { template: bad_tpl, ..params.clone() };
+        assert!(matches!(generate_uniform_crack_mesh(&bad, 2), Err(Error::Invalid(_))));
+    }
+}

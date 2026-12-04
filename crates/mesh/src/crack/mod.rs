@@ -194,10 +194,22 @@ pub(crate) struct ValidatedLayout {
     pub r_box: f64,
     pub xi_out: f64,
     pub u_box: f64,
+    pub n_rad: usize,
+    pub n_trans: usize,
     pub n_blend: usize,
     pub n_lig: usize,
     pub n_far: usize,
     pub n_top: usize,
+}
+
+/// Generated uniform-refinement `Hex20` crack-tube mesh with exact physical ring radii.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UniformCrackMesh {
+    pub mesh: CrackMesh,
+    /// Outer physical radius (SI metres) of each polar ring `1..=n_rings` inside `0.792 * R_box`.
+    pub ring_outer_radii: Vec<f64>,
+    /// Integer refinement multiplier `k >= 2` (e.g., `2`, `3`, `4`).
+    pub refinement_level: usize,
 }
 
 fn require_pos(name: &str, v: f64) -> Result<f64> {
@@ -389,6 +401,7 @@ pub(crate) fn validate_internal(params: &CrackParams) -> Result<(CrackSummary, V
         _ => 6usize,
     };
     let n_rad = 2usize;
+    let n_trans = 1usize;
 
     let (n_v, n_h) = tube::sector_split(params.n_sectors);
     let k_split = params.n_phi / 2;
@@ -415,20 +428,11 @@ pub(crate) fn validate_internal(params: &CrackParams) -> Result<(CrackSummary, V
     }
 
     let summary = CrackSummary { a_over_t: a / t, a_over_c, ri_over_t, r_box, r_box_over_a: r_box / a, curvature_clamped, estimated_elements };
-    let layout = ValidatedLayout { a, c, t, width, height, r_i, length, r_box, xi_out, u_box, n_blend, n_lig, n_far, n_top };
+    let layout = ValidatedLayout { a, c, t, width, height, r_i, length, r_box, xi_out, u_box, n_rad, n_trans, n_blend, n_lig, n_far, n_top };
     Ok((summary, layout))
 }
 
-/// Generates a validated, positively oriented `Hex20` crack-tube mesh for `params`.
-pub fn generate_crack_mesh(params: &CrackParams) -> Result<CrackMesh> {
-    let (summary, layout) = validate_internal(params)?;
-    let mut mesh = match params.template {
-        CrackTemplate::PlateSurface => templates::build_plate_surface(params, layout, summary)?,
-        CrackTemplate::PlateThrough => templates::build_plate_through(params, layout, summary)?,
-        CrackTemplate::PipeAxial => templates::build_pipe_axial(params, layout, summary)?,
-        CrackTemplate::PipeCircumferential => templates::build_pipe_circumferential(params, layout, summary)?,
-    };
-
+fn finalize_crack_mesh(mut mesh: CrackMesh) -> Result<CrackMesh> {
     // Normalize set ordering deterministically.
     for nodes in mesh.sets.node_sets.values_mut() {
         nodes.sort_unstable();
@@ -454,6 +458,54 @@ pub fn generate_crack_mesh(params: &CrackParams) -> Result<CrackMesh> {
     gate.into_result()?;
 
     Ok(mesh)
+}
+
+/// Generates a validated, positively oriented `Hex20` crack-tube mesh for `params`.
+pub fn generate_crack_mesh(params: &CrackParams) -> Result<CrackMesh> {
+    let (summary, layout) = validate_internal(params)?;
+    let mesh = match params.template {
+        CrackTemplate::PlateSurface => templates::build_plate_surface(params, layout, summary)?,
+        CrackTemplate::PlateThrough => templates::build_plate_through(params, layout, summary)?,
+        CrackTemplate::PipeAxial => templates::build_pipe_axial(params, layout, summary)?,
+        CrackTemplate::PipeCircumferential => templates::build_pipe_circumferential(params, layout, summary)?,
+    };
+    finalize_crack_mesh(mesh)
+}
+
+/// Generates a uniformly refined `PlateSurface` `Hex20` mesh (`134 * level^3` elements) over
+/// fixed smooth coordinate stretching maps for `level >= 2`.
+pub fn generate_uniform_crack_mesh(params: &CrackParams, level: usize) -> Result<UniformCrackMesh> {
+    if params.template != CrackTemplate::PlateSurface {
+        return Err(Error::Invalid(format!("uniform crack mesh refinement only supports PlateSurface, got {:?}", params.template)));
+    }
+    if level < 2 {
+        return Err(Error::Invalid(format!("uniform refinement level must be >= 2, got {level}")));
+    }
+
+    let k3 = level
+        .checked_mul(level)
+        .and_then(|v| v.checked_mul(level))
+        .ok_or_else(|| Error::Limit("uniform crack mesh element count overflow".into()))?;
+    let estimated_elements = 134usize.checked_mul(k3).ok_or_else(|| Error::Limit("uniform crack mesh element count overflow".into()))?;
+    let limit = max_crack_elements();
+    if estimated_elements > limit {
+        return Err(Error::Limit(format!("estimated uniform crack mesh element count ({estimated_elements}) exceeds target limit ({limit})")));
+    }
+
+    // Validate geometric parameters using the shared validator on a valid base count tuple.
+    let base_params = CrackParams { n_rings: 6, n_sectors: 8, n_phi: 8, ..params.clone() };
+    let (mut summary, mut layout) = validate_internal(&base_params)?;
+    summary.estimated_elements = estimated_elements;
+    layout.n_rad = level;
+    layout.n_trans = level;
+    layout.n_blend = level;
+    layout.n_lig = level;
+    layout.n_far = level;
+    layout.n_top = 2 * level;
+
+    let (mesh, ring_outer_radii) = templates::build_plate_surface_uniform(params, layout, summary, level)?;
+    let mesh = finalize_crack_mesh(mesh)?;
+    Ok(UniformCrackMesh { mesh, ring_outer_radii, refinement_level: level })
 }
 
 #[cfg(test)]
