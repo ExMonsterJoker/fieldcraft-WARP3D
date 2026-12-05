@@ -152,11 +152,38 @@ impl Kernel<'_> {
         }
     }
 
+    pub fn stresses_from_points(
+        &self,
+        d: &Elasticity,
+        u: &[[f64; 3]],
+        reference: &[f64],
+        thermal: Option<&ThermalStrain>,
+        initial: Option<&[[f64; 6]]>,
+    ) -> fieldcraft_fem::Result<Vec<PointStress>> {
+        match (self, initial) {
+            (Kernel::Solid(s), _) => s.stresses_from_points(d, u, thermal, initial),
+            (Kernel::Plane(_) | Kernel::Twist(_), None) => self.stresses_from(d, u, reference, thermal, None),
+            (Kernel::Plane(_) | Kernel::Twist(_), Some(_)) => {
+                Err(fieldcraft_fem::Error::NotSupported("per-Gauss-point initial stress in 2D elements".into()))
+            }
+        }
+    }
+
     /// The equivalent nodal forces of an initial stress given at the nodes, as 3-vectors.
     pub fn initial_stress_load(&self, d: &Elasticity, initial: &[[f64; 6]]) -> fieldcraft_fem::Result<Vec<[f64; 3]>> {
         match self {
             Kernel::Solid(s) => s.initial_stress_load(d, initial),
             Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported("an initial stress in 2D elements".into())),
+        }
+    }
+
+    /// The equivalent nodal forces of an initial stress given at integration points, as 3-vectors.
+    pub fn initial_stress_load_points(&self, d: &Elasticity, initial: &[[f64; 6]]) -> fieldcraft_fem::Result<Vec<[f64; 3]>> {
+        match self {
+            Kernel::Solid(s) => s.initial_stress_load_points(d, initial),
+            Kernel::Plane(_) | Kernel::Twist(_) => {
+                Err(fieldcraft_fem::Error::NotSupported("per-Gauss-point initial stress in 2D elements".into()))
+            }
         }
     }
 
@@ -188,10 +215,34 @@ impl Kernel<'_> {
         updated: &mut [f64],
         tangent: bool,
     ) -> fieldcraft_fem::Result<fieldcraft_fem::finite::Finite> {
+        self.nonlinear_with_initial(m, u, reference, kin, thermal, None, committed, updated, tangent)
+    }
+
+    /// As [`Self::nonlinear`], with optional per-Gauss-point initial stress `σ^0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nonlinear_with_initial(
+        &self,
+        m: &MaterialModel,
+        u: &[f64],
+        reference: &[f64],
+        kin: Kinematics,
+        thermal: Option<&Temperature>,
+        initial_stress: Option<&[[f64; 6]]>,
+        committed: &[f64],
+        updated: &mut [f64],
+        tangent: bool,
+    ) -> fieldcraft_fem::Result<fieldcraft_fem::finite::Finite> {
         match self {
-            Kernel::Solid(s) if reference.is_empty() => s.nonlinear(m, u.as_chunks::<3>().0, kin, thermal, committed, updated, tangent),
+            Kernel::Solid(s) if reference.is_empty() => {
+                s.nonlinear_with_initial(m, u.as_chunks::<3>().0, kin, thermal, initial_stress, committed, updated, tangent)
+            }
             Kernel::Solid(_) => Err(fieldcraft_fem::Error::Invalid("reference node unknowns on a solid element".into())),
-            Kernel::Plane(p) => p.nonlinear_with_reference(m, u.as_chunks::<2>().0, reference, kin, thermal, committed, updated, tangent),
+            Kernel::Plane(p) => {
+                if initial_stress.is_some() {
+                    return Err(fieldcraft_fem::Error::NotSupported("per-Gauss-point initial stress in 2D elements".into()));
+                }
+                p.nonlinear_with_reference(m, u.as_chunks::<2>().0, reference, kin, thermal, committed, updated, tangent)
+            }
             Kernel::Twist(_) => Err(twist_unsupported()),
         }
     }
@@ -222,10 +273,32 @@ impl Kernel<'_> {
         thermal: Option<&Temperature>,
         committed: &[f64],
     ) -> fieldcraft_fem::Result<Vec<PointStress>> {
+        self.nonlinear_stresses_with_initial(m, u, reference, kin, thermal, None, committed)
+    }
+
+    /// As [`Self::nonlinear_stresses`], with optional per-Gauss-point initial stress `σ^0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nonlinear_stresses_with_initial(
+        &self,
+        m: &MaterialModel,
+        u: &[f64],
+        reference: &[f64],
+        kin: Kinematics,
+        thermal: Option<&Temperature>,
+        initial_stress: Option<&[[f64; 6]]>,
+        committed: &[f64],
+    ) -> fieldcraft_fem::Result<Vec<PointStress>> {
         match self {
-            Kernel::Solid(s) if reference.is_empty() => s.nonlinear_stresses(m, u.as_chunks::<3>().0, kin, thermal, committed),
+            Kernel::Solid(s) if reference.is_empty() => {
+                s.nonlinear_stresses_with_initial(m, u.as_chunks::<3>().0, kin, thermal, initial_stress, committed)
+            }
             Kernel::Solid(_) => Err(fieldcraft_fem::Error::Invalid("reference node unknowns on a solid element".into())),
-            Kernel::Plane(p) => p.nonlinear_stresses_with_reference(m, u.as_chunks::<2>().0, reference, kin, thermal, committed),
+            Kernel::Plane(p) => {
+                if initial_stress.is_some() {
+                    return Err(fieldcraft_fem::Error::NotSupported("per-Gauss-point initial stress in 2D elements".into()));
+                }
+                p.nonlinear_stresses_with_reference(m, u.as_chunks::<2>().0, reference, kin, thermal, committed)
+            }
             Kernel::Twist(_) => Err(twist_unsupported()),
         }
     }

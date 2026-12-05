@@ -289,19 +289,57 @@ impl MaterialModel {
     /// temperature-dependent plasticity) temperature `temperature`, from the history
     /// `committed` (written, updated, to `updated`).
     pub fn response(&self, f: &Mat3, temperature: Option<f64>, committed: &[f64], updated: &mut [f64]) -> Result<Response> {
+        self.response_with_initial(f, temperature, committed, updated, None)
+    }
+
+    /// As [`Self::response`], with an optional initial stress `σ^0`.
+    pub fn response_with_initial(
+        &self,
+        f: &Mat3,
+        temperature: Option<f64>,
+        committed: &[f64],
+        updated: &mut [f64],
+        initial_stress: Option<&[f64; 6]>,
+    ) -> Result<Response> {
         updated.iter_mut().zip(committed).for_each(|(u, c)| *u = *c);
         let j = jacobian(f)?;
         match self {
             MaterialModel::StVenantKirchhoff(d) => {
                 let c = mul(&transpose(f), f);
                 let e = [0.5 * (c[0][0] - 1.0), 0.5 * (c[1][1] - 1.0), 0.5 * (c[2][2] - 1.0), c[0][1], c[0][2], c[1][2]];
-                let s = stress(d, &e);
+                let mut s = stress(d, &e);
+                if let Some(s0) = initial_stress {
+                    for k in 0..6 {
+                        s[k] += s0[k];
+                    }
+                }
                 let t = push_forward(f);
                 Ok(Response { stress: std::array::from_fn(|a| (0..6).map(|b| t[a][b] * s[b]).sum()), tangent: sandwich(&t, d) })
             }
-            MaterialModel::NeoHookean { .. } | MaterialModel::Polynomial { .. } | MaterialModel::Plastic(_) => {
+            MaterialModel::NeoHookean { .. } | MaterialModel::Polynomial { .. } => {
+                if initial_stress.is_some() {
+                    return Err(Error::NotSupported(format!("initial stress on a {} material", self.name())));
+                }
                 let iso = self.isochoric(f, temperature, committed, updated)?;
                 let (p, dp) = self.volumetric(j, false).ok_or_else(|| Error::Invalid("volumetric response".into()))?;
+                Ok(add_pressure(&iso, j, p, j * dp))
+            }
+            MaterialModel::Plastic(j2) => {
+                if initial_stress.is_some()
+                    && matches!(
+                        j2.flow,
+                        Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. })
+                    )
+                {
+                    return Err(Error::NotSupported(
+                        "initial stress on finite-strain kinematic or Johnson-Cook plasticity".into(),
+                    ));
+                }
+                let iso = self.isochoric(f, temperature, committed, updated)?;
+                let p0 = initial_stress.map_or(0.0, |s0| (s0[0] + s0[1] + s0[2]) / 3.0);
+                let (p, dp) = self
+                    .volumetric_with_initial(j, p0, false)
+                    .ok_or_else(|| Error::Invalid("volumetric response".into()))?;
                 Ok(add_pressure(&iso, j, p, j * dp))
             }
         }
@@ -343,9 +381,14 @@ impl MaterialModel {
     /// U′(J) and U″(J) of a decoupled material's volumetric energy at dilatation J (with
     /// `small`, J = 1 + tr ε of small strain, where every material's is K/2 (J − 1)²).
     pub fn volumetric(&self, j: f64, small: bool) -> Option<(f64, f64)> {
+        self.volumetric_with_initial(j, 0.0, small)
+    }
+
+    /// As [`Self::volumetric`], with an initial hydrostatic pressure `p0`.
+    pub fn volumetric_with_initial(&self, j: f64, p0: f64, small: bool) -> Option<(f64, f64)> {
         match self {
-            MaterialModel::NeoHookean { bulk, .. } | MaterialModel::Polynomial { bulk, .. } => Some((bulk * (j - 1.0), *bulk)),
-            MaterialModel::Plastic(j2) => elastoplastic::volumetric(j2, j, small),
+            MaterialModel::NeoHookean { bulk, .. } | MaterialModel::Polynomial { bulk, .. } => Some((bulk * (j - 1.0) + p0, *bulk)),
+            MaterialModel::Plastic(j2) => elastoplastic::volumetric_with_initial(j2, j, p0, small),
             MaterialModel::StVenantKirchhoff(_) => None,
         }
     }
@@ -356,10 +399,34 @@ impl MaterialModel {
     /// Venant–Kirchhoff is linear elasticity here; hyperelastic materials have no small-strain
     /// form.
     pub fn small_strain(&self, strain: &[f64; 6], temperature: Option<f64>, committed: &[f64], updated: &mut [f64], bulk: bool) -> Result<Response> {
+        self.small_strain_with_initial(strain, temperature, committed, updated, bulk, None)
+    }
+
+    /// As [`Self::small_strain`], with optional initial `(deviatoric_s0, hydrostatic_p0)`.
+    pub fn small_strain_with_initial(
+        &self,
+        strain: &[f64; 6],
+        temperature: Option<f64>,
+        committed: &[f64],
+        updated: &mut [f64],
+        bulk: bool,
+        initial: Option<(&[f64; 6], f64)>,
+    ) -> Result<Response> {
         updated.iter_mut().zip(committed).for_each(|(u, c)| *u = *c);
         match self {
-            MaterialModel::Plastic(j2) => elastoplastic::small(j2, strain, temperature, committed, updated, bulk),
-            MaterialModel::StVenantKirchhoff(d) if bulk => Ok(Response { stress: stress(d, strain), tangent: **d }),
+            MaterialModel::Plastic(j2) => elastoplastic::small_with_initial(j2, strain, temperature, committed, updated, bulk, initial),
+            MaterialModel::StVenantKirchhoff(d) if bulk => {
+                let mut s = stress(d, strain);
+                if let Some((s0, p0)) = initial {
+                    for k in 0..6 {
+                        s[k] += s0[k];
+                    }
+                    for k in 0..3 {
+                        s[k] += p0;
+                    }
+                }
+                Ok(Response { stress: s, tangent: **d })
+            }
             _ => Err(Error::NotSupported(format!("the {} material at small strain{}", self.name(), if bulk { "" } else { " in mixed elements" }))),
         }
     }

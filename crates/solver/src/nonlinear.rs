@@ -315,6 +315,8 @@ pub struct EndState {
 /// The increments of a nonlinear static step and the displacements after each converged one.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct History {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step0: Option<Increment>,
     pub increments: Vec<Increment>,
     /// The starting state (load factor 0), then one per converged increment while they fit
     /// [`MAX_FRAME_VALUES`].
@@ -425,6 +427,8 @@ struct Problem<'a> {
     graph: NodeGraph,
     /// The contact pairs ([`crate::contact`]).
     contacts: Vec<Interface>,
+    /// Per-element, per-Gauss-point initial stress `σ^0`, if any.
+    element_initial_stress: Vec<Option<Vec<[f64; 6]>>>,
 }
 
 /// A dead load with its own load path: the path and its nonzero forces at factor 1, by degree
@@ -444,6 +448,8 @@ struct Evaluation {
     history: Vec<Vec<f64>>,
     /// Each contact's state.
     contact: Vec<contact::State>,
+    /// Deterministic element-nodal `l_inf` force scale `max_e ||f_int,e||_inf`.
+    elem_inf_scale: f64,
 }
 
 /// Why an attempt at an increment failed, when that calls for a cutback rather than an error.
@@ -626,21 +632,33 @@ impl Problem<'_> {
 
     /// Internal forces and the tangent of element `e` at displacements `u` (all degrees of
     /// freedom) and load factor λ.
+    fn initial_stress(&self, e: usize) -> Option<&[[f64; 6]]> {
+        self.element_initial_stress.get(e).and_then(|o| o.as_deref())
+    }
+
     fn element(&self, e: usize, u: &[f64], lambda: f64, tangent: bool, committed: &[f64]) -> Result<(Vec<f64>, Option<Matrix>, Vec<f64>)> {
         let el = self.mesh.elements.get(e).ok_or_else(|| Error::Internal("element index".into()))?;
         let at = |err| Error::element(el.label, err);
         let ue = self.element_vector(e, u);
         let kernel = el.kernel()?;
+        let init = self.initial_stress(e);
         let Some(kin) = self.kinematics(e) else {
             let k = kernel.stiffness(&el.d).map_err(at)?;
-            let f = k.mul_vec(&ue);
+            let mut f = k.mul_vec(&ue);
+            if let Some(init) = init {
+                let f_load = kernel.initial_stress_load_points(&el.d, init).map_err(at)?;
+                for (fv, lv) in f.iter_mut().zip(f_load.into_iter().flatten()) {
+                    *fv -= lv;
+                }
+            }
             return Ok((f, tangent.then_some(k), committed.to_vec()));
         };
         let material = self.materials.get(e).ok_or_else(|| Error::Internal("element material".into()))?;
         let mut updated = committed.to_vec();
         let (nodal, reference) = split_reference(el, &ue);
-        let r =
-            kernel.nonlinear(material, nodal, reference, kin, self.temperature(e, lambda).as_ref(), committed, &mut updated, tangent).map_err(at)?;
+        let r = kernel
+            .nonlinear_with_initial(material, nodal, reference, kin, self.temperature(e, lambda).as_ref(), init, committed, &mut updated, tangent)
+            .map_err(at)?;
         Ok((r.force, r.tangent, updated))
     }
 
@@ -725,6 +743,7 @@ impl Problem<'_> {
         }
         let mut history = Vec::with_capacity(self.mesh.elements.len());
         let mut scatter = k.as_ref().map(|_| Scatter::new(layout.slots()));
+        let mut elem_inf_scale = 0.0_f64;
         for round in parallel::blocks(self.mesh.elements.len(), ROUND) {
             let start = round.start;
             let computed: Vec<_> = parallel::map_grained(round.len(), GRAIN, |i| {
@@ -734,6 +753,7 @@ impl Problem<'_> {
             .collect::<Result<_>>()?;
             let mut tangents = Vec::with_capacity(if k.is_some() { computed.len() } else { 0 });
             for (i, (f, ke, updated)) in computed.into_iter().enumerate() {
+                elem_inf_scale = elem_inf_scale.max(norm_inf(&f));
                 history.push(updated);
                 let e = start + i;
                 if self.mesh.elements.get(e).is_none() {
@@ -803,7 +823,7 @@ impl Problem<'_> {
         if internal.iter().chain(&external).any(|v| !v.is_finite()) {
             return Err(Error::NotConverged("the forces are not finite".into()));
         }
-        Ok(Evaluation { internal, external, tangent: k, history, contact: states })
+        Ok(Evaluation { internal, external, tangent: k, history, contact: states, elem_inf_scale })
     }
 
     /// ∂f_ext/∂λ at displacements `u` (dead loads and follower pressures on the current faces).
@@ -1567,10 +1587,26 @@ fn followers(
     Ok((out, dead))
 }
 
+/// Options for [`solve_nonlinear_with`].
+#[derive(Default)]
+pub struct NonlinearOptions<'a> {
+    pub initial: Option<&'a fieldcraft_fem::initial::InitialFields>,
+}
+
 /// Solve a nonlinear static step: the step named `step`, or the model's only nonlinear static
 /// step.
 pub fn solve_nonlinear(model: &Model, step: Option<&str>, limits: &Limits) -> Result<StaticResult> {
     solve_nonlinear_from(model, step, limits, None)
+}
+
+/// As [`solve_nonlinear`], with solver-side [`NonlinearOptions`].
+pub fn solve_nonlinear_with(
+    model: &Model,
+    step: Option<&str>,
+    limits: &Limits,
+    options: NonlinearOptions<'_>,
+) -> Result<StaticResult> {
+    chain_results(model, step, limits, None, false, options)?.pop().ok_or_else(|| Error::Internal("nonlinear static step".into()))
 }
 
 /// Solve a nonlinear static step, continuing from `predecessor` when supplied and matching a
@@ -1578,13 +1614,15 @@ pub fn solve_nonlinear(model: &Model, step: Option<&str>, limits: &Limits) -> Re
 /// chain first). The predecessor must have been solved from this model's inputs: its shape is
 /// checked, not what produced it (the session reuses only results that are current).
 pub fn solve_nonlinear_from(model: &Model, step: Option<&str>, limits: &Limits, predecessor: Option<&StaticResult>) -> Result<StaticResult> {
-    chain_results(model, step, limits, predecessor, false)?.pop().ok_or_else(|| Error::Internal("nonlinear static step".into()))
+    chain_results(model, step, limits, predecessor, false, NonlinearOptions::default())?
+        .pop()
+        .ok_or_else(|| Error::Internal("nonlinear static step".into()))
 }
 
 /// Solve a nonlinear static step and any unsolved `continues_from` ancestors in chain order,
 /// returning every newly solved result (`imperfect` is computed once for the whole chain).
 pub fn solve_nonlinear_chain(model: &Model, step: Option<&str>, limits: &Limits, predecessor: Option<&StaticResult>) -> Result<Vec<StaticResult>> {
-    chain_results(model, step, limits, predecessor, true)
+    chain_results(model, step, limits, predecessor, true, NonlinearOptions::default())
 }
 
 /// The chain's results: every link's with `keep_all`, else only the last (an earlier link is
@@ -1595,6 +1633,7 @@ fn chain_results(
     limits: &Limits,
     predecessor: Option<&StaticResult>,
     keep_all: bool,
+    options: NonlinearOptions<'_>,
 ) -> Result<Vec<StaticResult>> {
     // A job cancelled before it starts stops here, before any setup work.
     fieldcraft_model::progress::check()?;
@@ -1624,11 +1663,13 @@ fn chain_results(
         None => (None, Vec::new()),
     };
     let work_model = perturbed.as_ref().unwrap_or(model);
+    let mut final_options = Some(options);
     let mut out = Vec::with_capacity(chain.len() - start_idx);
     for (idx, (s, _)) in chain.iter().enumerate().skip(start_idx) {
         let prev_ref = if idx == start_idx && start_idx > 0 { predecessor } else { out.last() };
         let notes = if idx == 0 { root_note.clone() } else { Vec::new() };
-        let solved = solve_on(work_model, s.name.as_str(), limits, notes, prev_ref)?;
+        let step_opts = if idx + 1 == chain.len() { final_options.take().unwrap_or_default() } else { NonlinearOptions::default() };
+        let solved = solve_on(work_model, s.name.as_str(), limits, notes, prev_ref, step_opts)?;
         if !keep_all {
             out.clear();
         }
@@ -1718,7 +1759,14 @@ fn check_end_state_history(es: &EndState, mesh: &Mesh, materials: &[MaterialMode
     }
     Ok(())
 }
-fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>, prev: Option<&StaticResult>) -> Result<StaticResult> {
+fn solve_on(
+    model: &Model,
+    step: &str,
+    limits: &Limits,
+    notes: Vec<String>,
+    prev: Option<&StaticResult>,
+    options: NonlinearOptions<'_>,
+) -> Result<StaticResult> {
     let resolved = model.resolve()?;
     let step = model.step(step).ok_or_else(|| Error::Internal("nonlinear static step".into()))?;
     let Procedure::NonlinearStatic(settings) = &step.procedure else {
@@ -1737,7 +1785,81 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>, prev
     let mut warnings: Vec<String> =
         notes.into_iter().chain(resolved.warnings.iter().map(ToString::to_string)).chain(mesh.warnings.iter().cloned()).collect();
     check_supported(model, &resolved, &mesh, step, settings, &mut warnings)?;
-    warnings.extend(fieldcraft_model::initial::left_out(model, step));
+    let has_model_stress = model
+        .initial_fields()
+        .values()
+        .any(|f| matches!(f, fieldcraft_model::InitialField::Stress { .. }));
+    if has_model_stress && options.initial.is_some_and(|i| i.stress.is_some()) {
+        return Err(Error::Invalid(
+            "initial stress specified on both model.initial_fields() and NonlinearOptions::initial".into(),
+        ));
+    }
+    if !has_model_stress {
+        warnings.extend(fieldcraft_model::initial::left_out(model, step));
+    }
+    let model_stress: Vec<Option<[f64; 6]>> = if has_model_stress {
+        let (_, stress_map) = model.initial_state()?;
+        let mut out = vec![None; mesh.labels.len()];
+        for (label, v) in stress_map {
+            if let Some(n) = mesh.node(label)
+                && let Some(slot) = out.get_mut(n)
+            {
+                *slot = Some(v);
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    if let Some(init) = options.initial {
+        if let Some(stress_map) = &init.stress {
+            for (&label, pts) in stress_map {
+                let el = mesh
+                    .elements
+                    .iter()
+                    .find(|e| e.label == label)
+                    .ok_or_else(|| Error::Invalid(format!("initial stress references unknown element {label}")))?;
+                let kernel = el.kernel()?;
+                if !matches!(kernel, crate::system::Kernel::Solid(_)) {
+                    return Err(Error::NotSupported(format!("per-Gauss-point initial stress on 2D element {label}")));
+                }
+                fieldcraft_fem::initial::check_point_field("initial stress", pts, kernel.rule().points().len())
+                    .map_err(|err| Error::element(label, err))?;
+            }
+        }
+        if let Some(eig_map) = &init.eigenstrain {
+            for (&label, pts) in eig_map {
+                let el = mesh
+                    .elements
+                    .iter()
+                    .find(|e| e.label == label)
+                    .ok_or_else(|| Error::Invalid(format!("eigenstrain references unknown element {label}")))?;
+                let kernel = el.kernel()?;
+                if !matches!(kernel, crate::system::Kernel::Solid(_)) {
+                    return Err(Error::NotSupported(format!("eigenstrain on 2D element {label}")));
+                }
+                fieldcraft_fem::initial::check_point_field("eigenstrain", pts, kernel.rule().points().len())
+                    .map_err(|err| Error::element(label, err))?;
+            }
+        }
+    }
+    let element_initial_stress: Vec<Option<Vec<[f64; 6]>>> = mesh
+        .elements
+        .iter()
+        .map(|el| {
+            if let Some(pts) = options.initial.and_then(|i| i.stress_for(el.label)) {
+                return Ok(Some(pts.to_vec()));
+            }
+            if let Some(nodal) = el.initial_stress(&model_stress) {
+                let crate::system::Kernel::Solid(s) = el.kernel()? else {
+                    return Err(Error::NotSupported(format!("initial stress on 2D element {}", el.label)));
+                };
+                return Ok(Some(s.nodal_initial_to_points(&nodal).map_err(|err| Error::element(el.label, err))?));
+            }
+            Ok(None)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let has_initial_stress = element_initial_stress.iter().any(Option::is_some);
     let (graph, order) = pattern(&mesh);
     ignored_dashpots(&mesh, &mut warnings);
     let ndofs = mesh.dofs();
@@ -1792,7 +1914,7 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>, prev
         let linear: Vec<bool> = materials.iter().map(|m| !settings.nonlinear_geometry && !m.is_path_dependent()).collect();
         add_element_thermal_loads(&mut dead_end, &mesh, field, &[], |i| linear.get(i).copied().unwrap_or(false))?;
     }
-    let (committed0, contact0): (Vec<Vec<f64>>, Vec<contact::Committed>) = match prev_state {
+    let (mut committed0, contact0): (Vec<Vec<f64>>, Vec<contact::Committed>) = match prev_state {
         Some(es) => {
             check_end_state_history(es, &mesh, &materials, &contacts)?;
             (es.committed.clone(), es.contact.clone())
@@ -1802,6 +1924,29 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>, prev
             contacts.iter().map(Interface::committed).collect(),
         ),
     };
+    if has_initial_stress && prev_state.is_none() && settings.nonlinear_geometry {
+        for (i, el) in mesh.elements.iter().enumerate() {
+            let Some(sigmas) = element_initial_stress.get(i).and_then(|o| o.as_deref()) else { continue };
+            let m = &materials[i];
+            match m {
+                MaterialModel::Plastic(j2) => {
+                    let len = m.history_len();
+                    for (g, s0) in sigmas.iter().enumerate() {
+                        let slot = committed0[i].get_mut(g * len..(g + 1) * len).unwrap_or_default();
+                        fieldcraft_fem::elastoplastic::seed_finite_isotropic(j2, s0, slot)
+                            .map_err(|err| Error::element(el.label, err))?;
+                    }
+                }
+                MaterialModel::StVenantKirchhoff(_) => {}
+                MaterialModel::NeoHookean { .. } | MaterialModel::Polynomial { .. } => {
+                    return Err(Error::element(
+                        el.label,
+                        fieldcraft_fem::Error::NotSupported(format!("initial stress on a {} material", m.name())),
+                    ));
+                }
+            }
+        }
+    }
     let dead_start = match prev_state {
         Some(es) => es.dead_external.clone(),
         None => vec![0.0; ndofs],
@@ -1837,6 +1982,7 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>, prev
         pattern: graph.zero_matrix(&mesh.layout),
         graph,
         contacts,
+        element_initial_stress,
     };
     let (lo, hi) = mesh.xyz.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| {
         (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k])))
@@ -1900,15 +2046,81 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>, prev
     };
 
     let mut history = History::default();
-    recorder.push(&run, &mut history, 0.0, &start_u, &run.couplings_committed, &undeformed, false, &mut warnings)?;
-    drop(undeformed);
+    let mut state_start = NonlinearState { q: vec![0.0; neq], couplings: run.couplings_committed.clone() };
+    if has_initial_stress {
+        if undeformed.elem_inf_scale > 0.0 {
+            run.force_scale = undeformed.elem_inf_scale;
+        }
+        let mut step0_iters = Vec::new();
+        let r0 = run.residual(&undeformed);
+        let f0 = run.force_measure(&r0);
+        let step0_last = if run.force_scale > 0.0 && f0 <= ROUND_OFF * settings.tolerances.force {
+            step0_iters.push(Iteration {
+                force: f0,
+                displacement: 0.0,
+                energy: 0.0,
+                line_search: 1.0,
+                negative_pivots: 0,
+                augmentation: 0,
+            });
+            run.commit_increment(&state_start, 0.0, &undeformed);
+            undeformed
+        } else {
+            drop(undeformed);
+            let mut augmentations = 0;
+            run.augmentation = 0;
+            let fatal = |f: Failure| match f {
+                Failure::Fatal(e) => e,
+                Failure::Cutback(m) => Error::NotConverged(format!("step `{}` Step-0 equilibrium: {m}", step.name)),
+            };
+            let c = run
+                .increment(&state_start, None, None, 0.0, 0.0, &mut step0_iters)
+                .and_then(|c| run.augment(c, &state_start, 0.0, 0.0, &mut step0_iters, &mut augmentations, &mut warnings))
+                .map_err(fatal)?;
+            if step0_iters.is_empty() {
+                let r_conv = run.residual(&c.evaluation);
+                let f_conv = run.force_measure(&r_conv);
+                step0_iters.push(Iteration {
+                    force: f_conv,
+                    displacement: 0.0,
+                    energy: 0.0,
+                    line_search: 1.0,
+                    negative_pivots: 0,
+                    augmentation: 0,
+                });
+            }
+            state_start = c.state;
+            run.problem.couplings.sync_reduction(&state_start.couplings, &mut run.problem.red);
+            run.commit_increment(&state_start, 0.0, &c.evaluation);
+            c.evaluation
+        };
+        history.step0 = Some(Increment {
+            number: 0,
+            load_factor: 0.0,
+            size: 0.0,
+            iterations: step0_iters,
+            converged: true,
+            cutback: None,
+            negative_pivots: 0,
+            augmentations: 0,
+        });
+        run.force_scale = 0.0;
+        run.moment_scale = 0.0;
+        run.converged_scale = 0.0;
+        run.converged_moment = 0.0;
+        let u0_step = run.problem.expand_state(&state_start, 0.0);
+        recorder.push(&run, &mut history, 0.0, &u0_step, &state_start.couplings, &step0_last, false, &mut warnings)?;
+    } else {
+        recorder.push(&run, &mut history, 0.0, &start_u, &run.couplings_committed, &undeformed, false, &mut warnings)?;
+        drop(undeformed);
+    }
     let (state, lambda, last) = if let Some(arc) = &settings.arc_length {
         if run.problem.field.is_some() || run.problem.prev_temps.is_some() {
             return Err(Error::NotSupported(format!("temperatures in arc-length steps (step `{}`)", step.name)));
         }
-        arc_length(&mut run, arc, step, &mut history, &mut warnings, &mut recorder)?
+        arc_length(&mut run, arc, step, &state_start, &mut history, &mut warnings, &mut recorder)?
     } else {
-        let mut state = NonlinearState { q: vec![0.0; neq], couplings: run.couplings_committed.clone() };
+        let mut state = state_start;
         // The step fraction t and the load factor λ(t) of the step's load path (λ = t without one).
         let (mut t, mut lambda) = (0.0f64, 0.0f64);
         let mut size = settings.initial_increment;
@@ -2271,13 +2483,13 @@ fn stresses(
         let history = committed.get(i).map(Vec::as_slice).unwrap_or_default();
         let material = problem.materials.get(i).ok_or_else(|| Error::Internal("element material".into()))?;
         let points = match problem.kinematics(i) {
-            Some(kin) => kernel.nonlinear_stresses(material, nodal, reference, kin, problem.temperature(i, lambda).as_ref(), history),
+            Some(kin) => kernel.nonlinear_stresses_with_initial(material, nodal, reference, kin, problem.temperature(i, lambda).as_ref(), problem.initial_stress(i), history),
             None => {
                 let per_node: Vec<[f64; 3]> = el.nodes.iter().map(|n| displacement.get(*n).copied().unwrap_or_default()).collect();
                 let thermal = problem
                     .temperature(i, lambda)
                     .map(|t| ThermalStrain { alpha: t.alpha, delta: t.nodal.iter().map(|temp| temp - t.reference).collect() });
-                kernel.stresses_from(&el.d, &per_node, reference, thermal.as_ref(), None)
+                kernel.stresses_from_points(&el.d, &per_node, reference, thermal.as_ref(), problem.initial_stress(i))
             }
         }
         .map_err(at)?;
@@ -2479,6 +2691,7 @@ fn arc_length(
     run: &mut Run,
     arc: &ArcLength,
     step: &Step,
+    state_start: &NonlinearState,
     history: &mut History,
     warnings: &mut Vec<String>,
     recorder: &mut FrameRecorder,
@@ -2502,7 +2715,7 @@ fn arc_length(
         Failure::Fatal(e) => e,
         Failure::Cutback(m) => Error::NotConverged(format!("step `{}`: {m}", step.name)),
     };
-    let mut state = NonlinearState { q: vec![0.0; run.problem.red.neq()], couplings: run.couplings_committed.clone() };
+    let mut state = state_start.clone();
     let mut lambda = 0.0f64;
     let met = |u: &[f64]| limit.is_some_and(|(dof, value)| u.get(dof).is_some_and(|x| x.abs() >= value));
     // A displacement limit the inherited state already meets ends the step where it starts.

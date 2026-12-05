@@ -570,10 +570,71 @@ impl<'a> Solid<'a> {
         if initial.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::Invalid("initial stresses must be finite".into()));
         }
-        if let Formulation::Hybrid { .. } = self.formulation {
-            return Err(Error::NotSupported("an initial stress in hybrid elements".into()));
-        }
         Ok(())
+    }
+
+    /// Check per-Gauss-point initial stresses: one finite stress per integration point.
+    pub fn check_initial_points(&self, initial: &[[f64; 6]]) -> Result<()> {
+        crate::initial::check_point_field("initial stress", initial, self.rule().points().len())
+    }
+
+    /// Interpolate nodal initial stresses to every integration point.
+    pub fn nodal_initial_to_points(&self, initial: &[[f64; 6]]) -> Result<Vec<[f64; 6]>> {
+        let mut pts = Vec::with_capacity(self.rule().points().len());
+        for p in self.rule().points() {
+            let g = self.gradients(p.xi)?;
+            pts.push(Self::initial_stress_at(initial, g.shape.values()));
+        }
+        Ok(pts)
+    }
+
+    /// Equivalent nodal forces −∫ Bᵀ σ₀ dV for per-Gauss-point initial stresses `initial`.
+    pub fn initial_stress_load_points(&self, d: &Elasticity, initial: &[[f64; 6]]) -> Result<Vec<[f64; 3]>> {
+        self.check_initial_points(initial)?;
+        if let Formulation::Hybrid { .. } = self.formulation {
+            return self.hybrid_initial_stress_load_points(d, initial);
+        }
+        self.eigen_load_indexed(d, |idx| initial[idx].map(|v| -v))
+    }
+
+    /// Point-indexed variant of [`Self::eigen_load`].
+    fn eigen_load_indexed(&self, d: &Elasticity, sig: impl Fn(usize) -> [f64; 6]) -> Result<Vec<[f64; 3]>> {
+        if self.formulation != Formulation::IncompatibleModes {
+            return Ok(self.eigen_forces_indexed(None, sig)?.0);
+        }
+        let IncompatibleParts { kua, kaa, j0, .. } = self.incompatible_parts(d, false)?;
+        let (mut f, mut fa) = self.eigen_forces_indexed(Some(&j0), sig)?;
+        Cholesky::new(&kaa)?.solve(&mut fa);
+        for (i, fi) in f.iter_mut().flatten().enumerate() {
+            *fi -= (0..INCOMPATIBLE_DOFS).map(|a| kua.get(i * INCOMPATIBLE_DOFS + a).copied().unwrap_or(0.0) * fa[a]).sum::<f64>();
+        }
+        Ok(f)
+    }
+
+    /// Point-indexed variant of [`Self::eigen_forces`].
+    fn eigen_forces_indexed(&self, j0: Option<&([[f64; 3]; 3], f64)>, sig: impl Fn(usize) -> [f64; 6]) -> Result<(Vec<[f64; 3]>, [f64; INCOMPATIBLE_DOFS])> {
+        let mut f = vec![[0.0; 3]; self.ty.nodes];
+        let mut fa = [0.0; INCOMPATIBLE_DOFS];
+        let add = |out: &mut [f64], g: &[f64; 3], sig: &[f64; 6], w: f64| {
+            let b = b_block(g);
+            for (c, o) in out.iter_mut().enumerate() {
+                *o += w * (0..6).map(|s| b[s][c] * sig[s]).sum::<f64>();
+            }
+        };
+        for (idx, p) in self.rule().points().iter().enumerate() {
+            let g = self.gradients(p.xi)?;
+            let w = g.det * p.weight;
+            let s = sig(idx);
+            for (fi, gi) in f.iter_mut().zip(g.dx.get(..self.ty.nodes).unwrap_or_default()) {
+                add(fi, gi, &s, w);
+            }
+            if let Some(j0) = j0 {
+                for (k, gk) in self.incompatible_gradients(p.xi, g.det, j0).iter().enumerate() {
+                    add(fa.get_mut(3 * k..3 * k + 3).unwrap_or_default(), gk, &s, w);
+                }
+            }
+        }
+        Ok((f, fa))
     }
 
     /// The equivalent nodal forces of an initial stress σ₀ given at the nodes (interpolated by
@@ -583,6 +644,10 @@ impl<'a> Solid<'a> {
     /// gives no load. Incompatible modes are condensed out as in [`Self::thermal_load`].
     pub fn initial_stress_load(&self, d: &Elasticity, initial: &[[f64; 6]]) -> Result<Vec<[f64; 3]>> {
         self.check_initial(initial)?;
+        if let Formulation::Hybrid { .. } = self.formulation {
+            let pts = self.nodal_initial_to_points(initial)?;
+            return self.hybrid_initial_stress_load_points(d, &pts);
+        }
         self.eigen_load(d, |n| Self::initial_stress_at(initial, n).map(|v| -v))
     }
 
@@ -606,8 +671,26 @@ impl<'a> Solid<'a> {
         thermal: Option<&ThermalStrain>,
         initial: Option<&[[f64; 6]]>,
     ) -> Result<Vec<PointStress>> {
+        let pts = match initial {
+            Some(i) => {
+                self.check_initial(i)?;
+                Some(self.nodal_initial_to_points(i)?)
+            }
+            None => None,
+        };
+        self.stresses_from_points(d, u, thermal, pts.as_deref())
+    }
+
+    /// As [`Self::stresses_from`], taking per-Gauss-point initial stresses `initial`.
+    pub fn stresses_from_points(
+        &self,
+        d: &Elasticity,
+        u: &[[f64; 3]],
+        thermal: Option<&ThermalStrain>,
+        initial: Option<&[[f64; 6]]>,
+    ) -> Result<Vec<PointStress>> {
         if let Some(i) = initial {
-            self.check_initial(i)?;
+            self.check_initial_points(i)?;
         }
         if u.len() != self.ty.nodes {
             return Err(Error::Invalid(format!("{} displacements for a {}-node element", u.len(), self.ty.nodes)));
@@ -615,19 +698,27 @@ impl<'a> Solid<'a> {
         if let Some(t) = thermal {
             t.check(self.ty.nodes)?;
         }
-        // Hybrid: the element's pressure field, and σ = D_dev (ε − ε_th) + p m.
-        let hybrid = if let Formulation::Hybrid { .. } = self.formulation { Some(self.pressure_field(d, u, thermal)?) } else { None };
-        // Incompatible modes: recover the internal amplitudes from K_aa α + K_au u = f_a (the
-        // thermal load on the modes; zero without one).
+        let hybrid = if let Formulation::Hybrid { .. } = self.formulation {
+            Some(self.pressure_field_with_initial(d, u, thermal, initial)?)
+        } else {
+            None
+        };
         let alpha = if self.formulation == Formulation::IncompatibleModes {
             let IncompatibleParts { kua, kaa, j0, .. } = self.incompatible_parts(d, false)?;
             let flat: Vec<f64> = u.iter().flatten().copied().collect();
             let mut rhs = match (thermal, initial) {
                 (None, None) => [0.0; INCOMPATIBLE_DOFS],
                 _ => {
-                    self.eigen_forces(Some(&j0), |n| {
-                        let th = thermal.map_or([0.0; 6], |t| stress(d, &Self::thermal_strain(t, n)));
-                        let s0 = initial.map_or([0.0; 6], |i| Self::initial_stress_at(i, n));
+                    let mut th_pts = Vec::with_capacity(self.rule().points().len());
+                    if let Some(t) = thermal {
+                        for p in self.rule().points() {
+                            let g = self.gradients(p.xi)?;
+                            th_pts.push(stress(d, &Self::thermal_strain(t, g.shape.values())));
+                        }
+                    }
+                    self.eigen_forces_indexed(Some(&j0), |idx| {
+                        let th = th_pts.get(idx).copied().unwrap_or([0.0; 6]);
+                        let s0 = initial.and_then(|pts| pts.get(idx)).copied().unwrap_or([0.0; 6]);
                         [0, 1, 2, 3, 4, 5].map(|k| th[k] - s0[k])
                     })?
                     .1
@@ -644,7 +735,7 @@ impl<'a> Solid<'a> {
             None
         };
         let mut out = Vec::new();
-        for p in self.rule().points() {
+        for (idx, p) in self.rule().points().iter().enumerate() {
             let g = self.gradients(p.xi)?;
             let mut grad = [[0.0; 3]; 3]; // ∂u_c/∂x_b
             for (dn, ui) in g.dx.iter().zip(u) {
@@ -666,7 +757,6 @@ impl<'a> Solid<'a> {
             }
             let strain = [grad[0][0], grad[1][1], grad[2][2], grad[0][1] + grad[1][0], grad[0][2] + grad[2][0], grad[1][2] + grad[2][1]];
             let xyz = self.position_of(g.shape.values());
-            // The mechanical strain, less the thermal strain when there is one.
             let mechanical = match thermal {
                 Some(t) => {
                     let eth = Self::thermal_strain(t, g.shape.values());
@@ -674,16 +764,21 @@ impl<'a> Solid<'a> {
                 }
                 None => strain,
             };
-            let mut sigma = match &hybrid {
-                Some(h) => h.stress(&mechanical, xyz),
-                None => stress(d, &mechanical),
-            };
-            if let Some(i) = initial {
-                let s0 = Self::initial_stress_at(i, g.shape.values());
-                for k in 0..6 {
-                    sigma[k] += s0[k];
+            let sigma = match &hybrid {
+                Some(h) => {
+                    let s0_dev = initial.and_then(|pts| pts.get(idx)).map(|s0| crate::initial::split_dev_hydro(s0).0);
+                    h.stress_with_initial(&mechanical, xyz, s0_dev.as_ref())
                 }
-            }
+                None => {
+                    let mut s = stress(d, &mechanical);
+                    if let Some(s0) = initial.and_then(|pts| pts.get(idx)) {
+                        for k in 0..6 {
+                            s[k] += s0[k];
+                        }
+                    }
+                    s
+                }
+            };
             out.push(PointStress { xyz, strain, stress: sigma });
         }
         Ok(out)

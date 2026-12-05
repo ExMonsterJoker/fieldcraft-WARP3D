@@ -82,6 +82,7 @@ pub mod finite;
 pub mod frame;
 pub mod heat;
 pub mod hybrid;
+pub mod initial;
 pub mod jet;
 pub mod locate;
 pub mod magnetostatic;

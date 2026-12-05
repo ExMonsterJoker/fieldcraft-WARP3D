@@ -220,11 +220,21 @@ fn scale_plastic_work(m: &MaterialModel, committed: &[f64], updated: &mut [f64],
     }
 }
 
-/// The response of one point's material with its history slices.
-fn point_response(m: &MaterialModel, kin: Kinematics, p: &PointKinematics, committed: &[f64], updated: &mut [f64]) -> Result<Response> {
+/// The response of one point's material with its history slices and optional initial stress.
+fn point_response(
+    m: &MaterialModel,
+    kin: Kinematics,
+    p: &PointKinematics,
+    committed: &[f64],
+    updated: &mut [f64],
+    initial_stress: Option<&[f64; 6]>,
+) -> Result<Response> {
     match kin {
-        Kinematics::Finite => m.response(&p.f, p.temperature, committed, updated),
-        Kinematics::Small => m.small_strain(&p.strain, p.temperature, committed, updated, true),
+        Kinematics::Finite => m.response_with_initial(&p.f, p.temperature, committed, updated, initial_stress),
+        Kinematics::Small => {
+            let init = initial_stress.map(crate::initial::split_dev_hydro);
+            m.small_strain_with_initial(&p.strain, p.temperature, committed, updated, true, init.as_ref().map(|(s, p)| (s, *p)))
+        }
     }
 }
 
@@ -569,7 +579,7 @@ impl Solid<'_> {
 
     /// The effective response (Kirchhoff stress and tangent, or the stress of small strain) at
     /// every point, the forces, and the tangent when `tangent`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn nonlinear_points(
         &self,
         m: &MaterialModel,
@@ -580,22 +590,37 @@ impl Solid<'_> {
         updated: &mut [f64],
         tangent: bool,
     ) -> Result<(Finite, Vec<(PointKinematics, Response)>)> {
+        self.nonlinear_points_with_initial(m, u, kin, thermal, None, committed, updated, tangent)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nonlinear_points_with_initial(
+        &self,
+        m: &MaterialModel,
+        u: &[[f64; 3]],
+        kin: Kinematics,
+        thermal: Option<&Temperature>,
+        initial_stress: Option<&[[f64; 6]]>,
+        committed: &[f64],
+        updated: &mut [f64],
+        tangent: bool,
+    ) -> Result<(Finite, Vec<(PointKinematics, Response)>)> {
         self.check_nonlinear(m, u)?;
+        if let Some(init) = initial_stress {
+            self.check_initial_points(init)?;
+        }
         let modes = self.dofs().internal.incompatible_modes;
         check_history(m, self.rule().points().len(), modes, committed, updated)?;
         if modes == 0 {
-            return self.evaluate_points(m, u, kin, thermal, committed, updated, tangent);
+            return self.evaluate_points_with_initial(m, u, kin, thermal, initial_stress, committed, updated, tangent);
         }
         let hourglass = || Ok((hex8_hourglass(self.xyz, u)?, self.ty.kind.name().to_string()));
         condensed(m, u, self.xyz, kin, modes, 0, committed, updated, tangent, hourglass, |u, material, updated| {
-            self.evaluate_points(m, u, kin, thermal, material, updated, true)
+            self.evaluate_points_with_initial(m, u, kin, thermal, initial_stress, material, updated, true)
         })
     }
 
-    /// [`Self::nonlinear_points`] over the nodes and, with incompatible modes, the modes α
-    /// after them in `u` (the forces and the tangent over both, uncondensed), with the material
-    /// history only.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn evaluate_points(
         &self,
         m: &MaterialModel,
@@ -606,19 +631,37 @@ impl Solid<'_> {
         updated: &mut [f64],
         tangent: bool,
     ) -> Result<(Finite, Vec<(PointKinematics, Response)>)> {
+        self.evaluate_points_with_initial(m, u, kin, thermal, None, committed, updated, tangent)
+    }
+
+    /// [`Self::nonlinear_points`] over the nodes and, with incompatible modes, the modes α
+    /// after them in `u` (the forces and the tangent over both, uncondensed), with the material
+    /// history only.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_points_with_initial(
+        &self,
+        m: &MaterialModel,
+        u: &[[f64; 3]],
+        kin: Kinematics,
+        thermal: Option<&Temperature>,
+        initial_stress: Option<&[[f64; 6]]>,
+        committed: &[f64],
+        updated: &mut [f64],
+        tangent: bool,
+    ) -> Result<(Finite, Vec<(PointKinematics, Response)>)> {
         let points = self.kinematics(u, kin, thermal)?;
         let len = m.history_len();
         let ndof = 3 * u.len();
         let mut force = vec![0.0; ndof];
         let mut k = tangent.then(|| Matrix::zeros(ndof));
         let responses: Vec<Response> = if let Formulation::Hybrid { .. } = self.formulation {
-            self.mixed_responses(m, &points, kin, committed, updated, k.as_mut())?
+            self.mixed_responses(m, &points, kin, initial_stress, committed, updated, k.as_mut())?
         } else {
             let mut out = Vec::with_capacity(points.len());
             for (i, p) in points.iter().enumerate() {
                 let c = point_history(committed, len, i);
                 let updated_point = updated.get_mut(i * len..(i + 1) * len).unwrap_or_default();
-                let r = point_response(m, kin, p, c, updated_point)?;
+                let r = point_response(m, kin, p, c, updated_point, initial_stress.and_then(|s| s.get(i)))?;
                 scale_plastic_work(m, c, updated_point, p.j_theta);
                 out.push(r);
             }
@@ -632,15 +675,30 @@ impl Solid<'_> {
 
     /// The three-field mixed responses τ_iso + J p I with their tangents (small strain:
     /// s + p I), and the dilatation stiffness Gᵀ M⁻¹ H M⁻¹ G added to `k`.
+    #[allow(clippy::too_many_arguments)]
     fn mixed_responses(
         &self,
         m: &MaterialModel,
         points: &[PointKinematics],
         kin: Kinematics,
+        initial_stress: Option<&[[f64; 6]]>,
         committed: &[f64],
         updated: &mut [f64],
         k: Option<&mut Matrix>,
     ) -> Result<Vec<Response>> {
+        if initial_stress.is_some()
+            && match m {
+                MaterialModel::NeoHookean { .. } | MaterialModel::Polynomial { .. } => true,
+                MaterialModel::Plastic(j2) => matches!(
+                    j2.flow,
+                    Some(crate::plasticity::Flow::JohnsonCook { .. })
+                ) || (kin == Kinematics::Finite
+                    && matches!(j2.flow, Some(crate::plasticity::Flow::Linear { kinematic: true, .. }))),
+                MaterialModel::StVenantKirchhoff(_) => true,
+            }
+        {
+            return Err(Error::NotSupported(format!("initial stress on hybrid {} material", m.name())));
+        }
         let small = kin == Kinematics::Small;
         let len = m.history_len();
         let (np, frame) = (self.np(), self.frame());
@@ -659,12 +717,13 @@ impl Solid<'_> {
         chol.solve(&mut theta);
         let mut pressure = vec![0.0; np];
         let mut h = Matrix::zeros(np);
-        for (p, nb) in points.iter().zip(&basis) {
+        for (i, (p, nb)) in points.iter().zip(&basis).enumerate() {
             let th: f64 = (0..np).map(|a| nb[a] * theta[a]).sum();
             if !(th > 0.0 && th.is_finite()) {
                 return Err(inverted(self.ty.kind.name(), th));
             }
-            let (dp, ddp) = m.volumetric(th, small).ok_or_else(|| Error::Invalid("volumetric response".into()))?;
+            let p0 = initial_stress.and_then(|s| s.get(i)).map_or(0.0, |s0| (s0[0] + s0[1] + s0[2]) / 3.0);
+            let (dp, ddp) = m.volumetric_with_initial(th, p0, small).ok_or_else(|| Error::Invalid("volumetric response".into()))?;
             for a in 0..np {
                 pressure[a] += p.weight * nb[a] * dp;
                 for b in 0..np {
@@ -678,7 +737,8 @@ impl Solid<'_> {
             let pr: f64 = (0..np).map(|a| nb[a] * pressure[a]).sum();
             let (c, u) = (point_history(committed, len, i), updated.get_mut(i * len..(i + 1) * len).unwrap_or_default());
             let r = if small {
-                let mut r = m.small_strain(&p.strain, p.temperature, c, u, false)?;
+                let init = initial_stress.and_then(|s| s.get(i)).map(crate::initial::split_dev_hydro);
+                let mut r = m.small_strain_with_initial(&p.strain, p.temperature, c, u, false, init.as_ref().map(|(s, p)| (s, *p)))?;
                 r.stress.iter_mut().take(3).for_each(|s| *s += pr);
                 r
             } else {
@@ -725,7 +785,7 @@ impl Solid<'_> {
     /// to `updated`: points × the material's history length, then the enhanced modes α of an
     /// incompatible-mode element ([`Self::nonlinear_history_len`] values in all).
     pub fn finite_strain(&self, m: &MaterialModel, u: &[[f64; 3]], committed: &[f64], updated: &mut [f64], tangent: bool) -> Result<Finite> {
-        Ok(self.nonlinear_points(m, u, Kinematics::Finite, None, committed, updated, tangent)?.0)
+        Ok(self.nonlinear_points_with_initial(m, u, Kinematics::Finite, None, None, committed, updated, tangent)?.0)
     }
 
     /// As [`Self::finite_strain`] with either kinematics and the element's temperatures when
@@ -742,7 +802,23 @@ impl Solid<'_> {
         updated: &mut [f64],
         tangent: bool,
     ) -> Result<Finite> {
-        Ok(self.nonlinear_points(m, u, kin, thermal, committed, updated, tangent)?.0)
+        self.nonlinear_with_initial(m, u, kin, thermal, None, committed, updated, tangent)
+    }
+
+    /// As [`Self::nonlinear`], with optional per-Gauss-point initial stress `σ^0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nonlinear_with_initial(
+        &self,
+        m: &MaterialModel,
+        u: &[[f64; 3]],
+        kin: Kinematics,
+        thermal: Option<&Temperature>,
+        initial_stress: Option<&[[f64; 6]]>,
+        committed: &[f64],
+        updated: &mut [f64],
+        tangent: bool,
+    ) -> Result<Finite> {
+        Ok(self.nonlinear_points_with_initial(m, u, kin, thermal, initial_stress, committed, updated, tangent)?.0)
     }
 
     /// The Cauchy stress and the total strain (logarithmic at finite strain, ε at small strain)
@@ -755,8 +831,21 @@ impl Solid<'_> {
         thermal: Option<&Temperature>,
         committed: &[f64],
     ) -> Result<Vec<PointStress>> {
+        self.nonlinear_stresses_with_initial(m, u, kin, thermal, None, committed)
+    }
+
+    /// As [`Self::nonlinear_stresses`], with optional per-Gauss-point initial stress `σ^0`.
+    pub fn nonlinear_stresses_with_initial(
+        &self,
+        m: &MaterialModel,
+        u: &[[f64; 3]],
+        kin: Kinematics,
+        thermal: Option<&Temperature>,
+        initial_stress: Option<&[[f64; 6]]>,
+        committed: &[f64],
+    ) -> Result<Vec<PointStress>> {
         let mut scratch = committed.to_vec();
-        let (_, points) = self.nonlinear_points(m, u, kin, thermal, committed, &mut scratch, false)?;
+        let (_, points) = self.nonlinear_points_with_initial(m, u, kin, thermal, initial_stress, committed, &mut scratch, false)?;
         points
             .iter()
             .map(|(p, r)| {

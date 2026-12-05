@@ -91,24 +91,47 @@ struct Mixed {
 
 /// The pressure field of a hybrid element under nodal displacements, for its stresses.
 pub(crate) struct PressureField {
-    dev: Elasticity,
-    bulk: f64,
+    pub(crate) dev: Elasticity,
+    pub(crate) bulk: f64,
     /// M⁻¹ Gᵀ u, the coefficients of the volumetric strain's projection.
     coefficients: [f64; 4],
+    /// M⁻¹ ∫ N_p p^0 dV, the projected initial hydrostatic pressure.
+    p0_coefficients: [f64; 4],
     np: usize,
     frame: ([f64; 3], f64),
 }
 
 impl PressureField {
     /// D_dev ε + p m at `x`.
+    #[allow(dead_code)]
     pub(crate) fn stress(&self, strain: &[f64; 6], x: [f64; 3]) -> [f64; 6] {
+        self.stress_with_initial(strain, x, None)
+    }
+
+    /// D_dev ε + s^0_dev + (p_mech + p^0_proj) m at `x`.
+    pub(crate) fn stress_with_initial(&self, strain: &[f64; 6], x: [f64; 3], s0_dev: Option<&[f64; 6]>) -> [f64; 6] {
         let basis = pressure_basis(self.np, x, &self.frame);
-        let p = self.bulk * self.coefficients.iter().zip(basis).map(|(a, b)| a * b).sum::<f64>();
+        let p_mech = self.bulk * self.coefficients.iter().zip(basis).map(|(a, b)| a * b).sum::<f64>();
+        let p0 = self.p0_coefficients.iter().zip(basis).map(|(a, b)| a * b).sum::<f64>();
         let mut s = crate::material::stress(&self.dev, strain);
+        if let Some(s0) = s0_dev {
+            for k in 0..6 {
+                s[k] += s0[k];
+            }
+        }
         for v in s.iter_mut().take(3) {
-            *v += p;
+            *v += p_mech + p0;
         }
         s
+    }
+
+    /// Projected volumetric strain `θ_v` and projected initial pressure `p^0_proj` at `x`.
+    #[allow(dead_code)]
+    pub(crate) fn volumetric_strain_and_p0(&self, x: [f64; 3]) -> (f64, f64) {
+        let basis = pressure_basis(self.np, x, &self.frame);
+        let theta_v = self.coefficients.iter().zip(basis).map(|(a, b)| a * b).sum::<f64>();
+        let p0 = self.p0_coefficients.iter().zip(basis).map(|(a, b)| a * b).sum::<f64>();
+        (theta_v, p0)
     }
 }
 
@@ -240,9 +263,56 @@ impl Solid<'_> {
 
     /// The element's pressure field under the nodal displacements `u` and a thermal strain:
     /// p̂ = K M⁻¹ (Gᵀ u − ∫ N_p tr ε_th dV).
+    #[allow(dead_code)]
     pub(crate) fn pressure_field(&self, d: &Elasticity, u: &[[f64; 3]], thermal: Option<&ThermalStrain>) -> Result<PressureField> {
+        self.pressure_field_with_initial(d, u, thermal, None)
+    }
+
+    /// Equivalent nodal forces −(∫ Bᵀ s⁰_dev dV + G M⁻¹ ∫ N_p p⁰ dV) for per-GP initial stresses.
+    pub(crate) fn hybrid_initial_stress_load_points(&self, d: &Elasticity, initial: &[[f64; 6]]) -> Result<Vec<[f64; 3]>> {
+        let (dev, _) = split(d)?;
+        let (np, nodes, frame) = (self.np(), self.ty.nodes, self.frame());
+        let Mixed { g, m, .. } = self.mixed(&dev, false, None)?;
+        let mut rhs_p0 = vec![0.0; np];
+        let mut f_s0 = vec![0.0; 3 * nodes];
+        for (idx, p) in self.rule().points().iter().enumerate() {
+            let gr = self.gradients(p.xi)?;
+            let w = gr.det * p.weight;
+            let gu = gr.dx.get(..nodes).unwrap_or_default();
+            let (s0_dev, p0) = crate::initial::split_dev_hydro(&initial[idx]);
+            let x = if np == 4 { self.position_of(gr.shape.values()) } else { [0.0; 3] };
+            let np_at = pressure_basis(np, x, &frame);
+            for (rp, nk) in rhs_p0.iter_mut().zip(np_at) {
+                *rp += w * nk * p0;
+            }
+            for (i, gi) in gu.iter().enumerate() {
+                let b = b_block(gi);
+                for c in 0..3 {
+                    if let Some(f) = f_s0.get_mut(3 * i + c) {
+                        *f += w * (0..6).map(|s| b[s][c] * s0_dev[s]).sum::<f64>();
+                    }
+                }
+            }
+        }
+        m.solve(&mut rhs_p0);
+        let f: Vec<f64> = f_s0
+            .iter()
+            .enumerate()
+            .map(|(i, fs)| -(fs + (0..np).map(|k| g.get(i * np + k).copied().unwrap_or(0.0) * rhs_p0.get(k).copied().unwrap_or(0.0)).sum::<f64>()))
+            .collect();
+        Ok(f.as_chunks::<3>().0.to_vec())
+    }
+
+    /// The element's pressure field under `u`, `thermal`, and optional per-GP `initial` stress.
+    pub(crate) fn pressure_field_with_initial(
+        &self,
+        d: &Elasticity,
+        u: &[[f64; 3]],
+        thermal: Option<&ThermalStrain>,
+        initial: Option<&[[f64; 6]]>,
+    ) -> Result<PressureField> {
         let (dev, bulk) = split(d)?;
-        let np = self.np();
+        let (np, frame) = (self.np(), self.frame());
         let Mixed { g, m, h, .. } = self.mixed(&dev, false, thermal)?;
         let mut pc: Vec<f64> = h.iter().map(|x| -x).collect();
         for (i, ui) in u.iter().flatten().enumerate() {
@@ -255,7 +325,25 @@ impl Solid<'_> {
         for (c, v) in coefficients.iter_mut().zip(pc) {
             *c = v;
         }
-        Ok(PressureField { dev, bulk, coefficients, np, frame: self.frame() })
+        let mut p0_coefficients = [0.0; 4];
+        if let Some(init) = initial {
+            let mut rhs_p0 = vec![0.0; np];
+            for (idx, p) in self.rule().points().iter().enumerate() {
+                let gr = self.gradients(p.xi)?;
+                let w = gr.det * p.weight;
+                let (_, p0) = crate::initial::split_dev_hydro(&init[idx]);
+                let x = if np == 4 { self.position_of(gr.shape.values()) } else { [0.0; 3] };
+                let np_at = pressure_basis(np, x, &frame);
+                for (rp, nk) in rhs_p0.iter_mut().zip(np_at) {
+                    *rp += w * nk * p0;
+                }
+            }
+            m.solve(&mut rhs_p0);
+            for (c, v) in p0_coefficients.iter_mut().zip(rhs_p0) {
+                *c = v;
+            }
+        }
+        Ok(PressureField { dev, bulk, coefficients, p0_coefficients, np, frame })
     }
 }
 
