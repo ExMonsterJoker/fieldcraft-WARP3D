@@ -126,7 +126,6 @@ impl PressureField {
     }
 
     /// Projected volumetric strain `θ_v` and projected initial pressure `p^0_proj` at `x`.
-    #[allow(dead_code)]
     pub(crate) fn volumetric_strain_and_p0(&self, x: [f64; 3]) -> (f64, f64) {
         let basis = pressure_basis(self.np, x, &self.frame);
         let theta_v = self.coefficients.iter().zip(basis).map(|(a, b)| a * b).sum::<f64>();

@@ -429,6 +429,10 @@ struct Problem<'a> {
     contacts: Vec<Interface>,
     /// Per-element, per-Gauss-point initial stress `σ^0`, if any.
     element_initial_stress: Vec<Option<Vec<[f64; 6]>>>,
+    /// Per-element, per-Gauss-point incompatible eigenstrain `ε^0`, if any.
+    element_eigenstrain: Vec<Option<Vec<[f64; 6]>>>,
+    /// Element label to `mesh.elements` index.
+    element_index: std::collections::BTreeMap<u32, usize>,
 }
 
 /// A dead load with its own load path: the path and its nonzero forces at factor 1, by degree
@@ -634,6 +638,10 @@ impl Problem<'_> {
     /// freedom) and load factor λ.
     fn initial_stress(&self, e: usize) -> Option<&[[f64; 6]]> {
         self.element_initial_stress.get(e).and_then(|o| o.as_deref())
+    }
+
+    fn eigenstrain(&self, e: usize) -> Option<&[[f64; 6]]> {
+        self.element_eigenstrain.get(e).and_then(|o| o.as_deref())
     }
 
     fn element(&self, e: usize, u: &[f64], lambda: f64, tangent: bool, committed: &[f64]) -> Result<(Vec<f64>, Option<Matrix>, Vec<f64>)> {
@@ -1587,10 +1595,106 @@ fn followers(
     Ok((out, dead))
 }
 
+/// Callback invoked after each converged increment (including Step 0 when active).
+pub type StepObserver<'a> = &'a mut dyn FnMut(&dyn fieldcraft_fem::snapshot::GaussPointSnapshot) -> Result<()>;
+
 /// Options for [`solve_nonlinear_with`].
 #[derive(Default)]
 pub struct NonlinearOptions<'a> {
     pub initial: Option<&'a fieldcraft_fem::initial::InitialFields>,
+    pub observer: Option<StepObserver<'a>>,
+}
+
+struct SolverSnapshot<'a> {
+    mesh: &'a Mesh,
+    problem: &'a Problem<'a>,
+    u: &'a [f64],
+    committed: &'a [Vec<f64>],
+    lambda: f64,
+    increment: usize,
+}
+
+impl fieldcraft_fem::snapshot::GaussPointSnapshot for SolverSnapshot<'_> {
+    fn load_factor(&self) -> f64 {
+        self.lambda
+    }
+
+    fn increment(&self) -> usize {
+        self.increment
+    }
+
+    fn node_displacement(&self, node_label: u32) -> Option<[f64; 3]> {
+        let slot = self.mesh.node(node_label)?;
+        let dofs = crate::system::translations(self.mesh, slot).ok()?;
+        Some([
+            self.u.get(dofs[0]).copied().unwrap_or(0.0),
+            self.u.get(dofs[1]).copied().unwrap_or(0.0),
+            self.u.get(dofs[2]).copied().unwrap_or(0.0),
+        ])
+    }
+
+    fn element_gauss_points(&self, elem_label: u32) -> fieldcraft_fem::Result<Vec<fieldcraft_fem::snapshot::GaussPointData>> {
+        let &i = self
+            .problem
+            .element_index
+            .get(&elem_label)
+            .ok_or_else(|| fieldcraft_fem::Error::Invalid(format!("unknown element {elem_label}")))?;
+        let el = self
+            .mesh
+            .elements
+            .get(i)
+            .ok_or_else(|| fieldcraft_fem::Error::Invalid(format!("element index {i} out of bounds")))?;
+        let kernel = el.kernel().map_err(|e| fieldcraft_fem::Error::Invalid(e.to_string()))?;
+        let ue = self.problem.element_vector(i, self.u);
+        let (nodal, reference) = split_reference(el, &ue);
+        match self.problem.kinematics(i) {
+            Some(kin) => {
+                let material = self
+                    .problem
+                    .materials
+                    .get(i)
+                    .ok_or_else(|| fieldcraft_fem::Error::Invalid(format!("missing material for element {elem_label}")))?;
+                let committed = self.committed.get(i).map(Vec::as_slice).unwrap_or_default();
+                kernel.nonlinear_snapshot(
+                    material,
+                    nodal,
+                    reference,
+                    kin,
+                    self.problem.temperature(i, self.lambda).as_ref(),
+                    self.problem.initial_stress(i),
+                    self.problem.eigenstrain(i),
+                    committed,
+                )
+            }
+            None => {
+                let per_node: Vec<[f64; 3]> = el
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        crate::system::translations(self.mesh, *n)
+                            .map(|d| [
+                                self.u.get(d[0]).copied().unwrap_or(0.0),
+                                self.u.get(d[1]).copied().unwrap_or(0.0),
+                                self.u.get(d[2]).copied().unwrap_or(0.0),
+                            ])
+                            .unwrap_or([0.0; 3])
+                    })
+                    .collect();
+                let thermal = self.problem.field.as_deref().and_then(|f| el.thermal_strain(f, &[])).map(|mut t| {
+                    t.delta.iter_mut().for_each(|d| *d *= self.lambda);
+                    t
+                });
+                kernel.linear_snapshot(
+                    &el.d,
+                    &per_node,
+                    reference,
+                    thermal.as_ref(),
+                    self.problem.initial_stress(i),
+                    self.problem.eigenstrain(i),
+                )
+            }
+        }
+    }
 }
 
 /// Solve a nonlinear static step: the step named `step`, or the model's only nonlinear static
@@ -1983,6 +2087,12 @@ fn solve_on(
         graph,
         contacts,
         element_initial_stress,
+        element_eigenstrain: mesh
+            .elements
+            .iter()
+            .map(|el| options.initial.and_then(|i| i.eigenstrain_for(el.label)).map(|s| s.to_vec()))
+            .collect(),
+        element_index: mesh.elements.iter().enumerate().map(|(i, el)| (el.label, i)).collect(),
     };
     let (lo, hi) = mesh.xyz.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| {
         (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k])))
@@ -2046,13 +2156,14 @@ fn solve_on(
     };
 
     let mut history = History::default();
+    let mut observer = options.observer;
     let mut state_start = NonlinearState { q: vec![0.0; neq], couplings: run.couplings_committed.clone() };
     if has_initial_stress {
         if undeformed.elem_inf_scale > 0.0 {
             run.force_scale = undeformed.elem_inf_scale;
         }
         let mut step0_iters = Vec::new();
-        let r0 = run.residual(&undeformed);
+        let r0 = run.residual(&undeformed, 0.0);
         let f0 = run.force_measure(&r0);
         let step0_last = if run.force_scale > 0.0 && f0 <= ROUND_OFF * settings.tolerances.force {
             step0_iters.push(Iteration {
@@ -2078,7 +2189,7 @@ fn solve_on(
                 .and_then(|c| run.augment(c, &state_start, 0.0, 0.0, &mut step0_iters, &mut augmentations, &mut warnings))
                 .map_err(fatal)?;
             if step0_iters.is_empty() {
-                let r_conv = run.residual(&c.evaluation);
+                let r_conv = run.residual(&c.evaluation, 0.0);
                 let f_conv = run.force_measure(&r_conv);
                 step0_iters.push(Iteration {
                     force: f_conv,
@@ -2110,6 +2221,17 @@ fn solve_on(
         run.converged_moment = 0.0;
         let u0_step = run.problem.expand_state(&state_start, 0.0);
         recorder.push(&run, &mut history, 0.0, &u0_step, &state_start.couplings, &step0_last, false, &mut warnings)?;
+        if let Some(obs) = observer.as_mut() {
+            let snap = SolverSnapshot {
+                mesh: &mesh,
+                problem: &run.problem,
+                u: &u0_step,
+                committed: &run.committed,
+                lambda: 0.0,
+                increment: 0,
+            };
+            obs(&snap)?;
+        }
     } else {
         recorder.push(&run, &mut history, 0.0, &start_u, &run.couplings_committed, &undeformed, false, &mut warnings)?;
         drop(undeformed);
@@ -2118,7 +2240,7 @@ fn solve_on(
         if run.problem.field.is_some() || run.problem.prev_temps.is_some() {
             return Err(Error::NotSupported(format!("temperatures in arc-length steps (step `{}`)", step.name)));
         }
-        arc_length(&mut run, arc, step, &state_start, &mut history, &mut warnings, &mut recorder)?
+        arc_length(&mut run, arc, step, &state_start, &mut history, &mut warnings, &mut recorder, &mut observer)?
     } else {
         let mut state = state_start;
         // The step fraction t and the load factor λ(t) of the step's load path (λ = t without one).
@@ -2195,6 +2317,17 @@ fn solve_on(
                     let u = run.problem.expand_state(&state, lambda);
                     recorder.push(&run, &mut history, lambda, &u, &state.couplings, &c.evaluation, true, &mut warnings)?;
                     run.commit_increment(&state, lambda, &c.evaluation);
+                    if let Some(obs) = observer.as_mut() {
+                        let snap = SolverSnapshot {
+                            mesh: &mesh,
+                            problem: &run.problem,
+                            u: &u,
+                            committed: &run.committed,
+                            lambda,
+                            increment: number,
+                        };
+                        obs(&snap)?;
+                    }
                     last = Some(c.evaluation);
                     fast = if count <= FAST_ITERATIONS { fast + 1 } else { 0 };
                     if fast >= 2 {
@@ -2687,6 +2820,7 @@ impl Run<'_> {
 /// where their count changes a critical point is reported: a limit point when the load factor
 /// turns there, a bifurcation otherwise. The step ends at the maximum load factor, at the
 /// displacement limit, or at its increment cap (with a warning).
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn arc_length(
     run: &mut Run,
     arc: &ArcLength,
@@ -2695,6 +2829,7 @@ fn arc_length(
     history: &mut History,
     warnings: &mut Vec<String>,
     recorder: &mut FrameRecorder,
+    observer: &mut Option<StepObserver<'_>>,
 ) -> Result<(NonlinearState, f64, Option<Evaluation>)> {
     let settings = run.settings;
     let limit = match &arc.displacement_limit {
@@ -2755,6 +2890,17 @@ fn arc_length(
                 run.commit_increment(&state, lambda, &evaluation);
                 let u = run.problem.expand_state(&state, lambda);
                 recorder.push(run, history, lambda, &u, &state.couplings, &evaluation, true, warnings)?;
+                if let Some(obs) = observer.as_mut() {
+                    let snap = SolverSnapshot {
+                        mesh: run.problem.mesh,
+                        problem: &run.problem,
+                        u: &u,
+                        committed: &run.committed,
+                        lambda,
+                        increment: number,
+                    };
+                    obs(&snap)?;
+                }
                 start = run.arc_start(&mut evaluation, &state, lambda, false).map_err(fatal)?;
                 let negative = start.factor.inertia().negative;
                 history.increments.push(Increment {
@@ -2948,6 +3094,9 @@ mod tests {
             pattern: graph.zero_matrix(&mesh.layout),
             graph,
             contacts: Vec::new(),
+            element_initial_stress: vec![None; mesh.elements.len()],
+            element_eigenstrain: vec![None; mesh.elements.len()],
+            element_index: std::collections::BTreeMap::new(),
         };
         let rotation: Vec<bool> =
             (0..mesh.dofs()).map(|d| matches!(mesh.layout.locate(d), Some((_, DofKind::Rx | DofKind::Ry | DofKind::Rz)))).collect();

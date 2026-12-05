@@ -262,6 +262,55 @@ impl Kernel<'_> {
         history.get(..self.rule().points().len() * m.history_len()).unwrap_or_default()
     }
 
+    /// Read-only converged Gauss-point snapshot for nonlinear elements.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nonlinear_snapshot(
+        &self,
+        m: &MaterialModel,
+        u: &[f64],
+        reference: &[f64],
+        kin: Kinematics,
+        thermal: Option<&Temperature>,
+        initial_stress: Option<&[[f64; 6]]>,
+        eigenstrain: Option<&[[f64; 6]]>,
+        committed: &[f64],
+    ) -> fieldcraft_fem::Result<Vec<fieldcraft_fem::snapshot::GaussPointData>> {
+        match self {
+            Kernel::Solid(s) if reference.is_empty() => s.nonlinear_snapshot(
+                m,
+                u.as_chunks::<3>().0,
+                kin,
+                thermal,
+                initial_stress,
+                eigenstrain,
+                committed,
+            ),
+            Kernel::Solid(_) => Err(fieldcraft_fem::Error::Invalid("reference node unknowns on a solid element".into())),
+            Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported(
+                "GaussPointSnapshot on 2D elements".into(),
+            )),
+        }
+    }
+
+    /// Read-only linear-elastic Gauss-point snapshot (`nlgeom = false` LEFM branch).
+    pub fn linear_snapshot(
+        &self,
+        d: &Elasticity,
+        u: &[[f64; 3]],
+        reference: &[f64],
+        thermal: Option<&ThermalStrain>,
+        initial_stress: Option<&[[f64; 6]]>,
+        eigenstrain: Option<&[[f64; 6]]>,
+    ) -> fieldcraft_fem::Result<Vec<fieldcraft_fem::snapshot::GaussPointData>> {
+        match self {
+            Kernel::Solid(s) if reference.is_empty() => s.linear_snapshot(d, u, thermal, initial_stress, eigenstrain),
+            Kernel::Solid(_) => Err(fieldcraft_fem::Error::Invalid("reference node unknowns on a solid element".into())),
+            Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported(
+                "GaussPointSnapshot on 2D elements".into(),
+            )),
+        }
+    }
+
     /// Cauchy stress and strain (logarithmic at finite strain) at the integration points, as
     /// [`Self::nonlinear`].
     pub fn nonlinear_stresses(
