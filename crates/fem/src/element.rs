@@ -769,6 +769,136 @@ impl<'a> Solid<'a> {
         Ok(out)
     }
 
+    /// Read-only linear-elastic Gauss-point snapshot (`nlgeom = false` LEFM branch).
+    pub fn linear_snapshot(
+        &self,
+        d: &Elasticity,
+        u: &[[f64; 3]],
+        thermal: Option<&ThermalStrain>,
+        initial_stress: Option<&[[f64; 6]]>,
+        eigenstrain: Option<&[[f64; 6]]>,
+    ) -> Result<Vec<crate::snapshot::GaussPointData>> {
+        if let Some(i) = initial_stress {
+            self.check_initial_points(i)?;
+        }
+        if let Some(e) = eigenstrain {
+            crate::initial::check_point_field("eigenstrain", e, self.rule().points().len())?;
+        }
+        if u.len() != self.ty.nodes {
+            return Err(Error::Invalid(format!("{} displacements for a {}-node element", u.len(), self.ty.nodes)));
+        }
+        if let Some(t) = thermal {
+            t.check(self.ty.nodes)?;
+        }
+        let hybrid = if let Formulation::Hybrid { .. } = self.formulation {
+            Some(self.pressure_field_with_initial(d, u, thermal, initial_stress)?)
+        } else {
+            None
+        };
+        let alpha = if self.formulation == Formulation::IncompatibleModes {
+            let IncompatibleParts { kua, kaa, j0, .. } = self.incompatible_parts(d, false)?;
+            let flat: Vec<f64> = u.iter().flatten().copied().collect();
+            let mut rhs = match (thermal, initial_stress) {
+                (None, None) => [0.0; INCOMPATIBLE_DOFS],
+                _ => {
+                    let mut th_pts = Vec::with_capacity(self.rule().points().len());
+                    if let Some(t) = thermal {
+                        for p in self.rule().points() {
+                            let g = self.gradients(p.xi)?;
+                            th_pts.push(stress(d, &Self::thermal_strain(t, g.shape.values())));
+                        }
+                    }
+                    self.eigen_forces_indexed(Some(&j0), |idx| {
+                        let th = th_pts.get(idx).copied().unwrap_or([0.0; 6]);
+                        let s0 = initial_stress.and_then(|pts| pts.get(idx)).copied().unwrap_or([0.0; 6]);
+                        [0, 1, 2, 3, 4, 5].map(|k| th[k] - s0[k])
+                    })?
+                    .1
+                }
+            };
+            for (i, ui) in flat.iter().enumerate() {
+                for (a, r) in rhs.iter_mut().enumerate() {
+                    *r -= kua.get(i * INCOMPATIBLE_DOFS + a).copied().unwrap_or(0.0) * ui;
+                }
+            }
+            Cholesky::new(&kaa)?.solve(&mut rhs);
+            Some((rhs, j0))
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(self.rule().points().len());
+        for (idx, p) in self.rule().points().iter().enumerate() {
+            let g = self.gradients(p.xi)?;
+            let mut grad = [[0.0; 3]; 3];
+            for (dn, ui) in g.dx.iter().zip(u) {
+                for c in 0..3 {
+                    for b in 0..3 {
+                        grad[c][b] += ui[c] * dn[b];
+                    }
+                }
+            }
+            if let Some((a, j0)) = &alpha {
+                let ga = self.incompatible_gradients(p.xi, g.det, j0);
+                for (k, gk) in ga.iter().enumerate() {
+                    for c in 0..3 {
+                        for b in 0..3 {
+                            grad[c][b] += a[3 * k + c] * gk[b];
+                        }
+                    }
+                }
+            }
+            let f = [
+                [1.0 + grad[0][0], grad[0][1], grad[0][2]],
+                [grad[1][0], 1.0 + grad[1][1], grad[1][2]],
+                [grad[2][0], grad[2][1], 1.0 + grad[2][2]],
+            ];
+            let strain = [grad[0][0], grad[1][1], grad[2][2], grad[0][1] + grad[1][0], grad[0][2] + grad[2][0], grad[1][2] + grad[2][1]];
+            let xyz_ref = self.position_of(g.shape.values());
+            let eps_thermal = thermal.map_or([0.0; 6], |t| Self::thermal_strain(t, g.shape.values()));
+            let mechanical = [0, 1, 2, 3, 4, 5].map(|k| strain[k] - eps_thermal[k]);
+            let (sigma, w_elastic_0) = match &hybrid {
+                Some(h) => {
+                    let s0_dev = initial_stress.and_then(|pts| pts.get(idx)).map(|s0| crate::initial::split_dev_hydro(s0).0);
+                    let sig = h.stress_with_initial(&mechanical, xyz_ref, s0_dev.as_ref());
+                    let s_dev_el = stress(&h.dev, &mechanical);
+                    let mut w = 0.5 * (0..6).map(|k| mechanical[k] * s_dev_el[k]).sum::<f64>();
+                    if let Some(s0) = s0_dev {
+                        let g_mod = h.dev[3][3];
+                        let n2 = s0[0] * s0[0] + s0[1] * s0[1] + s0[2] * s0[2] + 2.0 * (s0[3] * s0[3] + s0[4] * s0[4] + s0[5] * s0[5]);
+                        w += (0..6).map(|k| s0[k] * mechanical[k]).sum::<f64>() + n2 / (4.0 * g_mod);
+                    }
+                    let (theta_v, p0_proj) = h.volumetric_strain_and_p0(xyz_ref);
+                    w += 0.5 * h.bulk * (theta_v + p0_proj / h.bulk).powi(2);
+                    (sig, w)
+                }
+                None => {
+                    let s_el = stress(d, &mechanical);
+                    let mut sig = s_el;
+                    let mut w = 0.5 * (0..6).map(|k| mechanical[k] * s_el[k]).sum::<f64>();
+                    if let Some(s0) = initial_stress.and_then(|pts| pts.get(idx)) {
+                        for k in 0..6 {
+                            sig[k] += s0[k];
+                        }
+                        w += (0..6).map(|k| s0[k] * mechanical[k]).sum::<f64>() + crate::constitutive::quadratic_inv(d, s0)?;
+                    }
+                    (sig, w)
+                }
+            };
+            let eps_initial = eigenstrain.and_then(|e| e.get(idx)).copied().unwrap_or([0.0; 6]);
+            out.push(crate::snapshot::GaussPointData {
+                xyz_ref,
+                f,
+                sigma,
+                w_elastic_0,
+                w_plastic_0: 0.0,
+                plastic_strain: 0.0,
+                eps_thermal,
+                eps_initial,
+            });
+        }
+        Ok(out)
+    }
+
     /// Extrapolate values at the integration points to the element's nodes.
     pub fn extrapolate(&self, values: &[[f64; 6]]) -> Result<Vec<[f64; 6]>> {
         let e = extrapolation(self.ty, self.rule())?;

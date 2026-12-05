@@ -54,12 +54,14 @@ pub use buckle::{Buckling, BucklingResult, solve_buckle};
 pub use cavity::{CavityMode, CavityResult, solve_cavity};
 pub use driven::{DrivenField, DrivenPoint, DrivenResult, PortMode, solve_driven, solve_driven_fields};
 pub use heat::{HeatResult, solve_heat};
-pub use nonlinear::{NonlinearOptions, solve_nonlinear, solve_nonlinear_with};
+pub use nonlinear::{NonlinearOptions, StepObserver, solve_nonlinear, solve_nonlinear_with};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Model(#[from] fieldcraft_model::Error),
+    #[error(transparent)]
+    Fem(#[from] fieldcraft_fem::Error),
     #[error("invalid input: {0}")]
     Invalid(String),
     #[error("not supported yet: {0}")]

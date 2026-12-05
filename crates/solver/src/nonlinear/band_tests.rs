@@ -78,6 +78,8 @@ fn with_run<T>(model: &Model, f: impl FnOnce(&mut Run<'_>) -> T) -> T {
         graph,
         contacts: Interface::all(model, &resolved, &mesh, false, &mut warnings).unwrap(),
         element_initial_stress: Vec::new(),
+        element_eigenstrain: Vec::new(),
+        element_index: std::collections::BTreeMap::new(),
     };
     let mut run = Run {
         problem: &problem,
