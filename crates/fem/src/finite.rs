@@ -195,6 +195,8 @@ struct PointKinematics {
     gradients: Vec<[f64; 3]>,
     /// Reference position.
     x0: [f64; 3],
+    /// Thermal volume ratio J_θ = det F_θ (1.0 at small strain or without thermal loads).
+    j_theta: f64,
 }
 
 /// The checked history slice of one integration point.
@@ -205,6 +207,17 @@ fn point_history(history: &[f64], len: usize, point: usize) -> &[f64] {
 /// The small strain of a displacement gradient F − I (engineering shears).
 fn small_strain(f: &Mat3) -> [f64; 6] {
     [f[0][0] - 1.0, f[1][1] - 1.0, f[2][2] - 1.0, f[0][1] + f[1][0], f[0][2] + f[2][0], f[1][2] + f[2][1]]
+}
+
+/// Scale incremental plastic work by J_θ so history tracks reference-volume W_{p,0} per dV_0.
+fn scale_plastic_work(m: &MaterialModel, committed: &[f64], updated: &mut [f64], j_theta: f64) {
+    if matches!(m, MaterialModel::Plastic(_)) && (j_theta - 1.0).abs() > 0.0 {
+        let w0 = crate::elastoplastic::value(committed, crate::elastoplastic::W_PLASTIC);
+        let w1 = crate::elastoplastic::value(updated, crate::elastoplastic::W_PLASTIC);
+        if let Some(slot) = updated.get_mut(crate::elastoplastic::W_PLASTIC) {
+            *slot = w0 + j_theta * (w1 - w0);
+        }
+    }
 }
 
 /// The response of one point's material with its history slices.
@@ -539,7 +552,7 @@ impl Solid<'_> {
                 let strain = heat.mechanical_strain(&small_strain(&total));
                 let j = 1.0 + strain[0] + strain[1] + strain[2];
                 let gradients = reference.to_vec();
-                out.push(PointKinematics { weight, total, f: total, j, strain, temperature: heat.temperature, gradients, x0 });
+                out.push(PointKinematics { weight, total, f: total, j, strain, temperature: heat.temperature, gradients, x0, j_theta: 1.0 });
                 continue;
             }
             let (inv, det) = inverse3(&total).ok_or_else(|| inverted(self.ty.kind.name(), 0.0))?;
@@ -549,7 +562,7 @@ impl Solid<'_> {
             }
             let gradients = reference.iter().map(|d| std::array::from_fn(|i| (0..3).map(|jj| d[jj] * inv[jj][i]).sum())).collect();
             let f = heat.mechanical(&total);
-            out.push(PointKinematics { weight: weight * heat.volume(), total, f, j, strain: [0.0; 6], temperature: heat.temperature, gradients, x0 });
+            out.push(PointKinematics { weight: weight * heat.volume(), total, f, j, strain: [0.0; 6], temperature: heat.temperature, gradients, x0, j_theta: heat.volume() });
         }
         Ok(out)
     }
@@ -603,8 +616,11 @@ impl Solid<'_> {
         } else {
             let mut out = Vec::with_capacity(points.len());
             for (i, p) in points.iter().enumerate() {
+                let c = point_history(committed, len, i);
                 let updated_point = updated.get_mut(i * len..(i + 1) * len).unwrap_or_default();
-                out.push(point_response(m, kin, p, point_history(committed, len, i), updated_point)?);
+                let r = point_response(m, kin, p, c, updated_point)?;
+                scale_plastic_work(m, c, updated_point, p.j_theta);
+                out.push(r);
             }
             out
         };
@@ -661,13 +677,15 @@ impl Solid<'_> {
         for (i, (p, nb)) in points.iter().zip(&basis).enumerate() {
             let pr: f64 = (0..np).map(|a| nb[a] * pressure[a]).sum();
             let (c, u) = (point_history(committed, len, i), updated.get_mut(i * len..(i + 1) * len).unwrap_or_default());
-            out.push(if small {
+            let r = if small {
                 let mut r = m.small_strain(&p.strain, p.temperature, c, u, false)?;
                 r.stress.iter_mut().take(3).for_each(|s| *s += pr);
                 r
             } else {
                 add_pressure(&m.isochoric(&p.f, p.temperature, c, u)?, p.j, pr, 0.0)
-            });
+            };
+            scale_plastic_work(m, c, u, p.j_theta);
+            out.push(r);
         }
         if let Some(k) = k {
             // A = M⁻¹ G, np × ndof; K += Aᵀ H A. At small strain G = ∫ N_p ∇₀N dV₀.

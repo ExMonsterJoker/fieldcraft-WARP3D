@@ -116,6 +116,8 @@ pub struct Return {
     pub kinematic: f64,
     /// The slope of the flow stress against the plastic strain at the end of the increment.
     pub slope: f64,
+    /// Exact per-material-volume plastic work increment ΔW_p.
+    pub plastic_work: f64,
 }
 
 /// What one update did.
@@ -192,6 +194,37 @@ fn table(points: &[(f64, f64)], e: f64) -> (f64, f64) {
         }
     }
     (points.last().map_or(0.0, |p| p.1), 0.0)
+}
+
+/// Exact piecewise-linear integral ∫_{e0}^{e1} σ_y(ε) dε consistent with `table`.
+fn table_integral(points: &[(f64, f64)], e0: f64, e1: f64) -> f64 {
+    if points.is_empty() || !(e1 > e0) {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    if let Some(&(x_first, s_first)) = points.first()
+        && e0 < x_first
+    {
+        sum += s_first * (e1.min(x_first) - e0);
+    }
+    for w in points.windows(2) {
+        if let [(x0, s0), (x1, s1)] = *w {
+            let lo = e0.max(x0);
+            let hi = e1.min(x1);
+            if hi > lo && x1 > x0 {
+                let slope = (s1 - s0) / (x1 - x0);
+                let slo = s0 + slope * (lo - x0);
+                let shi = s0 + slope * (hi - x0);
+                sum += 0.5 * (slo + shi) * (hi - lo);
+            }
+        }
+    }
+    if let Some(&(x_last, s_last)) = points.last()
+        && e1 > x_last
+    {
+        sum += s_last * (e1 - e0.max(x_last));
+    }
+    sum
 }
 
 impl J2 {
@@ -297,6 +330,8 @@ impl J2 {
             return None;
         }
         let hk = flow.kinematic();
+        let alpha_n = state.back;
+        let eps_p0 = state.plastic_strain;
         let de = self.plastic_increment(flow, state, q, yield_now, hk, dt);
         let n: [f64; 6] = xi.map(|x| x / norm);
         let radial = 2.0 * self.shear * (1.5f64).sqrt() * de;
@@ -305,10 +340,22 @@ impl J2 {
             trial[k] -= radial * n[k];
             state.back[k] += shift * n[k];
         }
+        let plastic_work = match flow {
+            Flow::Linear { y0, h, kinematic: false } => (*y0 + *h * (eps_p0 + 0.5 * de)) * de,
+            Flow::Linear { y0, h, kinematic: true } => {
+                let alpha_dot_n = alpha_n[0] * n[0]
+                    + alpha_n[1] * n[1]
+                    + alpha_n[2] * n[2]
+                    + 2.0 * (alpha_n[3] * n[3] + alpha_n[4] * n[4] + alpha_n[5] * n[5]);
+                (*y0 + (1.5f64).sqrt() * alpha_dot_n + 0.5 * *h * de) * de
+            }
+            Flow::Table(points) => table_integral(points, eps_p0, eps_p0 + de),
+            Flow::JohnsonCook { .. } => 0.0,
+        };
         let rate = if dt > 0.0 { de / dt } else { 0.0 };
         let (_, slope) = flow.stress(state.plastic_strain + de, rate, state.temperature, dt);
         state.plastic_strain += de;
-        Some(Return { plastic_strain: de, trial: q, normal: n, kinematic: hk, slope })
+        Some(Return { plastic_strain: de, trial: q, normal: n, kinematic: hk, slope, plastic_work })
     }
 
     /// The consistent (algorithmic) tangent of the return map, dσ/dε of the stress after the
