@@ -56,6 +56,23 @@ use crate::plasticity::J2;
 use crate::rotation::{IDENTITY, Mat3, mul, transpose, voigt};
 use crate::{Error, Result};
 
+/// ½ sᵀ D⁻¹ s for a symmetric 6-vector `s`.
+pub(crate) fn quadratic_inv(d: &Elasticity, s: &[f64; 6]) -> Result<f64> {
+    if s.iter().all(|v| *v == 0.0) {
+        return Ok(0.0);
+    }
+    let mut m = crate::dense::Matrix::zeros(6);
+    for i in 0..6 {
+        for j in 0..6 {
+            m.add(i, j, d[i][j]);
+        }
+    }
+    let chol = crate::dense::Cholesky::new(&m)?;
+    let mut x = s.to_vec();
+    chol.solve(&mut x);
+    Ok(0.5 * s.iter().zip(&x).map(|(a, b)| a * b).sum::<f64>())
+}
+
 /// A 6 × 6 tangent in Voigt order, engineering-shear columns.
 pub type Tangent = [[f64; 6]; 6];
 
@@ -194,6 +211,70 @@ impl MaterialModel {
     pub fn plastic_strain(&self, history: &[f64]) -> Option<f64> {
         match self {
             MaterialModel::Plastic(_) => Some(elastoplastic::value(history, elastoplastic::PLASTIC_STRAIN)),
+            _ => None,
+        }
+    }
+
+    /// Cumulative reference-volume plastic work W_{p,0} in one point's history; `None` for
+    /// elastic or unsupported plastic materials.
+    pub fn plastic_work(&self, history: &[f64]) -> Option<f64> {
+        match self {
+            MaterialModel::Plastic(j2)
+                if !matches!(j2.flow, Some(crate::plasticity::Flow::JohnsonCook { .. })) =>
+            {
+                Some(elastoplastic::value(history, elastoplastic::W_PLASTIC))
+            }
+            _ => None,
+        }
+    }
+
+    /// Closed-form reference-volume elastic strain energy density W_{e,0} at finite strain.
+    pub fn elastic_energy_finite(
+        &self,
+        f: &Mat3,
+        history: &[f64],
+        initial_stress: Option<&[f64; 6]>,
+        theta: Option<f64>,
+        j_theta: f64,
+    ) -> Option<f64> {
+        match self {
+            MaterialModel::StVenantKirchhoff(d) => {
+                let c = mul(&transpose(f), f);
+                let e = [0.5 * (c[0][0] - 1.0), 0.5 * (c[1][1] - 1.0), 0.5 * (c[2][2] - 1.0), c[0][1], c[0][2], c[1][2]];
+                let s_el = stress(d, &e);
+                let mut w = 0.5 * (0..6).map(|k| e[k] * s_el[k]).sum::<f64>();
+                if let Some(s0) = initial_stress {
+                    w += (0..6).map(|k| s0[k] * e[k]).sum::<f64>() + quadratic_inv(d, s0).ok()?;
+                }
+                Some(j_theta * w)
+            }
+            MaterialModel::Plastic(j2) => {
+                let p0 = initial_stress.map_or(0.0, |s0| (s0[0] + s0[1] + s0[2]) / 3.0);
+                elastoplastic::elastic_energy_finite(j2, f, history, p0, theta, j_theta).ok()
+            }
+            MaterialModel::NeoHookean { .. } | MaterialModel::Polynomial { .. } => None,
+        }
+    }
+
+    /// Closed-form reference-volume elastic strain energy density W_{e,0} at small strain.
+    pub fn elastic_energy_small(
+        &self,
+        strain: &[f64; 6],
+        history: &[f64],
+        initial: Option<(&[f64; 6], f64)>,
+        theta: Option<f64>,
+    ) -> Option<f64> {
+        match self {
+            MaterialModel::Plastic(j2) => elastoplastic::elastic_energy_small(j2, strain, history, initial, theta).ok(),
+            MaterialModel::StVenantKirchhoff(d) => {
+                let s_el = stress(d, strain);
+                let mut w = 0.5 * (0..6).map(|k| strain[k] * s_el[k]).sum::<f64>();
+                if let Some((s0_dev, p0)) = initial {
+                    let s0 = [s0_dev[0] + p0, s0_dev[1] + p0, s0_dev[2] + p0, s0_dev[3], s0_dev[4], s0_dev[5]];
+                    w += (0..6).map(|k| s0[k] * strain[k]).sum::<f64>() + quadratic_inv(d, &s0).ok()?;
+                }
+                Some(w)
+            }
             _ => None,
         }
     }

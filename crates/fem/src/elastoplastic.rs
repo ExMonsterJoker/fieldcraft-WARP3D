@@ -60,10 +60,13 @@ use crate::{Error, Result};
 mod logarithmic;
 
 /// History values per integration point.
-pub const HISTORY: usize = 13;
+pub const HISTORY: usize = 14;
 
 /// Where the equivalent plastic strain is in a point's history.
 pub const PLASTIC_STRAIN: usize = 12;
+
+/// Where the cumulative reference-volume plastic work W_{p,0} is in a point's history.
+pub const W_PLASTIC: usize = 13;
 
 /// History value `i` (0 when the slice is short).
 pub(crate) fn value(h: &[f64], i: usize) -> f64 {
@@ -123,6 +126,7 @@ pub fn finite_isochoric(j2: &J2, f: &Mat3, temperature: Option<f64>, committed: 
     if let Some(crate::plasticity::Flow::Linear { kinematic: true, .. }) = j2.flow {
         return logarithmic::isochoric(j2, f, temperature, committed, updated);
     }
+    updated.iter_mut().zip(committed).for_each(|(u, c)| *u = *c);
     let b = mul(&mul(f, &plastic_stretch(committed)), &transpose(f));
     let (l, q) = symmetric_eigen(&b)
         .filter(|(l, _)| l.iter().all(|x| *x > 0.0))
@@ -173,6 +177,9 @@ pub fn finite_isochoric(j2: &J2, f: &Mat3, temperature: Option<f64>, committed: 
         if let Some(slot) = updated.get_mut(PLASTIC_STRAIN) {
             *slot = state.plastic_strain;
         }
+        if let Some(slot) = updated.get_mut(W_PLASTIC) {
+            *slot = value(committed, W_PLASTIC) + r.plastic_work;
+        }
     }
     Ok(Response { stress: tau, tangent: c })
 }
@@ -191,6 +198,7 @@ pub fn volumetric(j2: &J2, j: f64, small: bool) -> Option<(f64, f64)> {
 /// (engineering shears), from the history `committed` (written, updated, to `updated`); with
 /// `bulk` false only the deviatoric part (what a mixed element takes).
 pub fn small(j2: &J2, strain: &[f64; 6], temperature: Option<f64>, committed: &[f64], updated: &mut [f64], bulk: bool) -> Result<Response> {
+    updated.iter_mut().zip(committed).for_each(|(u, c)| *u = *c);
     let elastic: [f64; 6] = std::array::from_fn(|k| strain[k] - value(committed, k));
     let mut state = start(j2, committed, temperature);
     let mut stress = trial_deviator(j2, &elastic);
@@ -213,8 +221,79 @@ pub fn small(j2: &J2, strain: &[f64; 6], temperature: Option<f64>, committed: &[
         if let Some(slot) = updated.get_mut(PLASTIC_STRAIN) {
             *slot = state.plastic_strain;
         }
+        if let Some(slot) = updated.get_mut(W_PLASTIC) {
+            *slot = value(committed, W_PLASTIC) + r.plastic_work;
+        }
     }
     Ok(Response { stress, tangent })
+}
+
+/// Closed-form small-strain elastic strain energy density W_{e,0} from post-return history.
+pub fn elastic_energy_small(
+    j2: &J2,
+    strain: &[f64; 6],
+    history: &[f64],
+    initial: Option<(&[f64; 6], f64)>,
+    theta: Option<f64>,
+) -> Result<f64> {
+    if matches!(j2.flow, Some(crate::plasticity::Flow::JohnsonCook { .. })) {
+        return Err(Error::NotSupported("W_e,0 for Johnson-Cook plasticity".into()));
+    }
+    let e_el: [f64; 6] = std::array::from_fn(|k| strain[k] - value(history, k));
+    let mut s_el = trial_deviator(j2, &e_el);
+    let p0 = if let Some((s0, p0)) = initial {
+        for k in 0..6 {
+            s_el[k] += s0[k];
+        }
+        p0
+    } else {
+        0.0
+    };
+    let norm2_s = s_el[0] * s_el[0]
+        + s_el[1] * s_el[1]
+        + s_el[2] * s_el[2]
+        + 2.0 * (s_el[3] * s_el[3] + s_el[4] * s_el[4] + s_el[5] * s_el[5]);
+    let w_dev = norm2_s / (4.0 * j2.shear);
+    let tr = match theta {
+        Some(th) => th - 1.0,
+        None => e_el[0] + e_el[1] + e_el[2],
+    };
+    let w_vol = 0.5 * j2.bulk * (tr + p0 / j2.bulk).powi(2);
+    Ok(w_dev + w_vol)
+}
+
+/// Closed-form finite-strain Hencky elastic strain energy density W_{e,0} per unit reference volume.
+pub fn elastic_energy_finite(
+    j2: &J2,
+    f: &Mat3,
+    history: &[f64],
+    p0: f64,
+    theta: Option<f64>,
+    j_theta: f64,
+) -> Result<f64> {
+    if matches!(
+        j2.flow,
+        Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. })
+    ) {
+        return Err(Error::NotSupported("W_e,0 for finite-strain kinematic or Johnson-Cook plasticity".into()));
+    }
+    let b = mul(&mul(f, &plastic_stretch(history)), &transpose(f));
+    let (l, _) = symmetric_eigen(&b)
+        .filter(|(l, _)| l.iter().all(|x| *x > 0.0))
+        .ok_or_else(|| Error::Degenerate("the elastic stretch of a plastic material point is not positive".into()))?;
+    let eps = l.map(|x| 0.5 * libm::log(x));
+    let mean = (eps[0] + eps[1] + eps[2]) / 3.0;
+    let dev_sq: f64 = eps.iter().map(|e| (e - mean) * (e - mean)).sum();
+    let w_dev = j2.shear * dev_sq;
+    let x = match theta {
+        Some(th) => th,
+        None => crate::dense::det3(f),
+    };
+    if !(x > 0.0 && x.is_finite()) {
+        return Err(Error::Degenerate("dilatation must be positive".into()));
+    }
+    let w_vol = 0.5 * j2.bulk * (libm::log(x) + p0 / j2.bulk).powi(2);
+    Ok(j_theta * (w_dev + w_vol))
 }
 
 #[cfg(test)]
