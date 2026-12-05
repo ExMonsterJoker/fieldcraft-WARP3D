@@ -77,6 +77,7 @@ fn with_run<T>(model: &Model, f: impl FnOnce(&mut Run<'_>) -> T) -> T {
         pattern: graph.zero_matrix(&mesh.layout),
         graph,
         contacts: Interface::all(model, &resolved, &mesh, false, &mut warnings).unwrap(),
+        element_initial_stress: Vec::new(),
     };
     let mut run = Run {
         problem: &problem,

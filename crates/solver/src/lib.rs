@@ -54,7 +54,7 @@ pub use buckle::{Buckling, BucklingResult, solve_buckle};
 pub use cavity::{CavityMode, CavityResult, solve_cavity};
 pub use driven::{DrivenField, DrivenPoint, DrivenResult, PortMode, solve_driven, solve_driven_fields};
 pub use heat::{HeatResult, solve_heat};
-pub use nonlinear::solve_nonlinear;
+pub use nonlinear::{NonlinearOptions, solve_nonlinear, solve_nonlinear_with};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Error {

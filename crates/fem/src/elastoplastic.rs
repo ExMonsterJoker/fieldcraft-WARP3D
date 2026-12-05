@@ -187,24 +187,76 @@ pub fn finite_isochoric(j2: &J2, f: &Mat3, temperature: Option<f64>, committed: 
 /// U′(J) and U″(J) of the Hencky volumetric energy K/2 (ln J)² (finite strain), or of
 /// K/2 (J − 1)² for the dilatation J = 1 + tr ε of small strain.
 pub fn volumetric(j2: &J2, j: f64, small: bool) -> Option<(f64, f64)> {
+    volumetric_with_initial(j2, j, 0.0, small)
+}
+
+/// As [`volumetric`], with an initial hydrostatic pressure `p0` (unscaled `j`).
+pub fn volumetric_with_initial(j2: &J2, j: f64, p0: f64, small: bool) -> Option<(f64, f64)> {
     if !(j > 0.0 && j.is_finite()) {
         return None;
     }
     let k = j2.bulk;
-    Some(if small { (k * (j - 1.0), k) } else { (k * libm::log(j) / j, k * (1.0 - libm::log(j)) / (j * j)) })
+    Some(if small {
+        (k * (j - 1.0) + p0, k)
+    } else {
+        ((k * libm::log(j) + p0) / j, (k * (1.0 - libm::log(j)) - p0) / (j * j))
+    })
+}
+
+/// Seed finite-strain isotropic J2 Step-0 history once with C_p⁻¹ = exp(s⁰ / G).
+pub fn seed_finite_isotropic(j2: &J2, sigma0: &[f64; 6], history: &mut [f64]) -> Result<()> {
+    if matches!(
+        j2.flow,
+        Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. })
+    ) {
+        return Err(Error::NotSupported(
+            "initial stress seeding for finite-strain kinematic or Johnson-Cook plasticity".into(),
+        ));
+    }
+    let (s0, _) = crate::initial::split_dev_hydro(sigma0);
+    let m = tensor(&s0.map(|v| v / j2.shear));
+    let (vals, q) = symmetric_eigen(&m)
+        .ok_or_else(|| Error::Degenerate("initial deviatoric stress eigendecomposition failed".into()))?;
+    let cp_inv: Mat3 = std::array::from_fn(|i| {
+        std::array::from_fn(|j| (0..3).map(|a| libm::exp(vals[a]) * q[i][a] * q[j][a]).sum())
+    });
+    store_plastic_stretch(&cp_inv, history);
+    Ok(())
 }
 
 /// Small strain: the stress and the consistent tangent at total (mechanical) strain `strain`
 /// (engineering shears), from the history `committed` (written, updated, to `updated`); with
 /// `bulk` false only the deviatoric part (what a mixed element takes).
 pub fn small(j2: &J2, strain: &[f64; 6], temperature: Option<f64>, committed: &[f64], updated: &mut [f64], bulk: bool) -> Result<Response> {
+    small_with_initial(j2, strain, temperature, committed, updated, bulk, None)
+}
+
+/// As [`small`], with optional initial `(deviatoric_s0, hydrostatic_p0)`.
+pub fn small_with_initial(
+    j2: &J2,
+    strain: &[f64; 6],
+    temperature: Option<f64>,
+    committed: &[f64],
+    updated: &mut [f64],
+    bulk: bool,
+    initial: Option<(&[f64; 6], f64)>,
+) -> Result<Response> {
+    if initial.is_some() && matches!(j2.flow, Some(crate::plasticity::Flow::JohnsonCook { .. })) {
+        return Err(Error::NotSupported("initial stress with Johnson-Cook plasticity".into()));
+    }
     updated.iter_mut().zip(committed).for_each(|(u, c)| *u = *c);
     let elastic: [f64; 6] = std::array::from_fn(|k| strain[k] - value(committed, k));
     let mut state = start(j2, committed, temperature);
     let mut stress = trial_deviator(j2, &elastic);
+    if let Some((s0, _)) = initial {
+        for k in 0..6 {
+            stress[k] += s0[k];
+        }
+    }
     let ret = j2.radial_return(&mut state, &mut stress, 0.0);
     if bulk {
-        let p = j2.bulk * (elastic[0] + elastic[1] + elastic[2]);
+        let p0 = initial.map_or(0.0, |(_, p)| p);
+        let p = j2.bulk * (elastic[0] + elastic[1] + elastic[2]) + p0;
         for s in stress.iter_mut().take(3) {
             *s += p;
         }
