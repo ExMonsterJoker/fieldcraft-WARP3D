@@ -17,6 +17,7 @@ crates/explicit/
 # Tests, fixtures, and benchmarks
 crates/testkit/
 **/benches/
+tests/
 
 # Docs, assets, packaging, scripts, and auxiliary tooling
 docs/
