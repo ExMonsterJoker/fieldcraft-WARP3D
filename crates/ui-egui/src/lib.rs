@@ -783,7 +783,6 @@ impl ModelApp {
         session.origin.get_or_insert(fieldcraft_engine::usage::Origin::Ui);
         session.usage.get_or_insert_with(|| Arc::new(fieldcraft_engine::usage::Recorder::new()));
         let warp3d_status = fieldcraft_engine::warp3d_binary_status(&session);
->>>>>>> a667eb06 (warp3d, engine, ui-egui, fieldcraft: add warp3d.check, WARP3D settings, O(1) form notes, session crack_front, and bounded exit)
         ModelApp {
             session,
             ui: UiState::default(),
@@ -918,7 +917,6 @@ impl ModelApp {
         self.session.spacemouse = self.prefs.spacemouse;
         self.session.warp3d_bin = self.prefs.warp3d_bin.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
         self.refresh_warp3d_status();
->>>>>>> a667eb06 (warp3d, engine, ui-egui, fieldcraft: add warp3d.check, WARP3D settings, O(1) form notes, session crack_front, and bounded exit)
         self.ui.nav_preset = self.prefs.nav_preset.clone();
         self.ui.reverse_zoom = self.prefs.reverse_zoom;
         self.ui.navigation = self.prefs.navigation.clone();
