@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "name": "bm03_plate_at02_ac02_face_p0",
+  "mesh_fixture": "bm03_plate_at02_ac02",
+  "mesh_sha256": "7911e63950f3beebb405516cba07059ab393019624aef987f5f32dd3caa754b1",
+  "warp3d_version": "18.5.0",
+  "young": 206000.0,
+  "poisson": 0.3,
+  "sigma_0": 100.0,
+  "load_kind": "crack_face_pressure_100",
+  "rings": [
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "stations": [
+    {
+      "station_index": 11,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.47447999999999996,
+      "k_i": 333.0,
+      "t_11": 48.504000000000005,
+      "t_33": 5.4708
+    },
+    {
+      "station_index": 20,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.675,
+      "k_i": 392.3,
+      "t_11": 47.144,
+      "t_33": 9.552200000000001
+    }
+  ]
+}

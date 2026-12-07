@@ -1,0 +1,228 @@
+{
+  "schema_version": 1,
+  "max_total_bytes": 26214400,
+  "entries": [
+    {
+      "name": "bm01_plate_at02_ac02",
+      "path": "bm01_plate_at02_ac02.json.gz",
+      "sha256": "27597207df41c7fdc7e4f8aac31209227995ab58e2fa7293ecc311ab75c23e3f",
+      "bytes": 764057
+    },
+    {
+      "name": "bm01_plate_at02_ac05",
+      "path": "bm01_plate_at02_ac05.json.gz",
+      "sha256": "763320ef00af258cefd1d26b1775ddd8a44a7af13c879e5b1ae56709223e44f3",
+      "bytes": 286172
+    },
+    {
+      "name": "bm01_plate_at02_ac10",
+      "path": "bm01_plate_at02_ac10.json.gz",
+      "sha256": "953f1eadf725f90a1012d463127ab450ea13a8c6ec0c88422ef3ca3f52bd3d0b",
+      "bytes": 285150
+    },
+    {
+      "name": "bm01_plate_at05_ac02",
+      "path": "bm01_plate_at05_ac02.json.gz",
+      "sha256": "20beeeb6150821ce0631807aaffabc0eb783e93387a27169a7df1f1a4daa6e10",
+      "bytes": 768427
+    },
+    {
+      "name": "bm01_plate_at05_ac05_gci_k2",
+      "path": "bm01_plate_at05_ac05_gci_k2.json.gz",
+      "sha256": "965e9928417dd5d026e07ce87848b41ff5606bc142e3657de27c8abf169de6e2",
+      "bytes": 109264
+    },
+    {
+      "name": "bm01_plate_at05_ac05_gci_k3",
+      "path": "bm01_plate_at05_ac05_gci_k3.json.gz",
+      "sha256": "d5edec0b8495f315d3bdf0eb56c969a941c50f72c7588291ae17dfb3101d6d77",
+      "bytes": 443893
+    },
+    {
+      "name": "bm01_plate_at05_ac05_gci_k4",
+      "path": "bm01_plate_at05_ac05_gci_k4.json.gz",
+      "sha256": "345fd4071cb47b1971adc7b9aa9fd1dab604a1575952fd9d2fc6e250925785a4",
+      "bytes": 1122187
+    },
+    {
+      "name": "bm01_plate_at05_ac10",
+      "path": "bm01_plate_at05_ac10.json.gz",
+      "sha256": "dfd18f7d6883c9bf9d654aad9a155b66a7f9849a5d5d59e7369aac845c5dc4e5",
+      "bytes": 285932
+    },
+    {
+      "name": "bm01_plate_at08_ac02",
+      "path": "bm01_plate_at08_ac02.json.gz",
+      "sha256": "07666181466ca0b4996804c5a488f463639883af0c6b4d58a3912d2b467bfb6b",
+      "bytes": 765718
+    },
+    {
+      "name": "bm01_plate_at08_ac05",
+      "path": "bm01_plate_at08_ac05.json.gz",
+      "sha256": "0f793c688316aac94133da7b9e996ec6a7ffe8d16ec1b516972bbed1f8797139",
+      "bytes": 511896
+    },
+    {
+      "name": "bm01_plate_at08_ac10",
+      "path": "bm01_plate_at08_ac10.json.gz",
+      "sha256": "145a0e37e9262a8c0e89e41d633c8832dafbab2a641f53f6312dac1f5a870506",
+      "bytes": 287356
+    },
+    {
+      "name": "bm01b_ellip_ac02",
+      "path": "bm01b_ellip_ac02.json.gz",
+      "sha256": "837ac8399eb8a386835dfade4b579cd8787b83f554c43b32f0d7c2f57e89c371",
+      "bytes": 1379633
+    },
+    {
+      "name": "bm01b_ellip_ac05",
+      "path": "bm01b_ellip_ac05.json.gz",
+      "sha256": "80886d77505a7141b05b60c7b285ab7a20c813248efba74bf1e0aaecb58ca6f4",
+      "bytes": 478635
+    },
+    {
+      "name": "bm01b_ellip_ac05_full",
+      "path": "bm01b_ellip_ac05_full.json.gz",
+      "sha256": "dcf931ebbb78fa8fe20613793aace026b1b4a8d59d18bbb467c6db8283b7de87",
+      "bytes": 1447120
+    },
+    {
+      "name": "bm01b_penny",
+      "path": "bm01b_penny.json.gz",
+      "sha256": "4179de6849a87135d3234b9d5a0b3a6df4202c5e6ef8cc698578f537b9590b3b",
+      "bytes": 340108
+    },
+    {
+      "name": "bm01b_penny_full",
+      "path": "bm01b_penny_full.json.gz",
+      "sha256": "4c3ba9b5e466f91000d7ce68a2ebe681d03f2d03f2c828d84498c65077440c4b",
+      "bytes": 579786
+    },
+    {
+      "name": "bm01b_penny_k1",
+      "path": "bm01b_penny_k1.json.gz",
+      "sha256": "8bd90d28054ee85c90b9a810cc64637933cee20de05d5ecdb54431d18d24db24",
+      "bytes": 19392
+    },
+    {
+      "name": "bm01b_penny_k2",
+      "path": "bm01b_penny_k2.json.gz",
+      "sha256": "31d64fd018d94ce0c50ac2e44469ae36cd7cdb7994aae053b450b9e947d9f998",
+      "bytes": 197173
+    },
+    {
+      "name": "bm01b_penny_k3",
+      "path": "bm01b_penny_k3.json.gz",
+      "sha256": "fe7e0def8f124f55d53fb2c428f54163813ad754a65010d25408a9aa8fa408a2",
+      "bytes": 669936
+    },
+    {
+      "name": "bm01b_penny_tstress",
+      "path": "bm01b_penny_tstress.json.gz",
+      "sha256": "88358989218252ee006e8fa2aac5db252c9098f9be59123a2915b73cde012fa2",
+      "bytes": 403003
+    },
+    {
+      "name": "bm02_slanted_beta30",
+      "path": "bm02_slanted_beta30.json.gz",
+      "sha256": "b91c2708fad50b81cc657a54c8ea0ebe42aa8c52d1f2714e4d987399d77523f2",
+      "bytes": 73314
+    },
+    {
+      "name": "bm02_slanted_beta45",
+      "path": "bm02_slanted_beta45.json.gz",
+      "sha256": "17919178a7e588fd9bcc5092242b9cd98b96a82ba0366d31536818198b4752db",
+      "bytes": 71800
+    },
+    {
+      "name": "bm03_cyl_rt10",
+      "path": "bm03_cyl_rt10.json.gz",
+      "sha256": "4f6482f46ce431b62c4209a9bf2dbe730ea0409f4d2f998d6e15c69e0a40aa77",
+      "bytes": 111107
+    },
+    {
+      "name": "bm03_cyl_rt10_th025",
+      "path": "bm03_cyl_rt10_th025.json.gz",
+      "sha256": "1cfc3d07befd79c252f5e60c404889582e1ffbbcc13ae33f62673e392d9d3bee",
+      "bytes": 104653
+    },
+    {
+      "name": "bm03_cyl_rt20",
+      "path": "bm03_cyl_rt20.json.gz",
+      "sha256": "3a5b54956b9a59f383140760d537f9632392312b54c155840a953f3e2a989c38",
+      "bytes": 111302
+    },
+    {
+      "name": "bm03_cyl_rt20_th025",
+      "path": "bm03_cyl_rt20_th025.json.gz",
+      "sha256": "487e15868d535eafca59debc1e33418b7e674761bae34a4bd2d4e9affb3e108c",
+      "bytes": 104878
+    },
+    {
+      "name": "bm03_plate_at02_ac02",
+      "path": "bm03_plate_at02_ac02.json.gz",
+      "sha256": "7911e63950f3beebb405516cba07059ab393019624aef987f5f32dd3caa754b1",
+      "bytes": 658837
+    },
+    {
+      "name": "bm03_plate_at02_ac10",
+      "path": "bm03_plate_at02_ac10.json.gz",
+      "sha256": "69bfd25b9a008c9d5e7058ab20870e26bde7ac65504d43b059eaa04edfa031f3",
+      "bytes": 313139
+    },
+    {
+      "name": "bm03_plate_at04_ac04",
+      "path": "bm03_plate_at04_ac04.json.gz",
+      "sha256": "86cc6b152c436264b1f9b4cc6323d76caa821aae5fb6243b4b2b9b8fbb15b179",
+      "bytes": 658190
+    },
+    {
+      "name": "bm04_cyl_circ_at025",
+      "path": "bm04_cyl_circ_at025.json.gz",
+      "sha256": "8ee73f5557823a03fe795ce95e8234182fe73953283c113a99f0bb8e72f0c08e",
+      "bytes": 116178
+    },
+    {
+      "name": "bm06_ct_aw050_gci_k2",
+      "path": "bm06_ct_aw050_gci_k2.json.gz",
+      "sha256": "d112dba5fd4741220a6ed6753ca6401820ffca3382399fe469852f9bcb9c19c3",
+      "bytes": 14336
+    },
+    {
+      "name": "bm06_ct_aw050_gci_k3",
+      "path": "bm06_ct_aw050_gci_k3.json.gz",
+      "sha256": "e3dde8545a6f8570a9f4451ba1b40d61e942e5e1d26b1a5c7b6d7b4938cdf610",
+      "bytes": 32066
+    },
+    {
+      "name": "bm06_ct_aw050_gci_k4",
+      "path": "bm06_ct_aw050_gci_k4.json.gz",
+      "sha256": "9d23cb75e1be4a306fecf7356987a02d2fb541f2d820ffcd5d66d35040f34d31",
+      "bytes": 58346
+    },
+    {
+      "name": "bm06_seb3d_aw010_wb1",
+      "path": "bm06_seb3d_aw010_wb1.json.gz",
+      "sha256": "0df9bdb02ce34df06846bfa518f7f0bf4e1febd4c8d21e9bb08d30d275d6bfee",
+      "bytes": 73099
+    },
+    {
+      "name": "bm06_seb3d_aw050_wb2",
+      "path": "bm06_seb3d_aw050_wb2.json.gz",
+      "sha256": "af5ef575734eed87ec6424a88fbdede930a0903023a2a7aad5e270ffc6d8ac58",
+      "bytes": 57338
+    },
+    {
+      "name": "bm06a_blunt_notch_ssy",
+      "path": "bm06a_blunt_notch_ssy.json.gz",
+      "sha256": "ba92d5ad57415abc5cb02f7a54c2483eccdaded9ff993465a4702892b4894e4f",
+      "bytes": 86441
+    },
+    {
+      "name": "bm06b_pipe_rt10_at05_ac04",
+      "path": "bm06b_pipe_rt10_at05_ac04.json.gz",
+      "sha256": "d9bb96a449006dfb416739ebf85550ca97c5525ca739fa98e1592c184891c408",
+      "bytes": 227519
+    }
+  ]
+}

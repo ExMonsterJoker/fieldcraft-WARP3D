@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "name": "bm02_inclined_ellip45",
+  "mesh_fixture": "bm01b_ellip_ac05_full",
+  "mesh_sha256": "dcf931ebbb78fa8fe20613793aace026b1b4a8d59d18bbb467c6db8283b7de87",
+  "warp3d_version": "18.5.0",
+  "young": 200000.0,
+  "poisson": 0.25,
+  "sigma_0": 100.0,
+  "load_kind": "tilted_tension_45deg",
+  "rings": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "stations": [
+    {
+      "station_index": 0,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.315625,
+      "k_i": 163.0,
+      "k_ii": 201.875,
+      "k_iii": -5.84075e-11
+    },
+    {
+      "station_index": 18,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.5262249999999999,
+      "k_i": 229.375,
+      "k_ii": 1.46615e-11,
+      "k_iii": -211.5
+    }
+  ]
+}

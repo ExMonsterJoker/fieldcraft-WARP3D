@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "name": "bm02_penny_face_press",
+  "mesh_fixture": "bm01b_penny_tstress",
+  "mesh_sha256": "88358989218252ee006e8fa2aac5db252c9098f9be59123a2915b73cde012fa2",
+  "warp3d_version": "18.5.0",
+  "young": 200000.0,
+  "poisson": 0.25,
+  "sigma_0": 100.0,
+  "load_kind": "crack_face_pressure_100",
+  "rings": [
+    5,
+    6,
+    7,
+    8,
+    9,
+    10
+  ],
+  "stations": [
+    {
+      "station_index": 6,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.5486166666666666,
+      "k_i": 356.2,
+      "t_11": 24.796666666666667
+    }
+  ]
+}

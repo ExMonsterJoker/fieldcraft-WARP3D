@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "name": "bm02_slanted_beta45",
+  "mesh_fixture": "bm02_slanted_beta45",
+  "mesh_sha256": "17919178a7e588fd9bcc5092242b9cd98b96a82ba0366d31536818198b4752db",
+  "warp3d_version": "18.5.0",
+  "young": 200000.0,
+  "poisson": 0.25,
+  "sigma_0": 100.0,
+  "load_kind": "remote_tension_y_100",
+  "rings": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "stations": [
+    {
+      "station_index": 1,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.734275,
+      "k_i": 280.4,
+      "k_ii": 279.275
+    }
+  ]
+}

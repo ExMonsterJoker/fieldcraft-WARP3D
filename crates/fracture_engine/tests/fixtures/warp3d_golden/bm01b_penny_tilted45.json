@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "name": "bm01b_penny_tilted45",
+  "mesh_fixture": "bm01b_penny_full",
+  "mesh_sha256": "4c3ba9b5e466f91000d7ce68a2ebe681d03f2d03f2c828d84498c65077440c4b",
+  "warp3d_version": "18.5.0",
+  "young": 200000.0,
+  "poisson": 0.3,
+  "sigma_0": 100.0,
+  "load_kind": "tilted_tension_45deg",
+  "rings": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "stations": [
+    {
+      "station_index": 0,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.342225,
+      "k_i": 177.3,
+      "k_ii": 209.075,
+      "k_iii": -7.642499999999997e-14
+    },
+    {
+      "station_index": 5,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.312075,
+      "k_i": 177.3,
+      "k_ii": 147.8,
+      "k_iii": -103.5
+    },
+    {
+      "station_index": 10,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.282075,
+      "k_i": 177.3,
+      "k_ii": -7.01625e-12,
+      "k_iii": -146.4
+    }
+  ]
+}

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 fieldcraft-model.workspace = true
 fieldcraft-solver.workspace = true
+fracture_engine = { path = "../fracture_engine" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

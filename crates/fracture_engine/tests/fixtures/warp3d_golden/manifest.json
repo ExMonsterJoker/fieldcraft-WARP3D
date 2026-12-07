@@ -1,0 +1,263 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "name": "bm01_plate_at02_ac02_bending",
+      "path": "bm01_plate_at02_ac02_bending.json",
+      "sha256": "a0d84752a14f8da920cb9d281891a9731826e13effe5b787bbabfef8974fe43d",
+      "bytes": 7394
+    },
+    {
+      "name": "bm01_plate_at02_ac02_tension",
+      "path": "bm01_plate_at02_ac02_tension.json",
+      "sha256": "6c072fda898b526ac71b15bf9b8899a263e03e961a2f58b9b1d979109ada5d10",
+      "bytes": 7375
+    },
+    {
+      "name": "bm01_plate_at02_ac10_bending",
+      "path": "bm01_plate_at02_ac10_bending.json",
+      "sha256": "2233412bd9294158aa46bfd1825b384c0e629ed753a4ec278f28fc730052a402",
+      "bytes": 4005
+    },
+    {
+      "name": "bm01_plate_at05_ac02_bending",
+      "path": "bm01_plate_at05_ac02_bending.json",
+      "sha256": "da49f9167fd341bf35baefc5ac53014683b79fd790f7dd32bd800f00b633b4ff",
+      "bytes": 7372
+    },
+    {
+      "name": "bm01_plate_at05_ac02_tension",
+      "path": "bm01_plate_at05_ac02_tension.json",
+      "sha256": "591a5fa8e4727f4cd50ab2c24d942bbe3ba2456c8d4b969ab8cca5f97772ece5",
+      "bytes": 7255
+    },
+    {
+      "name": "bm01_plate_at05_ac05_bending",
+      "path": "bm01_plate_at05_ac05_bending.json",
+      "sha256": "28d7c75716a6646d248ec2eb6e25cee768c60fac727fddf423b83254e231ffd6",
+      "bytes": 2868
+    },
+    {
+      "name": "bm01_plate_at05_ac05_tension",
+      "path": "bm01_plate_at05_ac05_tension.json",
+      "sha256": "4d251ad676c953ff476f0883fc694ebe568a4c0b58638503c9bff056eab217e8",
+      "bytes": 2792
+    },
+    {
+      "name": "bm01_plate_at05_ac10_bending",
+      "path": "bm01_plate_at05_ac10_bending.json",
+      "sha256": "8cb35ee03bd6dc69b6408f319f404f525b06c5b67683971470bc2cd7523f5caf",
+      "bytes": 4022
+    },
+    {
+      "name": "bm01_plate_at08_ac02_bending",
+      "path": "bm01_plate_at08_ac02_bending.json",
+      "sha256": "41bd446d4f3c975f50e337fa61349f7985666975f4801cdad16bdb3343086bbf",
+      "bytes": 7240
+    },
+    {
+      "name": "bm01_plate_at08_ac05_bending",
+      "path": "bm01_plate_at08_ac05_bending.json",
+      "sha256": "c81a4e66ecb2aed8cf0427a34ac2a121005ca5065fbc8ec4f1983238f79a7c27",
+      "bytes": 4988
+    },
+    {
+      "name": "bm01_plate_at08_ac05_tension",
+      "path": "bm01_plate_at08_ac05_tension.json",
+      "sha256": "aa70fed9ce9a0d569bafe0f5b650dbb1cf0505c6e7e5289ac37bac7ade988407",
+      "bytes": 4992
+    },
+    {
+      "name": "bm01_plate_at08_ac10_bending",
+      "path": "bm01_plate_at08_ac10_bending.json",
+      "sha256": "c93b40b541a039c682c9096a0d3f7f6ad754482edb4a972e0dcfc299dc3b064f",
+      "bytes": 3936
+    },
+    {
+      "name": "bm01b_penny_tilted45",
+      "path": "bm01b_penny_tilted45.json",
+      "sha256": "a0369c3cb03e9bead05c4c8073fdb9a4d70daa84a8d59f5e1adb1385cd9a9cd8",
+      "bytes": 909
+    },
+    {
+      "name": "bm02_inclined_ellip45",
+      "path": "bm02_inclined_ellip45.json",
+      "sha256": "b443e04c14198f47c01d39a52a52ff9dbe3eab66fe54b5d8cde70c2f7303642d",
+      "bytes": 748
+    },
+    {
+      "name": "bm02_penny_face_press",
+      "path": "bm02_penny_face_press.json",
+      "sha256": "6a9bf39c71168848b942037b0700e3c196ed190c54a83ad1d1a5448fc412e28e",
+      "bytes": 568
+    },
+    {
+      "name": "bm02_slanted_beta45",
+      "path": "bm02_slanted_beta45.json",
+      "sha256": "5203af9b11d7dfb0be66d0895ff3774f0d42b79419f6c8a28bb6fada91b5b727",
+      "bytes": 527
+    },
+    {
+      "name": "bm03_cyl_rt10_tension",
+      "path": "bm03_cyl_rt10_tension.json",
+      "sha256": "331683aed415f5feb46f6f9dfbb04b7e9b9a7a0f806a4997457f325ecf7e45fa",
+      "bytes": 542
+    },
+    {
+      "name": "bm03_plate_at02_ac02_face_p0",
+      "path": "bm03_plate_at02_ac02_face_p0.json",
+      "sha256": "de06f62ccf433e7b3fd04cd87efa0790cbb5bd2bd2da075e585f6fdfcca5aebc",
+      "bytes": 769
+    },
+    {
+      "name": "bm03_plate_at02_ac02_tension",
+      "path": "bm03_plate_at02_ac02_tension.json",
+      "sha256": "c07bd1c8bdac6af0acd94d4125d8f7a11d36bd4326a4cd99a7ab92bf9b79d1e2",
+      "bytes": 771
+    },
+    {
+      "name": "bm03_plate_at04_ac04_face_p0",
+      "path": "bm03_plate_at04_ac04_face_p0.json",
+      "sha256": "397d38a17604a6f042767e662948ed8a17cf0e38ecf9e7f89eb517f91c8ef64c",
+      "bytes": 978
+    },
+    {
+      "name": "bm04_cyl_circ_at025_thermal",
+      "path": "bm04_cyl_circ_at025_thermal.json",
+      "sha256": "3864869e8f76baf36034da4c49f873721c6f98281b5d085ffea9773e9a1f2641",
+      "bytes": 609
+    },
+    {
+      "name": "bm04_secp_aw01_thermal",
+      "path": "bm04_secp_aw01_thermal.json",
+      "sha256": "4bcc2c993f225f8d00d27aaf1ef798be8e6861e5f276fb5b3b99c6bdd4f36d6b",
+      "bytes": 595
+    },
+    {
+      "name": "bm04_secp_aw02_thermal",
+      "path": "bm04_secp_aw02_thermal.json",
+      "sha256": "dbd476133b69cec8d1755d0a0164d16f0113b796484f06922900e5f47d7aee40",
+      "bytes": 606
+    },
+    {
+      "name": "bm05_butt_weld_at02_ac02_p2",
+      "path": "bm05_butt_weld_at02_ac02_p2.json",
+      "sha256": "ee85b2c1f02419dd5e95d66649e2360a57c35a61e73c111c1f043fc2fdaa5045",
+      "bytes": 909
+    },
+    {
+      "name": "bm05_secp_aw01_cos",
+      "path": "bm05_secp_aw01_cos.json",
+      "sha256": "df8f12d9b212af7c3caf9f8ad6e71b6b22f9372e40ca40f67a23af558ff9b3a6",
+      "bytes": 605
+    },
+    {
+      "name": "bm05_secp_aw01_p2",
+      "path": "bm05_secp_aw01_p2.json",
+      "sha256": "8a91c247468ebefd7b7c759ca82c30828e427c5d0df0fdbe7b11e582c37fa6e0",
+      "bytes": 599
+    },
+    {
+      "name": "bm05_secp_aw02_cos",
+      "path": "bm05_secp_aw02_cos.json",
+      "sha256": "48b5b85f5749f01a3121de6839479482a755f3b485c8ed33abdc52ff9c3aa16c",
+      "bytes": 594
+    },
+    {
+      "name": "bm05_secp_aw02_p2",
+      "path": "bm05_secp_aw02_p2.json",
+      "sha256": "cecd129ca6bbd052ef0c6e13f88579968a2ad7e2eac56220bdf7ef74b8451d3f",
+      "bytes": 601
+    },
+    {
+      "name": "bm05_secp_aw03_cos",
+      "path": "bm05_secp_aw03_cos.json",
+      "sha256": "dd7b34275869d06355524e02c61b112337bdbc06379286ed0ad7260e126e3fcb",
+      "bytes": 594
+    },
+    {
+      "name": "bm06_ct_aw050_n10",
+      "path": "bm06_ct_aw050_n10.json",
+      "sha256": "5a7d9534012a7a05ccc27494dc151b8e361f4a67959bba316e3db01f585f9a55",
+      "bytes": 5589
+    },
+    {
+      "name": "bm06_ct_aw050_n5",
+      "path": "bm06_ct_aw050_n5.json",
+      "sha256": "c8d69be9661530aa3da68cfd76c4301b65cb0d6977a8a7aea49dce14357020e4",
+      "bytes": 5572
+    },
+    {
+      "name": "bm06_ct_aw0625_n10",
+      "path": "bm06_ct_aw0625_n10.json",
+      "sha256": "7d8dc9dc66008c06847f4c6ee215d1a045f2b7a554123c6b26a09a81a35dda59",
+      "bytes": 5613
+    },
+    {
+      "name": "bm06_ct_aw0625_n5",
+      "path": "bm06_ct_aw0625_n5.json",
+      "sha256": "63256c45e25170736a8f8752f3fec5e3682651bb0c36076ac8e7f3b306770250",
+      "bytes": 5602
+    },
+    {
+      "name": "bm06_seb3d_aw010_wb1_n10",
+      "path": "bm06_seb3d_aw010_wb1_n10.json",
+      "sha256": "21e327facafba8fbcdeb3eb448e9c42882883bf3a7620ad160d019893488cce0",
+      "bytes": 12383
+    },
+    {
+      "name": "bm06_seb3d_aw050_wb2_n10",
+      "path": "bm06_seb3d_aw050_wb2_n10.json",
+      "sha256": "a3a53a8cbd480332cb4e3151fbace581a03505592a688c0f91c189525338e6fb",
+      "bytes": 10143
+    },
+    {
+      "name": "bm06_seb_aw0125_n10",
+      "path": "bm06_seb_aw0125_n10.json",
+      "sha256": "e75c3e823a9f6bbd386245b7e60dc329e0360328d15ccaca6788df535842f00c",
+      "bytes": 2863
+    },
+    {
+      "name": "bm06_seb_aw0125_n5",
+      "path": "bm06_seb_aw0125_n5.json",
+      "sha256": "75c51be7baa4847fcfbb6c074237a17b6d44bb96e21d0b3d411a661e8c5c878e",
+      "bytes": 3390
+    },
+    {
+      "name": "bm06_seb_aw050_n10",
+      "path": "bm06_seb_aw050_n10.json",
+      "sha256": "c218126ea496e5cb6e8a518994e9ac337006bc5eac4e9c71823291b3a1d795be",
+      "bytes": 3367
+    },
+    {
+      "name": "bm06_seb_aw050_n5",
+      "path": "bm06_seb_aw050_n5.json",
+      "sha256": "683ede61a3bf72779960b6bb169e8703188ff80494ec535fa0c1638da8d10faa",
+      "bytes": 3388
+    },
+    {
+      "name": "bm06a_blunt_notch_ssy_hex20",
+      "path": "bm06a_blunt_notch_ssy_hex20.json",
+      "sha256": "83564149d1f0bd30cd37be021ce5a4bf79f2303b4ee289ac1c0df8a8bf4686af",
+      "bytes": 1113
+    },
+    {
+      "name": "bm06a_blunt_notch_ssy_hex8",
+      "path": "bm06a_blunt_notch_ssy_hex8.json",
+      "sha256": "fc95eeb9404882614117b042d0c5457d0188601bbec261e1ed3caba77220db80",
+      "bytes": 1621
+    },
+    {
+      "name": "bm06b_pipe_rt10_at05_ac04_n10",
+      "path": "bm06b_pipe_rt10_at05_ac04_n10.json",
+      "sha256": "5d33edb5b56cc89f31c7adfa64765a411836a31af27d6d7b3b37c8bd9feb3303",
+      "bytes": 21630
+    },
+    {
+      "name": "bm06b_pipe_rt10_at05_ac04_n5",
+      "path": "bm06b_pipe_rt10_at05_ac04_n5.json",
+      "sha256": "145eb2cc79f5dfd73d2c050e7ce14156b7c6114aa588169b10f2daf8cc7b5e1b",
+      "bytes": 21769
+    }
+  ]
+}

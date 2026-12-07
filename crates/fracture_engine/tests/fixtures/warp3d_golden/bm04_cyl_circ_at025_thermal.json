@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "warp3d_version": "18.5.0",
+  "mesh_fixture": "bm04_cyl_circ_at025",
+  "mesh_sha256": "8ee73f5557823a03fe795ce95e8234182fe73953283c113a99f0bb8e72f0c08e",
+  "young": 200000.0,
+  "poisson": 0.3,
+  "sigma_0": 1.0,
+  "load_kind": "thermal_shock_ln_dt_200",
+  "rings": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "stations": [
+    {
+      "station_index": 4,
+      "phi_deg": 45.0,
+      "ring_j": {
+        "1": 30.35,
+        "2": 31.73,
+        "3": 31.75,
+        "4": 31.75,
+        "5": 31.75,
+        "6": 31.75
+      },
+      "j_avg": 31.745,
+      "k_i": 2641.3865822561975
+    }
+  ]
+}

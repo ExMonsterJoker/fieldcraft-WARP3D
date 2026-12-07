@@ -2529,11 +2529,12 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-warp3d"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "fieldcraft-mesh",
  "fieldcraft-model",
  "fieldcraft-solver",
+ "fracture_engine",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2670,6 +2671,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fracture_engine"
+version = "0.1.0"
+dependencies = [
+ "fieldcraft-fem",
+ "fieldcraft-model",
+ "fieldcraft-solver",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

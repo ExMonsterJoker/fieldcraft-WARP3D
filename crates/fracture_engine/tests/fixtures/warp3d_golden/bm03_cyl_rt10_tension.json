@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "name": "bm03_cyl_rt10_tension",
+  "mesh_fixture": "bm03_cyl_rt10",
+  "mesh_sha256": "4f6482f46ce431b62c4209a9bf2dbe730ea0409f4d2f998d6e15c69e0a40aa77",
+  "warp3d_version": "18.5.0",
+  "young": 206000.0,
+  "poisson": 0.3,
+  "sigma_0": 100.0,
+  "load_kind": "remote_tension_100",
+  "rings": [
+    3,
+    4,
+    5,
+    6
+  ],
+  "stations": [
+    {
+      "station_index": 2,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 9.68375,
+      "k_i": 1480.0,
+      "t_11": -78.535,
+      "t_33": -170.3
+    }
+  ]
+}

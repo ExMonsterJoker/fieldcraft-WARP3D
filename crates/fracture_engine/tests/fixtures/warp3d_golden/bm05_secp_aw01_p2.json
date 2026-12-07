@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "warp3d_version": "18.5.0",
+  "mesh_fixture": "secp_aw0.10",
+  "mesh_sha256": "358b50c0e1a21413494ddae731366e62ebeb57fcc3809379ec319af165165140",
+  "young": 206000.0,
+  "poisson": 0.3,
+  "sigma_0": 100.0,
+  "load_kind": "eigenstrain_p2",
+  "rings": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "stations": [
+    {
+      "station_index": 0,
+      "phi_deg": 0.0,
+      "ring_j": {
+        "1": 0.8375,
+        "2": 0.8758,
+        "3": 0.8763,
+        "4": 0.8763,
+        "5": 0.8764,
+        "6": 0.8763
+      },
+      "j_avg": 0.8762,
+      "k_i": 445.36341500910396
+    }
+  ]
+}

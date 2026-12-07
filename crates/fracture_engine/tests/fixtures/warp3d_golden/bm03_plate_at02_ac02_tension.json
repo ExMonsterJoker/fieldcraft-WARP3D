@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "name": "bm03_plate_at02_ac02_tension",
+  "mesh_fixture": "bm03_plate_at02_ac02",
+  "mesh_sha256": "7911e63950f3beebb405516cba07059ab393019624aef987f5f32dd3caa754b1",
+  "warp3d_version": "18.5.0",
+  "young": 206000.0,
+  "poisson": 0.3,
+  "sigma_0": 100.0,
+  "load_kind": "remote_tension_100",
+  "rings": [
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "stations": [
+    {
+      "station_index": 11,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.49082,
+      "k_i": 333.21999999999997,
+      "t_11": -51.49400000000001,
+      "t_33": -54.528
+    },
+    {
+      "station_index": 20,
+      "phi_deg": 0.0,
+      "ring_j": {},
+      "j_avg": 0.68092,
+      "k_i": 392.6,
+      "t_11": -52.855999999999995,
+      "t_33": -50.446
+    }
+  ]
+}

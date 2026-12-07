@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "warp3d_version": "18.5.0",
+  "mesh_fixture": "bm06a_blunt_notch_ssy",
+  "mesh_sha256": "ba92d5ad57415abc5cb02f7a54c2483eccdaded9ff993465a4702892b4894e4f",
+  "young": 200000.0,
+  "poisson": 0.3,
+  "sigma_0": 400.0,
+  "n_hardening": 10.0,
+  "load_kind": "ssy_blunt_notch_nlgeom",
+  "steps": [
+    {
+      "step_index": 39,
+      "load_ratio": 1.0,
+      "summary_rings": [
+        60,
+        61,
+        62,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        69,
+        70,
+        71,
+        72
+      ],
+      "stations": [
+        {
+          "station_index": 0,
+          "phi_deg": 0.0,
+          "ring_j": {
+            "60": 4655.0,
+            "61": 4655.0,
+            "62": 4655.0,
+            "63": 4655.0,
+            "64": 4655.0,
+            "65": 4655.0,
+            "66": 4655.0,
+            "67": 4655.0,
+            "68": 4655.0,
+            "69": 4655.0,
+            "70": 4655.0,
+            "71": 4655.0,
+            "72": 4655.0
+          },
+          "j_avg": 4655.0,
+          "k_i": 31985.57367121814
+        }
+      ]
+    }
+  ]
+}
