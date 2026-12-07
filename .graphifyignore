@@ -2,3 +2,37 @@
 crates/fracture_engine/tests/fixtures/**
 crates/fracture_engine/examples/generate_*_fixtures.rs
 worktrees/**
+
+# Build outputs, caches, and lockfiles
+target/
+graphify-out/
+Cargo.lock
+flake.lock
+flake.nix
+
+# Optional Tier-2 cuts (uncomment if still above 25,000 nodes)
+# crates/fcm/
+# crates/explicit/
+
+# Tests, fixtures, and benchmarks
+crates/testkit/
+**/benches/
+
+# Docs, assets, packaging, scripts, and auxiliary tooling
+docs/
+assets/
+packaging/
+scripts/
+skills/
+tools/
+xtask/
+.github/
+.cargo/
+
+# Non-code / media / root markdown files (prevents semantic doc node bloat)
+*.md
+*.png
+*.jpg
+*.svg
+*.pdf
+*.wgsl
