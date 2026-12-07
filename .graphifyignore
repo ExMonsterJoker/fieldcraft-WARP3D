@@ -1,0 +1,4 @@
+# Keep Graphify index under 25k nodes while indexing crates/fracture_engine/src/** and crates/warp3d/src/**
+crates/fracture_engine/tests/fixtures/**
+crates/fracture_engine/examples/generate_*_fixtures.rs
+worktrees/**
