@@ -25,8 +25,8 @@ pub mod logfile;
 pub mod machine;
 
 pub use cmd::analytic_surfaces;
-pub use cmd::edit::is_journal_step_editable;
 pub use cmd::deck::{ALLOWED_CRACK_FRONT_KEYS, canonicalize_crack_front};
+pub use cmd::edit::is_journal_step_editable;
 pub use cmd::file::OpenFileKind;
 pub use cmd::replace::{MESHERS, Replacement, replacement, thousands};
 pub use cmd::spacemouse_driver::use_installed_driver_folder;
@@ -1026,7 +1026,7 @@ impl Session {
             Some(_) => {}
         }
         let step = result.step().to_string();
-        let changed = self.results.get(&step).is_none_or(|(_, old)| old.as_ref() != &result);
+        let changed = self.results.get(&step).is_none_or(|(_, old)| old.as_ref() != result.as_ref());
         // What a save writes changes when the new result is one files keep, or replaces one.
         let saved = result.as_stored().is_some() || self.results.get(&step).is_some_and(|(_, old)| old.as_stored().is_some());
         match fieldcraft_io::results::definition_hash(&self.model, &step, &self.sources) {

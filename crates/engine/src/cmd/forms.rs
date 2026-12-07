@@ -11,13 +11,13 @@ use crate::schema::*;
 
 const fn greater_than(key: &'static str, label: &'static str, dim: D, min: f64) -> Field {
     let mut f = num(key, label, dim);
-    f.kind = Kind::Number { dim, min: Some(min), max: None, open: true };
+    f.kind = Kind::Number { dim, min: Some(min), max: None, open: true, open_max: false };
     f
 }
 
 const fn at_least(key: &'static str, label: &'static str, dim: D, min: f64) -> Field {
     let mut f = num(key, label, dim);
-    f.kind = Kind::Number { dim, min: Some(min), max: None, open: false };
+    f.kind = Kind::Number { dim, min: Some(min), max: None, open: false, open_max: false };
     f
 }
 
@@ -3805,9 +3805,13 @@ pub const SOLVE_STATIC_GRID: &[Field] = &[
     MAX_FACTOR,
     THREADS,
 ];
-const SOLVER_BACKEND: Field = choice("backend", "Backend", &[("native", "FieldCraft (native)"), ("warp3d", "WARP3D (external)")])
-    .help("Solver backend to execute the step: FieldCraft's native solver or external WARP3D.")
-    .hint("native (or FIELDCRAFT_STRUCTURAL_BACKEND)");
+const SOLVER_BACKEND: Field = choice(
+    "backend",
+    "Backend",
+    &[("native", "FieldCraft (native)"), ("warp3d", "WARP3D (external)"), ("native_fracture", "FieldCraft (native fracture)")],
+)
+.help("Solver backend to execute the step: FieldCraft's native solver or external WARP3D.")
+.hint("native (or FIELDCRAFT_STRUCTURAL_BACKEND)");
 const DECK_PATH: Field =
     path("deck_path", "Deck file", true).help("Optional path where the generated WARP3D input deck is also saved (WARP3D backend only).");
 const CRACK_FRONT_FIELD: Field = group("crack_front", "Crack front (WARP3D)", CRACK_FRONT)

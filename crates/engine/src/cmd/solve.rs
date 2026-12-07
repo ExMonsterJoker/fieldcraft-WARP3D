@@ -33,7 +33,7 @@ pub const RUN: CommandSpec = CommandSpec {
 pub const STATIC: CommandSpec = CommandSpec {
     id: "solve.static",
     label: "Solve Static Step",
-    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: true} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result; `backend` defaults to `"native"` (or `"warp3d"` when `FIELDCRAFT_STRUCTURAL_BACKEND=warp3d`); `deck_path`, `crack_front`, and `auto_crack_front` (default true, auto-binding canonical `crack_front`/`crack_ring_*` sets when `crack_front` is omitted) apply with `"backend": "warp3d"` and save the generated WARP3D input deck and evaluate 3D domain/interaction integrals (returning `"fracture"`)"#,
+    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8, "backend": "native|warp3d|native_fracture", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: true} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result; `backend` defaults to `"native"` (or `"warp3d"` when `FIELDCRAFT_STRUCTURAL_BACKEND=warp3d`); `deck_path` applies with `"backend": "warp3d"`, and `crack_front` / `auto_crack_front` (default true, auto-binding canonical `crack_front`/`crack_ring_*` sets when `crack_front` is omitted) apply with `"warp3d"` or `"native_fracture"` to evaluate 3D domain/interaction integrals (returning `"fracture"`)"#,
     form: Some(super::forms::SOLVE_STATIC),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -43,7 +43,7 @@ pub const STATIC: CommandSpec = CommandSpec {
 pub const NONLINEAR: CommandSpec = CommandSpec {
     id: "solve.nonlinear",
     label: "Solve Nonlinear Static Step",
-    params: r#"{"step": "Inflate", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_newton_iterations": 100000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: true} — solves a nonlinear static step (the only one when `step` is left out) in load increments with Newton–Raphson iterations and keeps the result in the session: the final displacements, reactions, Cauchy stresses and logarithmic strains (small strains without nonlinear geometry), the equivalent plastic strain of plastic materials (the largest in the summary), every increment's load factor, iterations and residuals (force, displacement and energy, relative to their tolerances' scales), and a frame per converged increment (its displacements, reactions and contact states, and its nodal stresses when the step's `output` requests stress, for results.frame), and with contact pairs (interaction.contact.pair: mortar contact by augmented Lagrangian, Coulomb friction by a return map) each contact's force, normal force, largest pressure, closed and slipping nodes, deepest penetration and augmentations (solve.probe gives each secondary node's pressure, gap and status, and with friction its shear traction and slip); `max_dofs` and `max_newton_iterations` may only be lowered (the latter over the whole step); `max_factor_entries`, `threads`, `backend`, `deck_path`, `crack_front`, and `auto_crack_front` as for solve.static"#,
+    params: r#"{"step": "Inflate", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_newton_iterations": 100000, "threads": 8, "backend": "native|warp3d|native_fracture", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: true} — solves a nonlinear static step (the only one when `step` is left out) in load increments with Newton–Raphson iterations and keeps the result in the session: the final displacements, reactions, Cauchy stresses and logarithmic strains (small strains without nonlinear geometry), the equivalent plastic strain of plastic materials (the largest in the summary), every increment's load factor, iterations and residuals (force, displacement and energy, relative to their tolerances' scales), and a frame per converged increment (its displacements, reactions and contact states, and its nodal stresses when the step's `output` requests stress, for results.frame), and with contact pairs (interaction.contact.pair: mortar contact by augmented Lagrangian, Coulomb friction by a return map) each contact's force, normal force, largest pressure, closed and slipping nodes, deepest penetration and augmentations (solve.probe gives each secondary node's pressure, gap and status, and with friction its shear traction and slip); `max_dofs` and `max_newton_iterations` may only be lowered (the latter over the whole step); `max_factor_entries`, `threads`, `backend`, `deck_path`, `crack_front`, and `auto_crack_front` as for solve.static"#,
     form: Some(super::forms::SOLVE_NONLINEAR),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -391,6 +391,7 @@ fn smallest(values: impl Iterator<Item = (u32, f64)>) -> Value {
 enum StructuralBackend {
     Native,
     Warp3d,
+    NativeFracture,
 }
 
 fn structural_machine_backend() -> Result<Option<StructuralBackend>> {
@@ -405,8 +406,10 @@ fn structural_machine_backend() -> Result<Option<StructuralBackend>> {
         Ok(Some(StructuralBackend::Native))
     } else if trimmed.eq_ignore_ascii_case("warp3d") {
         Ok(Some(StructuralBackend::Warp3d))
+    } else if trimmed.eq_ignore_ascii_case("native_fracture") {
+        Ok(Some(StructuralBackend::NativeFracture))
     } else {
-        Err(EngineError::Params(format!("FIELDCRAFT_STRUCTURAL_BACKEND must be `native` or `warp3d`, got `{trimmed}`")))
+        Err(EngineError::Params(format!("FIELDCRAFT_STRUCTURAL_BACKEND must be `native`, `warp3d`, or `native_fracture`, got `{trimmed}`")))
     }
 }
 
@@ -419,7 +422,8 @@ fn structural_backend(p: &Value) -> Result<StructuralBackend> {
         None | Some(Value::Null) => Ok(structural_machine_backend()?.unwrap_or(StructuralBackend::Native)),
         Some(Value::String(s)) if s == "native" => Ok(StructuralBackend::Native),
         Some(Value::String(s)) if s == "warp3d" => Ok(StructuralBackend::Warp3d),
-        Some(_) => Err(EngineError::invalid("backend", "must be `native` or `warp3d`")),
+        Some(Value::String(s)) if s == "native_fracture" => Ok(StructuralBackend::NativeFracture),
+        Some(_) => Err(EngineError::invalid("backend", "must be `native`, `warp3d`, or `native_fracture`")),
     }
 }
 
@@ -432,7 +436,7 @@ fn optional_deck_path(s: &Session, p: &Value, backend: StructuralBackend) -> Res
         None | Some(Value::Null) => Ok(None),
         Some(_) => {
             let path = super::file_param(s, p, "deck_path", fieldcraft_io::roots::Access::Write)?;
-            if backend == StructuralBackend::Native {
+            if backend != StructuralBackend::Warp3d {
                 return Err(EngineError::invalid("deck_path", "`deck_path` is only supported with `backend: \"warp3d\"`"));
             }
             Ok(Some(std::path::PathBuf::from(path)))
@@ -443,9 +447,10 @@ fn optional_deck_path(s: &Session, p: &Value, backend: StructuralBackend) -> Res
 fn optional_crack_front(s: &Session, p: &Value, backend: StructuralBackend) -> Result<Option<fieldcraft_warp3d::CrackFrontSpec>> {
     let explicit = super::deck::parse_crack_front(p)?;
     if explicit.is_some() && backend == StructuralBackend::Native {
-        return Err(EngineError::invalid("crack_front", "`crack_front` is only supported with `backend: \"warp3d\"`"));
+        return Err(EngineError::invalid("crack_front", "`crack_front` is only supported with `backend: \"warp3d\"` or `\"native_fracture\"`"));
     }
-    let (crack, _) = super::deck::resolve_auto_crack_front(s, p, backend == StructuralBackend::Warp3d, false)?;
+    let (crack, _) =
+        super::deck::resolve_auto_crack_front(s, p, matches!(backend, StructuralBackend::Warp3d | StructuralBackend::NativeFracture), false)?;
     Ok(crack)
 }
 
@@ -496,6 +501,7 @@ fn warp3d_to_engine(err: fieldcraft_warp3d::Warp3dError) -> EngineError {
     match err {
         Warp3dError::Cancelled => EngineError::Model(fieldcraft_model::Error::Cancelled),
         Warp3dError::Model(m) => EngineError::Model(m),
+        Warp3dError::NativeSolver(e) => EngineError::Solver(e),
         Warp3dError::SolverFailed { .. } | Warp3dError::Timeout { .. } => {
             EngineError::Solver(fieldcraft_solver::Error::NotConverged(err.to_string()))
         }
@@ -566,8 +572,51 @@ pub(super) fn static_summary(r: &StaticResult, display: &DisplaySystem) -> Value
 }
 
 fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
+    let backend = structural_backend(p)?;
+    let deck_path = optional_deck_path(s, p, backend)?;
+    let crack_front = optional_crack_front(s, p, backend)?;
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
+    let thread_count = threads(s, p)?;
+    if backend == StructuralBackend::Warp3d {
+        let step_name = select_warp3d_step(&s.model, step.as_deref(), true)?.name.clone();
+        let sol = run_warp3d_bridged(&s.model, &step_name, crack_front.as_ref(), thread_count, deck_path.as_deref(), s.warp3d_bin.as_deref())?;
+        let mut summary = nonlinear_summary(&sol.static_result, s.units());
+        summary["backend"] = json!("warp3d");
+        if !sol.fracture.is_empty() {
+            summary["fracture"] = json!(&sol.fracture);
+        }
+        s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_results(
+            step_name,
+            sol.fracture,
+            sol.step_numbers,
+            sol.domains_truncated,
+            sol.step1_is_elastic,
+            crack_front.as_ref().map(|c| c.set.as_str()),
+        );
+        return Ok(summary);
+    }
+    if backend == StructuralBackend::NativeFracture {
+        let step_name = select_warp3d_step(&s.model, step.as_deref(), true)?.name.clone();
+        let sol = with_threads(thread_count, || fieldcraft_warp3d::run_native_fracture(&s.model, &step_name, crack_front.as_ref(), &limits))
+            .map_err(warp3d_to_engine)?;
+        let mut summary = nonlinear_summary(&sol.static_result, s.units());
+        summary["backend"] = json!("native_fracture");
+        if !sol.fracture.is_empty() {
+            summary["fracture"] = json!(&sol.fracture);
+        }
+        s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_results(
+            step_name,
+            sol.fracture,
+            sol.step_numbers,
+            sol.domains_truncated,
+            sol.step1_is_elastic,
+            crack_front.as_ref().map(|c| c.set.as_str()),
+        );
+        return Ok(summary);
+    }
     let chosen = s.model.select_step(step.as_deref(), |p| matches!(p, Procedure::NonlinearStatic(_)), "nonlinear static")?.name.clone();
     // The nearest ancestor with a current result starts the chain; the result is shared, not copied.
     let mut visited = 0usize;
@@ -696,6 +745,26 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
         let sol = run_warp3d_bridged(&s.model, &step_name, crack_front.as_ref(), thread_count, deck_path.as_deref(), s.warp3d_bin.as_deref())?;
         let mut summary = static_summary(&sol.static_result, s.units());
         summary["backend"] = json!("warp3d");
+        if !sol.fracture.is_empty() {
+            summary["fracture"] = json!(&sol.fracture);
+        }
+        s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_results(
+            step_name,
+            sol.fracture,
+            sol.step_numbers,
+            sol.domains_truncated,
+            sol.step1_is_elastic,
+            crack_front.as_ref().map(|c| c.set.as_str()),
+        );
+        return Ok(summary);
+    }
+    if backend == StructuralBackend::NativeFracture {
+        let step_name = select_warp3d_step(&s.model, step.as_deref(), false)?.name.clone();
+        let sol = with_threads(thread_count, || fieldcraft_warp3d::run_native_fracture(&s.model, &step_name, crack_front.as_ref(), &limits))
+            .map_err(warp3d_to_engine)?;
+        let mut summary = static_summary(&sol.static_result, s.units());
+        summary["backend"] = json!("native_fracture");
         if !sol.fracture.is_empty() {
             summary["fracture"] = json!(&sol.fracture);
         }
@@ -6540,5 +6609,172 @@ pub(crate) mod tests {
             let err = s.execute(cmd, &serde_json::json!({"backend": "warp3d", "warp3d_bin": "/tmp/evil"})).unwrap_err().to_string();
             assert!(err.contains("warp3d_bin"), "{cmd} unexpectedly accepted or misreported warp3d_bin: {err}");
         }
+    }
+
+    #[test]
+    fn solve_nonlinear_native_fracture_stores_results_without_warp3d_exe() {
+        let mut s = Session::default();
+        // 3x2x1 Hex8 block: x in [0, 3], y in [0, 2], z in [0, 1].
+        // Crack on y=0, x in [0, 1]; crack_front at x=1, y=0, z in {0, 1}; ligament at y=0, x in [1, 3].
+        let mut nid = 1u32;
+        let mut grid = [[[0u32; 2]; 3]; 4];
+        for ix in 0..4usize {
+            for iy in 0..3usize {
+                for iz in 0..2usize {
+                    s.model.set_node(nid, [ix as f64, iy as f64, iz as f64]).unwrap();
+                    grid[ix][iy][iz] = nid;
+                    nid += 1;
+                }
+            }
+        }
+        let mut eid = 1u32;
+        for ix in 0..3usize {
+            for iy in 0..2usize {
+                let conn = vec![
+                    grid[ix][iy][0],
+                    grid[ix + 1][iy][0],
+                    grid[ix + 1][iy + 1][0],
+                    grid[ix][iy + 1][0],
+                    grid[ix][iy][1],
+                    grid[ix + 1][iy][1],
+                    grid[ix + 1][iy + 1][1],
+                    grid[ix][iy + 1][1],
+                ];
+                s.model.set_element(eid, fieldcraft_model::ElementKind::Hex8, conn).unwrap();
+                eid += 1;
+            }
+        }
+        s.model.add_set("all", fieldcraft_model::Set { elements: (1..eid).collect(), ..Default::default() }).unwrap();
+        s.model.add_set("crack_front", fieldcraft_model::Set { nodes: vec![grid[1][0][0], grid[1][0][1]], ..Default::default() }).unwrap();
+        let mut lig = Vec::new();
+        for ix in 1..4usize {
+            for iz in 0..2usize {
+                lig.push(grid[ix][0][iz]);
+            }
+        }
+        s.model.add_set("ligament", fieldcraft_model::Set { nodes: lig, ..Default::default() }).unwrap();
+        let mut z0 = Vec::new();
+        for ix in 0..4usize {
+            for iy in 0..3usize {
+                z0.push(grid[ix][iy][0]);
+            }
+        }
+        s.model.add_set("z0", fieldcraft_model::Set { nodes: z0, ..Default::default() }).unwrap();
+        let mut x3 = Vec::new();
+        for iy in 0..3usize {
+            for iz in 0..2usize {
+                x3.push(grid[3][iy][iz]);
+            }
+        }
+        s.model.add_set("x3", fieldcraft_model::Set { nodes: x3, ..Default::default() }).unwrap();
+        let mut top = Vec::new();
+        for ix in 0..4usize {
+            for iz in 0..2usize {
+                top.push(grid[ix][2][iz]);
+            }
+        }
+        s.model.add_set("top", fieldcraft_model::Set { nodes: top, ..Default::default() }).unwrap();
+
+        s.model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        s.model
+            .add_section(
+                "solid",
+                fieldcraft_model::Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        s.model
+            .add_boundary_condition(
+                "sym_y",
+                fieldcraft_model::BoundaryCondition::Symmetry {
+                    target: fieldcraft_model::Target::Set("ligament".into()),
+                    plane: fieldcraft_model::Symmetry::Y,
+                },
+            )
+            .unwrap();
+        s.model
+            .add_boundary_condition(
+                "sym_z",
+                fieldcraft_model::BoundaryCondition::Symmetry {
+                    target: fieldcraft_model::Target::Set("z0".into()),
+                    plane: fieldcraft_model::Symmetry::Z,
+                },
+            )
+            .unwrap();
+        s.model
+            .add_boundary_condition(
+                "hold_x",
+                fieldcraft_model::BoundaryCondition::Displacement {
+                    target: fieldcraft_model::Target::Set("x3".into()),
+                    values: [Some(0.0), None, None, None, None, None],
+                },
+            )
+            .unwrap();
+        s.model
+            .add_load(
+                "pull",
+                fieldcraft_model::Load::Force {
+                    target: fieldcraft_model::Target::Set("top".into()),
+                    vector: [0.0, 1.0e6, 0.0],
+                    distribution: Default::default(),
+                },
+            )
+            .unwrap();
+        let mut step = fieldcraft_model::Step::new(
+            "Load",
+            fieldcraft_model::Procedure::NonlinearStatic(fieldcraft_model::NonlinearStatic {
+                nonlinear_geometry: false,
+                initial_increment: 1.0,
+                max_increments: 2,
+                ..Default::default()
+            }),
+        );
+        step.boundary_conditions.insert("sym_y".into());
+        step.boundary_conditions.insert("sym_z".into());
+        step.boundary_conditions.insert("hold_x".into());
+        step.loads.insert("pull".into());
+        s.model.add_step(step, None).unwrap();
+
+        s.warp3d_bin = Some(std::path::PathBuf::from("/nonexistent/warp3d_does_not_exist"));
+
+        let reply = s
+            .execute(
+                "solve.nonlinear",
+                &json!({
+                    "step": "Load",
+                    "backend": "native_fracture",
+                    "crack_front": {"set": "crack_front", "rings": 2, "interaction_integral": true}
+                }),
+            )
+            .unwrap();
+        assert_eq!(reply["backend"], "native_fracture");
+        let fr = reply["fracture"].as_array().expect("fracture array");
+        assert!(!fr.is_empty());
+        assert!(fr[0]["j_mean"].as_f64().unwrap() > 0.0);
+        assert!(fr[0]["k_i_mean"].as_f64().unwrap() > 0.0);
+
+        let stored = s.fracture_results("Load").expect("stored fracture_results");
+        assert!(!stored.is_empty());
+
+        let ffs = s.execute("results.ffs", &json!({"step": "Load"})).unwrap();
+        assert!(!ffs["active_profiles"].as_array().unwrap().is_empty());
+
+        let csv_path = std::env::temp_dir().join(format!("fieldcraft-native-fracture-{}.csv", std::process::id()));
+        let csv_reply = s.execute("results.export.csv", &json!({"what": "fracture", "step": "Load", "path": csv_path.to_string_lossy()})).unwrap();
+        assert!(csv_reply["rows"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_file(&csv_path);
     }
 }

@@ -1071,11 +1071,19 @@ mod tests {
         };
 
         let step_numbers = if nonlinear_steps {
-            let f0 = nonlinear::Frame { load_factor: 0.0, displacement: vec![[0.0; 3]; 8], reaction: vec![], stress: vec![], contacts: vec![] };
+            let f0 = nonlinear::Frame {
+                load_factor: 0.0,
+                displacement: vec![[0.0; 3]; 8],
+                reaction: vec![],
+                reference_points: vec![],
+                stress: vec![],
+                contacts: vec![],
+            };
             let f1 = nonlinear::Frame {
                 load_factor: 0.5,
                 displacement: vec![[0.0; 3]; 8],
                 reaction: vec![(0, [0.0, 0.0, -12.5e3]), (1, [0.0, 0.0, -12.5e3]), (2, [0.0, 0.0, -12.5e3]), (3, [0.0, 0.0, -12.5e3])],
+                reference_points: vec![],
                 stress: vec![],
                 contacts: vec![],
             };
@@ -1083,11 +1091,14 @@ mod tests {
                 load_factor: 1.0,
                 displacement: vec![[0.0; 3]; 8],
                 reaction: vec![(0, [0.0, 0.0, -25.0e3]), (1, [0.0, 0.0, -25.0e3]), (2, [0.0, 0.0, -25.0e3]), (3, [0.0, 0.0, -25.0e3])],
+                reference_points: vec![],
                 stress: vec![],
                 contacts: vec![],
             };
             sr.nonlinear = Some(nonlinear::History {
+                step0: None,
                 frames: vec![f0, f1, f2],
+                end_state: Default::default(),
                 increments: vec![
                     nonlinear::Increment {
                         number: 1,
