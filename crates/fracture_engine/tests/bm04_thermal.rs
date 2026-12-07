@@ -18,20 +18,16 @@ use std::f64::consts::PI;
 
 use fem::snapshot::GaussPointSnapshot;
 use fracture_engine::{
-    AdvanceHint, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField,
-    FieldCraftContext, FractureError, FractureStepResult, FrontOrder, FrontQOrder,
-    InteractionOutcome, KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile,
-    ResidualFormulation, StepMetadata, SymmetryPlane, apply_consistent_face_tractions,
+    AdvanceHint, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField, FieldCraftContext, FractureError, FractureStepResult,
+    FrontOrder, FrontQOrder, InteractionOutcome, KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation,
+    StepMetadata, SymmetryPlane, apply_consistent_face_tractions,
 };
-use model::{
-    BoundaryCondition, Directional, Elastic, ElementFace, Material, NonlinearStatic, Procedure,
-    Step, Symmetry, Target, Thermal,
-};
+use model::{BoundaryCondition, Directional, Elastic, ElementFace, Material, NonlinearStatic, Procedure, Step, Symmetry, Target, Thermal};
 use solver::{Limits, NonlinearOptions, solve_nonlinear_with};
 
 use crate::common::{
-    CrackMeshFixture, Warp3dGoldenFixture, add_grouped_nodal_temperatures, build_secp_hex20,
-    load_gzip_json_verified, load_json_verified, ring_spread_pct,
+    CrackMeshFixture, Warp3dGoldenFixture, add_grouped_nodal_temperatures, build_secp_hex20, load_gzip_json_verified, load_json_verified,
+    ring_spread_pct,
 };
 
 const E: f64 = 200_000.0;
@@ -41,47 +37,27 @@ const T0: f64 = 200.0;
 const MANIFEST_MESHES: &str = "crates/fracture_engine/tests/fixtures/meshes/manifest.json";
 const MANIFEST_WARP3D: &str = "crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json";
 
-fn solve_secp_thermal(
-    fix: &CrackMeshFixture,
-    include_j_therm: bool,
-    check_guard: bool,
-) -> FractureStepResult {
+fn solve_secp_thermal(fix: &CrackMeshFixture, include_j_therm: bool, check_guard: bool) -> FractureStepResult {
     let w = fix.geometry["w"];
     let mat = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson: NU,
-        }),
-        thermal: Some(Thermal {
-            expansion: Some(Directional::Isotropic(ALPHA)),
-            reference_temperature: 0.0,
-            ..Thermal::default()
-        }),
+        elastic: Some(Elastic::Isotropic { young: E, poisson: NU }),
+        thermal: Some(Thermal { expansion: Some(Directional::Isotropic(ALPHA)), reference_temperature: 0.0, ..Thermal::default() }),
         ..Material::default()
     };
     let mut m = fix.to_model(mat);
     m.add_boundary_condition(
         "fix_z",
-        BoundaryCondition::Displacement {
-            target: Target::Set("all_z".into()),
-            values: [None, None, Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("all_z".into()), values: [None, None, Some(0.0), None, None, None] },
     )
     .unwrap();
     m.add_boundary_condition(
         "fix_lig",
-        BoundaryCondition::Displacement {
-            target: Target::Set("ligament".into()),
-            values: [None, Some(0.0), None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("ligament".into()), values: [None, Some(0.0), None, None, None, None] },
     )
     .unwrap();
     m.add_boundary_condition(
         "fix_pin_x",
-        BoundaryCondition::Displacement {
-            target: Target::Set("pin_x".into()),
-            values: [Some(0.0), None, None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("pin_x".into()), values: [Some(0.0), None, None, None, None, None] },
     )
     .unwrap();
 
@@ -126,71 +102,35 @@ fn solve_secp_thermal(
     let mut out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
         if check_guard {
-            assert!(matches!(
-                domain.evaluate_interaction(snap, StepMetadata { step_index: 0 }),
-                Err(FractureError::MechanicalOnlyViolation(_))
-            ));
-            let all = domain
-                .evaluate_all(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?;
-            assert!(matches!(
-                all.stations[0].interaction,
-                InteractionOutcome::Inapplicable(_)
-            ));
+            assert!(matches!(domain.evaluate_interaction(snap, StepMetadata { step_index: 0 }), Err(FractureError::MechanicalOnlyViolation(_))));
+            let all = domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?;
+            assert!(matches!(all.stations[0].interaction, InteractionOutcome::Inapplicable(_)));
         }
-        out = Some(
-            domain
-                .evaluate_j(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(
-        &m,
-        Some("Thermal"),
-        &Limits::default(),
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
-    )
-    .unwrap();
+    solve_nonlinear_with(&m, Some("Thermal"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
     out.unwrap()
 }
 
 fn solve_secp_bueckner_face(fix: &CrackMeshFixture) -> FractureStepResult {
     let w = fix.geometry["w"];
     let sig_scale = E * ALPHA * T0 / (6.0 * (1.0 - NU));
-    let mat = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson: NU,
-        }),
-        ..Material::default()
-    };
+    let mat = Material { elastic: Some(Elastic::Isotropic { young: E, poisson: NU }), ..Material::default() };
     let mut m = fix.to_model(mat);
     m.add_boundary_condition(
         "fix_z",
-        BoundaryCondition::Displacement {
-            target: Target::Set("all_z".into()),
-            values: [None, None, Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("all_z".into()), values: [None, None, Some(0.0), None, None, None] },
     )
     .unwrap();
     m.add_boundary_condition(
         "fix_lig",
-        BoundaryCondition::Displacement {
-            target: Target::Set("ligament".into()),
-            values: [None, Some(0.0), None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("ligament".into()), values: [None, Some(0.0), None, None, None, None] },
     )
     .unwrap();
     m.add_boundary_condition(
         "fix_pin_x",
-        BoundaryCondition::Displacement {
-            target: Target::Set("pin_x".into()),
-            values: [Some(0.0), None, None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("pin_x".into()), values: [Some(0.0), None, None, None, None, None] },
     )
     .unwrap();
 
@@ -207,10 +147,7 @@ fn solve_secp_bueckner_face(fix: &CrackMeshFixture) -> FractureStepResult {
     step.boundary_conditions.insert("fix_z".into());
     step.boundary_conditions.insert("fix_lig".into());
     step.boundary_conditions.insert("fix_pin_x".into());
-    let cf_faces: Vec<ElementFace> = fix.face_sets["crack_face"]
-        .iter()
-        .map(|&(element, face)| ElementFace { element, face })
-        .collect();
+    let cf_faces: Vec<ElementFace> = fix.face_sets["crack_face"].iter().map(|&(element, face)| ElementFace { element, face }).collect();
     let tset = apply_consistent_face_tractions(
         &mut m,
         &mut step,
@@ -224,8 +161,7 @@ fn solve_secp_bueckner_face(fix: &CrackMeshFixture) -> FractureStepResult {
     .unwrap();
     m.add_step(step, None).unwrap();
 
-    let ctx = FieldCraftContext::from_model_with_tractions(&m, "Bueckner", &[], &[&tset], false)
-        .unwrap();
+    let ctx = FieldCraftContext::from_model_with_tractions(&m, "Bueckner", &[], &[&tset], false).unwrap();
     let domain = PreparedDomain::new(
         &ctx,
         DomainConfig {
@@ -248,23 +184,10 @@ fn solve_secp_bueckner_face(fix: &CrackMeshFixture) -> FractureStepResult {
 
     let mut out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        out = Some(
-            domain
-                .evaluate_j(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(
-        &m,
-        Some("Bueckner"),
-        &Limits::default(),
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
-    )
-    .unwrap();
+    solve_nonlinear_with(&m, Some("Bueckner"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
     out.unwrap()
 }
 
@@ -286,31 +209,20 @@ fn bm04_secp_thermal_shock_path_independence_and_parity() {
         let res_off = solve_secp_thermal(&fix, false, false);
         let r15_off: Vec<f64> = res_off.stations[0].rings.iter().map(|r| r.j_total).collect();
         let spread_off = ring_spread_pct(&r15_off).unwrap();
-        assert!(
-            spread_off > 15.0,
-            "a/W={aw}: disabling J_therm must diverge > 15%, got {spread_off:.2}%"
-        );
+        assert!(spread_off > 15.0, "a/W={aw}: disabling J_therm must diverge > 15%, got {spread_off:.2}%");
 
         let res_on = solve_secp_thermal(&fix, true, true);
         let spread_on = res_on.stations[0].ring_spread_pct.unwrap();
-        assert!(
-            spread_on < 1.0,
-            "a/W={aw}: enabling J_therm must restore Rings 2-5 spread < 1.0%, got {spread_on:.3}%"
-        );
+        assert!(spread_on < 1.0, "a/W={aw}: enabling J_therm must restore Rings 2-5 spread < 1.0%, got {spread_on:.3}%");
 
         if let Some(y_th_exact) = y_th_exact {
             let y_th_num = res_on.stations[0].k_j / (sig_th_norm * (PI * a).sqrt());
             let err_wc = (y_th_num - y_th_exact).abs() / y_th_exact;
-            assert!(
-                err_wc < 0.015,
-                "a/W={aw}: Y_th={y_th_num:.4} vs Wu&Carlsson={y_th_exact:.4} (err={:.2}%)",
-                100.0 * err_wc
-            );
+            assert!(err_wc < 0.015, "a/W={aw}: Y_th={y_th_num:.4} vs Wu&Carlsson={y_th_exact:.4} (err={:.2}%)", 100.0 * err_wc);
         }
 
         let res_face = solve_secp_bueckner_face(&fix);
-        let err_face = (res_on.stations[0].k_j - res_face.stations[0].k_j).abs()
-            / res_face.stations[0].k_j.abs();
+        let err_face = (res_on.stations[0].k_j - res_face.stations[0].k_j).abs() / res_face.stations[0].k_j.abs();
         assert!(
             err_face < 0.015,
             "a/W={aw}: K_J(therm)={:.2} vs K_J(face)={:.2} (err={:.2}%)",
@@ -323,55 +235,25 @@ fn bm04_secp_thermal_shock_path_independence_and_parity() {
             let golden: Warp3dGoldenFixture = load_json_verified(MANIFEST_WARP3D, gname).unwrap();
             let j_w3d = golden.stations[0].j_avg;
             let err_w3d = (res_on.stations[0].j_mean - j_w3d).abs() / j_w3d.abs();
-            assert!(
-                err_w3d < 0.010,
-                "a/W={aw}: J={:.6} vs WARP3D={j_w3d:.6} (err={:.2}%)",
-                res_on.stations[0].j_mean,
-                100.0 * err_w3d
-            );
+            assert!(err_w3d < 0.010, "a/W={aw}: J={:.6} vs WARP3D={j_w3d:.6} (err={:.2}%)", res_on.stations[0].j_mean, 100.0 * err_w3d);
         }
     }
 }
 
 #[test]
 fn bm04_thick_cylinder_thermal_shock_path_independence_and_warp3d() {
-    let fix: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm04_cyl_circ_at025").unwrap();
+    let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm04_cyl_circ_at025").unwrap();
     let mat = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson: NU,
-        }),
-        thermal: Some(Thermal {
-            expansion: Some(Directional::Isotropic(ALPHA)),
-            reference_temperature: 0.0,
-            ..Thermal::default()
-        }),
+        elastic: Some(Elastic::Isotropic { young: E, poisson: NU }),
+        thermal: Some(Thermal { expansion: Some(Directional::Isotropic(ALPHA)), reference_temperature: 0.0, ..Thermal::default() }),
         ..Material::default()
     };
     let mut m = fix.to_model(mat);
-    m.add_boundary_condition(
-        "sym_x",
-        BoundaryCondition::Symmetry {
-            target: Target::Set("sym_x".into()),
-            plane: Symmetry::X,
-        },
-    )
-    .unwrap();
-    m.add_boundary_condition(
-        "sym_y",
-        BoundaryCondition::Symmetry {
-            target: Target::Set("sym_y".into()),
-            plane: Symmetry::Y,
-        },
-    )
-    .unwrap();
+    m.add_boundary_condition("sym_x", BoundaryCondition::Symmetry { target: Target::Set("sym_x".into()), plane: Symmetry::X }).unwrap();
+    m.add_boundary_condition("sym_y", BoundaryCondition::Symmetry { target: Target::Set("sym_y".into()), plane: Symmetry::Y }).unwrap();
     m.add_boundary_condition(
         "fix_lig",
-        BoundaryCondition::Displacement {
-            target: Target::Set("ligament".into()),
-            values: [None, None, Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("ligament".into()), values: [None, None, Some(0.0), None, None, None] },
     )
     .unwrap();
 
@@ -404,11 +286,7 @@ fn bm04_thick_cylinder_thermal_shock_path_independence_and_warp3d() {
                 front_order: FrontOrder::Quadratic,
                 crack_plane_normal: [0.0, 0.0, 1.0],
                 advance_hint: AdvanceHint::AwayFromPoint([0.0, 0.0, 0.0]),
-                q_profile: QProfile::PointwiseStation {
-                    style: PointwiseStyle::Auto,
-                    order: FrontQOrder::Linear,
-                    include_midside_stations: false,
-                },
+                q_profile: QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
                 min_ring: 1,
                 max_ring: 5,
                 summary_ring_range: if include_j_therm { (2, 5) } else { (1, 5) },
@@ -428,57 +306,23 @@ fn bm04_thick_cylinder_thermal_shock_path_independence_and_warp3d() {
     let mut res_off = None;
     let mut res_on = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        res_off = Some(
-            dom_off
-                .evaluate_j(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
-        res_on = Some(
-            dom_on
-                .evaluate_j(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        res_off = Some(dom_off.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
+        res_on = Some(dom_on.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(
-        &m,
-        Some("CylThermal"),
-        &Limits::default(),
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
-    )
-    .unwrap();
+    solve_nonlinear_with(&m, Some("CylThermal"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
 
     let res_off = res_off.unwrap();
     let res_on = res_on.unwrap();
-    let golden: Warp3dGoldenFixture =
-        load_json_verified(MANIFEST_WARP3D, "bm04_cyl_circ_at025_thermal").unwrap();
+    let golden: Warp3dGoldenFixture = load_json_verified(MANIFEST_WARP3D, "bm04_cyl_circ_at025_thermal").unwrap();
     let gst = &golden.stations[0];
-    let r15_off: Vec<f64> = res_off.stations[gst.station_index]
-        .rings
-        .iter()
-        .map(|r| r.j_total)
-        .collect();
+    let r15_off: Vec<f64> = res_off.stations[gst.station_index].rings.iter().map(|r| r.j_total).collect();
     let spread_off = ring_spread_pct(&r15_off).unwrap();
-    assert!(
-        spread_off > 15.0,
-        "cylinder: disabling J_therm must diverge > 15%, got {spread_off:.2}%"
-    );
+    assert!(spread_off > 15.0, "cylinder: disabling J_therm must diverge > 15%, got {spread_off:.2}%");
     let st = &res_on.stations[gst.station_index];
     let spread_on = st.ring_spread_pct.unwrap();
-    assert!(
-        spread_on < 1.0,
-        "cylinder: enabling J_therm must restore Rings 2-5 spread < 1.0%, got {spread_on:.3}%"
-    );
+    assert!(spread_on < 1.0, "cylinder: enabling J_therm must restore Rings 2-5 spread < 1.0%, got {spread_on:.3}%");
     assert!(st.j_mean > 0.0, "inner-wall cooling must yield J > 0");
     let err_w3d = (st.j_mean - gst.j_avg).abs() / gst.j_avg.abs();
-    assert!(
-        err_w3d < 0.010,
-        "cylinder: J={:.6} vs WARP3D={:.6} (err={:.2}%)",
-        st.j_mean,
-        gst.j_avg,
-        100.0 * err_w3d
-    );
+    assert!(err_w3d < 0.010, "cylinder: J={:.6} vs WARP3D={:.6} (err={:.2}%)", st.j_mean, gst.j_avg, 100.0 * err_w3d);
 }

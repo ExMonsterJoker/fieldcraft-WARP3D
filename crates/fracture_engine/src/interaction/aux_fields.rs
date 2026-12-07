@@ -14,12 +14,7 @@ pub enum AuxMode {
 }
 
 /// All four auxiliary modes evaluated in a single volume/surface pass.
-pub const ALL_AUX_MODES: [AuxMode; 4] = [
-    AuxMode::ModeI,
-    AuxMode::ModeII,
-    AuxMode::ModeIII,
-    AuxMode::TStress,
-];
+pub const ALL_AUX_MODES: [AuxMode; 4] = [AuxMode::ModeI, AuxMode::ModeII, AuxMode::ModeIII, AuxMode::TStress];
 
 /// Local-frame auxiliary stress, symmetric tensor strain, and `X_1`-displacement gradient.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,21 +25,10 @@ pub struct AuxFieldPoint {
 }
 
 /// Evaluate exact unit-intensity auxiliary fields at `(r, theta)` (`dielem_b.f`).
-pub fn eval_aux_field(
-    mode: AuxMode,
-    r: f64,
-    theta: f64,
-    young: f64,
-    poisson: f64,
-    plane_constraint: PlaneConstraint,
-) -> AuxFieldPoint {
+pub fn eval_aux_field(mode: AuxMode, r: f64, theta: f64, young: f64, poisson: f64, plane_constraint: PlaneConstraint) -> AuxFieldPoint {
     let mu = young / (2.0 * (1.0 + poisson));
     let is_pstrain = plane_constraint == PlaneConstraint::PlaneStrain;
-    let kappa = if is_pstrain {
-        3.0 - 4.0 * poisson
-    } else {
-        (3.0 - poisson) / (1.0 + poisson)
-    };
+    let kappa = if is_pstrain { 3.0 - 4.0 * poisson } else { (3.0 - poisson) / (1.0 + poisson) };
 
     let (st, ct) = theta.sin_cos();
     let (st2, ct2) = (0.5 * theta).sin_cos();
@@ -70,12 +54,8 @@ pub fn eval_aux_field(
             if is_pstrain {
                 s33 = poisson * (s11 + s22);
             }
-            du1 = c_k
-                * (ct * ct2 * (kappa + 1.0 - 2.0 * ct2 * ct2)
-                    + st * st2 * (kappa + 1.0 - 6.0 * ct2 * ct2));
-            du2 = c_k
-                * (ct * st2 * (kappa + 1.0 - 2.0 * ct2 * ct2)
-                    - st * ct2 * (kappa + 5.0 - 6.0 * ct2 * ct2));
+            du1 = c_k * (ct * ct2 * (kappa + 1.0 - 2.0 * ct2 * ct2) + st * st2 * (kappa + 1.0 - 6.0 * ct2 * ct2));
+            du2 = c_k * (ct * st2 * (kappa + 1.0 - 2.0 * ct2 * ct2) - st * ct2 * (kappa + 5.0 - 6.0 * ct2 * ct2));
         }
         AuxMode::ModeII => {
             let inv_s2pr = 1.0 / (2.0 * PI * r).sqrt();
@@ -86,12 +66,8 @@ pub fn eval_aux_field(
             if is_pstrain {
                 s33 = poisson * (s11 + s22);
             }
-            du1 = c_k
-                * (ct * st2 * (kappa + 1.0 + 2.0 * ct2 * ct2)
-                    + st * ct2 * (-kappa + 3.0 - 6.0 * ct2 * ct2));
-            du2 = c_k
-                * (ct * ct2 * (-kappa + 3.0 - 2.0 * ct2 * ct2)
-                    + st * st2 * (-kappa + 3.0 - 6.0 * ct2 * ct2));
+            du1 = c_k * (ct * st2 * (kappa + 1.0 + 2.0 * ct2 * ct2) + st * ct2 * (-kappa + 3.0 - 6.0 * ct2 * ct2));
+            du2 = c_k * (ct * ct2 * (-kappa + 3.0 - 2.0 * ct2 * ct2) + st * st2 * (-kappa + 3.0 - 6.0 * ct2 * ct2));
         }
         AuxMode::ModeIII => {
             let inv_s2pr = 1.0 / (2.0 * PI * r).sqrt();
@@ -119,11 +95,7 @@ pub fn eval_aux_field(
 
     let e11 = (s11 - poisson * (s22 + s33)) / young;
     let e22 = (s22 - poisson * (s11 + s33)) / young;
-    let e33 = if is_pstrain {
-        0.0
-    } else {
-        (s33 - poisson * (s11 + s22)) / young
-    };
+    let e33 = if is_pstrain { 0.0 } else { (s33 - poisson * (s11 + s22)) / young };
     let s_shear = (1.0 + poisson) / young;
     let e12 = s_shear * s12;
     let e13 = s_shear * s13;
@@ -142,24 +114,12 @@ mod tests {
 
     fn williams_u(mode: AuxMode, r: f64, theta: f64, e: f64, nu: f64, pc: PlaneConstraint) -> [f64; 3] {
         let mu = e / (2.0 * (1.0 + nu));
-        let kappa = if pc == PlaneConstraint::PlaneStrain {
-            3.0 - 4.0 * nu
-        } else {
-            (3.0 - nu) / (1.0 + nu)
-        };
+        let kappa = if pc == PlaneConstraint::PlaneStrain { 3.0 - 4.0 * nu } else { (3.0 - nu) / (1.0 + nu) };
         let coeff = (r / (2.0 * PI)).sqrt() / (2.0 * mu);
         let (st2, ct2) = (0.5 * theta).sin_cos();
         match mode {
-            AuxMode::ModeI => [
-                coeff * ct2 * (kappa - 1.0 + 2.0 * st2 * st2),
-                coeff * st2 * (kappa + 1.0 - 2.0 * ct2 * ct2),
-                0.0,
-            ],
-            AuxMode::ModeII => [
-                coeff * st2 * (kappa + 1.0 + 2.0 * ct2 * ct2),
-                -coeff * ct2 * (kappa - 1.0 - 2.0 * st2 * st2),
-                0.0,
-            ],
+            AuxMode::ModeI => [coeff * ct2 * (kappa - 1.0 + 2.0 * st2 * st2), coeff * st2 * (kappa + 1.0 - 2.0 * ct2 * ct2), 0.0],
+            AuxMode::ModeII => [coeff * st2 * (kappa + 1.0 + 2.0 * ct2 * ct2), -coeff * ct2 * (kappa - 1.0 - 2.0 * st2 * st2), 0.0],
             AuxMode::ModeIII => [0.0, 0.0, (2.0 / mu) * (r / (2.0 * PI)).sqrt() * st2],
             AuxMode::TStress => [0.0; 3],
         }
@@ -176,10 +136,7 @@ mod tests {
                 let theta = y.atan2(x);
                 for mode in ALL_AUX_MODES {
                     let aux = eval_aux_field(mode, r, theta, e, nu, pc);
-                    assert!(
-                        (aux.du_dx1[0] - aux.strain[0][0]).abs() < 1e-14,
-                        "{mode:?} {pc:?} du1/dx1 != e11"
-                    );
+                    assert!((aux.du_dx1[0] - aux.strain[0][0]).abs() < 1e-14, "{mode:?} {pc:?} du1/dx1 != e11");
                     if mode != AuxMode::TStress {
                         let rp = (x + h).hypot(y);
                         let tp = y.atan2(x + h);
@@ -189,11 +146,7 @@ mod tests {
                         let um = williams_u(mode, rm, tm, e, nu, pc);
                         for k in 0..3 {
                             let fd = (up[k] - um[k]) / (2.0 * h);
-                            assert!(
-                                (aux.du_dx1[k] - fd).abs() < 1e-7,
-                                "{mode:?} {pc:?} k={k}: analyt={} vs fd={fd}",
-                                aux.du_dx1[k]
-                            );
+                            assert!((aux.du_dx1[k] - fd).abs() < 1e-7, "{mode:?} {pc:?} k={k}: analyt={} vs fd={fd}", aux.du_dx1[k]);
                         }
                     }
                 }

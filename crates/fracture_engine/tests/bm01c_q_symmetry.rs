@@ -6,14 +6,12 @@ use std::collections::BTreeMap;
 
 use fem::snapshot::GaussPointSnapshot;
 use fracture_engine::{
-    AdvanceHint, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField, FieldCraftContext,
-    FractureStepResult, FrontOrder, FrontQOrder, KinematicsMode, PlaneConstraint, PointwiseStyle,
-    PreparedDomain, QProfile, ResidualFormulation, StepMetadata, SymmetryPlane,
+    AdvanceHint, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField, FieldCraftContext, FractureStepResult, FrontOrder, FrontQOrder,
+    KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, StepMetadata, SymmetryPlane,
     apply_consistent_face_tractions,
 };
 use model::{
-    BoundaryCondition, Elastic, ElementFace, ElementKind, Material, Model, NonlinearStatic,
-    Procedure, Section, SectionKind, Set, Step, Target,
+    BoundaryCondition, Elastic, ElementFace, ElementKind, Material, Model, NonlinearStatic, Procedure, Section, SectionKind, Set, Step, Target,
 };
 use solver::{Limits, NonlinearOptions, solve_nonlinear_with};
 
@@ -88,13 +86,9 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
         y_pos.to_vec()
     };
     let z_coords: Vec<f64> = if z_min < 0.0 {
-        (-(n_z_half as isize)..=(n_z_half as isize))
-            .map(|iz| 0.5 * THICK_B * (iz as f64) / (n_z_half as f64))
-            .collect()
+        (-(n_z_half as isize)..=(n_z_half as isize)).map(|iz| 0.5 * THICK_B * (iz as f64) / (n_z_half as f64)).collect()
     } else {
-        (0..=n_z_half)
-            .map(|iz| 0.5 * THICK_B * (iz as f64) / (n_z_half as f64))
-            .collect()
+        (0..=n_z_half).map(|iz| 0.5 * THICK_B * (iz as f64) / (n_z_half as f64)).collect()
     };
 
     let nx = x_coords.len() - 1;
@@ -107,26 +101,10 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
     let mut next_node = 1_u32;
     let mut node_grid: BTreeMap<(usize, usize, usize, u8), u32> = BTreeMap::new();
     let mut get_node = |ix2: usize, iy2: usize, iz2: usize, side: u8| -> u32 {
-        let x_val = if ix2.is_multiple_of(2) {
-            x_coords[ix2 / 2]
-        } else {
-            0.5 * (x_coords[ix2 / 2] + x_coords[ix2 / 2 + 1])
-        };
-        let y_val = if iy2.is_multiple_of(2) {
-            y_coords[iy2 / 2]
-        } else {
-            0.5 * (y_coords[iy2 / 2] + y_coords[iy2 / 2 + 1])
-        };
-        let z_val = if iz2.is_multiple_of(2) {
-            z_coords[iz2 / 2]
-        } else {
-            0.5 * (z_coords[iz2 / 2] + z_coords[iz2 / 2 + 1])
-        };
-        let eff_side = if y_min < 0.0 && y_val.abs() < 1e-12 && x_val < HALF_A - 1e-9 {
-            side
-        } else {
-            0
-        };
+        let x_val = if ix2.is_multiple_of(2) { x_coords[ix2 / 2] } else { 0.5 * (x_coords[ix2 / 2] + x_coords[ix2 / 2 + 1]) };
+        let y_val = if iy2.is_multiple_of(2) { y_coords[iy2 / 2] } else { 0.5 * (y_coords[iy2 / 2] + y_coords[iy2 / 2 + 1]) };
+        let z_val = if iz2.is_multiple_of(2) { z_coords[iz2 / 2] } else { 0.5 * (z_coords[iz2 / 2] + z_coords[iz2 / 2 + 1]) };
+        let eff_side = if y_min < 0.0 && y_val.abs() < 1e-12 && x_val < HALF_A - 1e-9 { side } else { 0 };
         if let Some(&id) = node_grid.get(&(ix2, iy2, iz2, eff_side)) {
             return id;
         }
@@ -156,16 +134,10 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
                 let el_id = next_el - 1;
                 all_elems.push(el_id);
                 if iy + 1 == ny {
-                    top_faces.push(ElementFace {
-                        element: el_id,
-                        face: 5,
-                    });
+                    top_faces.push(ElementFace { element: el_id, face: 5 });
                 }
                 if y_min < 0.0 && iy == 0 {
-                    bot_faces.push(ElementFace {
-                        element: el_id,
-                        face: 3,
-                    });
+                    bot_faces.push(ElementFace { element: el_id, face: 3 });
                 }
             }
         }
@@ -184,13 +156,7 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
     }
 
     let _ = m.add_set("all", Set { elements: all_elems, ..Set::default() });
-    let _ = m.add_material(
-        "Steel",
-        Material {
-            elastic: Some(Elastic::Isotropic { young: E, poisson }),
-            ..Material::default()
-        },
-    );
+    let _ = m.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: E, poisson }), ..Material::default() });
     let _ = m.add_section(
         "solid",
         Section {
@@ -218,23 +184,14 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
         }
     }
 
-    let mut step = Step::new(
-        "load",
-        Procedure::NonlinearStatic(NonlinearStatic {
-            initial_increment: 1.0,
-            max_increments: 5,
-            ..NonlinearStatic::default()
-        }),
-    );
+    let mut step =
+        Step::new("load", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 1.0, max_increments: 5, ..NonlinearStatic::default() }));
     step.output.clear();
 
     let _ = m.add_set("x0", Set { nodes: x0_nodes, ..Set::default() });
     let _ = m.add_boundary_condition(
         "sym_x",
-        BoundaryCondition::Displacement {
-            target: Target::Set("x0".into()),
-            values: [Some(0.0), None, None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
     );
     step.boundary_conditions.insert("sym_x".into());
 
@@ -242,10 +199,7 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
         let _ = m.add_set("y0_lig", Set { nodes: y0_lig_nodes, ..Set::default() });
         let _ = m.add_boundary_condition(
             "sym_y",
-            BoundaryCondition::Displacement {
-                target: Target::Set("y0_lig".into()),
-                values: [None, Some(0.0), None, None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("y0_lig".into()), values: [None, Some(0.0), None, None, None, None] },
         );
         step.boundary_conditions.insert("sym_y".into());
     }
@@ -253,10 +207,7 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
         let _ = m.add_set("z0", Set { nodes: z0_nodes, ..Set::default() });
         let _ = m.add_boundary_condition(
             "sym_z",
-            BoundaryCondition::Displacement {
-                target: Target::Set("z0".into()),
-                values: [None, None, Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
         );
         step.boundary_conditions.insert("sym_z".into());
     }
@@ -266,17 +217,11 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
         let _ = m.add_set("pin_end", Set { nodes: vec![pin_edge_end], ..Set::default() });
         let _ = m.add_boundary_condition(
             "pin_mid_yz",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_mid".into()),
-                values: [None, Some(0.0), Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_mid".into()), values: [None, Some(0.0), Some(0.0), None, None, None] },
         );
         let _ = m.add_boundary_condition(
             "pin_end_y",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_end".into()),
-                values: [None, Some(0.0), None, None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_end".into()), values: [None, Some(0.0), None, None, None, None] },
         );
         step.boundary_conditions.insert("pin_mid_yz".into());
         step.boundary_conditions.insert("pin_end_y".into());
@@ -284,41 +229,21 @@ fn build_ccp_hex20(sym: SymmetryPlane, poisson: f64, n_z_half: usize) -> CcpMesh
         let _ = m.add_set("pin_mid", Set { nodes: vec![pin_edge_mid], ..Set::default() });
         let _ = m.add_boundary_condition(
             "pin_mid_y",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_mid".into()),
-                values: [None, Some(0.0), None, None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_mid".into()), values: [None, Some(0.0), None, None, None, None] },
         );
         step.boundary_conditions.insert("pin_mid_y".into());
     } else if z_min < 0.0 {
         let _ = m.add_set("pin_mid", Set { nodes: vec![pin_edge_mid], ..Set::default() });
         let _ = m.add_boundary_condition(
             "pin_mid_z",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_mid".into()),
-                values: [None, None, Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_mid".into()), values: [None, None, Some(0.0), None, None, None] },
         );
         step.boundary_conditions.insert("pin_mid_z".into());
     }
 
-    let _ = apply_consistent_face_tractions(
-        &mut m,
-        &mut step,
-        &top_faces,
-        FaceTractionField::pressure(|_| -SIGMA_0),
-        "tens_top",
-    )
-    .unwrap();
+    let _ = apply_consistent_face_tractions(&mut m, &mut step, &top_faces, FaceTractionField::pressure(|_| -SIGMA_0), "tens_top").unwrap();
     if !bot_faces.is_empty() {
-        let _ = apply_consistent_face_tractions(
-            &mut m,
-            &mut step,
-            &bot_faces,
-            FaceTractionField::pressure(|_| -SIGMA_0),
-            "tens_bot",
-        )
-        .unwrap();
+        let _ = apply_consistent_face_tractions(&mut m, &mut step, &bot_faces, FaceTractionField::pressure(|_| -SIGMA_0), "tens_bot").unwrap();
     }
 
     let _ = m.add_step(step, None);
@@ -339,11 +264,7 @@ fn build_quarter_ccp_rosette(poisson: f64) -> CcpMesh {
     let mut next_node = 1_u32;
 
     let mut get_or_insert_xyz = |xyz: [f64; 3]| -> u32 {
-        let key = (
-            (xyz[0] * 1.0e6).round() as i64,
-            (xyz[1] * 1.0e6).round() as i64,
-            (xyz[2] * 1.0e6).round() as i64,
-        );
+        let key = ((xyz[0] * 1.0e6).round() as i64, (xyz[1] * 1.0e6).round() as i64, (xyz[2] * 1.0e6).round() as i64);
         if let Some(&id) = coord_to_id.get(&key) {
             return id;
         }
@@ -367,11 +288,7 @@ fn build_quarter_ccp_rosette(poisson: f64) -> CcpMesh {
     };
 
     let rosette_xy = |ir2: usize, it2: usize| -> (f64, f64) {
-        let s = if ir2.is_multiple_of(2) {
-            s_r[ir2 / 2]
-        } else {
-            0.5 * (s_r[ir2 / 2] + s_r[ir2 / 2 + 1])
-        };
+        let s = if ir2.is_multiple_of(2) { s_r[ir2 / 2] } else { 0.5 * (s_r[ir2 / 2] + s_r[ir2 / 2 + 1]) };
         let t = 0.5 * (it2 as f64);
         let (xb, yb) = perim_xy(t);
         let theta_b = yb.atan2(xb - HALF_A);
@@ -380,13 +297,7 @@ fn build_quarter_ccp_rosette(poisson: f64) -> CcpMesh {
         (x0 + s * (xb - x0), y0 + s * (yb - y0))
     };
 
-    let z_at = |iz2: usize| -> f64 {
-        if iz2.is_multiple_of(2) {
-            z_coords[iz2 / 2]
-        } else {
-            0.5 * (z_coords[iz2 / 2] + z_coords[iz2 / 2 + 1])
-        }
-    };
+    let z_at = |iz2: usize| -> f64 { if iz2.is_multiple_of(2) { z_coords[iz2 / 2] } else { 0.5 * (z_coords[iz2 / 2] + z_coords[iz2 / 2 + 1]) } };
 
     let mut elems_to_insert = Vec::new();
     let mut all_elems = Vec::new();
@@ -451,24 +362,8 @@ fn build_quarter_ccp_rosette(poisson: f64) -> CcpMesh {
         }
     };
 
-    add_rect_block(
-        &mut elems_to_insert,
-        &mut all_elems,
-        None,
-        &mut next_el,
-        &[0.0, 3.0, 6.0],
-        &[0.0, 2.0, 4.0],
-        &mut get_or_insert_xyz,
-    );
-    add_rect_block(
-        &mut elems_to_insert,
-        &mut all_elems,
-        None,
-        &mut next_el,
-        &[14.0, 20.0, 32.0, 50.0],
-        &[0.0, 2.0, 4.0],
-        &mut get_or_insert_xyz,
-    );
+    add_rect_block(&mut elems_to_insert, &mut all_elems, None, &mut next_el, &[0.0, 3.0, 6.0], &[0.0, 2.0, 4.0], &mut get_or_insert_xyz);
+    add_rect_block(&mut elems_to_insert, &mut all_elems, None, &mut next_el, &[14.0, 20.0, 32.0, 50.0], &[0.0, 2.0, 4.0], &mut get_or_insert_xyz);
     add_rect_block(
         &mut elems_to_insert,
         &mut all_elems,
@@ -485,13 +380,7 @@ fn build_quarter_ccp_rosette(poisson: f64) -> CcpMesh {
     }
 
     let _ = m.add_set("all", Set { elements: all_elems, ..Set::default() });
-    let _ = m.add_material(
-        "Steel",
-        Material {
-            elastic: Some(Elastic::Isotropic { young: E, poisson }),
-            ..Material::default()
-        },
-    );
+    let _ = m.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: E, poisson }), ..Material::default() });
     let _ = m.add_section(
         "solid",
         Section {
@@ -518,14 +407,8 @@ fn build_quarter_ccp_rosette(poisson: f64) -> CcpMesh {
         }
     }
 
-    let mut step = Step::new(
-        "load",
-        Procedure::NonlinearStatic(NonlinearStatic {
-            initial_increment: 1.0,
-            max_increments: 5,
-            ..NonlinearStatic::default()
-        }),
-    );
+    let mut step =
+        Step::new("load", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 1.0, max_increments: 5, ..NonlinearStatic::default() }));
     step.output.clear();
 
     let _ = m.add_set("x0", Set { nodes: x0_nodes, ..Set::default() });
@@ -533,37 +416,21 @@ fn build_quarter_ccp_rosette(poisson: f64) -> CcpMesh {
     let _ = m.add_set("z0", Set { nodes: z0_nodes, ..Set::default() });
     let _ = m.add_boundary_condition(
         "sym_x",
-        BoundaryCondition::Displacement {
-            target: Target::Set("x0".into()),
-            values: [Some(0.0), None, None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
     );
     let _ = m.add_boundary_condition(
         "sym_y",
-        BoundaryCondition::Displacement {
-            target: Target::Set("y0_lig".into()),
-            values: [None, Some(0.0), None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("y0_lig".into()), values: [None, Some(0.0), None, None, None, None] },
     );
     let _ = m.add_boundary_condition(
         "sym_z",
-        BoundaryCondition::Displacement {
-            target: Target::Set("z0".into()),
-            values: [None, None, Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
     );
     step.boundary_conditions.insert("sym_x".into());
     step.boundary_conditions.insert("sym_y".into());
     step.boundary_conditions.insert("sym_z".into());
 
-    let _ = apply_consistent_face_tractions(
-        &mut m,
-        &mut step,
-        &top_faces,
-        FaceTractionField::pressure(|_| -SIGMA_0),
-        "tens_top",
-    )
-    .unwrap();
+    let _ = apply_consistent_face_tractions(&mut m, &mut step, &top_faces, FaceTractionField::pressure(|_| -SIGMA_0), "tens_top").unwrap();
     let _ = m.add_step(step, None);
 
     CcpMesh { model: m, front_nodes }
@@ -579,8 +446,7 @@ fn solve_and_eval_many(
 ) -> Vec<FractureStepResult> {
     let mut results = Vec::new();
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        let ctx = FieldCraftContext::from_model(&mesh.model, "load", &[], false)
-            .map_err(|e| solver::Error::Invalid(e.to_string()))?;
+        let ctx = FieldCraftContext::from_model(&mesh.model, "load", &[], false).map_err(|e| solver::Error::Invalid(e.to_string()))?;
         for &qp in profiles {
             let cfg = DomainConfig {
                 front_nodes: mesh.front_nodes.clone(),
@@ -600,25 +466,13 @@ fn solve_and_eval_many(
                 box_tol_relat,
                 ..DomainConfig::default()
             };
-            let dom = PreparedDomain::new(&ctx, cfg)
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?;
-            results.push(
-                dom.evaluate_j(snap, StepMetadata { step_index: 0 })
-                    .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-            );
+            let dom = PreparedDomain::new(&ctx, cfg).map_err(|e| solver::Error::Invalid(e.to_string()))?;
+            results.push(dom.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         }
         Ok(())
     };
-    let _ = solve_nonlinear_with(
-        &mesh.model,
-        Some("load"),
-        &Limits::default(),
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
-    )
-    .unwrap();
+    let _ = solve_nonlinear_with(&mesh.model, Some("load"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) })
+        .unwrap();
     results
 }
 
@@ -651,16 +505,8 @@ fn bm01c_q_profiles_and_benthem_vertex() {
         1.0e-3,
         &[
             QProfile::UniformFrontAdvance,
-            QProfile::PointwiseStation {
-                style: PointwiseStyle::Auto,
-                order: FrontQOrder::Linear,
-                include_midside_stations: false,
-            },
-            QProfile::PointwiseStation {
-                style: PointwiseStyle::Auto,
-                order: FrontQOrder::Quadratic,
-                include_midside_stations: false,
-            },
+            QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
+            QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Quadratic, include_midside_stations: false },
         ],
     );
 
@@ -679,24 +525,15 @@ fn bm01c_q_profiles_and_benthem_vertex() {
     let aq_t4 = res_t4.stations[0].rings[0].a_q;
     assert!((sum_aq - aq_t4).abs() / aq_t4 < 1.0e-12, "A_q conservation failed");
     let j_pw_weighted = sum_j_aq / sum_aq;
-    assert!(
-        (j_pw_weighted - j_t4).abs() / j_t4 < 2.0e-3,
-        "Type 4 vs A_q-weighted Types 1-3 diff: {j_pw_weighted} vs {j_t4}"
-    );
+    assert!((j_pw_weighted - j_t4).abs() / j_t4 < 2.0e-3, "Type 4 vs A_q-weighted Types 1-3 diff: {j_pw_weighted} vs {j_t4}");
 
     let j_mid_lin = res_pw_lin.stations[1].j_mean;
     let j_mid_quad = res_pw_quad.stations[1].j_mean;
-    assert!(
-        (j_mid_lin - j_mid_quad).abs() / j_mid_lin < 5.0e-3,
-        "Linear vs Quadratic front q diff: {j_mid_lin} vs {j_mid_quad}"
-    );
+    assert!((j_mid_lin - j_mid_quad).abs() / j_mid_lin < 5.0e-3, "Linear vs Quadratic front q diff: {j_mid_lin} vs {j_mid_quad}");
 
     let j_midplane = res_pw_lin.stations[0].j_mean;
     let j_surface = res_pw_lin.stations.last().unwrap().j_mean;
-    assert!(
-        j_surface < j_midplane * 0.95,
-        "nu=0.30 should show Benthem corner-vertex attenuation: mid={j_midplane}, surf={j_surface}"
-    );
+    assert!(j_surface < j_midplane * 0.95, "nu=0.30 should show Benthem corner-vertex attenuation: mid={j_midplane}, surf={j_surface}");
 
     let rosette_00 = build_quarter_ccp_rosette(0.0);
     let res_00 = solve_and_eval_many(
@@ -705,11 +542,7 @@ fn bm01c_q_profiles_and_benthem_vertex() {
         5,
         (2, 5),
         1.0e-3,
-        &[QProfile::PointwiseStation {
-            style: PointwiseStyle::Auto,
-            order: FrontQOrder::Linear,
-            include_midside_stations: false,
-        }],
+        &[QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false }],
     );
     let j_nu0: Vec<f64> = res_00[0].stations.iter().map(|s| s.j_mean).collect();
     let spread_nu0 = ring_spread_pct(&j_nu0).unwrap();

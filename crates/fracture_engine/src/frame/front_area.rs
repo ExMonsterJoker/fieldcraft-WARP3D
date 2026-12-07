@@ -5,11 +5,7 @@ use crate::snapshot::context::FractureContext;
 use crate::{FractureError, Result};
 
 /// Integrate the virtual crack-front advance area `A_q = ∫ q(s) ds` along `front`.
-pub fn compute_front_q_area(
-    ctx: &FractureContext,
-    front: &CrackFront,
-    front_q_values: &[f64],
-) -> Result<f64> {
+pub fn compute_front_q_area(ctx: &FractureContext, front: &CrackFront, front_q_values: &[f64]) -> Result<f64> {
     if front_q_values.len() != front.front_nodes.len() {
         return Err(FractureError::InvalidInput(format!(
             "front_q_values length {} does not match front_nodes length {}",
@@ -55,9 +51,7 @@ pub fn compute_front_q_area(
     }
 
     if !a_q.is_finite() || a_q <= 0.0 {
-        return Err(FractureError::DegenerateFront(format!(
-            "computed front_q_area A_q = {a_q:.3e} must be positive"
-        )));
+        return Err(FractureError::DegenerateFront(format!("computed front_q_area A_q = {a_q:.3e} must be positive")));
     }
     Ok(a_q)
 }
@@ -78,23 +72,10 @@ mod tests {
         }
         ctx.elements.insert(
             1,
-            ElementEntry {
-                kind: ElementKind::Hex8,
-                nodes: vec![1, 2, 3, 4, 5, 1, 2, 3],
-                rule: Rule::Hex(2),
-                young: 200_000.0,
-                poisson: 0.3,
-            },
+            ElementEntry { kind: ElementKind::Hex8, nodes: vec![1, 2, 3, 4, 5, 1, 2, 3], rule: Rule::Hex(2), young: 200_000.0, poisson: 0.3 },
         );
-        let front = CrackFront::build(
-            &ctx,
-            vec![1, 2, 3, 4, 5],
-            false,
-            FrontOrder::Quadratic,
-            [0.0, 1.0, 0.0],
-            SymmetryPlane::None,
-            DEFAULT_BOX_TOL_RELAT,
-        )?;
+        let front =
+            CrackFront::build(&ctx, vec![1, 2, 3, 4, 5], false, FrontOrder::Quadratic, [0.0, 1.0, 0.0], SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
         let aq_t4 = compute_front_q_area(&ctx, &front, &[1.0; 5])?;
         let aq_1 = compute_front_q_area(&ctx, &front, &[1.0, 0.5, 0.0, 0.0, 0.0])?;
         let aq_2 = compute_front_q_area(&ctx, &front, &[0.0, 0.5, 1.0, 0.5, 0.0])?;

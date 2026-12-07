@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Result;
 use crate::frame::front::{CrackFront, FrontOrder};
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
-use crate::Result;
 
 /// Curvature fitting mode (`di1dsf.f::di_calc_curvature`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -23,19 +23,9 @@ pub enum CurvatureMode {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum CurvatureFit {
     Straight,
-    Circle {
-        center_xz: [f64; 2],
-        radius: f64,
-        kappa: f64,
-    },
-    QuadraticPoly {
-        coeffs: [f64; 3],
-        kappa: f64,
-    },
-    QuarticPoly {
-        coeffs: [f64; 5],
-        kappa: f64,
-    },
+    Circle { center_xz: [f64; 2], radius: f64, kappa: f64 },
+    QuadraticPoly { coeffs: [f64; 3], kappa: f64 },
+    QuarticPoly { coeffs: [f64; 5], kappa: f64 },
 }
 
 impl CurvatureFit {
@@ -43,19 +33,13 @@ impl CurvatureFit {
     pub fn kappa(&self) -> f64 {
         match *self {
             Self::Straight => 0.0,
-            Self::Circle { kappa, .. }
-            | Self::QuadraticPoly { kappa, .. }
-            | Self::QuarticPoly { kappa, .. } => kappa,
+            Self::Circle { kappa, .. } | Self::QuadraticPoly { kappa, .. } | Self::QuarticPoly { kappa, .. } => kappa,
         }
     }
 
     /// Project `point_local` orthogonally onto the crack front described by `self`
     /// and `front_local_segments`, returning `(x_signed, phi, kappa_local)`.
-    pub fn project_local(
-        &self,
-        point_local: [f64; 3],
-        front_local_segments: &[([f64; 3], [f64; 3])],
-    ) -> (f64, f64, f64) {
+    pub fn project_local(&self, point_local: [f64; 3], front_local_segments: &[([f64; 3], [f64; 3])]) -> (f64, f64, f64) {
         let [px, _, pz] = point_local;
         match *self {
             Self::Straight => {
@@ -73,11 +57,7 @@ impl CurvatureFit {
                             best_seg = (p0, p1);
                         }
                     }
-                    let (p0, p1) = if best_seg.1[2] >= best_seg.0[2] {
-                        best_seg
-                    } else {
-                        (best_seg.1, best_seg.0)
-                    };
+                    let (p0, p1) = if best_seg.1[2] >= best_seg.0[2] { best_seg } else { (best_seg.1, best_seg.0) };
                     let dx = p1[0] - p0[0];
                     let dz = p1[2] - p0[2];
                     let len = dx.hypot(dz);
@@ -90,32 +70,19 @@ impl CurvatureFit {
                     }
                 }
             }
-            Self::Circle {
-                center_xz: [x_c, z_c],
-                radius,
-                kappa,
-            } => {
+            Self::Circle { center_xz: [x_c, z_c], radius, kappa } => {
                 let d1 = px - x_c;
                 let d2 = pz - z_c;
                 let dist = d1.hypot(d2);
-                if x_c <= 0.0 {
-                    (dist - radius, d2.atan2(d1), kappa)
-                } else {
-                    (radius - dist, (-d2).atan2(-d1), kappa)
-                }
+                if x_c <= 0.0 { (dist - radius, d2.atan2(d1), kappa) } else { (radius - dist, (-d2).atan2(-d1), kappa) }
             }
-            Self::QuadraticPoly {
-                coeffs: [a, b, c], ..
-            } => newton_poly_projection(px, pz, |z| {
+            Self::QuadraticPoly { coeffs: [a, b, c], .. } => newton_poly_projection(px, pz, |z| {
                 let g = (a * z + b) * z + c;
                 let gp = 2.0 * a * z + b;
                 let gpp = 2.0 * a;
                 (g, gp, gpp)
             }),
-            Self::QuarticPoly {
-                coeffs: [a, b, c, d, e],
-                ..
-            } => newton_poly_projection(px, pz, |z| {
+            Self::QuarticPoly { coeffs: [a, b, c, d, e], .. } => newton_poly_projection(px, pz, |z| {
                 let g = (((a * z + b) * z + c) * z + d) * z + e;
                 let gp = ((4.0 * a * z + 3.0 * b) * z + 2.0 * c) * z + d;
                 let gpp = (12.0 * a * z + 6.0 * b) * z + 2.0 * c;
@@ -125,11 +92,7 @@ impl CurvatureFit {
     }
 }
 
-fn newton_poly_projection(
-    px: f64,
-    pz: f64,
-    eval: impl Fn(f64) -> (f64, f64, f64),
-) -> (f64, f64, f64) {
+fn newton_poly_projection(px: f64, pz: f64, eval: impl Fn(f64) -> (f64, f64, f64)) -> (f64, f64, f64) {
     let mut z = pz;
     for _ in 0..15 {
         let (g, gp, gpp) = eval(z);
@@ -172,11 +135,7 @@ pub fn rotate_mat3_to_moving_triad(m: [[f64; 3]; 3], c: f64, s: f64) -> [[f64; 3
 }
 
 /// Fit crack-front curvature from local `(X_1, X_3)` coordinates of neighboring front nodes.
-pub fn fit_station_curvature(
-    local_xz: &[[f64; 2]],
-    seg_len: f64,
-    mode: CurvatureMode,
-) -> CurvatureFit {
+pub fn fit_station_curvature(local_xz: &[[f64; 2]], seg_len: f64, mode: CurvatureMode) -> CurvatureFit {
     if local_xz.len() < 3 || seg_len <= 0.0 {
         return CurvatureFit::Straight;
     }
@@ -198,11 +157,7 @@ pub fn fit_station_curvature(
         }
     };
 
-    if (fit.kappa() * seg_len).abs() <= 1.0e-6 {
-        CurvatureFit::Straight
-    } else {
-        fit
-    }
+    if (fit.kappa() * seg_len).abs() <= 1.0e-6 { CurvatureFit::Straight } else { fit }
 }
 
 fn fit_circle(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> CurvatureFit {
@@ -227,11 +182,7 @@ fn fit_circle(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> CurvatureFit {
         return CurvatureFit::Straight;
     }
     let kappa = if x_c < 0.0 { 1.0 / radius } else { -1.0 / radius };
-    CurvatureFit::Circle {
-        center_xz: [x_c, z_c],
-        radius,
-        kappa,
-    }
+    CurvatureFit::Circle { center_xz: [x_c, z_c], radius, kappa }
 }
 
 fn fit_quadratic(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> CurvatureFit {
@@ -248,10 +199,7 @@ fn fit_quadratic(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> CurvatureFit {
     let b = (x1 - x2 + a * (z2 * z2 - z1 * z1)) / d12;
     let c = x1 - a * z1 * z1 - b * z1;
     let kappa = -2.0 * a / (1.0 + b * b).powf(1.5);
-    CurvatureFit::QuadraticPoly {
-        coeffs: [a, b, c],
-        kappa,
-    }
+    CurvatureFit::QuadraticPoly { coeffs: [a, b, c], kappa }
 }
 
 fn fit_quartic(pts: &[[f64; 2]]) -> CurvatureFit {
@@ -272,10 +220,7 @@ fn fit_quartic(pts: &[[f64; 2]]) -> CurvatureFit {
     };
     let [e, d, c, b_coef, a_coef] = sol;
     let kappa = -2.0 * c / (1.0 + d * d).powf(1.5);
-    CurvatureFit::QuarticPoly {
-        coeffs: [a_coef, b_coef, c, d, e],
-        kappa,
-    }
+    CurvatureFit::QuarticPoly { coeffs: [a_coef, b_coef, c, d, e], kappa }
 }
 
 fn solve_5x5_pivoted(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
@@ -301,12 +246,15 @@ fn solve_5x5_pivoted(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> 
         if diag.abs() <= 1e-20 {
             return None;
         }
-        for i in (k + 1)..5 {
-            let factor = a[i][k] / diag;
-            for j in (k + 1)..5 {
-                a[i][j] -= factor * a[k][j];
+        let (head, tail) = a.split_at_mut(k + 1);
+        let pivot_row_vals = &head[k];
+        let bk = b[k];
+        for (row, bi) in tail.iter_mut().zip(&mut b[(k + 1)..]) {
+            let factor = row[k] / diag;
+            for (aij, &akj) in row[(k + 1)..].iter_mut().zip(&pivot_row_vals[(k + 1)..]) {
+                *aij -= factor * akj;
             }
-            b[i] -= factor * b[k];
+            *bi -= factor * bk;
         }
     }
 
@@ -325,12 +273,7 @@ fn solve_5x5_pivoted(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> 
 }
 
 /// Compute crack-front tangential strain `e_33` over `active_segments` (`di1dsf.f::di_calc_e33`).
-pub fn compute_e33(
-    ctx: &FractureContext,
-    cache: &DomainSubsetCache,
-    front: &CrackFront,
-    active_segments: &[usize],
-) -> Result<f64> {
+pub fn compute_e33(ctx: &FractureContext, cache: &DomainSubsetCache, front: &CrackFront, active_segments: &[usize]) -> Result<f64> {
     if active_segments.is_empty() {
         return Ok(0.0);
     }
@@ -392,18 +335,11 @@ mod tests {
     #[test]
     fn circle_radius_and_straight_guard() {
         let r = 100.0_f64;
-        let pts: Vec<[f64; 2]> = [-0.1_f64, 0.0, 0.1]
-            .into_iter()
-            .map(|theta| [r * (theta.cos() - 1.0), r * theta.sin()])
-            .collect();
+        let pts: Vec<[f64; 2]> = [-0.1_f64, 0.0, 0.1].into_iter().map(|theta| [r * (theta.cos() - 1.0), r * theta.sin()]).collect();
         let fit = fit_station_curvature(&pts, 10.0, CurvatureMode::Circular);
         assert!((fit.kappa() - 1.0 / r).abs() < 1e-12);
 
-        let straight = fit_station_curvature(
-            &[[0.0, -1.0], [0.0, 0.0], [0.0, 1.0]],
-            1.0,
-            CurvatureMode::Auto,
-        );
+        let straight = fit_station_curvature(&[[0.0, -1.0], [0.0, 0.0], [0.0, 1.0]], 1.0, CurvatureMode::Auto);
         assert_eq!(straight, CurvatureFit::Straight);
 
         // 5-point slice where inner 3 points lie on R=100 circle, outer 2 are perturbed.

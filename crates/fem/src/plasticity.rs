@@ -343,10 +343,8 @@ impl J2 {
         let plastic_work = match flow {
             Flow::Linear { y0, h, kinematic: false } => (*y0 + *h * (eps_p0 + 0.5 * de)) * de,
             Flow::Linear { y0, h, kinematic: true } => {
-                let alpha_dot_n = alpha_n[0] * n[0]
-                    + alpha_n[1] * n[1]
-                    + alpha_n[2] * n[2]
-                    + 2.0 * (alpha_n[3] * n[3] + alpha_n[4] * n[4] + alpha_n[5] * n[5]);
+                let alpha_dot_n =
+                    alpha_n[0] * n[0] + alpha_n[1] * n[1] + alpha_n[2] * n[2] + 2.0 * (alpha_n[3] * n[3] + alpha_n[4] * n[4] + alpha_n[5] * n[5]);
                 (*y0 + (1.5f64).sqrt() * alpha_dot_n + 0.5 * *h * de) * de
             }
             Flow::Table(points) => table_integral(points, eps_p0, eps_p0 + de),

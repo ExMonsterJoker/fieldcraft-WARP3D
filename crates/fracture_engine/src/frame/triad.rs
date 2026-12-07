@@ -28,11 +28,10 @@ impl AdvanceHint {
         match self {
             Self::Direction(d) => Ok(*d),
             Self::AwayFromPoint(center) => Ok(sub(origin, *center)),
-            Self::PerStation(list) => list.get(station_idx).copied().ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "AdvanceHint::PerStation missing entry for station {station_idx}"
-                ))
-            }),
+            Self::PerStation(list) => list
+                .get(station_idx)
+                .copied()
+                .ok_or_else(|| FractureError::InvalidInput(format!("AdvanceHint::PerStation missing entry for station {station_idx}"))),
         }
     }
 }
@@ -51,41 +50,22 @@ pub struct LocalTriad {
 impl LocalTriad {
     /// Construct a right-handed orthonormal triad from crack-plane normal `x2_raw`,
     /// front tangent `t_raw`, and advance hint `hint_vec`.
-    pub fn from_normal_and_tangent(
-        origin: [f64; 3],
-        x2_raw: [f64; 3],
-        t_raw: [f64; 3],
-        hint_vec: [f64; 3],
-    ) -> Result<Self> {
-        let x2 = unit(x2_raw).ok_or_else(|| {
-            FractureError::InvalidInput("crack_plane_normal must be non-zero".to_string())
-        })?;
+    pub fn from_normal_and_tangent(origin: [f64; 3], x2_raw: [f64; 3], t_raw: [f64; 3], hint_vec: [f64; 3]) -> Result<Self> {
+        let x2 = unit(x2_raw).ok_or_else(|| FractureError::InvalidInput("crack_plane_normal must be non-zero".to_string()))?;
 
         let proj = dot(t_raw, x2);
-        let t_perp = [
-            t_raw[0] - proj * x2[0],
-            t_raw[1] - proj * x2[1],
-            t_raw[2] - proj * x2[2],
-        ];
-        let mut x3 = unit(t_perp).ok_or_else(|| {
-            FractureError::DegenerateFront(
-                "crack-front tangent is parallel to crack_plane_normal".to_string(),
-            )
-        })?;
+        let t_perp = [t_raw[0] - proj * x2[0], t_raw[1] - proj * x2[1], t_raw[2] - proj * x2[2]];
+        let mut x3 =
+            unit(t_perp).ok_or_else(|| FractureError::DegenerateFront("crack-front tangent is parallel to crack_plane_normal".to_string()))?;
 
-        let mut x1 = unit(cross(x2, x3)).ok_or_else(|| {
-            FractureError::DegenerateFront("failed to construct orthogonal X_1 axis".to_string())
-        })?;
+        let mut x1 = unit(cross(x2, x3)).ok_or_else(|| FractureError::DegenerateFront("failed to construct orthogonal X_1 axis".to_string()))?;
 
         if dot(x1, hint_vec) < 0.0 {
             x1 = [-x1[0], -x1[1], -x1[2]];
             x3 = [-x3[0], -x3[1], -x3[2]];
         }
 
-        Ok(Self {
-            origin,
-            axes: [x1, x2, x3],
-        })
+        Ok(Self { origin, axes: [x1, x2, x3] })
     }
 
     /// Transform a global coordinate to local `(X_1, X_2, X_3)` coordinates relative to `origin`.
@@ -129,11 +109,7 @@ pub fn compute_station_tangent(
     if let Some(overrides) = tangent_override
         && let Some(&t) = overrides.get(&front_idx)
     {
-        return unit(t).ok_or_else(|| {
-            FractureError::DegenerateFront(format!(
-                "tangent_override for station {front_idx} is zero or non-finite"
-            ))
-        });
+        return unit(t).ok_or_else(|| FractureError::DegenerateFront(format!("tangent_override for station {front_idx} is zero or non-finite")));
     }
 
     let n = front.front_nodes.len();
@@ -169,18 +145,12 @@ pub fn compute_station_tangent(
                 let idx = front.segment_node_indices(seg);
                 let p0 = ctx.node_coords(front.front_nodes[idx[0]])?;
                 let p2 = ctx.node_coords(front.front_nodes[idx[2]])?;
-                return unit(sub(p2, p0)).ok_or_else(|| {
-                    FractureError::DegenerateFront("degenerate quadratic front segment".to_string())
-                });
+                return unit(sub(p2, p0)).ok_or_else(|| FractureError::DegenerateFront("degenerate quadratic front segment".to_string()));
             }
 
             let mut tangents = Vec::new();
             if front.closed_loop || front_idx > 0 {
-                let prev_seg = if front_idx == 0 {
-                    n_seg - 1
-                } else {
-                    (front_idx / 2) - 1
-                };
+                let prev_seg = if front_idx == 0 { n_seg - 1 } else { (front_idx / 2) - 1 };
                 let idx = front.segment_node_indices(prev_seg);
                 let t = quad_segment_tangent(ctx, front, &idx, 1.0)?;
                 tangents.push(t);
@@ -196,27 +166,18 @@ pub fn compute_station_tangent(
     }
 }
 
-fn quad_segment_tangent(
-    ctx: &FractureContext,
-    front: &CrackFront,
-    idx: &[usize],
-    xi: f64,
-) -> Result<[f64; 3]> {
+fn quad_segment_tangent(ctx: &FractureContext, front: &CrackFront, idx: &[usize], xi: f64) -> Result<[f64; 3]> {
     let p0 = ctx.node_coords(front.front_nodes[idx[0]])?;
     let p1 = ctx.node_coords(front.front_nodes[idx[1]])?;
     let p2 = ctx.node_coords(front.front_nodes[idx[2]])?;
     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
     let dx = [0, 1, 2].map(|c| dsf[0] * p0[c] + dsf[1] * p1[c] + dsf[2] * p2[c]);
-    unit(dx).ok_or_else(|| {
-        FractureError::DegenerateFront("degenerate quadratic front segment tangent".to_string())
-    })
+    unit(dx).ok_or_else(|| FractureError::DegenerateFront("degenerate quadratic front segment tangent".to_string()))
 }
 
 fn average_unit_tangents(tangents: &[[f64; 3]]) -> Result<[f64; 3]> {
     if tangents.is_empty() {
-        return Err(FractureError::DegenerateFront(
-            "no valid front segments for tangent".to_string(),
-        ));
+        return Err(FractureError::DegenerateFront("no valid front segments for tangent".to_string()));
     }
     let mut sum = [0.0_f64; 3];
     for t in tangents {
@@ -224,9 +185,7 @@ fn average_unit_tangents(tangents: &[[f64; 3]]) -> Result<[f64; 3]> {
         sum[1] += t[1];
         sum[2] += t[2];
     }
-    unit(sum).ok_or_else(|| {
-        FractureError::DegenerateFront("opposing front tangents cancel to zero".to_string())
-    })
+    unit(sum).ok_or_else(|| FractureError::DegenerateFront("opposing front tangents cancel to zero".to_string()))
 }
 
 #[cfg(test)]
@@ -235,12 +194,7 @@ mod tests {
 
     #[test]
     fn triad_right_handed_and_voigt_round_trip() -> Result<()> {
-        let triad = LocalTriad::from_normal_and_tangent(
-            [1.0, 2.0, 3.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [-1.0, 0.0, 0.0],
-        )?;
+        let triad = LocalTriad::from_normal_and_tangent([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0])?;
         // Hint is -X, so X1 should point along -X, X2 fixed +Y, X3 flipped to -Z
         assert!((triad.axes[0][0] + 1.0).abs() < 1e-14);
         assert!((triad.axes[1][1] - 1.0).abs() < 1e-14);
@@ -261,17 +215,8 @@ mod tests {
 
     #[test]
     fn triad_mat3_to_local_preserves_nonsymmetry() -> Result<()> {
-        let triad = LocalTriad::from_normal_and_tangent(
-            [0.0, 0.0, 0.0],
-            [0.3, 0.9, -0.2],
-            [0.5, 0.1, 0.8],
-            [0.7, -0.3, 0.2],
-        )?;
-        let m_global: Mat3 = [
-            [10.0, 25.0, -3.0],
-            [-7.0, 4.0, 12.0],
-            [8.0, -15.0, 6.0],
-        ];
+        let triad = LocalTriad::from_normal_and_tangent([0.0, 0.0, 0.0], [0.3, 0.9, -0.2], [0.5, 0.1, 0.8], [0.7, -0.3, 0.2])?;
+        let m_global: Mat3 = [[10.0, 25.0, -3.0], [-7.0, 4.0, 12.0], [8.0, -15.0, 6.0]];
         let m_loc = triad.mat3_to_local(&m_global);
         // Non-symmetry preserved
         assert!((m_loc[0][1] - m_loc[1][0]).abs() > 1.0);

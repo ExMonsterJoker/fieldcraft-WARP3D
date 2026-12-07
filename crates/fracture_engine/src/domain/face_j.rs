@@ -27,9 +27,7 @@ pub fn face_to_hex_xi(face_idx: usize, xi_f: f64, eta_f: f64) -> Result<[f64; 3]
         3 => Ok([1.0, xi_f, eta_f]),
         4 => Ok([-xi_f, 1.0, eta_f]),
         5 => Ok([-1.0, -xi_f, eta_f]),
-        _ => Err(FractureError::InvalidInput(format!(
-            "hexahedron face_idx {face_idx} out of range 0..6"
-        ))),
+        _ => Err(FractureError::InvalidInput(format!("hexahedron face_idx {face_idx} out of range 0..6"))),
     }
 }
 
@@ -60,9 +58,8 @@ pub fn evaluate_small_strain_j_face_bar(
         let Some(face_indices) = crack_faces_by_elem.get(&elem_label) else {
             continue;
         };
-        let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("ring plan references missing element {elem_label}"))
-        })?;
+        let entry =
+            ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("ring plan references missing element {elem_label}")))?;
 
         let n_nodes = entry.nodes.len();
         let mut xyz_glob = Vec::with_capacity(n_nodes);
@@ -72,21 +69,12 @@ pub fn evaluate_small_strain_j_face_bar(
             let p_g = ctx.node_coords(n)?;
             xyz_glob.push(p_g);
             xyz_local.push(triad.point_to_local(p_g));
-            let u_g = cache.displacement(n).ok_or_else(|| {
-                FractureError::InvalidInput(format!("cache missing displacement for node {n}"))
-            })?;
+            let u_g = cache.displacement(n).ok_or_else(|| FractureError::InvalidInput(format!("cache missing displacement for node {n}")))?;
             u_local.push(triad.vector_to_local(u_g));
         }
 
         let is_ring1 = ring1_elements.contains(&elem_label);
-        let q_elem = element_q_values(
-            entry,
-            &xyz_local,
-            ring_plan,
-            front,
-            is_ring1,
-            front_q_order,
-        );
+        let q_elem = element_q_values(entry, &xyz_local, ring_plan, front, is_ring1, front_q_order);
 
         let ave_x2 = xyz_local.iter().map(|p| p[1]).sum::<f64>() / (n_nodes as f64);
 
@@ -97,12 +85,11 @@ pub fn evaluate_small_strain_j_face_bar(
                 continue;
             }
 
-            let local_face = entry.kind.faces().get(cf.face_idx).ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "face index {} out of range for element {elem_label}",
-                    cf.face_idx
-                ))
-            })?;
+            let local_face = entry
+                .kind
+                .faces()
+                .get(cf.face_idx)
+                .ok_or_else(|| FractureError::InvalidInput(format!("face index {} out of range for element {elem_label}", cf.face_idx)))?;
 
             let q_face: Vec<f64> = local_face.iter().map(|&li| q_elem[li]).collect();
             if q_face.iter().all(|&qv| qv.abs() <= 1e-15) {
@@ -119,12 +106,7 @@ pub fn evaluate_small_strain_j_face_bar(
                     let mut t_xi_g = [0.0_f64; 3];
                     let mut t_eta_g = [0.0_f64; 3];
                     let mut gp_q = 0.0_f64;
-                    for (i, ((&p, &ni), (&dxi_i, &deta_i))) in face_xyz_g
-                        .iter()
-                        .zip(&n_f)
-                        .zip(dxi_f.iter().zip(&deta_f))
-                        .enumerate()
-                    {
+                    for (i, ((&p, &ni), (&dxi_i, &deta_i))) in face_xyz_g.iter().zip(&n_f).zip(dxi_f.iter().zip(&deta_f)).enumerate() {
                         gp_q += ni * q_face[i];
                         for k in 0..3 {
                             xyz_g[k] += ni * p[k];
@@ -143,9 +125,7 @@ pub fn evaluate_small_strain_j_face_bar(
                     }
                     let n_hat_g = cross_g.map(|c| c / area_jac);
                     let n_hat_l = triad.vector_to_local(n_hat_g);
-                    if n_hat_l[1].abs() < 1.0e-6
-                        || (ave_x2.abs() > 1.0e-12 && ave_x2 * n_hat_l[1] >= 0.0)
-                    {
+                    if n_hat_l[1].abs() < 1.0e-6 || (ave_x2.abs() > 1.0e-12 && ave_x2 * n_hat_l[1] >= 0.0) {
                         return Err(FractureError::InvalidInput(format!(
                             "inverted or non-crack-plane outward normal {:?} on element {elem_label} face {} (ave_x2={ave_x2:.3e})",
                             n_hat_l, cf.face_idx
@@ -160,9 +140,7 @@ pub fn evaluate_small_strain_j_face_bar(
                         ElementKind::Hex8 => hex8(xi_3d),
                         ElementKind::Hex20 => hex20(xi_3d),
                         other => {
-                            return Err(FractureError::InvalidInput(format!(
-                                "unsupported element kind {other:?}"
-                            )));
+                            return Err(FractureError::InvalidInput(format!("unsupported element kind {other:?}")));
                         }
                     };
 
@@ -175,29 +153,24 @@ pub fn evaluate_small_strain_j_face_bar(
                         }
                     }
                     let Some((jac_inv, det_j)) = inverse3(&jac) else {
-                        return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                            format!("singular Jacobian in element {elem_label}"),
-                        )));
+                        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
                     };
                     if det_j <= 0.0 {
-                        return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                            format!("non-positive det(J)={det_j:.3e} in element {elem_label}"),
-                        )));
+                        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+                            "non-positive det(J)={det_j:.3e} in element {elem_label}"
+                        ))));
                     }
 
                     let mut du_dx1 = [0.0_f64; 3];
                     let mut du_dx3 = [0.0_f64; 3];
                     for (a, &dn) in shape.derivatives().iter().enumerate() {
-                        let dn_dx0 =
-                            dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
+                        let dn_dx0 = dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
                         du_dx1[0] += dn_dx0 * u_local[a][0];
                         du_dx1[1] += dn_dx0 * u_local[a][1];
                         du_dx1[2] += dn_dx0 * u_local[a][2];
 
                         if !matches!(curvature, CurvatureFit::Straight) {
-                            let dn_dx2 = dn[0] * jac_inv[0][2]
-                                + dn[1] * jac_inv[1][2]
-                                + dn[2] * jac_inv[2][2];
+                            let dn_dx2 = dn[0] * jac_inv[0][2] + dn[1] * jac_inv[1][2] + dn[2] * jac_inv[2][2];
                             du_dx3[0] += dn_dx2 * u_local[a][0];
                             du_dx3[1] += dn_dx2 * u_local[a][1];
                             du_dx3[2] += dn_dx2 * u_local[a][2];
@@ -245,16 +218,7 @@ mod tests {
                 node_xi[mid][k] = 0.5 * (node_xi[a][k] + node_xi[b][k]);
             }
         }
-        const FACE_2D: [(f64, f64); 8] = [
-            (-1.0, -1.0),
-            (1.0, -1.0),
-            (1.0, 1.0),
-            (-1.0, 1.0),
-            (0.0, -1.0),
-            (1.0, 0.0),
-            (0.0, 1.0),
-            (-1.0, 0.0),
-        ];
+        const FACE_2D: [(f64, f64); 8] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
         for (fi, local_face) in faces.iter().enumerate() {
             for (k, &node_idx) in local_face.iter().enumerate() {
                 let (xif, etaf) = FACE_2D[k];
@@ -296,22 +260,9 @@ mod tests {
         for (i, &c) in coords.iter().enumerate() {
             ctx.nodes.insert((i + 1) as u32, c);
         }
-        ctx.elements.insert(
-            1,
-            ElementEntry {
-                kind: ElementKind::Hex20,
-                nodes: (1..=20).collect(),
-                rule: Rule::Hex(3),
-                young: 200_000.0,
-                poisson: 0.3,
-            },
-        );
-        ctx.crack_faces.push(CrackFaceLoad {
-            elem_label: 1,
-            face_idx,
-            traction,
-            schedule: LoadSchedule::GlobalLoadFactor,
-        });
+        ctx.elements
+            .insert(1, ElementEntry { kind: ElementKind::Hex20, nodes: (1..=20).collect(), rule: Rule::Hex(3), young: 200_000.0, poisson: 0.3 });
+        ctx.crack_faces.push(CrackFaceLoad { elem_label: 1, face_idx, traction, schedule: LoadSchedule::GlobalLoadFactor });
         ctx
     }
 
@@ -346,27 +297,10 @@ mod tests {
             |xyz| [0.0, 0.05 * xyz[0], 0.0],
         )?;
         let cache = DomainSubsetCache::populate(&ctx, &[1], &snap)?;
-        let triad = LocalTriad::from_normal_and_tangent(
-            [0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0],
-        )?;
-        let front = CrackFront::build(
-            &ctx,
-            vec![2, 18, 6],
-            false,
-            FrontOrder::Quadratic,
-            [0.0, 1.0, 0.0],
-            SymmetryPlane::None,
-            DEFAULT_BOX_TOL_RELAT,
-        )?;
-        let ring_plan = RingPlan {
-            ring: 1,
-            elements: vec![1],
-            peak_nodes: BTreeSet::from([2, 6]),
-            zero_sheet_nodes: BTreeSet::new(),
-        };
+        let triad = LocalTriad::from_normal_and_tangent([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        let front =
+            CrackFront::build(&ctx, vec![2, 18, 6], false, FrontOrder::Quadratic, [0.0, 1.0, 0.0], SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
+        let ring_plan = RingPlan { ring: 1, elements: vec![1], peak_nodes: BTreeSet::from([2, 6]), zero_sheet_nodes: BTreeSet::new() };
         let mut by_elem = BTreeMap::new();
         by_elem.insert(1, vec![0]);
 
@@ -392,12 +326,7 @@ mod tests {
 
         // Inverted normal guard: face 4 (y = 1, outward normal +Y) on an element with ave_x2 > 0
         let ctx_bad = single_hex20_crack_face_ctx(4, TractionSpec::UniformPressure(10.0));
-        let ring_plan_bad = RingPlan {
-            ring: 1,
-            elements: vec![1],
-            peak_nodes: BTreeSet::from([3, 7]),
-            zero_sheet_nodes: BTreeSet::new(),
-        };
+        let ring_plan_bad = RingPlan { ring: 1, elements: vec![1], peak_nodes: BTreeSet::from([3, 7]), zero_sheet_nodes: BTreeSet::new() };
         let err = evaluate_small_strain_j_face_bar(
             &ctx_bad,
             &cache,

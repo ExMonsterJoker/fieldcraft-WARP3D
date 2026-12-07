@@ -96,18 +96,12 @@ struct VvReport {
 
 fn workspace_root() -> Result<PathBuf, Box<dyn Error>> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("failed to resolve workspace root from CARGO_MANIFEST_DIR")?;
+    let root = manifest_dir.parent().and_then(Path::parent).ok_or("failed to resolve workspace root from CARGO_MANIFEST_DIR")?;
     Ok(root.to_path_buf())
 }
 
 fn git_head_sha(root: &Path) -> Result<String, Box<dyn Error>> {
-    if let Ok(output) = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(root)
-        .output()
+    if let Ok(output) = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(root).output()
         && output.status.success()
     {
         let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -132,10 +126,7 @@ fn locked_fieldcraft_commit(root: &Path) -> Result<String, Box<dyn Error>> {
                 let rest = &line[idx + needle.len()..];
                 let sha = rest.trim_end_matches('"').trim();
                 if !sha.starts_with(PINNED_FIELDCRAFT_REV) {
-                    return Err(format!(
-                        "Cargo.lock fieldcraft-WARP3D commit `{sha}` does not start with `{PINNED_FIELDCRAFT_REV}`"
-                    )
-                    .into());
+                    return Err(format!("Cargo.lock fieldcraft-WARP3D commit `{sha}` does not start with `{PINNED_FIELDCRAFT_REV}`").into());
                 }
                 return Ok(sha.to_string());
             }
@@ -153,14 +144,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn verify_inventory(
-    root: &Path,
-    manifest_rel: &str,
-) -> Result<FixtureInventory, Box<dyn Error>> {
+fn verify_inventory(root: &Path, manifest_rel: &str) -> Result<FixtureInventory, Box<dyn Error>> {
     let manifest_abs = root.join(manifest_rel);
-    let dir = manifest_abs
-        .parent()
-        .ok_or_else(|| format!("manifest `{manifest_rel}` has no parent directory"))?;
+    let dir = manifest_abs.parent().ok_or_else(|| format!("manifest `{manifest_rel}` has no parent directory"))?;
     let raw = fs::read_to_string(&manifest_abs)?;
     let manifest: FixtureManifest = serde_json::from_str(&raw)?;
 
@@ -171,30 +157,18 @@ fn verify_inventory(
     for entry in &manifest.entries {
         let file_abs = dir.join(&entry.path);
         if !file_abs.is_file() {
-            return Err(format!(
-                "missing fixture `{}` referenced by `{manifest_rel}`",
-                entry.path
-            )
-            .into());
+            return Err(format!("missing fixture `{}` referenced by `{manifest_rel}`", entry.path).into());
         }
         let bytes = fs::read(&file_abs)?;
         let actual_len = bytes.len() as u64;
         if let Some(expected_len) = entry.bytes
             && actual_len != expected_len
         {
-            return Err(format!(
-                "size mismatch for `{}`: expected {expected_len} B, got {actual_len} B",
-                entry.path
-            )
-            .into());
+            return Err(format!("size mismatch for `{}`: expected {expected_len} B, got {actual_len} B", entry.path).into());
         }
         let actual_sha = sha256_hex(&bytes);
         if actual_sha != entry.sha256 {
-            return Err(format!(
-                "SHA-256 mismatch for `{}`: expected {}, got {actual_sha}",
-                entry.path, entry.sha256
-            )
-            .into());
+            return Err(format!("SHA-256 mismatch for `{}`: expected {}, got {actual_sha}", entry.path, entry.sha256).into());
         }
         manifest_paths.insert(entry.path.clone());
         total_bytes += actual_len;
@@ -210,10 +184,7 @@ fn verify_inventory(
     if let Some(max_bytes) = manifest.max_total_bytes
         && total_bytes > max_bytes
     {
-        return Err(format!(
-            "`{manifest_rel}` total bytes {total_bytes} exceed max_total_bytes {max_bytes}"
-        )
-        .into());
+        return Err(format!("`{manifest_rel}` total bytes {total_bytes} exceed max_total_bytes {max_bytes}").into());
     }
 
     // Ensure no unmanifested fixture files exist in the directory.
@@ -224,11 +195,7 @@ fn verify_inventory(
             continue;
         }
         if !manifest_paths.contains(&name) {
-            return Err(format!(
-                "unmanifested file `{name}` in `{}` (not listed in `{manifest_rel}`)",
-                dir.display()
-            )
-            .into());
+            return Err(format!("unmanifested file `{name}` in `{}` (not listed in `{manifest_rel}`)", dir.display()).into());
         }
     }
 
@@ -266,18 +233,8 @@ fn phase1b_benchmark_table() -> Vec<BenchmarkEntry> {
             test_target: "crates/fracture_engine/tests/bm01b_closed_loop.rs",
             acceptance_criteria: "< 0.5% Sneddon/Irwin K_I & Wang T_11, < 1.0% Kassir-Sih/He-Hutchinson, p_obs within +-15%",
             qualification_metrics: vec![
-                QualificationMetric {
-                    metric: "Penny 3-mesh p_obs (k1->k2)",
-                    measured: "4.325",
-                    limit: ">= 1.70",
-                    passed: true,
-                },
-                QualificationMetric {
-                    metric: "Penny 3-mesh p_obs (k2->k3)",
-                    measured: "2.674",
-                    limit: ">= 1.70",
-                    passed: true,
-                },
+                QualificationMetric { metric: "Penny 3-mesh p_obs (k1->k2)", measured: "4.325", limit: ">= 1.70", passed: true },
+                QualificationMetric { metric: "Penny 3-mesh p_obs (k2->k3)", measured: "2.674", limit: ">= 1.70", passed: true },
             ],
             mesh_fixtures: vec![
                 "bm01b_ellip_ac02",
@@ -364,11 +321,7 @@ fn phase1b_benchmark_table() -> Vec<BenchmarkEntry> {
             acceptance_criteria: "Energy consistency < 0.5%, < 1.0% Walters/Gosz-Moran, < 0.5% WARP3D, Rings 2-5 < 1.0%",
             qualification_metrics: vec![],
             mesh_fixtures: vec!["bm02_slanted_beta30", "bm02_slanted_beta45"],
-            warp3d_golden_fixtures: vec![
-                "bm02_inclined_ellip45",
-                "bm02_penny_face_press",
-                "bm02_slanted_beta45",
-            ],
+            warp3d_golden_fixtures: vec!["bm02_inclined_ellip45", "bm02_penny_face_press", "bm02_slanted_beta45"],
             doc06_category_notes: None,
             status: "PASS",
         },
@@ -407,11 +360,7 @@ fn phase1b_benchmark_table() -> Vec<BenchmarkEntry> {
             acceptance_criteria: "J_therm OFF > 15% divergence, ON Rings 2-5 < 1.0%, < 1.5% Wu & Carlsson, < 1.0% WARP3D",
             qualification_metrics: vec![],
             mesh_fixtures: vec!["bm04_cyl_circ_at025"],
-            warp3d_golden_fixtures: vec![
-                "bm04_cyl_circ_at025_thermal",
-                "bm04_secp_aw01_thermal",
-                "bm04_secp_aw02_thermal",
-            ],
+            warp3d_golden_fixtures: vec!["bm04_cyl_circ_at025_thermal", "bm04_secp_aw01_thermal", "bm04_secp_aw02_thermal"],
             doc06_category_notes: Some(
                 "DOC-06 §4.4 Cat 4 (Stage 3A): Exact Wu & Carlsson (1991) Table 7.1 targets Y_th = +0.1326, +0.0950, +0.0665 for a/W in {0.1, 0.2, 0.3}.",
             ),
@@ -456,14 +405,12 @@ fn phase1b_benchmark_table() -> Vec<BenchmarkEntry> {
             tier: "Tier 2 (calibration) / Tier 3 (EPFM & GCI)",
             test_target: "crates/fracture_engine/tests/bm06_epfm.rs",
             acceptance_criteria: "3-grid GCI_fine <= 0.3%, < 1.5% WARP3D mises, < 2.0% NUREG/CR-6317 SGC, Rings < 1.5%",
-            qualification_metrics: vec![
-                QualificationMetric {
-                    metric: "3-grid C(T) GCI_fine (a/W=0.50, n=10, L_r=1.0)",
-                    measured: "0.0196% (p=2.480)",
-                    limit: "<= 0.3000%",
-                    passed: true,
-                },
-            ],
+            qualification_metrics: vec![QualificationMetric {
+                metric: "3-grid C(T) GCI_fine (a/W=0.50, n=10, L_r=1.0)",
+                measured: "0.0196% (p=2.480)",
+                limit: "<= 0.3000%",
+                passed: true,
+            }],
             mesh_fixtures: vec![
                 "bm06_ct_aw050_gci_k2",
                 "bm06_ct_aw050_gci_k3",
@@ -496,10 +443,7 @@ fn phase1b_benchmark_table() -> Vec<BenchmarkEntry> {
             acceptance_criteria: "Far-field spread < 1.0%, K_I^2/E' & WARP3D < 1.5%, Hex8 vs Hex20 < 1.5%",
             qualification_metrics: vec![],
             mesh_fixtures: vec!["bm06a_blunt_notch_ssy"],
-            warp3d_golden_fixtures: vec![
-                "bm06a_blunt_notch_ssy_hex20",
-                "bm06a_blunt_notch_ssy_hex8",
-            ],
+            warp3d_golden_fixtures: vec!["bm06a_blunt_notch_ssy_hex20", "bm06a_blunt_notch_ssy_hex8"],
             doc06_category_notes: Some(
                 "DOC-06 §4.4 Cat 3 (Stage 3B-1): True SSY R=300,000*b0, 40 steps to K_I/(sigma_0*sqrt(b0))=80 (delta_t/b0 ~ 4.9x) to stay below WARP3D updated-Lagrangian tip inversion at Step 26/40.",
             ),
@@ -513,10 +457,7 @@ fn phase1b_benchmark_table() -> Vec<BenchmarkEntry> {
             acceptance_criteria: "Elastic K_I < 2.5% API 579-1 Table 9B.12, EPFM < 1.5% WARP3D mises, Rings < 1.5%",
             qualification_metrics: vec![],
             mesh_fixtures: vec!["bm06b_pipe_rt10_at05_ac04"],
-            warp3d_golden_fixtures: vec![
-                "bm06b_pipe_rt10_at05_ac04_n10",
-                "bm06b_pipe_rt10_at05_ac04_n5",
-            ],
+            warp3d_golden_fixtures: vec!["bm06b_pipe_rt10_at05_ac04_n10", "bm06b_pipe_rt10_at05_ac04_n5"],
             doc06_category_notes: Some(
                 "DOC-06 §4.4 Cat 3/4 (Stage 3B-2): Elastic K_I matches API 579-1 (2021) Table 9B.12 < 2.5% & WARP3D < 0.5%; API 579-A (2025) Table 6 logged as cross-check; mm02.f & a/c=1/3 deferred to Phase 5.",
             ),
@@ -525,31 +466,19 @@ fn phase1b_benchmark_table() -> Vec<BenchmarkEntry> {
     ]
 }
 
-fn validate_benchmark_fixtures(
-    benchmarks: &[BenchmarkEntry],
-    meshes: &FixtureInventory,
-    goldens: &FixtureInventory,
-) -> Result<(), Box<dyn Error>> {
+fn validate_benchmark_fixtures(benchmarks: &[BenchmarkEntry], meshes: &FixtureInventory, goldens: &FixtureInventory) -> Result<(), Box<dyn Error>> {
     let mesh_names: BTreeSet<&str> = meshes.entries.iter().map(|e| e.name.as_str()).collect();
     let golden_names: BTreeSet<&str> = goldens.entries.iter().map(|e| e.name.as_str()).collect();
 
     for bm in benchmarks {
         for name in &bm.mesh_fixtures {
             if !mesh_names.contains(name) {
-                return Err(format!(
-                    "benchmark `{}` references unknown mesh fixture `{name}`",
-                    bm.id
-                )
-                .into());
+                return Err(format!("benchmark `{}` references unknown mesh fixture `{name}`", bm.id).into());
             }
         }
         for name in &bm.warp3d_golden_fixtures {
             if !golden_names.contains(name) {
-                return Err(format!(
-                    "benchmark `{}` references unknown WARP3D golden fixture `{name}`",
-                    bm.id
-                )
-                .into());
+                return Err(format!("benchmark `{}` references unknown WARP3D golden fixture `{name}`", bm.id).into());
             }
         }
     }
@@ -561,26 +490,10 @@ fn render_markdown(report: &VvReport) -> String {
     md.push_str("# Verification & Validation Provenance Report (Phase 1B)\n\n");
     md.push_str("## 1. Provenance\n\n");
     let _ = writeln!(md, "- **Repository:** `{}`", report.provenance.repository);
-    let _ = writeln!(
-        md,
-        "- **Repository Commit:** `{}`",
-        report.provenance.repository_commit
-    );
-    let _ = writeln!(
-        md,
-        "- **Pinned `fieldcraft-WARP3D` Rev:** `{}`",
-        report.provenance.fieldcraft_warp3d_pinned_rev
-    );
-    let _ = writeln!(
-        md,
-        "- **Locked `fieldcraft-WARP3D` Commit:** `{}`",
-        report.provenance.fieldcraft_warp3d_locked_commit
-    );
-    let _ = writeln!(
-        md,
-        "- **Determinism Audit (`DOC-01 §6.4`):** {}",
-        report.provenance.deterministic_reduction_audit
-    );
+    let _ = writeln!(md, "- **Repository Commit:** `{}`", report.provenance.repository_commit);
+    let _ = writeln!(md, "- **Pinned `fieldcraft-WARP3D` Rev:** `{}`", report.provenance.fieldcraft_warp3d_pinned_rev);
+    let _ = writeln!(md, "- **Locked `fieldcraft-WARP3D` Commit:** `{}`", report.provenance.fieldcraft_warp3d_locked_commit);
+    let _ = writeln!(md, "- **Determinism Audit (`DOC-01 §6.4`):** {}", report.provenance.deterministic_reduction_audit);
     let _ = writeln!(
         md,
         "- **Mesh Fixtures Verified:** `{}` (`{} B` / `{}` B max)",
@@ -588,21 +501,14 @@ fn render_markdown(report: &VvReport) -> String {
         report.meshes.total_bytes,
         report.meshes.max_total_bytes.unwrap_or(0)
     );
-    let _ = writeln!(
-        md,
-        "- **WARP3D Golden Fixtures Verified:** `{}` (`{} B`)\n",
-        report.warp3d_golden.entry_count, report.warp3d_golden.total_bytes
-    );
+    let _ =
+        writeln!(md, "- **WARP3D Golden Fixtures Verified:** `{}` (`{} B`)\n", report.warp3d_golden.entry_count, report.warp3d_golden.total_bytes);
 
     md.push_str("## 2. Phase 1B Benchmark Matrix (`BM-01a`–`BM-06b`)\n\n");
     md.push_str("| ID | Title | Tier | Acceptance Criteria | Status |\n");
     md.push_str("| :--- | :--- | :--- | :--- | :--- |\n");
     for bm in &report.phase1b_benchmarks {
-        let _ = writeln!(
-            md,
-            "| `{}` | {} | {} | {} | **{}** |",
-            bm.id, bm.title, bm.tier, bm.acceptance_criteria, bm.status
-        );
+        let _ = writeln!(md, "| `{}` | {} | {} | {} | **{}** |", bm.id, bm.title, bm.tier, bm.acceptance_criteria, bm.status);
     }
 
     md.push_str("\n## 3. Mesh Qualification Metrics (`GCI` & `p_obs`)\n\n");
@@ -611,11 +517,7 @@ fn render_markdown(report: &VvReport) -> String {
     for bm in &report.phase1b_benchmarks {
         for q in &bm.qualification_metrics {
             let status = if q.passed { "PASS" } else { "FAIL" };
-            let _ = writeln!(
-                md,
-                "| `{}` | {} | `{}` | `{}` | **{}** |",
-                bm.id, q.metric, q.measured, q.limit, status
-            );
+            let _ = writeln!(md, "| `{}` | {} | `{}` | `{}` | **{}** |", bm.id, q.metric, q.measured, q.limit, status);
         }
     }
 
@@ -630,24 +532,14 @@ fn render_markdown(report: &VvReport) -> String {
     md.push_str("| Name | Path | Bytes | SHA-256 |\n");
     md.push_str("| :--- | :--- | ---: | :--- |\n");
     for f in &report.meshes.entries {
-        let _ = writeln!(
-            md,
-            "| `{}` | `{}` | {} | `{}` |",
-            f.name, f.path, f.bytes, f.sha256
-        );
+        let _ = writeln!(md, "| `{}` | `{}` | {} | `{}` |", f.name, f.path, f.bytes, f.sha256);
     }
 
-    md.push_str(
-        "\n## 6. Checked-In WARP3D Golden Fixtures (`crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json`)\n\n",
-    );
+    md.push_str("\n## 6. Checked-In WARP3D Golden Fixtures (`crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json`)\n\n");
     md.push_str("| Name | Path | Bytes | SHA-256 |\n");
     md.push_str("| :--- | :--- | ---: | :--- |\n");
     for f in &report.warp3d_golden.entries {
-        let _ = writeln!(
-            md,
-            "| `{}` | `{}` | {} | `{}` |",
-            f.name, f.path, f.bytes, f.sha256
-        );
+        let _ = writeln!(md, "| `{}` | `{}` | {} | `{}` |", f.name, f.path, f.bytes, f.sha256);
     }
 
     md

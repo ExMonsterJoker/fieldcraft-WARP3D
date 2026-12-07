@@ -27,9 +27,7 @@ impl ElementEntry {
             (ElementKind::Hex8, Rule::Hex(2)) => Ok(8),
             (ElementKind::Hex20, Rule::Hex(2)) => Ok(8),
             (ElementKind::Hex20, Rule::Hex(3)) => Ok(27),
-            (kind, rule) => Err(FractureError::InvalidInput(format!(
-                "unsupported element/rule pair: {kind:?} with {rule:?}"
-            ))),
+            (kind, rule) => Err(FractureError::InvalidInput(format!("unsupported element/rule pair: {kind:?} with {rule:?}"))),
         }
     }
 }
@@ -68,11 +66,7 @@ impl FaceTractionField {
         match self {
             Self::Pressure(p_fn) => {
                 let p = p_fn(xyz);
-                [
-                    -p * outward_normal[0],
-                    -p * outward_normal[1],
-                    -p * outward_normal[2],
-                ]
+                [-p * outward_normal[0], -p * outward_normal[1], -p * outward_normal[2]]
             }
             Self::Traction(t_fn) => t_fn(xyz),
         }
@@ -94,11 +88,7 @@ impl TractionSpec {
     /// Evaluate the unscaled global traction vector at `xyz` given the unit outward normal.
     pub fn evaluate_traction(&self, xyz: [f64; 3], outward_normal: [f64; 3]) -> [f64; 3] {
         match self {
-            Self::UniformPressure(p) => [
-                -*p * outward_normal[0],
-                -*p * outward_normal[1],
-                -*p * outward_normal[2],
-            ],
+            Self::UniformPressure(p) => [-*p * outward_normal[0], -*p * outward_normal[1], -*p * outward_normal[2]],
             Self::UniformTraction(t) => *t,
             Self::Field(field) => field.evaluate_traction(xyz, outward_normal),
         }
@@ -168,9 +158,7 @@ impl FractureContext {
     pub fn validate(&self) -> Result<()> {
         for (&node_label, xyz) in &self.nodes {
             if xyz.iter().any(|c| !c.is_finite()) {
-                return Err(FractureError::InvalidInput(format!(
-                    "node {node_label} has non-finite coordinates"
-                )));
+                return Err(FractureError::InvalidInput(format!("node {node_label} has non-finite coordinates")));
             }
         }
 
@@ -190,33 +178,23 @@ impl FractureContext {
             }
             for &n in &entry.nodes {
                 if !self.nodes.contains_key(&n) {
-                    return Err(FractureError::InvalidInput(format!(
-                        "element {elem_label} references missing node {n}"
-                    )));
+                    return Err(FractureError::InvalidInput(format!("element {elem_label} references missing node {n}")));
                 }
             }
             let _ = entry.expected_gp_count()?;
             if !entry.young.is_finite() || entry.young <= 0.0 {
-                return Err(FractureError::InvalidInput(format!(
-                    "element {elem_label} has invalid Young's modulus {}",
-                    entry.young
-                )));
+                return Err(FractureError::InvalidInput(format!("element {elem_label} has invalid Young's modulus {}", entry.young)));
             }
             if !entry.poisson.is_finite() || entry.poisson <= -1.0 || entry.poisson >= 0.5 {
-                return Err(FractureError::InvalidInput(format!(
-                    "element {elem_label} has invalid Poisson's ratio {}",
-                    entry.poisson
-                )));
+                return Err(FractureError::InvalidInput(format!("element {elem_label} has invalid Poisson's ratio {}", entry.poisson)));
             }
         }
 
         for cf in &self.crack_faces {
-            let entry = self.elements.get(&cf.elem_label).ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "crack face references missing element {}",
-                    cf.elem_label
-                ))
-            })?;
+            let entry = self
+                .elements
+                .get(&cf.elem_label)
+                .ok_or_else(|| FractureError::InvalidInput(format!("crack face references missing element {}", cf.elem_label)))?;
             let face_count = entry.kind.faces().len();
             if cf.face_idx >= face_count {
                 return Err(FractureError::InvalidInput(format!(
@@ -231,30 +209,23 @@ impl FractureContext {
 
     /// Look up nodal coordinates by node label.
     pub fn node_coords(&self, node_label: u32) -> Result<[f64; 3]> {
-        self.nodes.get(&node_label).copied().ok_or_else(|| {
-            FractureError::InvalidInput(format!("missing node {node_label}"))
-        })
+        self.nodes.get(&node_label).copied().ok_or_else(|| FractureError::InvalidInput(format!("missing node {node_label}")))
     }
 
     /// Return the global node labels for face `face_idx` (0-based) of `elem_label`.
     pub fn element_face_nodes(&self, elem_label: u32, face_idx: usize) -> Result<Vec<u32>> {
-        let entry = self.elements.get(&elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("missing element {elem_label}"))
-        })?;
+        let entry = self.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("missing element {elem_label}")))?;
         let faces = entry.kind.faces();
-        let local_indices = faces.get(face_idx).ok_or_else(|| {
-            FractureError::InvalidInput(format!(
-                "face index {face_idx} out of range for element {elem_label}"
-            ))
-        })?;
+        let local_indices =
+            faces.get(face_idx).ok_or_else(|| FractureError::InvalidInput(format!("face index {face_idx} out of range for element {elem_label}")))?;
         local_indices
             .iter()
             .map(|&idx| {
-                entry.nodes.get(idx).copied().ok_or_else(|| {
-                    FractureError::InvalidInput(format!(
-                        "local face node index {idx} out of range for element {elem_label}"
-                    ))
-                })
+                entry
+                    .nodes
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| FractureError::InvalidInput(format!("local face node index {idx} out of range for element {elem_label}")))
             })
             .collect()
     }
@@ -282,29 +253,18 @@ pub struct DomainSubsetCache {
 
 impl DomainSubsetCache {
     /// Populate the cache in sorted `elem_label` order, querying each unique element and node once.
-    pub fn populate(
-        ctx: &FractureContext,
-        halo_elements: &[u32],
-        snap: &dyn GaussPointSnapshot,
-    ) -> Result<Self> {
+    pub fn populate(ctx: &FractureContext, halo_elements: &[u32], snap: &dyn GaussPointSnapshot) -> Result<Self> {
         let unique_elements: BTreeSet<u32> = halo_elements.iter().copied().collect();
         let mut gauss_points = BTreeMap::new();
         let mut unique_nodes = BTreeSet::new();
 
         for elem_label in unique_elements {
-            let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "halo references missing element {elem_label}"
-                ))
-            })?;
+            let entry =
+                ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("halo references missing element {elem_label}")))?;
             let expected = entry.expected_gp_count()?;
             let pts = snap.element_gauss_points(elem_label)?;
             if pts.len() != expected {
-                return Err(FractureError::RulePointCountMismatch {
-                    elem_label,
-                    expected,
-                    actual: pts.len(),
-                });
+                return Err(FractureError::RulePointCountMismatch { elem_label, expected, actual: pts.len() });
             }
             gauss_points.insert(elem_label, pts);
             for &node_label in &entry.nodes {
@@ -314,20 +274,13 @@ impl DomainSubsetCache {
 
         let mut displacements = BTreeMap::new();
         for node_label in unique_nodes {
-            let u = snap.node_displacement(node_label).ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "snapshot missing displacement for halo node {node_label}"
-                ))
-            })?;
+            let u = snap
+                .node_displacement(node_label)
+                .ok_or_else(|| FractureError::InvalidInput(format!("snapshot missing displacement for halo node {node_label}")))?;
             displacements.insert(node_label, u);
         }
 
-        Ok(Self {
-            load_factor: snap.load_factor(),
-            increment: snap.increment(),
-            gauss_points,
-            displacements,
-        })
+        Ok(Self { load_factor: snap.load_factor(), increment: snap.increment(), gauss_points, displacements })
     }
 
     pub fn load_factor(&self) -> f64 {

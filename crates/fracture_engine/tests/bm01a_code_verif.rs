@@ -7,15 +7,11 @@ use std::collections::BTreeMap;
 use fem::quadrature::Rule;
 use fem::shape::{hex8, hex20};
 use fem::snapshot::{GaussPointData, GaussPointSnapshot};
-use fracture_engine::domain::{
-    eval_element_scalar_dx1, eval_element_voigt6_dx1, extrapolate_scalar_halo,
-    extrapolate_voigt6_halo,
-};
+use fracture_engine::domain::{eval_element_scalar_dx1, eval_element_voigt6_dx1, extrapolate_scalar_halo, extrapolate_voigt6_halo};
 use fracture_engine::{
-    AdvanceHint, AnalyticalSnapshot, CrackFaceLoad, CurvatureMode, DEFAULT_BOX_TOL_RELAT,
-    DomainConfig, ElementEntry, FractureContext, FractureError, FrontOrder, InteractionOutcome,
-    KinematicsMode, LoadSchedule, LocalTriad, PlaneConstraint, PreparedDomain, QProfile,
-    ResidualFormulation, StepMetadata, SymmetryPlane, TractionSpec,
+    AdvanceHint, AnalyticalSnapshot, CrackFaceLoad, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, ElementEntry, FractureContext, FractureError,
+    FrontOrder, InteractionOutcome, KinematicsMode, LoadSchedule, LocalTriad, PlaneConstraint, PreparedDomain, QProfile, ResidualFormulation,
+    StepMetadata, SymmetryPlane, TractionSpec,
 };
 use model::ElementKind;
 
@@ -23,11 +19,7 @@ const E: f64 = 200_000.0;
 const NU: f64 = 0.3;
 
 fn rotation_matrix_euler(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> [[f64; 3]; 3] {
-    let (ax, ay, az) = (
-        rx_deg.to_radians(),
-        ry_deg.to_radians(),
-        rz_deg.to_radians(),
-    );
+    let (ax, ay, az) = (rx_deg.to_radians(), ry_deg.to_radians(), rz_deg.to_radians());
     let (sx, cx) = ax.sin_cos();
     let (sy, cy) = ay.sin_cos();
     let (sz, cz) = az.sin_cos();
@@ -49,13 +41,7 @@ fn rotate_voigt_stress(r: &[[f64; 3]; 3], s: &[f64; 6]) -> [f64; 6] {
 /// in local crack-front coordinates `(r, theta)` for `(K_I, K_II, K_III)`.
 ///
 /// Units: `K` in `MPa*sqrt(mm)` (so `J` is in `MPa*mm = N/mm`), `E` in `MPa`.
-fn williams_local(
-    r: f64,
-    theta: f64,
-    k_i: f64,
-    k_ii: f64,
-    k_iii: f64,
-) -> ([f64; 3], [f64; 6], f64) {
+fn williams_local(r: f64, theta: f64, k_i: f64, k_ii: f64, k_iii: f64) -> ([f64; 3], [f64; 6], f64) {
     let mu = E / (2.0 * (1.0 + NU));
     let kappa = 3.0 - 4.0 * NU; // plane strain
     let sqrt_2pi_r = (2.0 * std::f64::consts::PI * r).sqrt();
@@ -66,21 +52,14 @@ fn williams_local(
     let (s32, c32) = (1.5 * theta).sin_cos();
 
     // Displacements
-    let u1 = (sqrt_r_2pi / (2.0 * mu))
-        * (k_i * ct2 * (kappa - 1.0 + 2.0 * st2 * st2)
-            + k_ii * st2 * (kappa + 1.0 + 2.0 * ct2 * ct2));
-    let u2 = (sqrt_r_2pi / (2.0 * mu))
-        * (k_i * st2 * (kappa + 1.0 - 2.0 * ct2 * ct2)
-            - k_ii * ct2 * (kappa - 1.0 - 2.0 * st2 * st2));
+    let u1 = (sqrt_r_2pi / (2.0 * mu)) * (k_i * ct2 * (kappa - 1.0 + 2.0 * st2 * st2) + k_ii * st2 * (kappa + 1.0 + 2.0 * ct2 * ct2));
+    let u2 = (sqrt_r_2pi / (2.0 * mu)) * (k_i * st2 * (kappa + 1.0 - 2.0 * ct2 * ct2) - k_ii * ct2 * (kappa - 1.0 - 2.0 * st2 * st2));
     let u3 = (2.0 * k_iii / mu) * sqrt_r_2pi * st2;
 
     // Stresses
-    let s11 = (k_i / sqrt_2pi_r) * ct2 * (1.0 - st2 * s32)
-        - (k_ii / sqrt_2pi_r) * st2 * (2.0 + ct2 * c32);
-    let s22 = (k_i / sqrt_2pi_r) * ct2 * (1.0 + st2 * s32)
-        + (k_ii / sqrt_2pi_r) * st2 * ct2 * c32;
-    let s12 = (k_i / sqrt_2pi_r) * ct2 * st2 * c32
-        + (k_ii / sqrt_2pi_r) * ct2 * (1.0 - st2 * s32);
+    let s11 = (k_i / sqrt_2pi_r) * ct2 * (1.0 - st2 * s32) - (k_ii / sqrt_2pi_r) * st2 * (2.0 + ct2 * c32);
+    let s22 = (k_i / sqrt_2pi_r) * ct2 * (1.0 + st2 * s32) + (k_ii / sqrt_2pi_r) * st2 * ct2 * c32;
+    let s12 = (k_i / sqrt_2pi_r) * ct2 * st2 * c32 + (k_ii / sqrt_2pi_r) * ct2 * (1.0 - st2 * s32);
     let s13 = -(k_iii / sqrt_2pi_r) * st2;
     let s23 = (k_iii / sqrt_2pi_r) * ct2;
     let s33 = NU * (s11 + s22);
@@ -92,13 +71,7 @@ fn williams_local(
     let gam12 = s12 / mu;
     let gam13 = s13 / mu;
     let gam23 = s23 / mu;
-    let w_e0 = 0.5
-        * (s11 * eps11
-            + s22 * eps22
-            + s33 * eps33
-            + s12 * gam12
-            + s13 * gam13
-            + s23 * gam23);
+    let w_e0 = 0.5 * (s11 * eps11 + s22 * eps22 + s33 * eps33 + s12 * gam12 + s13 * gam13 + s23 * gam23);
 
     // Canonical Voigt: (xx, yy, zz, xy, xz, yz)
     ([u1, u2, u3], [s11, s22, s33, s12, s13, s23], w_e0)
@@ -128,9 +101,7 @@ fn build_hex20_tube(
     radius_curv: Option<f64>,
     rot: &[[f64; 3]; 3],
 ) -> TubeFixture {
-    build_hex20_tube_with_radii(
-        n_rings, n_theta, n_z_segs, r_outer, None, z_len, radius_curv, rot,
-    )
+    build_hex20_tube_with_radii(n_rings, n_theta, n_z_segs, r_outer, None, z_len, radius_curv, rot)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,8 +149,7 @@ fn build_hex20_tube_with_radii(
         } else {
             r_outer * (ir as f64) / ((2 * n_rings) as f64)
         };
-        let theta = -std::f64::consts::PI
-            + 2.0 * std::f64::consts::PI * (it as f64) / ((2 * n_theta) as f64);
+        let theta = -std::f64::consts::PI + 2.0 * std::f64::consts::PI * (it as f64) / ((2 * n_theta) as f64);
         let s_z = z_len * (iz as f64) / ((2 * n_z_segs) as f64);
         let id = next_node;
         next_node += 1;
@@ -228,26 +198,13 @@ fn build_hex20_tube_with_radii(
                     get_or_insert(ir0 + 2, it0 + 2, iz0 + 1),
                     get_or_insert(ir0, it0 + 2, iz0 + 1),
                 ];
-                ctx.elements.insert(
-                    next_el,
-                    ElementEntry {
-                        kind: ElementKind::Hex20,
-                        nodes: conn,
-                        rule: Rule::Hex(3),
-                        young: E,
-                        poisson: NU,
-                    },
-                );
+                ctx.elements.insert(next_el, ElementEntry { kind: ElementKind::Hex20, nodes: conn, rule: Rule::Hex(3), young: E, poisson: NU });
                 next_el += 1;
             }
         }
     }
 
-    TubeFixture {
-        ctx,
-        front_nodes,
-        node_r_theta,
-    }
+    TubeFixture { ctx, front_nodes, node_r_theta }
 }
 
 fn populate_williams_snapshot(
@@ -268,11 +225,7 @@ fn populate_williams_snapshot(
             let xyz_unrot = fem::rotation::apply(&fem::rotation::transpose(rot), &xyz_glob);
             let phi = xyz_unrot[2].atan2(xyz_unrot[0] + cap_r);
             let (sp, cp) = phi.sin_cos();
-            let u_unrot = [
-                u_loc[0] * cp - u_loc[2] * sp,
-                u_loc[1],
-                u_loc[0] * sp + u_loc[2] * cp,
-            ];
+            let u_unrot = [u_loc[0] * cp - u_loc[2] * sp, u_loc[1], u_loc[0] * sp + u_loc[2] * cp];
             rotate_vec(rot, u_unrot)
         } else {
             rotate_vec(rot, u_loc)
@@ -282,11 +235,7 @@ fn populate_williams_snapshot(
 
     let r_inv = fem::rotation::transpose(rot);
     for (&elem_label, entry) in &fixture.ctx.elements {
-        let elem_xyz: Vec<[f64; 3]> = entry
-            .nodes
-            .iter()
-            .map(|n| fixture.ctx.nodes[n])
-            .collect();
+        let elem_xyz: Vec<[f64; 3]> = entry.nodes.iter().map(|n| fixture.ctx.nodes[n]).collect();
         let pts = entry.rule.points();
         let mut gp_vec = Vec::with_capacity(pts.len());
         for pt in pts {
@@ -341,12 +290,9 @@ fn bm01a_straight_rotated_williams_and_determinism() {
     let rot_0 = rotation_matrix_euler(0.0, 0.0, 0.0);
     let rot_3d = rotation_matrix_euler(37.0, -22.0, 61.0);
 
-    for (mode_name, ki, kii, kiii) in [
-        ("Mode I", k_i, 0.0, 0.0),
-        ("Mode II", 0.0, k_ii, 0.0),
-        ("Mode III", 0.0, 0.0, k_iii),
-        ("Combined I+II+III", k_i, k_ii, k_iii),
-    ] {
+    for (mode_name, ki, kii, kiii) in
+        [("Mode I", k_i, 0.0, 0.0), ("Mode II", 0.0, k_ii, 0.0), ("Mode III", 0.0, 0.0, k_iii), ("Combined I+II+III", k_i, k_ii, k_iii)]
+    {
         let j_exact = exact_j_from_k(ki, kii, kiii);
 
         let fix_0 = build_hex20_tube(6, 12, 2, 1.0, 2.0, None, &rot_0);
@@ -402,20 +348,11 @@ fn bm01a_straight_rotated_williams_and_determinism() {
         for ring in &res_r1.stations[0].rings {
             if ring.ring >= 2 && ring.ring <= 5 {
                 let rel_err = (ring.j_total - j_exact).abs() / j_exact;
-                assert!(
-                    rel_err < 5.0e-4,
-                    "{mode_name} Ring {} rel_err = {:.4e} >= 0.05%",
-                    ring.ring,
-                    rel_err
-                );
+                assert!(rel_err < 5.0e-4, "{mode_name} Ring {} rel_err = {:.4e} >= 0.05%", ring.ring, rel_err);
             }
         }
-        let rot_sens =
-            (res_r1.stations[0].j_mean - res_0.stations[0].j_mean).abs() / res_0.stations[0].j_mean;
-        assert!(
-            rot_sens < 1.0e-4,
-            "{mode_name} rotation sensitivity {rot_sens:.4e} >= 0.01%"
-        );
+        let rot_sens = (res_r1.stations[0].j_mean - res_0.stations[0].j_mean).abs() / res_0.stations[0].j_mean;
+        assert!(rot_sens < 1.0e-4, "{mode_name} rotation sensitivity {rot_sens:.4e} >= 0.01%");
     }
 }
 
@@ -456,20 +393,12 @@ fn bm01a_curved_tube_h_refinement_and_curvature() {
         let dom = PreparedDomain::new(&fix.ctx, cfg).unwrap();
         let res = dom.evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap();
         let st = &res.stations[0];
-        assert!(
-            (st.kappa - 1.0 / r_curv).abs() < 1.0e-10,
-            "curved tube kappa={}, expected {}",
-            st.kappa,
-            1.0 / r_curv
-        );
+        assert!((st.kappa - 1.0 / r_curv).abs() < 1.0e-10, "curved tube kappa={}, expected {}", st.kappa, 1.0 / r_curv);
         let rel_err = (st.j_mean - j_exact).abs() / j_exact;
         assert!(rel_err < 5.0e-4, "curved tube rel_err={rel_err:.4e} >= 0.05%");
         errs.push(rel_err);
     }
-    assert!(
-        errs[0] > errs[1] && errs[1] > errs[2],
-        "curved tube errors should decrease monotonically: {errs:?}"
-    );
+    assert!(errs[0] > errs[1] && errs[1] > errs[2], "curved tube errors should decrease monotonically: {errs:?}");
 }
 
 #[test]
@@ -566,16 +495,7 @@ fn bm01a_polynomial_extrapolation_hex8_and_hex20() {
     for (i, &c) in coords20.iter().enumerate() {
         ctx20.nodes.insert((i + 1) as u32, rotate_vec(&rot, c));
     }
-    ctx20.elements.insert(
-        1,
-        ElementEntry {
-            kind: ElementKind::Hex20,
-            nodes: (1..=20).collect(),
-            rule: Rule::Hex(3),
-            young: E,
-            poisson: NU,
-        },
-    );
+    ctx20.elements.insert(1, ElementEntry { kind: ElementKind::Hex20, nodes: (1..=20).collect(), rule: Rule::Hex(3), young: E, poisson: NU });
     let nodal_eps20 = extrapolate_voigt6_halo(&ctx20, &[1], |_, g| {
         let pt = Rule::Hex(3).points()[g];
         let s = hex20(pt.xi);
@@ -603,12 +523,7 @@ fn bm01a_polynomial_extrapolation_hex8_and_hex20() {
         }
         let loc = triad.point_to_local(xyz);
         let expected = 2.0 + loc[0] - 0.3 * loc[1];
-        assert!(
-            (deps20[g][0] - expected).abs() < 1.0e-11,
-            "Hex20 deps/dX1={} vs {}",
-            deps20[g][0],
-            expected
-        );
+        assert!((deps20[g][0] - expected).abs() < 1.0e-11, "Hex20 deps/dX1={} vs {}", deps20[g][0], expected);
     }
 }
 
@@ -634,10 +549,7 @@ fn populate_williams_plus_t_snapshot(
     // so div(sigma^T) = 0 and eps^T = sym(grad u^T) hold identically everywhere.
     let phi_ref = if let Some(cap_r) = radius_curv {
         let mid_node = fixture.front_nodes[fixture.front_nodes.len() / 2];
-        let mid_unrot = fem::rotation::apply(
-            &fem::rotation::transpose(rot),
-            &fixture.ctx.nodes[&mid_node],
-        );
+        let mid_unrot = fem::rotation::apply(&fem::rotation::transpose(rot), &fixture.ctx.nodes[&mid_node]);
         mid_unrot[2].atan2(mid_unrot[0] + cap_r)
     } else {
         0.0
@@ -655,11 +567,7 @@ fn populate_williams_plus_t_snapshot(
             let xyz_unrot = fem::rotation::apply(&fem::rotation::transpose(rot), &xyz_glob);
             let phi = xyz_unrot[2].atan2(xyz_unrot[0] + cap_r);
             let (sp, cp) = phi.sin_cos();
-            let u_unrot = [
-                u_loc[0] * cp - u_loc[2] * sp,
-                u_loc[1],
-                u_loc[0] * sp + u_loc[2] * cp,
-            ];
+            let u_unrot = [u_loc[0] * cp - u_loc[2] * sp, u_loc[1], u_loc[0] * sp + u_loc[2] * cp];
             rotate_vec(rot, u_unrot)
         } else {
             rotate_vec(rot, u_loc)
@@ -668,23 +576,12 @@ fn populate_williams_plus_t_snapshot(
         let xyz_t = fem::rotation::apply(&r_t_inv, &xyz_glob);
         let u_t_local = [eps_t11 * xyz_t[0], eps_t22 * xyz_t[1], eps_t33 * xyz_t[2]];
         let u_t_glob = rotate_vec(&r_t_glob, u_t_local);
-        snap.insert_node_displacement(
-            node_id,
-            [
-                u_w_glob[0] + u_t_glob[0],
-                u_w_glob[1] + u_t_glob[1],
-                u_w_glob[2] + u_t_glob[2],
-            ],
-        );
+        snap.insert_node_displacement(node_id, [u_w_glob[0] + u_t_glob[0], u_w_glob[1] + u_t_glob[1], u_w_glob[2] + u_t_glob[2]]);
     }
 
     let r_inv = fem::rotation::transpose(rot);
     for (&elem_label, entry) in &fixture.ctx.elements {
-        let elem_xyz: Vec<[f64; 3]> = entry
-            .nodes
-            .iter()
-            .map(|n| fixture.ctx.nodes[n])
-            .collect();
+        let elem_xyz: Vec<[f64; 3]> = entry.nodes.iter().map(|n| fixture.ctx.nodes[n]).collect();
         let pts = entry.rule.points();
         let mut gp_vec = Vec::with_capacity(pts.len());
         for pt in pts {
@@ -719,10 +616,7 @@ fn populate_williams_plus_t_snapshot(
             let [s11, s22, s33, s12, s13, s23] = sig_tot_glob;
             let tr = s11 + s22 + s33;
             let w_e0 = 0.5
-                * ((s11 * (s11 - NU * (s22 + s33))
-                    + s22 * (s22 - NU * (s11 + s33))
-                    + s33 * (s33 - NU * (s11 + s22)))
-                    / E
+                * ((s11 * (s11 - NU * (s22 + s33)) + s22 * (s22 - NU * (s11 + s33)) + s33 * (s33 - NU * (s11 + s22))) / E
                     + 2.0 * (s12 * s12 + s13 * s13 + s23 * s23) / (2.0 * mu));
             let _ = tr;
 
@@ -757,26 +651,8 @@ fn bm01a_straight_and_curved_simultaneous_k_and_t_stress() {
 
     // 1. Straight 5-ring Hex20 tube (graded radial rings for < 0.05% T-stress accuracy)
     let straight_radii = [0.60, 0.68, 0.76, 0.84, 0.92, 1.00];
-    let fix_s0 = build_hex20_tube_with_radii(
-        6,
-        24,
-        2,
-        1.0,
-        Some(&straight_radii),
-        2.0,
-        None,
-        &rot_0,
-    );
-    let snap_s0 = populate_williams_plus_t_snapshot(
-        &fix_s0,
-        &rot_0,
-        None,
-        k_i,
-        k_ii,
-        k_iii,
-        t_11,
-        e33_prescribed,
-    );
+    let fix_s0 = build_hex20_tube_with_radii(6, 24, 2, 1.0, Some(&straight_radii), 2.0, None, &rot_0);
+    let snap_s0 = populate_williams_plus_t_snapshot(&fix_s0, &rot_0, None, k_i, k_ii, k_iii, t_11, e33_prescribed);
     let cfg_s0 = DomainConfig {
         front_nodes: fix_s0.front_nodes.clone(),
         closed_loop: false,
@@ -796,47 +672,22 @@ fn bm01a_straight_and_curved_simultaneous_k_and_t_stress() {
         ..DomainConfig::default()
     };
     let dom_s0 = PreparedDomain::new(&fix_s0.ctx, cfg_s0).unwrap();
-    let res_s0 = dom_s0
-        .evaluate_all(&snap_s0, StepMetadata { step_index: 0 })
-        .unwrap();
+    let res_s0 = dom_s0.evaluate_all(&snap_s0, StepMetadata { step_index: 0 }).unwrap();
 
-    let res_s0_int = dom_s0
-        .evaluate_interaction(&snap_s0, StepMetadata { step_index: 0 })
-        .unwrap();
+    let res_s0_int = dom_s0.evaluate_interaction(&snap_s0, StepMetadata { step_index: 0 }).unwrap();
     assert!(res_s0_int.stations.iter().all(|s| matches!(
         &s.interaction,
         InteractionOutcome::Computed(int) if int.energy_consistency_rel_err.is_none()
     )));
-    if let (
-        InteractionOutcome::Computed(a),
-        InteractionOutcome::Computed(b),
-    ) = (&res_s0_int.stations[0].interaction, &res_s0.stations[0].interaction)
+    if let (InteractionOutcome::Computed(a), InteractionOutcome::Computed(b)) = (&res_s0_int.stations[0].interaction, &res_s0.stations[0].interaction)
     {
         assert_eq!(a.k_i, b.k_i);
     } else {
         panic!("expected Computed interaction outcome");
     }
 
-    let fix_sr = build_hex20_tube_with_radii(
-        6,
-        24,
-        2,
-        1.0,
-        Some(&straight_radii),
-        2.0,
-        None,
-        &rot_3d,
-    );
-    let snap_sr = populate_williams_plus_t_snapshot(
-        &fix_sr,
-        &rot_3d,
-        None,
-        k_i,
-        k_ii,
-        k_iii,
-        t_11,
-        e33_prescribed,
-    );
+    let fix_sr = build_hex20_tube_with_radii(6, 24, 2, 1.0, Some(&straight_radii), 2.0, None, &rot_3d);
+    let snap_sr = populate_williams_plus_t_snapshot(&fix_sr, &rot_3d, None, k_i, k_ii, k_iii, t_11, e33_prescribed);
     let cfg_sr = DomainConfig {
         front_nodes: fix_sr.front_nodes.clone(),
         closed_loop: false,
@@ -856,12 +707,8 @@ fn bm01a_straight_and_curved_simultaneous_k_and_t_stress() {
         ..DomainConfig::default()
     };
     let dom_sr = PreparedDomain::new(&fix_sr.ctx, cfg_sr).unwrap();
-    let res_sr1 = dom_sr
-        .evaluate_all(&snap_sr, StepMetadata { step_index: 0 })
-        .unwrap();
-    let res_sr2 = dom_sr
-        .evaluate_all(&snap_sr, StepMetadata { step_index: 0 })
-        .unwrap();
+    let res_sr1 = dom_sr.evaluate_all(&snap_sr, StepMetadata { step_index: 0 }).unwrap();
+    let res_sr2 = dom_sr.evaluate_all(&snap_sr, StepMetadata { step_index: 0 }).unwrap();
     assert_eq!(res_sr1, res_sr2, "straight mixed-mode+T must be 0-ULP deterministic");
 
     let InteractionOutcome::Computed(int_s0) = &res_s0.stations[0].interaction else {
@@ -870,11 +717,7 @@ fn bm01a_straight_and_curved_simultaneous_k_and_t_stress() {
     let InteractionOutcome::Computed(int_sr) = &res_sr1.stations[0].interaction else {
         panic!("expected Computed interaction outcome");
     };
-    assert!(
-        int_sr.energy_consistency_rel_err.unwrap() < 5.0e-4,
-        "straight energy consistency err={:?}",
-        int_sr.energy_consistency_rel_err
-    );
+    assert!(int_sr.energy_consistency_rel_err.unwrap() < 5.0e-4, "straight energy consistency err={:?}", int_sr.energy_consistency_rel_err);
     for ring in &int_sr.rings {
         if ring.ring >= 2 && ring.ring <= 5 {
             assert!((ring.k_i - k_i).abs() / k_i < 5.0e-4);
@@ -900,26 +743,8 @@ fn bm01a_straight_and_curved_simultaneous_k_and_t_stress() {
     // 2. Curved 5-ring Hex20 tube (R = 1000 mm)
     let r_curv = 1000.0_f64;
     let curved_radii = [0.012, 0.0136, 0.0152, 0.0168, 0.0184, 0.020];
-    let fix_c0 = build_hex20_tube_with_radii(
-        6,
-        24,
-        4,
-        0.02,
-        Some(&curved_radii),
-        4.0,
-        Some(r_curv),
-        &rot_0,
-    );
-    let snap_c0 = populate_williams_plus_t_snapshot(
-        &fix_c0,
-        &rot_0,
-        Some(r_curv),
-        k_i,
-        k_ii,
-        k_iii,
-        t_11,
-        e33_prescribed,
-    );
+    let fix_c0 = build_hex20_tube_with_radii(6, 24, 4, 0.02, Some(&curved_radii), 4.0, Some(r_curv), &rot_0);
+    let snap_c0 = populate_williams_plus_t_snapshot(&fix_c0, &rot_0, Some(r_curv), k_i, k_ii, k_iii, t_11, e33_prescribed);
     let cfg_c0 = DomainConfig {
         front_nodes: fix_c0.front_nodes.clone(),
         closed_loop: false,
@@ -944,30 +769,10 @@ fn bm01a_straight_and_curved_simultaneous_k_and_t_stress() {
         ..DomainConfig::default()
     };
     let dom_c0 = PreparedDomain::new(&fix_c0.ctx, cfg_c0).unwrap();
-    let res_c0 = dom_c0
-        .evaluate_all(&snap_c0, StepMetadata { step_index: 0 })
-        .unwrap();
+    let res_c0 = dom_c0.evaluate_all(&snap_c0, StepMetadata { step_index: 0 }).unwrap();
 
-    let fix_cr = build_hex20_tube_with_radii(
-        6,
-        24,
-        4,
-        0.02,
-        Some(&curved_radii),
-        4.0,
-        Some(r_curv),
-        &rot_3d,
-    );
-    let snap_cr = populate_williams_plus_t_snapshot(
-        &fix_cr,
-        &rot_3d,
-        Some(r_curv),
-        k_i,
-        k_ii,
-        k_iii,
-        t_11,
-        e33_prescribed,
-    );
+    let fix_cr = build_hex20_tube_with_radii(6, 24, 4, 0.02, Some(&curved_radii), 4.0, Some(r_curv), &rot_3d);
+    let snap_cr = populate_williams_plus_t_snapshot(&fix_cr, &rot_3d, Some(r_curv), k_i, k_ii, k_iii, t_11, e33_prescribed);
     let cfg_cr = DomainConfig {
         front_nodes: fix_cr.front_nodes.clone(),
         closed_loop: false,
@@ -992,12 +797,8 @@ fn bm01a_straight_and_curved_simultaneous_k_and_t_stress() {
         ..DomainConfig::default()
     };
     let dom_cr = PreparedDomain::new(&fix_cr.ctx, cfg_cr).unwrap();
-    let res_cr1 = dom_cr
-        .evaluate_all(&snap_cr, StepMetadata { step_index: 0 })
-        .unwrap();
-    let res_cr2 = dom_cr
-        .evaluate_all(&snap_cr, StepMetadata { step_index: 0 })
-        .unwrap();
+    let res_cr1 = dom_cr.evaluate_all(&snap_cr, StepMetadata { step_index: 0 }).unwrap();
+    let res_cr2 = dom_cr.evaluate_all(&snap_cr, StepMetadata { step_index: 0 }).unwrap();
     assert_eq!(res_cr1, res_cr2, "curved mixed-mode+T must be 0-ULP deterministic");
 
     let InteractionOutcome::Computed(int_c0) = &res_c0.stations[0].interaction else {
@@ -1006,11 +807,7 @@ fn bm01a_straight_and_curved_simultaneous_k_and_t_stress() {
     let InteractionOutcome::Computed(int_cr) = &res_cr1.stations[0].interaction else {
         panic!("expected Computed interaction outcome");
     };
-    assert!(
-        int_cr.energy_consistency_rel_err.unwrap() < 5.0e-4,
-        "curved energy consistency err={:?}",
-        int_cr.energy_consistency_rel_err
-    );
+    assert!(int_cr.energy_consistency_rel_err.unwrap() < 5.0e-4, "curved energy consistency err={:?}", int_cr.energy_consistency_rel_err);
     for ring in &int_cr.rings {
         if ring.ring >= 2 && ring.ring <= 5 {
             assert!((ring.k_i - k_i).abs() / k_i < 5.0e-4);
@@ -1109,10 +906,7 @@ fn bm01a_face_traction_j_face_i_face_and_guards() {
     let mut pts = snap_th.element_gauss_points(first_cf_el).unwrap();
     pts[0].eps_thermal[0] = 1.0e-5;
     snap_th.insert_element(first_cf_el, pts);
-    assert!(matches!(
-        dom.evaluate_j(&snap_th, StepMetadata { step_index: 0 }),
-        Err(FractureError::CombinedFaceTractionAndThermal { .. })
-    ));
+    assert!(matches!(dom.evaluate_j(&snap_th, StepMetadata { step_index: 0 }), Err(FractureError::CombinedFaceTractionAndThermal { .. })));
 }
 
 #[test]
@@ -1130,26 +924,8 @@ fn bm01a_curved_r100_pure_uniform_t_stress() {
     let mut summary_t33 = [0.0_f64; 2];
 
     for (idx, rot) in [rot_0, rot_3d].iter().enumerate() {
-        let fix = build_hex20_tube_with_radii(
-            6,
-            24,
-            4,
-            2.0,
-            Some(&curved_radii),
-            1.0,
-            Some(r_curv),
-            rot,
-        );
-        let snap = populate_williams_plus_t_snapshot(
-            &fix,
-            rot,
-            Some(r_curv),
-            0.0,
-            0.0,
-            0.0,
-            t_11,
-            e33_prescribed,
-        );
+        let fix = build_hex20_tube_with_radii(6, 24, 4, 2.0, Some(&curved_radii), 1.0, Some(r_curv), rot);
+        let snap = populate_williams_plus_t_snapshot(&fix, rot, Some(r_curv), 0.0, 0.0, 0.0, t_11, e33_prescribed);
         let cfg = DomainConfig {
             front_nodes: fix.front_nodes.clone(),
             closed_loop: false,
@@ -1174,28 +950,16 @@ fn bm01a_curved_r100_pure_uniform_t_stress() {
             ..DomainConfig::default()
         };
         let dom = PreparedDomain::new(&fix.ctx, cfg).unwrap();
-        let res1 = dom
-            .evaluate_all(&snap, StepMetadata { step_index: 0 })
-            .unwrap();
-        let res2 = dom
-            .evaluate_all(&snap, StepMetadata { step_index: 0 })
-            .unwrap();
+        let res1 = dom.evaluate_all(&snap, StepMetadata { step_index: 0 }).unwrap();
+        let res2 = dom.evaluate_all(&snap, StepMetadata { step_index: 0 }).unwrap();
         assert_eq!(res1, res2, "curved R=100 T-stress must be 0-ULP deterministic");
 
         let InteractionOutcome::Computed(int_res) = &res1.stations[0].interaction else {
             panic!("expected Computed interaction outcome");
         };
 
-        assert!(
-            (int_res.t_11 - t_11).abs() / t_11.abs() < 5.0e-4,
-            "rot[{idx}] summary T_11={} expected {t_11}",
-            int_res.t_11
-        );
-        assert!(
-            (int_res.t_33 - t_33_exact).abs() / t_33_exact.abs() < 5.0e-4,
-            "rot[{idx}] summary T_33={} expected {t_33_exact}",
-            int_res.t_33
-        );
+        assert!((int_res.t_11 - t_11).abs() / t_11.abs() < 5.0e-4, "rot[{idx}] summary T_11={} expected {t_11}", int_res.t_11);
+        assert!((int_res.t_33 - t_33_exact).abs() / t_33_exact.abs() < 5.0e-4, "rot[{idx}] summary T_33={} expected {t_33_exact}", int_res.t_33);
         assert!(int_res.k_i.abs() < sif_tol, "rot[{idx}] spurious K_I={}", int_res.k_i);
         assert!(int_res.k_ii.abs() < sif_tol, "rot[{idx}] spurious K_II={}", int_res.k_ii);
         assert!(int_res.k_iii.abs() < sif_tol, "rot[{idx}] spurious K_III={}", int_res.k_iii);
@@ -1205,18 +969,8 @@ fn bm01a_curved_r100_pure_uniform_t_stress() {
         let mut t33_min = f64::INFINITY;
         let mut t33_max = f64::NEG_INFINITY;
         for r in int_res.rings.iter().filter(|r| r.ring >= 2 && r.ring <= 5) {
-            assert!(
-                (r.t_11 - t_11).abs() / t_11.abs() < 5.0e-4,
-                "rot[{idx}] ring {} T_11={} expected {t_11}",
-                r.ring,
-                r.t_11
-            );
-            assert!(
-                (r.t_33 - t_33_exact).abs() / t_33_exact.abs() < 5.0e-4,
-                "rot[{idx}] ring {} T_33={} expected {t_33_exact}",
-                r.ring,
-                r.t_33
-            );
+            assert!((r.t_11 - t_11).abs() / t_11.abs() < 5.0e-4, "rot[{idx}] ring {} T_11={} expected {t_11}", r.ring, r.t_11);
+            assert!((r.t_33 - t_33_exact).abs() / t_33_exact.abs() < 5.0e-4, "rot[{idx}] ring {} T_33={} expected {t_33_exact}", r.ring, r.t_33);
             assert!(r.k_i.abs() < sif_tol, "rot[{idx}] ring {} K_I={}", r.ring, r.k_i);
             assert!(r.k_ii.abs() < sif_tol, "rot[{idx}] ring {} K_II={}", r.ring, r.k_ii);
             assert!(r.k_iii.abs() < sif_tol, "rot[{idx}] ring {} K_III={}", r.ring, r.k_iii);
@@ -1225,39 +979,18 @@ fn bm01a_curved_r100_pure_uniform_t_stress() {
             t33_min = t33_min.min(r.t_33);
             t33_max = t33_max.max(r.t_33);
         }
-        assert!(
-            (t11_max - t11_min) / t_11.abs() < 1.0e-4,
-            "rot[{idx}] T_11 ring spread >= 0.01%"
-        );
-        assert!(
-            (t33_max - t33_min) / t_33_exact.abs() < 1.0e-4,
-            "rot[{idx}] T_33 ring spread >= 0.01%"
-        );
+        assert!((t11_max - t11_min) / t_11.abs() < 1.0e-4, "rot[{idx}] T_11 ring spread >= 0.01%");
+        assert!((t33_max - t33_min) / t_33_exact.abs() < 1.0e-4, "rot[{idx}] T_33 ring spread >= 0.01%");
 
         summary_t11[idx] = int_res.t_11;
         summary_t33[idx] = int_res.t_33;
     }
 
-    assert!(
-        (summary_t11[1] - summary_t11[0]).abs() / t_11.abs() < 1.0e-4,
-        "3D rotation invariance failed for T_11"
-    );
-    assert!(
-        (summary_t33[1] - summary_t33[0]).abs() / t_33_exact.abs() < 1.0e-4,
-        "3D rotation invariance failed for T_33"
-    );
+    assert!((summary_t11[1] - summary_t11[0]).abs() / t_11.abs() < 1.0e-4, "3D rotation invariance failed for T_11");
+    assert!((summary_t33[1] - summary_t33[0]).abs() / t_33_exact.abs() < 1.0e-4, "3D rotation invariance failed for T_33");
 
     // Case B: Rigid-body rotation about circle center (-R, 0, 0) on R=100mm, r=1.2..2.0mm
-    let fix_rb = build_hex20_tube_with_radii(
-        6,
-        24,
-        4,
-        2.0,
-        Some(&curved_radii),
-        1.0,
-        Some(r_curv),
-        &rot_0,
-    );
+    let fix_rb = build_hex20_tube_with_radii(6, 24, 4, 2.0, Some(&curved_radii), 1.0, Some(r_curv), &rot_0);
     let omega = 1.0e-3_f64;
     let snap_rb = AnalyticalSnapshot::from_fields(
         &fix_rb.ctx,
@@ -1300,9 +1033,7 @@ fn bm01a_curved_r100_pure_uniform_t_stress() {
         ..DomainConfig::default()
     };
     let dom_rb = PreparedDomain::new(&fix_rb.ctx, cfg_rb).unwrap();
-    let res_rb = dom_rb
-        .evaluate_all(&snap_rb, StepMetadata { step_index: 0 })
-        .unwrap();
+    let res_rb = dom_rb.evaluate_all(&snap_rb, StepMetadata { step_index: 0 }).unwrap();
     let InteractionOutcome::Computed(int_rb) = &res_rb.stations[0].interaction else {
         panic!("expected Computed interaction outcome");
     };
@@ -1312,16 +1043,8 @@ fn bm01a_curved_r100_pure_uniform_t_stress() {
     let e33_rb = res_rb.stations[0].e33;
     let t11_from_e33 = (E / (1.0 - NU * NU)) * (NU * e33_rb);
     let t33_from_e33 = E * e33_rb + NU * t11_from_e33;
-    assert!(
-        (int_rb.t_11 - t11_from_e33).abs() < 1.0e-10,
-        "RB T_11={} vs e33-only {t11_from_e33}",
-        int_rb.t_11
-    );
-    assert!(
-        (int_rb.t_33 - t33_from_e33).abs() < 1.0e-10,
-        "RB T_33={} vs e33-only {t33_from_e33}",
-        int_rb.t_33
-    );
+    assert!((int_rb.t_11 - t11_from_e33).abs() < 1.0e-10, "RB T_11={} vs e33-only {t11_from_e33}", int_rb.t_11);
+    assert!((int_rb.t_33 - t33_from_e33).abs() < 1.0e-10, "RB T_33={} vs e33-only {t33_from_e33}", int_rb.t_33);
 }
 
 #[test]
@@ -1348,17 +1071,9 @@ fn bm01a_step31_thermal_and_shear_eigenstrain_rotated_tube() {
         let (u_w, _, _) = williams_local(r, theta, k_i, k_ii, k_iii);
         let x1 = r * theta.cos();
         let x2 = r * theta.sin();
-        let u_th = [
-            (1.0 + NU) * alpha * (t_0 * x1 + 0.5 * t_1 * (x1 * x1 - x2 * x2)),
-            (1.0 + NU) * alpha * (t_0 * x2 + t_1 * x1 * x2),
-            0.0,
-        ];
+        let u_th = [(1.0 + NU) * alpha * (t_0 * x1 + 0.5 * t_1 * (x1 * x1 - x2 * x2)), (1.0 + NU) * alpha * (t_0 * x2 + t_1 * x1 * x2), 0.0];
         let u_eig = [0.0, 0.0, (tau_0 / mu) * x1 + 0.5 * g_1 * x1 * x1];
-        let u_loc = [
-            u_w[0] + u_th[0] + u_eig[0],
-            u_w[1] + u_th[1] + u_eig[1],
-            u_w[2] + u_th[2] + u_eig[2],
-        ];
+        let u_loc = [u_w[0] + u_th[0] + u_eig[0], u_w[1] + u_th[1] + u_eig[1], u_w[2] + u_th[2] + u_eig[2]];
         snap.insert_node_displacement(node_id, rotate_vec(&rot, u_loc));
     }
 
@@ -1427,38 +1142,23 @@ fn bm01a_step31_thermal_and_shear_eigenstrain_rotated_tube() {
         symmetry: SymmetryPlane::None,
         kinematics: KinematicsMode::SmallStrain,
         plane_constraint: PlaneConstraint::PlaneStrain,
-        residual: ResidualFormulation::EigenstrainGradient {
-            include_j_init: true,
-        },
+        residual: ResidualFormulation::EigenstrainGradient { include_j_init: true },
         include_j_therm: true,
         box_tol_relat: DEFAULT_BOX_TOL_RELAT,
         ..DomainConfig::default()
     };
 
     let dom_both = PreparedDomain::new(&fix.ctx, base_cfg.clone()).unwrap();
-    let res_1 = dom_both
-        .evaluate_j(&snap, StepMetadata { step_index: 0 })
-        .unwrap();
-    let res_2 = dom_both
-        .evaluate_j(&snap, StepMetadata { step_index: 0 })
-        .unwrap();
+    let res_1 = dom_both.evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap();
+    let res_2 = dom_both.evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap();
     assert_eq!(res_1, res_2, "Step 3.1 J6 must be 0-ULP deterministic");
 
     let st = &res_1.stations[0];
-    assert!(
-        st.ring_spread_pct.unwrap() < 0.5,
-        "J6 ring spread={:?}%",
-        st.ring_spread_pct
-    );
+    assert!(st.ring_spread_pct.unwrap() < 0.5, "J6 ring spread={:?}%", st.ring_spread_pct);
     for r in &st.rings {
         if (2..=5).contains(&r.ring) {
             let err_pct = 100.0 * (r.j_total - j_exact).abs() / j_exact;
-            assert!(
-                err_pct < 0.5,
-                "ring {} j_total={} vs j_exact={j_exact} (err={err_pct:.4}%)",
-                r.ring,
-                r.j_total
-            );
+            assert!(err_pct < 0.5, "ring {} j_total={} vs j_exact={j_exact} (err={err_pct:.4}%)", r.ring, r.j_total);
             assert!(r.j_therm.abs() > 0.1 * j_exact);
             assert!(r.j_init_or_j7_j8.abs() > 0.1 * j_exact);
         }
@@ -1467,16 +1167,8 @@ fn bm01a_step31_thermal_and_shear_eigenstrain_rotated_tube() {
     // Ablation 1: disable J_therm -> >15% ring divergence
     let mut cfg_no_th = base_cfg.clone();
     cfg_no_th.include_j_therm = false;
-    let res_no_th = PreparedDomain::new(&fix.ctx, cfg_no_th)
-        .unwrap()
-        .evaluate_j(&snap, StepMetadata { step_index: 0 })
-        .unwrap();
-    assert!(
-        res_no_th.stations[0]
-            .rings
-            .iter()
-            .all(|r| r.j_therm == 0.0)
-    );
+    let res_no_th = PreparedDomain::new(&fix.ctx, cfg_no_th).unwrap().evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap();
+    assert!(res_no_th.stations[0].rings.iter().all(|r| r.j_therm == 0.0));
     assert!(
         res_no_th.stations[0].ring_spread_pct.unwrap() > 15.0,
         "expected >15% spread when J_therm disabled, got {:?}",
@@ -1485,19 +1177,9 @@ fn bm01a_step31_thermal_and_shear_eigenstrain_rotated_tube() {
 
     // Ablation 2: disable J_init -> >15% ring divergence
     let mut cfg_no_init = base_cfg;
-    cfg_no_init.residual = ResidualFormulation::EigenstrainGradient {
-        include_j_init: false,
-    };
-    let res_no_init = PreparedDomain::new(&fix.ctx, cfg_no_init)
-        .unwrap()
-        .evaluate_j(&snap, StepMetadata { step_index: 0 })
-        .unwrap();
-    assert!(
-        res_no_init.stations[0]
-            .rings
-            .iter()
-            .all(|r| r.j_init_or_j7_j8 == 0.0)
-    );
+    cfg_no_init.residual = ResidualFormulation::EigenstrainGradient { include_j_init: false };
+    let res_no_init = PreparedDomain::new(&fix.ctx, cfg_no_init).unwrap().evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap();
+    assert!(res_no_init.stations[0].rings.iter().all(|r| r.j_init_or_j7_j8 == 0.0));
     assert!(
         res_no_init.stations[0].ring_spread_pct.unwrap() > 15.0,
         "expected >15% spread when J_init disabled, got {:?}",
@@ -1517,14 +1199,7 @@ fn bm01a_step31_curved_front_moving_triad_eigenstrain() {
     let c = 2.0e-3_f64;
     let mu = E / (2.0 * (1.0 + NU));
     let sig_unrot = [sig_0, 0.0, sig_0, 0.0, 0.0, 0.0];
-    let eps_e_unrot = [
-        sig_0 * (1.0 - NU) / E,
-        -2.0 * NU * sig_0 / E,
-        sig_0 * (1.0 - NU) / E,
-        0.0,
-        0.0,
-        0.0,
-    ];
+    let eps_e_unrot = [sig_0 * (1.0 - NU) / E, -2.0 * NU * sig_0 / E, sig_0 * (1.0 - NU) / E, 0.0, 0.0, 0.0];
     let w_e0: f64 = 0.5 * (0..6).map(|k| sig_unrot[k] * eps_e_unrot[k]).sum::<f64>();
     let _ = mu;
 
@@ -1551,14 +1226,7 @@ fn bm01a_step31_curved_front_moving_triad_eigenstrain() {
             }
             let xyz_unrot = fem::rotation::apply(&r_inv, &xyz_glob);
             let [x, _, z] = xyz_unrot;
-            let eps_tot_unrot = [
-                c * (x + cap_r),
-                0.0,
-                c * (x + cap_r),
-                0.0,
-                2.0 * c * z,
-                0.0,
-            ];
+            let eps_tot_unrot = [c * (x + cap_r), 0.0, c * (x + cap_r), 0.0, 2.0 * c * z, 0.0];
             let eps_init_unrot = [0, 1, 2, 3, 4, 5].map(|k| eps_tot_unrot[k] - eps_e_unrot[k]);
 
             gp_vec.push(GaussPointData {
@@ -1594,18 +1262,13 @@ fn bm01a_step31_curved_front_moving_triad_eigenstrain() {
         symmetry: SymmetryPlane::None,
         kinematics: KinematicsMode::SmallStrain,
         plane_constraint: PlaneConstraint::PlaneStrain,
-        residual: ResidualFormulation::EigenstrainGradient {
-            include_j_init: true,
-        },
+        residual: ResidualFormulation::EigenstrainGradient { include_j_init: true },
         include_j_therm: true,
         box_tol_relat: DEFAULT_BOX_TOL_RELAT,
         ..DomainConfig::default()
     };
 
-    let res_on = PreparedDomain::new(&fix.ctx, cfg.clone())
-        .unwrap()
-        .evaluate_j(&snap, StepMetadata { step_index: 0 })
-        .unwrap();
+    let res_on = PreparedDomain::new(&fix.ctx, cfg.clone()).unwrap().evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap();
     for r in &res_on.stations[0].rings {
         if (2..=5).contains(&r.ring) {
             assert!(r.j_mech.abs() > 1.0e-3, "expected non-trivial j_mech");
@@ -1621,13 +1284,8 @@ fn bm01a_step31_curved_front_moving_triad_eigenstrain() {
         }
     }
 
-    cfg.residual = ResidualFormulation::EigenstrainGradient {
-        include_j_init: false,
-    };
-    let res_off = PreparedDomain::new(&fix.ctx, cfg)
-        .unwrap()
-        .evaluate_j(&snap, StepMetadata { step_index: 0 })
-        .unwrap();
+    cfg.residual = ResidualFormulation::EigenstrainGradient { include_j_init: false };
+    let res_off = PreparedDomain::new(&fix.ctx, cfg).unwrap().evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap();
     for r in &res_off.stations[0].rings {
         if (2..=5).contains(&r.ring) {
             assert_eq!(r.j_init_or_j7_j8, 0.0);
@@ -1742,22 +1400,13 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
             min_ring: 1,
             max_ring: 2,
             summary_ring_range: (1, 2),
-            residual: ResidualFormulation::EigenstrainGradient {
-                include_j_init: true,
-            },
+            residual: ResidualFormulation::EigenstrainGradient { include_j_init: true },
             ..DomainConfig::default()
         };
         let d8_j6 = PreparedDomain::new(&ctx8, cfg8.clone()).unwrap();
         let r8_j6 = d8_j6.evaluate_j(&s8_j6, StepMetadata { step_index: 0 }).unwrap();
-        cfg8.residual = ResidualFormulation::InitialStateJ7J8 {
-            baseline: None,
-            omit_j7_j8_front_elems: false,
-        };
-        let r8_j78 = d8_j6
-            .with_residual(cfg8.residual)
-            .unwrap()
-            .evaluate_j(&s8_j78, StepMetadata { step_index: 0 })
-            .unwrap();
+        cfg8.residual = ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: false };
+        let r8_j78 = d8_j6.with_residual(cfg8.residual).unwrap().evaluate_j(&s8_j78, StepMetadata { step_index: 0 }).unwrap();
         for (a, b) in r8_j6.stations[0].rings.iter().zip(&r8_j78.stations[0].rings) {
             assert!(a.j_init_or_j7_j8.abs() > 1.0e-4);
             assert!((a.j_init_or_j7_j8 - b.j_init_or_j7_j8).abs() < 1.0e-12);
@@ -1772,10 +1421,7 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
             if let Some(&id) = node_map.get(&(ix2, iy2, iz2)) {
                 return id;
             }
-            let xyz = rotate_vec(
-                &rot,
-                [0.5 * (ix2 as f64), 0.5 * (iy2 as f64) - 1.0, 0.5 * (iz2 as f64)],
-            );
+            let xyz = rotate_vec(&rot, [0.5 * (ix2 as f64), 0.5 * (iy2 as f64) - 1.0, 0.5 * (iz2 as f64)]);
             let id = next_id;
             next_id += 1;
             ctx.nodes.insert(id, xyz);
@@ -1808,16 +1454,7 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
                     get_node(x0 + 2, y0 + 2, z0 + 1, &mut ctx20),
                     get_node(x0, y0 + 2, z0 + 1, &mut ctx20),
                 ];
-                ctx20.elements.insert(
-                    eid20,
-                    ElementEntry {
-                        kind: ElementKind::Hex20,
-                        nodes,
-                        rule: Rule::Hex(3),
-                        young: E,
-                        poisson: NU,
-                    },
-                );
+                ctx20.elements.insert(eid20, ElementEntry { kind: ElementKind::Hex20, nodes, rule: Rule::Hex(3), young: E, poisson: NU });
                 eid20 += 1;
             }
         }
@@ -1882,19 +1519,14 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
                 min_ring: 1,
                 max_ring: 2,
                 summary_ring_range: (1, 2),
-                residual: ResidualFormulation::EigenstrainGradient {
-                    include_j_init: true,
-                },
+                residual: ResidualFormulation::EigenstrainGradient { include_j_init: true },
                 ..DomainConfig::default()
             },
         )
         .unwrap();
         let r20_j6 = d20_j6.evaluate_j(&s20_j6, StepMetadata { step_index: 0 }).unwrap();
         let r20_j78 = d20_j6
-            .with_residual(ResidualFormulation::InitialStateJ7J8 {
-                baseline: None,
-                omit_j7_j8_front_elems: false,
-            })
+            .with_residual(ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: false })
             .unwrap()
             .evaluate_j(&s20_j78, StepMetadata { step_index: 0 })
             .unwrap();
@@ -1910,14 +1542,7 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
     let sig_0 = 150.0_f64;
     let c = 2.0e-3_f64;
     let sig_loc = [sig_0, 0.0, sig_0, 0.0, 0.0, 0.0];
-    let eps_e_loc = [
-        sig_0 * (1.0 - NU) / E,
-        -2.0 * NU * sig_0 / E,
-        sig_0 * (1.0 - NU) / E,
-        0.0,
-        0.0,
-        0.0,
-    ];
+    let eps_e_loc = [sig_0 * (1.0 - NU) / E, -2.0 * NU * sig_0 / E, sig_0 * (1.0 - NU) / E, 0.0, 0.0, 0.0];
     let w_e0: f64 = 0.5 * (0..6).map(|k| sig_loc[k] * eps_e_loc[k]).sum::<f64>();
 
     let mut snap_j6 = AnalyticalSnapshot::new(1.0, 1);
@@ -1986,30 +1611,15 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
         symmetry: SymmetryPlane::None,
         kinematics: KinematicsMode::SmallStrain,
         plane_constraint: PlaneConstraint::PlaneStrain,
-        residual: ResidualFormulation::EigenstrainGradient {
-            include_j_init: true,
-        },
+        residual: ResidualFormulation::EigenstrainGradient { include_j_init: true },
         include_j_therm: true,
         box_tol_relat: DEFAULT_BOX_TOL_RELAT,
         ..DomainConfig::default()
     };
-    let res_j6_s = PreparedDomain::new(&fix_s.ctx, cfg_s.clone())
-        .unwrap()
-        .evaluate_j(&snap_j6, StepMetadata { step_index: 0 })
-        .unwrap();
-    cfg_s.residual = ResidualFormulation::InitialStateJ7J8 {
-        baseline: None,
-        omit_j7_j8_front_elems: false,
-    };
-    let res_j78_s = PreparedDomain::new(&fix_s.ctx, cfg_s)
-        .unwrap()
-        .evaluate_j(&snap_j78, StepMetadata { step_index: 0 })
-        .unwrap();
-    for (r6, r78) in res_j6_s.stations[0]
-        .rings
-        .iter()
-        .zip(&res_j78_s.stations[0].rings)
-    {
+    let res_j6_s = PreparedDomain::new(&fix_s.ctx, cfg_s.clone()).unwrap().evaluate_j(&snap_j6, StepMetadata { step_index: 0 }).unwrap();
+    cfg_s.residual = ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: false };
+    let res_j78_s = PreparedDomain::new(&fix_s.ctx, cfg_s).unwrap().evaluate_j(&snap_j78, StepMetadata { step_index: 0 }).unwrap();
+    for (r6, r78) in res_j6_s.stations[0].rings.iter().zip(&res_j78_s.stations[0].rings) {
         if (2..=5).contains(&r6.ring) {
             assert!(
                 (r6.j_total - r78.j_total).abs() < 5.0e-3 * r6.j_init_or_j7_j8.abs(),
@@ -2094,30 +1704,15 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
         symmetry: SymmetryPlane::None,
         kinematics: KinematicsMode::SmallStrain,
         plane_constraint: PlaneConstraint::PlaneStrain,
-        residual: ResidualFormulation::EigenstrainGradient {
-            include_j_init: true,
-        },
+        residual: ResidualFormulation::EigenstrainGradient { include_j_init: true },
         include_j_therm: true,
         box_tol_relat: DEFAULT_BOX_TOL_RELAT,
         ..DomainConfig::default()
     };
-    let res_c_j6 = PreparedDomain::new(&fix_c.ctx, cfg_c.clone())
-        .unwrap()
-        .evaluate_j(&snap_c_j6, StepMetadata { step_index: 0 })
-        .unwrap();
-    cfg_c.residual = ResidualFormulation::InitialStateJ7J8 {
-        baseline: None,
-        omit_j7_j8_front_elems: false,
-    };
-    let res_c_j78 = PreparedDomain::new(&fix_c.ctx, cfg_c)
-        .unwrap()
-        .evaluate_j(&snap_c_j78, StepMetadata { step_index: 0 })
-        .unwrap();
-    for (r6, r78) in res_c_j6.stations[0]
-        .rings
-        .iter()
-        .zip(&res_c_j78.stations[0].rings)
-    {
+    let res_c_j6 = PreparedDomain::new(&fix_c.ctx, cfg_c.clone()).unwrap().evaluate_j(&snap_c_j6, StepMetadata { step_index: 0 }).unwrap();
+    cfg_c.residual = ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: false };
+    let res_c_j78 = PreparedDomain::new(&fix_c.ctx, cfg_c).unwrap().evaluate_j(&snap_c_j78, StepMetadata { step_index: 0 }).unwrap();
+    for (r6, r78) in res_c_j6.stations[0].rings.iter().zip(&res_c_j78.stations[0].rings) {
         if (2..=5).contains(&r6.ring) {
             assert!((r6.j_total - r78.j_total).abs() < 5.0e-3 * r6.j_init_or_j7_j8.abs().max(1.0));
         }
@@ -2125,16 +1720,7 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
 
     // 3. Singular rotated Williams + linear thermal field (small Ring-1 r_1 = 0.02):
     // J7+J8 with omit_j7_j8_front_elems = true recovers j_exact < 0.5% and is 0-ULP deterministic
-    let fix_w = build_hex20_tube_with_radii(
-        6,
-        24,
-        2,
-        1.0,
-        Some(&[0.02, 0.08, 0.18, 0.36, 0.64, 1.00]),
-        2.0,
-        None,
-        &rot,
-    );
+    let fix_w = build_hex20_tube_with_radii(6, 24, 2, 1.0, Some(&[0.02, 0.08, 0.18, 0.36, 0.64, 1.00]), 2.0, None, &rot);
     let k_i = 40.0 * 1000.0_f64.sqrt();
     let alpha = 1.2e-5_f64;
     let t_0 = 20.0_f64;
@@ -2145,15 +1731,8 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
         let (u_w, _, _) = williams_local(r, theta, k_i, 0.0, 0.0);
         let x1 = r * theta.cos();
         let x2 = r * theta.sin();
-        let u_th = [
-            (1.0 + NU) * alpha * (t_0 * x1 + 0.5 * t_1 * (x1 * x1 - x2 * x2)),
-            (1.0 + NU) * alpha * (t_0 * x2 + t_1 * x1 * x2),
-            0.0,
-        ];
-        snap_w.insert_node_displacement(
-            node_id,
-            rotate_vec(&rot, [u_w[0] + u_th[0], u_w[1] + u_th[1], u_w[2]]),
-        );
+        let u_th = [(1.0 + NU) * alpha * (t_0 * x1 + 0.5 * t_1 * (x1 * x1 - x2 * x2)), (1.0 + NU) * alpha * (t_0 * x2 + t_1 * x1 * x2), 0.0];
+        snap_w.insert_node_displacement(node_id, rotate_vec(&rot, [u_w[0] + u_th[0], u_w[1] + u_th[1], u_w[2]]));
     }
     for (&elem_label, entry) in &fix_w.ctx.elements {
         let elem_xyz: Vec<[f64; 3]> = entry.nodes.iter().map(|n| fix_w.ctx.nodes[n]).collect();
@@ -2171,14 +1750,7 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
             let (x1, x2) = (xyz_loc[0], xyz_loc[1]);
             let (_, sig_w, _) = williams_local(x1.hypot(x2), x2.atan2(x1), k_i, 0.0, 0.0);
             let dt = t_0 + t_1 * x1;
-            let sig_tot = [
-                sig_w[0],
-                sig_w[1],
-                sig_w[2] - E * alpha * dt,
-                sig_w[3],
-                sig_w[4],
-                sig_w[5],
-            ];
+            let sig_tot = [sig_w[0], sig_w[1], sig_w[2] - E * alpha * dt, sig_w[3], sig_w[4], sig_w[5]];
             let eps_e = [
                 (sig_tot[0] - NU * (sig_tot[1] + sig_tot[2])) / E,
                 (sig_tot[1] - NU * (sig_tot[0] + sig_tot[2])) / E,
@@ -2212,10 +1784,7 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
             min_ring: 1,
             max_ring: 5,
             summary_ring_range: (3, 5),
-            residual: ResidualFormulation::InitialStateJ7J8 {
-                baseline: None,
-                omit_j7_j8_front_elems: false,
-            },
+            residual: ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: false },
             ..DomainConfig::default()
         },
     )
@@ -2223,11 +1792,7 @@ fn bm01a_step32_initial_state_j7_j8_vs_eigenstrain_parity() {
     let res_w1 = dom_w.evaluate_j(&snap_w, StepMetadata { step_index: 0 }).unwrap();
     let res_w2 = dom_w.evaluate_j(&snap_w, StepMetadata { step_index: 0 }).unwrap();
     assert_eq!(res_w1, res_w2);
-    assert!(
-        res_w1.stations[0].ring_spread_pct.unwrap() < 1.0,
-        "spread={:?}",
-        res_w1.stations[0].ring_spread_pct
-    );
+    assert!(res_w1.stations[0].ring_spread_pct.unwrap() < 1.0, "spread={:?}", res_w1.stations[0].ring_spread_pct);
 }
 
 #[test]
@@ -2275,10 +1840,7 @@ fn bm01a_step32_epfm_w_mech_0_and_baseline_subtraction() {
             min_ring: 1,
             max_ring: 5,
             summary_ring_range: (2, 5),
-            residual: ResidualFormulation::InitialStateJ7J8 {
-                baseline: None,
-                omit_j7_j8_front_elems: true,
-            },
+            residual: ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: true },
             ..DomainConfig::default()
         },
     )
@@ -2289,32 +1851,15 @@ fn bm01a_step32_epfm_w_mech_0_and_baseline_subtraction() {
         Err(fracture_engine::FractureError::MechanicalOnlyViolation(_))
     ));
     let res_all = dom.evaluate_all(&snap2, StepMetadata { step_index: 1 }).unwrap();
-    assert!(matches!(
-        res_all.stations[0].interaction,
-        InteractionOutcome::Inapplicable(_)
-    ));
+    assert!(matches!(res_all.stations[0].interaction, InteractionOutcome::Inapplicable(_)));
 
     let baseline = dom.capture_baseline(&snap1).unwrap();
-    let dom_sub = dom
-        .with_residual(ResidualFormulation::InitialStateJ7J8 {
-            baseline: Some(baseline),
-            omit_j7_j8_front_elems: true,
-        })
-        .unwrap();
+    let dom_sub = dom.with_residual(ResidualFormulation::InitialStateJ7J8 { baseline: Some(baseline), omit_j7_j8_front_elems: true }).unwrap();
     let snap2_shifted = make_snap(2, 0.12 - 0.05);
-    let res_shifted = dom
-        .evaluate_j(&snap2_shifted, StepMetadata { step_index: 1 })
-        .unwrap();
+    let res_shifted = dom.evaluate_j(&snap2_shifted, StepMetadata { step_index: 1 }).unwrap();
     let res_sub = dom_sub.evaluate_j(&snap2, StepMetadata { step_index: 1 }).unwrap();
-    assert!(
-        (res_sub.stations[0].j_mean - res_all.stations[0].j_mean).abs() > 1.0e-4,
-        "baseline subtraction must shift W_eff in J1 and J8"
-    );
-    for (r_sub, r_sh) in res_sub.stations[0]
-        .rings
-        .iter()
-        .zip(&res_shifted.stations[0].rings)
-    {
+    assert!((res_sub.stations[0].j_mean - res_all.stations[0].j_mean).abs() > 1.0e-4, "baseline subtraction must shift W_eff in J1 and J8");
+    for (r_sub, r_sh) in res_sub.stations[0].rings.iter().zip(&res_shifted.stations[0].rings) {
         assert!((r_sub.j_mech - r_sh.j_mech).abs() < 1.0e-12);
         assert!((r_sub.j_init_or_j7_j8 - r_sh.j_init_or_j7_j8).abs() < 1.0e-12);
         assert!((r_sub.j_total - r_sh.j_total).abs() < 1.0e-12);
@@ -2326,8 +1871,8 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
     use fem::initial::InitialFields;
     use fracture_engine::{FieldCraftContext, FractureError};
     use model::{
-        BoundaryCondition, Elastic, HardeningPoint, Load, Material, Model, NonlinearStatic,
-        Plastic, Procedure, Section, SectionKind, Set, Step, Target,
+        BoundaryCondition, Elastic, HardeningPoint, Load, Material, Model, NonlinearStatic, Plastic, Procedure, Section, SectionKind, Set, Step,
+        Target,
     };
     use solver::{Limits, NonlinearOptions, solve_nonlinear_with};
     use std::collections::BTreeMap;
@@ -2345,36 +1890,10 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
         }
     }
     let n = |ix: u32, iy: u32, iz: u32| nodes[&(ix, iy, iz)];
-    m.set_element(
-        1,
-        ElementKind::Hex8,
-        vec![
-            n(0, 0, 0),
-            n(1, 0, 0),
-            n(1, 1, 0),
-            n(0, 1, 0),
-            n(0, 0, 1),
-            n(1, 0, 1),
-            n(1, 1, 1),
-            n(0, 1, 1),
-        ],
-    )
-    .unwrap();
-    m.set_element(
-        2,
-        ElementKind::Hex8,
-        vec![
-            n(1, 0, 0),
-            n(2, 0, 0),
-            n(2, 1, 0),
-            n(1, 1, 0),
-            n(1, 0, 1),
-            n(2, 0, 1),
-            n(2, 1, 1),
-            n(1, 1, 1),
-        ],
-    )
-    .unwrap();
+    m.set_element(1, ElementKind::Hex8, vec![n(0, 0, 0), n(1, 0, 0), n(1, 1, 0), n(0, 1, 0), n(0, 0, 1), n(1, 0, 1), n(1, 1, 1), n(0, 1, 1)])
+        .unwrap();
+    m.set_element(2, ElementKind::Hex8, vec![n(1, 0, 0), n(2, 0, 0), n(2, 1, 0), n(1, 1, 0), n(1, 0, 1), n(2, 0, 1), n(2, 1, 1), n(1, 1, 1)])
+        .unwrap();
     m.add_set("all", Set { elements: vec![1, 2], ..Set::default() }).unwrap();
 
     // 50-point log-spaced Flow::Table starting at 0.50 * sigma_0
@@ -2383,27 +1902,18 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
     let s_start = 0.50 * sig0;
     let eps_0 = sig0 / 200_000.0;
     let mut points = Vec::with_capacity(51);
-    points.push(HardeningPoint {
-        strain: 0.0,
-        stress: s_start,
-    });
+    points.push(HardeningPoint { strain: 0.0, stress: s_start });
     for i in 1..=50 {
         let frac = (i as f64) / 50.0;
         let sig = s_start * (sig_max / s_start).powf(frac);
         let ep = eps_0 * (sig / sig0).powf(10.0);
-        points.push(HardeningPoint {
-            strain: ep,
-            stress: sig,
-        });
+        points.push(HardeningPoint { strain: ep, stress: sig });
     }
 
     m.add_material(
         "SteelJ2",
         Material {
-            elastic: Some(Elastic::Isotropic {
-                young: 200_000.0,
-                poisson: 0.3,
-            }),
+            elastic: Some(Elastic::Isotropic { young: 200_000.0, poisson: 0.3 }),
             plastic: Some(Plastic::Table { points }),
             ..Material::default()
         },
@@ -2427,21 +1937,10 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
     m.add_set("x2", Set { nodes: x2_nodes, ..Set::default() }).unwrap();
     m.add_boundary_condition(
         "fix_x0",
-        BoundaryCondition::Displacement {
-            target: Target::Set("x0".into()),
-            values: [Some(0.0), Some(0.0), Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
     )
     .unwrap();
-    m.add_load(
-        "pull_x2",
-        Load::Force {
-            target: Target::Set("x2".into()),
-            vector: [400.0, 0.0, 0.0],
-            distribution: Default::default(),
-        },
-    )
-    .unwrap();
+    m.add_load("pull_x2", Load::Force { target: Target::Set("x2".into()), vector: [400.0, 0.0, 0.0], distribution: Default::default() }).unwrap();
 
     let mut step = Step::new(
         "Step1",
@@ -2460,23 +1959,11 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
 
     // Self-equilibrated Step-0 initial stress (below yield)
     let init = InitialFields {
-        stress: Some(BTreeMap::from([
-            (1, vec![[0.0, 50.0, 0.0, 0.0, 0.0, 0.0]; 8]),
-            (2, vec![[0.0, 50.0, 0.0, 0.0, 0.0, 0.0]; 8]),
-        ])),
+        stress: Some(BTreeMap::from([(1, vec![[0.0, 50.0, 0.0, 0.0, 0.0, 0.0]; 8]), (2, vec![[0.0, 50.0, 0.0, 0.0, 0.0, 0.0]; 8])])),
         eigenstrain: None,
     };
 
-    let ref_res = solve_nonlinear_with(
-        &m,
-        Some("Step1"),
-        &Limits::default(),
-        NonlinearOptions {
-            initial: Some(&init),
-            observer: None,
-        },
-    )
-    .unwrap();
+    let ref_res = solve_nonlinear_with(&m, Some("Step1"), &Limits::default(), NonlinearOptions { initial: Some(&init), observer: None }).unwrap();
 
     let ctx = FieldCraftContext::from_model(&m, "Step1", &[], true).unwrap();
     let dom = PreparedDomain::new(
@@ -2486,10 +1973,7 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
             front_order: FrontOrder::Linear,
             max_ring: 2,
             summary_ring_range: (1, 2),
-            residual: ResidualFormulation::InitialStateJ7J8 {
-                baseline: None,
-                omit_j7_j8_front_elems: true,
-            },
+            residual: ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: true },
             ..DomainConfig::default()
         },
     )
@@ -2508,36 +1992,18 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
                 let pts = snap.element_gauss_points(1)?;
                 let max_wp = pts.iter().map(|gp| gp.w_plastic_0).fold(0.0_f64, f64::max);
                 history.push((snap.increment(), snap.load_factor(), max_wp));
-                assert!(matches!(
-                    dom.evaluate_interaction(snap, StepMetadata { step_index: 0 }),
-                    Err(FractureError::MechanicalOnlyViolation(_))
-                ));
-                let res = dom
-                    .evaluate_all(snap, StepMetadata { step_index: 0 })
-                    .map_err(|e| solver::Error::Invalid(e.to_string()))?;
-                assert!(matches!(
-                    res.stations[0].interaction,
-                    InteractionOutcome::Inapplicable(_)
-                ));
+                assert!(matches!(dom.evaluate_interaction(snap, StepMetadata { step_index: 0 }), Err(FractureError::MechanicalOnlyViolation(_))));
+                let res = dom.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?;
+                assert!(matches!(res.stations[0].interaction, InteractionOutcome::Inapplicable(_)));
                 if snap.increment() == 0 {
-                    let b = dom
-                        .capture_baseline(snap)
-                        .map_err(|e| solver::Error::Invalid(e.to_string()))?;
+                    let b = dom.capture_baseline(snap).map_err(|e| solver::Error::Invalid(e.to_string()))?;
                     let db = dom
-                        .with_residual(ResidualFormulation::InitialStateJ7J8 {
-                            baseline: Some(b),
-                            omit_j7_j8_front_elems: true,
-                        })
+                        .with_residual(ResidualFormulation::InitialStateJ7J8 { baseline: Some(b), omit_j7_j8_front_elems: true })
                         .map_err(|e| solver::Error::Invalid(e.to_string()))?;
-                    assert!(matches!(
-                        db.evaluate_j(snap, StepMetadata { step_index: 0 }),
-                        Err(FractureError::InvalidBaselineIncrement { .. })
-                    ));
+                    assert!(matches!(db.evaluate_j(snap, StepMetadata { step_index: 0 }), Err(FractureError::InvalidBaselineIncrement { .. })));
                     dom_with_base = Some(db);
                 } else if let Some(ref db) = dom_with_base {
-                    let _ = db
-                        .evaluate_j(snap, StepMetadata { step_index: 1 })
-                        .map_err(|e| solver::Error::Invalid(e.to_string()))?;
+                    let _ = db.evaluate_j(snap, StepMetadata { step_index: 1 }).map_err(|e| solver::Error::Invalid(e.to_string()))?;
                 }
                 Ok(())
             }),
@@ -2548,11 +2014,7 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
     assert_eq!(ref_res.displacement, obs_res.displacement);
     assert!(history.iter().any(|&(inc, _, _)| inc == 0));
     assert!(history.len() >= 5, "expected ramp+unload+reload increments: {history:?}");
-    let wp_peak = history
-        .iter()
-        .filter(|&&(inc, lf, _)| inc > 0 && lf <= 1.0 + 1.0e-12)
-        .map(|&(_, _, wp)| wp)
-        .fold(0.0_f64, f64::max);
+    let wp_peak = history.iter().filter(|&&(inc, lf, _)| inc > 0 && lf <= 1.0 + 1.0e-12).map(|&(_, _, wp)| wp).fold(0.0_f64, f64::max);
     let wp_reload = history.last().map(|&(_, _, wp)| wp).unwrap_or(0.0);
     assert!(wp_peak > 0.0, "expected plastic work on ramp: {history:?}");
     assert!(wp_reload > wp_peak, "expected plastic work growth on reload: {history:?}");
@@ -2569,8 +2031,7 @@ fn bm01a_finite_strain_large_rotation_shear_objectivity() {
         for ix in 0..=2_u32 {
             for iy in 0..=1_u32 {
                 for iz in 0..=1_u32 {
-                    ctx.nodes
-                        .insert(id, rotate_vec(rot, [ix as f64, iy as f64, iz as f64]));
+                    ctx.nodes.insert(id, rotate_vec(rot, [ix as f64, iy as f64, iz as f64]));
                     grid.insert((ix, iy, iz), id);
                     id += 1;
                 }
@@ -2587,16 +2048,7 @@ fn bm01a_finite_strain_large_rotation_shear_objectivity() {
                 grid[&(el_x + 1, 1, 1)],
                 grid[&(el_x, 1, 1)],
             ];
-            ctx.elements.insert(
-                el_x + 1,
-                ElementEntry {
-                    kind: ElementKind::Hex8,
-                    nodes: conn,
-                    rule: Rule::Hex(2),
-                    young: E,
-                    poisson: NU,
-                },
-            );
+            ctx.elements.insert(el_x + 1, ElementEntry { kind: ElementKind::Hex8, nodes: conn, rule: Rule::Hex(2), young: E, poisson: NU });
         }
         ctx
     };
@@ -2609,10 +2061,7 @@ fn bm01a_finite_strain_large_rotation_shear_objectivity() {
     let w_e0 = 12.5_f64;
 
     let p_loc = fem::snapshot::pk1_stress(&f_loc, &sigma_loc).unwrap();
-    assert!(
-        (p_loc[0][1] - p_loc[1][0]).abs() > 10.0,
-        "PK1 stress must be strongly non-symmetric: {p_loc:?}"
-    );
+    assert!((p_loc[0][1] - p_loc[1][0]).abs() > 10.0, "PK1 stress must be strongly non-symmetric: {p_loc:?}");
 
     // On Ring 1 ([0,1]^3) with QProfile::Uniform and SymmetryPlane::CrackPlaneX2:
     // q(X) = (1 - X1)(1 - X2), so int dq/dX1 dV0 = -0.5, int dq/dX2 dV0 = -0.5, dq/dX3 = 0.
@@ -2757,16 +2206,8 @@ fn bm01a_finite_strain_small_strain_asymptotic_convergence() {
             .unwrap()
         };
 
-        let j_ss = make_dom(KinematicsMode::SmallStrain)
-            .evaluate_j(&snap, StepMetadata { step_index: 0 })
-            .unwrap()
-            .stations[0]
-            .j_mean;
-        let j_fs = make_dom(KinematicsMode::FiniteStrain)
-            .evaluate_j(&snap, StepMetadata { step_index: 0 })
-            .unwrap()
-            .stations[0]
-            .j_mean;
+        let j_ss = make_dom(KinematicsMode::SmallStrain).evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap().stations[0].j_mean;
+        let j_fs = make_dom(KinematicsMode::FiniteStrain).evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap().stations[0].j_mean;
         (j_ss, j_fs)
     };
 
@@ -2802,11 +2243,7 @@ fn bm01a_finite_strain_curved_front_moving_triad() {
         let theta = x2.atan2(x1);
         let (u_mov, _, _) = williams_local(r, theta, k_i, k_ii, k_iii);
         let (sp, cp) = phi.sin_cos();
-        let u_cyl = [
-            cp * u_mov[0] - sp * u_mov[2],
-            u_mov[1],
-            sp * u_mov[0] + cp * u_mov[2],
-        ];
+        let u_cyl = [cp * u_mov[0] - sp * u_mov[2], u_mov[1], sp * u_mov[0] + cp * u_mov[2]];
         rotate_vec(&rot_3d, u_cyl)
     };
 
@@ -2877,12 +2314,8 @@ fn bm01a_finite_strain_curved_front_moving_triad() {
         .unwrap()
     };
 
-    let j_ss = make_curved_dom(&fix_rot, &rot_3d, KinematicsMode::SmallStrain)
-        .evaluate_j(&snap_w, StepMetadata { step_index: 0 })
-        .unwrap();
-    let j_fs = make_curved_dom(&fix_rot, &rot_3d, KinematicsMode::FiniteStrain)
-        .evaluate_j(&snap_w, StepMetadata { step_index: 0 })
-        .unwrap();
+    let j_ss = make_curved_dom(&fix_rot, &rot_3d, KinematicsMode::SmallStrain).evaluate_j(&snap_w, StepMetadata { step_index: 0 }).unwrap();
+    let j_fs = make_curved_dom(&fix_rot, &rot_3d, KinematicsMode::FiniteStrain).evaluate_j(&snap_w, StepMetadata { step_index: 0 }).unwrap();
     for (r_ss, r_fs) in j_ss.stations[2].rings.iter().zip(&j_fs.stations[2].rings) {
         if r_ss.ring >= 2 {
             let rel = (r_fs.j_mech - r_ss.j_mech).abs() / r_ss.j_mech.abs();
@@ -2926,11 +2359,7 @@ fn bm01a_finite_strain_curved_front_moving_triad() {
             },
         )
         .unwrap();
-        make_curved_dom(&fix, rot, KinematicsMode::FiniteStrain)
-            .evaluate_j(&snap, StepMetadata { step_index: 0 })
-            .unwrap()
-            .stations[2]
-            .j_mean
+        make_curved_dom(&fix, rot, KinematicsMode::FiniteStrain).evaluate_j(&snap, StepMetadata { step_index: 0 }).unwrap().stations[2].j_mean
     };
 
     let j_unrot = eval_curved_fs(&rot_id);
@@ -2965,16 +2394,7 @@ fn bm01a_finite_strain_degenerate_f_guard() {
             grid[&(el_x + 1, 1, 1)],
             grid[&(el_x, 1, 1)],
         ];
-        ctx.elements.insert(
-            el_x + 1,
-            ElementEntry {
-                kind: ElementKind::Hex8,
-                nodes: conn,
-                rule: Rule::Hex(2),
-                young: E,
-                poisson: NU,
-            },
-        );
+        ctx.elements.insert(el_x + 1, ElementEntry { kind: ElementKind::Hex8, nodes: conn, rule: Rule::Hex(2), young: E, poisson: NU });
     }
 
     let dom = PreparedDomain::new(
@@ -3037,10 +2457,7 @@ fn bm01a_finite_strain_degenerate_f_guard() {
     ));
 }
 
-fn assert_step_result_bit_identical(
-    a: &fracture_engine::FractureStepResult,
-    b: &fracture_engine::FractureStepResult,
-) {
+fn assert_step_result_bit_identical(a: &fracture_engine::FractureStepResult, b: &fracture_engine::FractureStepResult) {
     assert_eq!(a.schema_version, b.schema_version);
     assert_eq!(a.step_index, b.step_index);
     assert_eq!(a.increment, b.increment);
@@ -3065,10 +2482,7 @@ fn assert_step_result_bit_identical(
         assert_eq!(sa.e33.to_bits(), sb.e33.to_bits());
         assert_eq!(sa.j_mean.to_bits(), sb.j_mean.to_bits());
         assert_eq!(sa.k_j.to_bits(), sb.k_j.to_bits());
-        assert_eq!(
-            sa.ring_spread_pct.map(f64::to_bits),
-            sb.ring_spread_pct.map(f64::to_bits)
-        );
+        assert_eq!(sa.ring_spread_pct.map(f64::to_bits), sb.ring_spread_pct.map(f64::to_bits));
         assert_eq!(sa.rings.len(), sb.rings.len());
         for (ra, rb) in sa.rings.iter().zip(&sb.rings) {
             assert_eq!(ra.ring, rb.ring);
@@ -3092,10 +2506,7 @@ fn assert_step_result_bit_identical(
                 assert_eq!(ia.t_11.to_bits(), ib.t_11.to_bits());
                 assert_eq!(ia.t_33.to_bits(), ib.t_33.to_bits());
                 assert_eq!(ia.j_from_k.to_bits(), ib.j_from_k.to_bits());
-                assert_eq!(
-                    ia.energy_consistency_rel_err.map(f64::to_bits),
-                    ib.energy_consistency_rel_err.map(f64::to_bits)
-                );
+                assert_eq!(ia.energy_consistency_rel_err.map(f64::to_bits), ib.energy_consistency_rel_err.map(f64::to_bits));
                 assert_eq!(ia.rings.len(), ib.rings.len());
                 for (ira, irb) in ia.rings.iter().zip(&ib.rings) {
                     assert_eq!(ira.ring, irb.ring);
@@ -3110,10 +2521,7 @@ fn assert_step_result_bit_identical(
         }
     }
 
-    assert_eq!(
-        serde_json::to_string(a).unwrap(),
-        serde_json::to_string(b).unwrap()
-    );
+    assert_eq!(serde_json::to_string(a).unwrap(), serde_json::to_string(b).unwrap());
 }
 
 #[test]
@@ -3128,32 +2536,11 @@ fn bm01a_zero_ulp_bit_identity_straight_and_curved() {
     let straight_radii = [0.60, 0.68, 0.76, 0.84, 0.92, 1.00];
     let curved_radii = [0.012, 0.0136, 0.0152, 0.0168, 0.0184, 0.020];
 
-    let cases = [
-        ("straight", None, straight_radii, 2.0, 2),
-        ("curved", Some(1000.0), curved_radii, 4.0, 4),
-    ];
+    let cases = [("straight", None, straight_radii, 2.0, 2), ("curved", Some(1000.0), curved_radii, 4.0, 4)];
 
     for (label, r_curv, radii, length, n_front) in cases {
-        let fix = build_hex20_tube_with_radii(
-            6,
-            24,
-            n_front,
-            radii[5],
-            Some(&radii),
-            length,
-            r_curv,
-            &rot_3d,
-        );
-        let snap = populate_williams_plus_t_snapshot(
-            &fix,
-            &rot_3d,
-            r_curv,
-            k_i,
-            k_ii,
-            k_iii,
-            t_11,
-            e33_prescribed,
-        );
+        let fix = build_hex20_tube_with_radii(6, 24, n_front, radii[5], Some(&radii), length, r_curv, &rot_3d);
+        let snap = populate_williams_plus_t_snapshot(&fix, &rot_3d, r_curv, k_i, k_ii, k_iii, t_11, e33_prescribed);
         let q_profile = if r_curv.is_some() {
             QProfile::PointwiseStation {
                 style: fracture_engine::PointwiseStyle::Auto,

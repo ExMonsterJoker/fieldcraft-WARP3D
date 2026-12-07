@@ -13,10 +13,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use model::{
-    ElementKind, Formulation, HardeningPoint, Integration, Material, Model, Plastic, Section,
-    SectionKind, Set,
-};
+use model::{ElementKind, Formulation, HardeningPoint, Integration, Material, Model, Plastic, Section, SectionKind, Set};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,14 +38,7 @@ pub struct GciResult {
 
 /// Compute 3-grid GCI where `w1` is finest, `w2` is medium, `w3` is coarse,
 /// `r21 = h2 / h1 > 1.0`, `r32 = h3 / h2 > 1.0`, and `fs` is the safety factor (typically `1.25`).
-pub fn three_grid_gci(
-    w1: f64,
-    w2: f64,
-    w3: f64,
-    r21: f64,
-    r32: f64,
-    fs: f64,
-) -> Option<GciResult> {
+pub fn three_grid_gci(w1: f64, w2: f64, w3: f64, r21: f64, r32: f64, fs: f64) -> Option<GciResult> {
     let eps21 = w2 - w1;
     let eps32 = w3 - w2;
     if eps21.abs() <= 1e-30 || eps32.abs() <= 1e-30 || r21 <= 1.0 || r32 <= 1.0 {
@@ -81,19 +71,9 @@ pub fn three_grid_gci(
     let e32 = ((w2 - w3) / w2.abs().max(1e-30)).abs();
     let gci_fine = fs * e21 / (r21_p - 1.0);
     let gci_coarse = fs * e32 / (r32_p - 1.0);
-    let asymptotic_ratio = if gci_fine > 1e-30 {
-        gci_coarse / (r21_p * gci_fine)
-    } else {
-        1.0
-    };
+    let asymptotic_ratio = if gci_fine > 1e-30 { gci_coarse / (r21_p * gci_fine) } else { 1.0 };
 
-    Some(GciResult {
-        p,
-        gci_fine,
-        gci_coarse,
-        extrapolated,
-        asymptotic_ratio,
-    })
+    Some(GciResult { p, gci_fine, gci_coarse, extrapolated, asymptotic_ratio })
 }
 
 /// Percentage spread `100 * (max - min) / |mean|` across rings.
@@ -112,15 +92,7 @@ pub fn ring_spread_pct(values: &[f64]) -> Option<f64> {
 }
 
 /// Build a regular `nx * ny * nz` Hex8 block on `[0, lx] x [0, ly] x [0, lz]`.
-pub fn build_hex8_block(
-    nx: usize,
-    ny: usize,
-    nz: usize,
-    lx: f64,
-    ly: f64,
-    lz: f64,
-    mat: Material,
-) -> (Model, BTreeMap<(usize, usize, usize), u32>) {
+pub fn build_hex8_block(nx: usize, ny: usize, nz: usize, lx: f64, ly: f64, lz: f64, mat: Material) -> (Model, BTreeMap<(usize, usize, usize), u32>) {
     let mut m = Model::default();
     let mut node_map = BTreeMap::new();
     let mut next_node = 1_u32;
@@ -249,10 +221,8 @@ pub fn workspace_root() -> PathBuf {
 /// Load a [`FixtureManifest`] from a path relative to the workspace root.
 pub fn load_manifest(rel_path: &str) -> Result<FixtureManifest, String> {
     let full_path = workspace_root().join(rel_path);
-    let raw = fs::read_to_string(&full_path)
-        .map_err(|e| format!("failed to read manifest {}: {e}", full_path.display()))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse manifest {}: {e}", full_path.display()))
+    let raw = fs::read_to_string(&full_path).map_err(|e| format!("failed to read manifest {}: {e}", full_path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("failed to parse manifest {}: {e}", full_path.display()))
 }
 
 /// Verify lowercase hex SHA-256 digest of `bytes` against `expected_hex`.
@@ -261,66 +231,34 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
     hasher.update(bytes);
     let digest = hasher.finalize();
     let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    if actual_hex.eq_ignore_ascii_case(expected_hex) {
-        Ok(())
-    } else {
-        Err(format!(
-            "SHA-256 mismatch: expected {expected_hex}, got {actual_hex}"
-        ))
-    }
+    if actual_hex.eq_ignore_ascii_case(expected_hex) { Ok(()) } else { Err(format!("SHA-256 mismatch: expected {expected_hex}, got {actual_hex}")) }
 }
 
 /// Load and SHA-256-verify a `.json.gz` fixture listed in `manifest_rel`.
-pub fn load_gzip_json_verified<T: DeserializeOwned>(
-    manifest_rel: &str,
-    entry_name: &str,
-) -> Result<T, String> {
+pub fn load_gzip_json_verified<T: DeserializeOwned>(manifest_rel: &str, entry_name: &str) -> Result<T, String> {
     let manifest = load_manifest(manifest_rel)?;
-    let entry = manifest
-        .entries
-        .iter()
-        .find(|e| e.name == entry_name)
-        .ok_or_else(|| format!("fixture `{entry_name}` not found in {manifest_rel}"))?;
-    let manifest_dir = workspace_root()
-        .join(manifest_rel)
-        .parent()
-        .ok_or_else(|| format!("invalid manifest path {manifest_rel}"))?
-        .to_path_buf();
+    let entry =
+        manifest.entries.iter().find(|e| e.name == entry_name).ok_or_else(|| format!("fixture `{entry_name}` not found in {manifest_rel}"))?;
+    let manifest_dir = workspace_root().join(manifest_rel).parent().ok_or_else(|| format!("invalid manifest path {manifest_rel}"))?.to_path_buf();
     let file_path = manifest_dir.join(&entry.path);
-    let compressed = fs::read(&file_path)
-        .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
+    let compressed = fs::read(&file_path).map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
     verify_sha256(&compressed, &entry.sha256)?;
     let mut decoder = GzDecoder::new(compressed.as_slice());
     let mut json_bytes = Vec::new();
-    decoder
-        .read_to_end(&mut json_bytes)
-        .map_err(|e| format!("gzip decode failed for {}: {e}", file_path.display()))?;
-    serde_json::from_slice(&json_bytes)
-        .map_err(|e| format!("JSON parse failed for {}: {e}", file_path.display()))
+    decoder.read_to_end(&mut json_bytes).map_err(|e| format!("gzip decode failed for {}: {e}", file_path.display()))?;
+    serde_json::from_slice(&json_bytes).map_err(|e| format!("JSON parse failed for {}: {e}", file_path.display()))
 }
 
 /// Load and SHA-256-verify a plain `.json` fixture listed in `manifest_rel`.
-pub fn load_json_verified<T: DeserializeOwned>(
-    manifest_rel: &str,
-    entry_name: &str,
-) -> Result<T, String> {
+pub fn load_json_verified<T: DeserializeOwned>(manifest_rel: &str, entry_name: &str) -> Result<T, String> {
     let manifest = load_manifest(manifest_rel)?;
-    let entry = manifest
-        .entries
-        .iter()
-        .find(|e| e.name == entry_name)
-        .ok_or_else(|| format!("fixture `{entry_name}` not found in {manifest_rel}"))?;
-    let manifest_dir = workspace_root()
-        .join(manifest_rel)
-        .parent()
-        .ok_or_else(|| format!("invalid manifest path {manifest_rel}"))?
-        .to_path_buf();
+    let entry =
+        manifest.entries.iter().find(|e| e.name == entry_name).ok_or_else(|| format!("fixture `{entry_name}` not found in {manifest_rel}"))?;
+    let manifest_dir = workspace_root().join(manifest_rel).parent().ok_or_else(|| format!("invalid manifest path {manifest_rel}"))?.to_path_buf();
     let file_path = manifest_dir.join(&entry.path);
-    let raw = fs::read(&file_path)
-        .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
+    let raw = fs::read(&file_path).map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
     verify_sha256(&raw, &entry.sha256)?;
-    serde_json::from_slice(&raw)
-        .map_err(|e| format!("JSON parse failed for {}: {e}", file_path.display()))
+    serde_json::from_slice(&raw).map_err(|e| format!("JSON parse failed for {}: {e}", file_path.display()))
 }
 
 /// Helper to create a `File` for test-only temporary artifacts.
@@ -366,10 +304,7 @@ impl CrackMeshFixture {
             let _ = m.add_set(name, Set { nodes: nodes.clone(), ..Set::default() });
         }
         for (name, faces) in &self.face_sets {
-            let ef: Vec<model::ElementFace> = faces
-                .iter()
-                .map(|&(element, face)| model::ElementFace { element, face })
-                .collect();
+            let ef: Vec<model::ElementFace> = faces.iter().map(|&(element, face)| model::ElementFace { element, face }).collect();
             if m.set(name).is_some() {
                 let mut existing = m.set(name).cloned().unwrap_or_default();
                 existing.faces = ef;
@@ -381,13 +316,7 @@ impl CrackMeshFixture {
         let _ = m.add_material("Mat", mat);
         let _ = m.add_section(
             "solid",
-            Section {
-                set: "all".into(),
-                material: "Mat".into(),
-                kind: SectionKind::Solid {},
-                formulation,
-                reference_point: None,
-            },
+            Section { set: "all".into(), material: "Mat".into(), kind: SectionKind::Solid {}, formulation, reference_point: None },
         );
         m
     }
@@ -422,10 +351,7 @@ impl CrackMeshFixture {
             let _ = m.add_set(name, Set { nodes: nodes.clone(), ..Set::default() });
         }
         for (name, faces) in &self.face_sets {
-            let ef: Vec<model::ElementFace> = faces
-                .iter()
-                .map(|&(element, face)| model::ElementFace { element, face })
-                .collect();
+            let ef: Vec<model::ElementFace> = faces.iter().map(|&(element, face)| model::ElementFace { element, face }).collect();
             if m.set(name).is_some() {
                 let mut existing = m.set(name).cloned().unwrap_or_default();
                 existing.faces = ef;
@@ -438,23 +364,11 @@ impl CrackMeshFixture {
         let _ = m.add_material("MatPad", pad_mat);
         let _ = m.add_section(
             "solid_body",
-            Section {
-                set: "plastic_body".into(),
-                material: "MatBody".into(),
-                kind: SectionKind::Solid {},
-                formulation,
-                reference_point: None,
-            },
+            Section { set: "plastic_body".into(), material: "MatBody".into(), kind: SectionKind::Solid {}, formulation, reference_point: None },
         );
         let _ = m.add_section(
             "solid_pad",
-            Section {
-                set: "roller_pad".into(),
-                material: "MatPad".into(),
-                kind: SectionKind::Solid {},
-                formulation,
-                reference_point: None,
-            },
+            Section { set: "roller_pad".into(), material: "MatPad".into(), kind: SectionKind::Solid {}, formulation, reference_point: None },
         );
         m
     }
@@ -480,14 +394,10 @@ impl CrackMeshFixture {
                         }
                     }
                 }
-                let det_j = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
-                    - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+                let det_j = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1]) - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
                     + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
                 if !det_j.is_finite() || det_j <= 0.0 {
-                    return Err(format!(
-                        "element {} GP {gp_idx} has non-positive det(J) = {det_j}",
-                        e_idx + 1
-                    ));
+                    return Err(format!("element {} GP {gp_idx} has non-positive det(J) = {det_j}", e_idx + 1));
                 }
             }
         }
@@ -545,13 +455,7 @@ pub struct Warp3dGoldenFixture {
 
 /// Build a compact 3D plane-strain half-symmetry Hex20 SECP (`x in [0, w]`, `y in [0, half_h]`,
 /// `z in [0, t]`, 1 layer in `z`) with `n_rings` focused polar rings around `(a, 0)`.
-pub fn build_secp_hex20(
-    w: f64,
-    half_h: f64,
-    t: f64,
-    a: f64,
-    n_rings: usize,
-) -> CrackMeshFixture {
+pub fn build_secp_hex20(w: f64, half_h: f64, t: f64, a: f64, n_rings: usize) -> CrackMeshFixture {
     assert!(n_rings >= 2, "n_rings must be >= 2");
     let r_box = 0.6 * a.min(w - a);
     let n_theta = 12_usize;
@@ -559,15 +463,8 @@ pub fn build_secp_hex20(
     let mut nodes: Vec<[f64; 3]> = Vec::new();
     let mut node_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    let intern_opt = |nodes: &mut Vec<[f64; 3]>,
-                      node_map: &mut BTreeMap<(i64, i64, i64), u32>,
-                      xyz: [f64; 3]|
-     -> u32 {
-        let key = (
-            (xyz[0] * 1.0e9).round() as i64,
-            (xyz[1] * 1.0e9).round() as i64,
-            (xyz[2] * 1.0e9).round() as i64,
-        );
+    let intern_opt = |nodes: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<(i64, i64, i64), u32>, xyz: [f64; 3]| -> u32 {
+        let key = ((xyz[0] * 1.0e9).round() as i64, (xyz[1] * 1.0e9).round() as i64, (xyz[2] * 1.0e9).round() as i64);
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -576,12 +473,7 @@ pub fn build_secp_hex20(
         node_map.insert(key, id);
         id
     };
-    let intern_tip = |nodes: &mut Vec<[f64; 3]>,
-                      tip_map: &mut BTreeMap<(usize, usize), u32>,
-                      z_slot: usize,
-                      ang_slot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
+    let intern_tip = |nodes: &mut Vec<[f64; 3]>, tip_map: &mut BTreeMap<(usize, usize), u32>, z_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
         if let Some(&id) = tip_map.get(&(z_slot, ang_slot)) {
             return id;
         }
@@ -595,11 +487,7 @@ pub fn build_secp_hex20(
     let mut crack_face: Vec<(u32, u8)> = Vec::new();
     let mut load_end: Vec<(u32, u8)> = Vec::new();
 
-    let push_hex20 = |elements: &mut Vec<[u32; 20]>,
-                      intern: &mut dyn FnMut([f64; 3]) -> u32,
-                      c: [[f64; 2]; 4],
-                      m: [[f64; 2]; 4]|
-     -> u32 {
+    let push_hex20 = |elements: &mut Vec<[u32; 20]>, intern: &mut dyn FnMut([f64; 3]) -> u32, c: [[f64; 2]; 4], m: [[f64; 2]; 4]| -> u32 {
         let mid = |p0: [f64; 2], p1: [f64; 2]| [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
         let mut conn = [0_u32; 20];
         for i in 0..4 {
@@ -685,12 +573,7 @@ pub fn build_secp_hex20(
                 elements.push(conn);
                 elements.len() as u32
             } else {
-                push_hex20(
-                    &mut elements,
-                    &mut |xyz| intern_opt(&mut nodes, &mut node_map, xyz),
-                    [p0, p1, p2, p3],
-                    [m0, m1, m2, m3],
-                )
+                push_hex20(&mut elements, &mut |xyz| intern_opt(&mut nodes, &mut node_map, xyz), [p0, p1, p2, p3], [m0, m1, m2, m3])
             };
             if it + 1 == n_theta {
                 // Edge p2->p3 lies on y=0, x <= a (local face 3: nodes 3,2,6,7 -> 1-based face 5)
@@ -700,9 +583,7 @@ pub fn build_secp_hex20(
     }
 
     // Outer structured grid: x-columns covering [0, a - r_box] + [a - r_box, a + r_box] + [a + r_box, w]
-    let mut x_cols: Vec<f64> = (0..=3)
-        .map(|i| (a - r_box) * (i as f64) / 3.0)
-        .collect();
+    let mut x_cols: Vec<f64> = (0..=3).map(|i| (a - r_box) * (i as f64) / 3.0).collect();
     let n_x_box_start = x_cols.len() - 1;
     for k in 1..=6 {
         x_cols.push(a - r_box + 2.0 * r_box * (k as f64) / 6.0);
@@ -714,17 +595,8 @@ pub fn build_secp_hex20(
     }
 
     let dy = half_h - r_box;
-    let y_rows: Vec<f64> = vec![
-        0.0,
-        r_box / 3.0,
-        2.0 * r_box / 3.0,
-        r_box,
-        r_box + 0.04 * dy,
-        r_box + 0.12 * dy,
-        r_box + 0.28 * dy,
-        r_box + 0.55 * dy,
-        half_h,
-    ];
+    let y_rows: Vec<f64> =
+        vec![0.0, r_box / 3.0, 2.0 * r_box / 3.0, r_box, r_box + 0.04 * dy, r_box + 0.12 * dy, r_box + 0.28 * dy, r_box + 0.55 * dy, half_h];
     let n_y_box_end = 3_usize; // index of r_box
 
     for iy in 0..(y_rows.len() - 1) {
@@ -792,50 +664,30 @@ pub fn build_secp_hex20(
         geometry,
         closed_loop: false,
         n_rings,
-        ring_outer_radii: (1..=n_rings)
-            .map(|k| r_box * ((k as f64) / (n_rings as f64)).powf(1.25))
-            .collect(),
+        ring_outer_radii: (1..=n_rings).map(|k| r_box * ((k as f64) / (n_rings as f64)).powf(1.25)).collect(),
         nodes,
         elements,
         front_nodes,
         node_sets,
         face_sets,
     };
-    fix.verify_positive_jacobians()
-        .expect("SECP Hex20 mesh must have positive Jacobians");
+    fix.verify_positive_jacobians().expect("SECP Hex20 mesh must have positive Jacobians");
     fix
 }
 
 /// Assign nodal temperatures to `model` and `step`, grouping nodes with identical
 /// quantized temperature (`1e-9`) into shared `Set` + `Load::Temperature` items.
-pub fn add_grouped_nodal_temperatures(
-    model: &mut Model,
-    step: &mut model::Step,
-    temp_fn: impl Fn([f64; 3]) -> f64,
-) {
+pub fn add_grouped_nodal_temperatures(model: &mut Model, step: &mut model::Step, temp_fn: impl Fn([f64; 3]) -> f64) {
     let mut groups: BTreeMap<i64, (f64, Vec<u32>)> = BTreeMap::new();
     for (&nid, node) in model.nodes() {
         let t_val = temp_fn(node.xyz);
         let key = (t_val * 1.0e9).round() as i64;
-        groups
-            .entry(key)
-            .and_modify(|(_, v)| v.push(nid))
-            .or_insert_with(|| (t_val, vec![nid]));
+        groups.entry(key).and_modify(|(_, v)| v.push(nid)).or_insert_with(|| (t_val, vec![nid]));
     }
     for (idx, (_, (t_val, nids))) in groups.into_iter().enumerate() {
         let sname = format!("tgrp_{idx}");
-        model
-            .add_set(&sname, Set { nodes: nids, ..Set::default() })
-            .unwrap();
-        model
-            .add_load(
-                &sname,
-                model::Load::Temperature {
-                    target: model::Target::Set(sname.clone()),
-                    value: t_val,
-                },
-            )
-            .unwrap();
+        model.add_set(&sname, Set { nodes: nids, ..Set::default() }).unwrap();
+        model.add_load(&sname, model::Load::Temperature { target: model::Target::Set(sname.clone()), value: t_val }).unwrap();
         step.loads.insert(sname);
     }
 }
@@ -874,50 +726,24 @@ pub struct Warp3dEpfmGoldenFixture {
 
 /// Build an isotropic elastic + Ramberg-Osgood `Plastic::Table` material
 /// matching `bm00g.rs` (`N >= 50` log-spaced points starting at `0.50 * sig0`).
-pub fn ramberg_osgood_material(
-    e: f64,
-    nu: f64,
-    sig0: f64,
-    alpha: f64,
-    n: f64,
-    eps_p_max: f64,
-    n_pts: usize,
-) -> Material {
+pub fn ramberg_osgood_material(e: f64, nu: f64, sig0: f64, alpha: f64, n: f64, eps_p_max: f64, n_pts: usize) -> Material {
     let eps_0 = sig0 / e;
     let s_start = 0.50 * sig0;
     let sig_max = sig0 * (eps_p_max / (alpha * eps_0)).powf(1.0 / n);
     let mut points = Vec::with_capacity(n_pts + 1);
-    points.push(HardeningPoint {
-        strain: 0.0,
-        stress: s_start,
-    });
+    points.push(HardeningPoint { strain: 0.0, stress: s_start });
     for i in 1..=n_pts {
         let frac = (i as f64) / (n_pts as f64);
         let sig = s_start * (sig_max / s_start).powf(frac);
         let ep = alpha * eps_0 * (sig / sig0).powf(n);
-        points.push(HardeningPoint {
-            strain: ep,
-            stress: sig,
-        });
+        points.push(HardeningPoint { strain: ep, stress: sig });
     }
-    Material {
-        elastic: Some(model::Elastic::Isotropic {
-            young: e,
-            poisson: nu,
-        }),
-        plastic: Some(Plastic::Table { points }),
-        ..Material::default()
-    }
+    Material { elastic: Some(model::Elastic::Isotropic { young: e, poisson: nu }), plastic: Some(Plastic::Table { points }), ..Material::default() }
 }
 
 /// Build a 2D-extruded plane-strain half-symmetry Hex20 1T C(T) specimen:
 /// `x in [-0.25*w, w]`, `y in [0, 0.6*w]`, `z in [0, t_ps]`, crack tip at `(a_over_w * w, 0)`.
-pub fn build_ct_plane_strain_hex20(
-    w: f64,
-    a_over_w: f64,
-    t_ps: f64,
-    k_refine: usize,
-) -> CrackMeshFixture {
+pub fn build_ct_plane_strain_hex20(w: f64, a_over_w: f64, t_ps: f64, k_refine: usize) -> CrackMeshFixture {
     assert!(k_refine >= 1, "k_refine must be >= 1");
     let x_min = -0.25 * w;
     let half_h = 0.6 * w;
@@ -929,15 +755,8 @@ pub fn build_ct_plane_strain_hex20(
     let mut nodes: Vec<[f64; 3]> = Vec::new();
     let mut node_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    let intern_opt = |nodes: &mut Vec<[f64; 3]>,
-                      node_map: &mut BTreeMap<(i64, i64, i64), u32>,
-                      xyz: [f64; 3]|
-     -> u32 {
-        let key = (
-            (xyz[0] * 1.0e9).round() as i64,
-            (xyz[1] * 1.0e9).round() as i64,
-            (xyz[2] * 1.0e9).round() as i64,
-        );
+    let intern_opt = |nodes: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<(i64, i64, i64), u32>, xyz: [f64; 3]| -> u32 {
+        let key = ((xyz[0] * 1.0e9).round() as i64, (xyz[1] * 1.0e9).round() as i64, (xyz[2] * 1.0e9).round() as i64);
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -946,12 +765,7 @@ pub fn build_ct_plane_strain_hex20(
         node_map.insert(key, id);
         id
     };
-    let intern_tip = |nodes: &mut Vec<[f64; 3]>,
-                      tip_map: &mut BTreeMap<(usize, usize), u32>,
-                      z_slot: usize,
-                      ang_slot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
+    let intern_tip = |nodes: &mut Vec<[f64; 3]>, tip_map: &mut BTreeMap<(usize, usize), u32>, z_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
         if let Some(&id) = tip_map.get(&(z_slot, ang_slot)) {
             return id;
         }
@@ -965,11 +779,7 @@ pub fn build_ct_plane_strain_hex20(
     let mut crack_face: Vec<(u32, u8)> = Vec::new();
     let mut load_pad: Vec<(u32, u8)> = Vec::new();
 
-    let push_hex20 = |elements: &mut Vec<[u32; 20]>,
-                      intern: &mut dyn FnMut([f64; 3]) -> u32,
-                      c: [[f64; 2]; 4],
-                      m: [[f64; 2]; 4]|
-     -> u32 {
+    let push_hex20 = |elements: &mut Vec<[u32; 20]>, intern: &mut dyn FnMut([f64; 3]) -> u32, c: [[f64; 2]; 4], m: [[f64; 2]; 4]| -> u32 {
         let mut conn = [0_u32; 20];
         for i in 0..4 {
             conn[i] = intern([c[i][0], c[i][1], 0.0]);
@@ -998,11 +808,7 @@ pub fn build_ct_plane_strain_hex20(
             return [a, 0.0];
         }
         let ir = ir2 / 2;
-        let r = if ir2.is_multiple_of(2) {
-            r_ring(ir)
-        } else {
-            0.5 * (r_ring(ir) + r_ring(ir + 1))
-        };
+        let r = if ir2.is_multiple_of(2) { r_ring(ir) } else { 0.5 * (r_ring(ir) + r_ring(ir + 1)) };
         let th = std::f64::consts::PI * (it2 as f64) / ((2 * n_theta) as f64);
         let p_circ = [a + r * th.cos(), r * th.sin()];
         if ir2 == 2 * n_rings {
@@ -1054,12 +860,7 @@ pub fn build_ct_plane_strain_hex20(
                 elements.push(conn);
                 elements.len() as u32
             } else {
-                push_hex20(
-                    &mut elements,
-                    &mut |xyz| intern_opt(&mut nodes, &mut node_map, xyz),
-                    [p0, p1, p2, p3],
-                    [m0, m1, m2, m3],
-                )
+                push_hex20(&mut elements, &mut |xyz| intern_opt(&mut nodes, &mut node_map, xyz), [p0, p1, p2, p3], [m0, m1, m2, m3])
             };
             if it + 1 == n_theta {
                 crack_face.push((eid, 5));
@@ -1169,29 +970,20 @@ pub fn build_ct_plane_strain_hex20(
         geometry,
         closed_loop: false,
         n_rings,
-        ring_outer_radii: (1..=n_rings)
-            .map(|k| r_box * ((k as f64) / (n_rings as f64)).powi(2))
-            .collect(),
+        ring_outer_radii: (1..=n_rings).map(|k| r_box * ((k as f64) / (n_rings as f64)).powi(2)).collect(),
         nodes,
         elements,
         front_nodes,
         node_sets,
         face_sets,
     };
-    fix.verify_positive_jacobians()
-        .expect("1T C(T) Hex20 mesh must have positive Jacobians");
+    fix.verify_positive_jacobians().expect("1T C(T) Hex20 mesh must have positive Jacobians");
     fix
 }
 
 /// Build a 2D-extruded plane-strain half-symmetry Hex20 1T SE(B) specimen:
 /// `x in [0, w]`, `y in [0, 1.1*half_span]`, `z in [0, t_ps]`, crack tip at `(a_over_w * w, 0)`.
-pub fn build_seb_plane_strain_hex20(
-    w: f64,
-    half_span: f64,
-    a_over_w: f64,
-    t_ps: f64,
-    n_rings: usize,
-) -> CrackMeshFixture {
+pub fn build_seb_plane_strain_hex20(w: f64, half_span: f64, a_over_w: f64, t_ps: f64, n_rings: usize) -> CrackMeshFixture {
     assert!(n_rings >= 4, "n_rings must be >= 4");
     let a = a_over_w * w;
     let r_box = 0.40 * a.min(w - a);
@@ -1201,15 +993,8 @@ pub fn build_seb_plane_strain_hex20(
     let mut nodes: Vec<[f64; 3]> = Vec::new();
     let mut node_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    let intern_opt = |nodes: &mut Vec<[f64; 3]>,
-                      node_map: &mut BTreeMap<(i64, i64, i64), u32>,
-                      xyz: [f64; 3]|
-     -> u32 {
-        let key = (
-            (xyz[0] * 1.0e9).round() as i64,
-            (xyz[1] * 1.0e9).round() as i64,
-            (xyz[2] * 1.0e9).round() as i64,
-        );
+    let intern_opt = |nodes: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<(i64, i64, i64), u32>, xyz: [f64; 3]| -> u32 {
+        let key = ((xyz[0] * 1.0e9).round() as i64, (xyz[1] * 1.0e9).round() as i64, (xyz[2] * 1.0e9).round() as i64);
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -1218,12 +1003,7 @@ pub fn build_seb_plane_strain_hex20(
         node_map.insert(key, id);
         id
     };
-    let intern_tip = |nodes: &mut Vec<[f64; 3]>,
-                      tip_map: &mut BTreeMap<(usize, usize), u32>,
-                      z_slot: usize,
-                      ang_slot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
+    let intern_tip = |nodes: &mut Vec<[f64; 3]>, tip_map: &mut BTreeMap<(usize, usize), u32>, z_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
         if let Some(&id) = tip_map.get(&(z_slot, ang_slot)) {
             return id;
         }
@@ -1237,11 +1017,7 @@ pub fn build_seb_plane_strain_hex20(
     let mut crack_face: Vec<(u32, u8)> = Vec::new();
     let mut load_pad: Vec<(u32, u8)> = Vec::new();
 
-    let push_hex20 = |elements: &mut Vec<[u32; 20]>,
-                      intern: &mut dyn FnMut([f64; 3]) -> u32,
-                      c: [[f64; 2]; 4],
-                      m: [[f64; 2]; 4]|
-     -> u32 {
+    let push_hex20 = |elements: &mut Vec<[u32; 20]>, intern: &mut dyn FnMut([f64; 3]) -> u32, c: [[f64; 2]; 4], m: [[f64; 2]; 4]| -> u32 {
         let mut conn = [0_u32; 20];
         for i in 0..4 {
             conn[i] = intern([c[i][0], c[i][1], 0.0]);
@@ -1270,11 +1046,7 @@ pub fn build_seb_plane_strain_hex20(
             return [a, 0.0];
         }
         let ir = ir2 / 2;
-        let r = if ir2.is_multiple_of(2) {
-            r_ring(ir)
-        } else {
-            0.5 * (r_ring(ir) + r_ring(ir + 1))
-        };
+        let r = if ir2.is_multiple_of(2) { r_ring(ir) } else { 0.5 * (r_ring(ir) + r_ring(ir + 1)) };
         let th = std::f64::consts::PI * (it2 as f64) / ((2 * n_theta) as f64);
         let p_circ = [a + r * th.cos(), r * th.sin()];
         if ir2 == 2 * n_rings {
@@ -1326,12 +1098,7 @@ pub fn build_seb_plane_strain_hex20(
                 elements.push(conn);
                 elements.len() as u32
             } else {
-                push_hex20(
-                    &mut elements,
-                    &mut |xyz| intern_opt(&mut nodes, &mut node_map, xyz),
-                    [p0, p1, p2, p3],
-                    [m0, m1, m2, m3],
-                )
+                push_hex20(&mut elements, &mut |xyz| intern_opt(&mut nodes, &mut node_map, xyz), [p0, p1, p2, p3], [m0, m1, m2, m3])
             };
             if it + 1 == n_theta {
                 crack_face.push((eid, 5));
@@ -1339,9 +1106,7 @@ pub fn build_seb_plane_strain_hex20(
         }
     }
 
-    let mut x_cols: Vec<f64> = (0..=2)
-        .map(|i| (a - r_box) * (i as f64) / 2.0)
-        .collect();
+    let mut x_cols: Vec<f64> = (0..=2).map(|i| (a - r_box) * (i as f64) / 2.0).collect();
     let n_x_box_start = x_cols.len() - 1;
     for k in 1..=6 {
         x_cols.push(a - r_box + 2.0 * r_box * (k as f64) / 6.0);
@@ -1387,11 +1152,7 @@ pub fn build_seb_plane_strain_hex20(
     let front_nodes = vec![elements[0][0], elements[0][16], elements[0][4]];
     let front_set: std::collections::BTreeSet<u32> = front_nodes.iter().copied().collect();
     let tip_open_elem = n_theta - 1;
-    let tip_open_z = vec![
-        elements[tip_open_elem][3],
-        elements[tip_open_elem][19],
-        elements[tip_open_elem][7],
-    ];
+    let tip_open_z = vec![elements[tip_open_elem][3], elements[tip_open_elem][19], elements[tip_open_elem][7]];
     let mut ligament = Vec::new();
     let mut all_z = Vec::new();
     let mut support_x = Vec::new();
@@ -1442,17 +1203,14 @@ pub fn build_seb_plane_strain_hex20(
         geometry,
         closed_loop: false,
         n_rings,
-        ring_outer_radii: (1..=n_rings)
-            .map(|k| r_box * ((k as f64) / (n_rings as f64)).powi(2))
-            .collect(),
+        ring_outer_radii: (1..=n_rings).map(|k| r_box * ((k as f64) / (n_rings as f64)).powi(2)).collect(),
         nodes,
         elements,
         front_nodes,
         node_sets,
         face_sets,
     };
-    fix.verify_positive_jacobians()
-        .expect("1T SE(B) Hex20 mesh must have positive Jacobians");
+    fix.verify_positive_jacobians().expect("1T SE(B) Hex20 mesh must have positive Jacobians");
     fix
 }
 
@@ -1493,11 +1251,7 @@ pub fn hex20_fixture_to_subdivided_hex8_model(
     let mut nodes: Vec<[f64; 3]> = Vec::new();
     let mut node_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
     let mut intern = |xyz: [f64; 3]| -> u32 {
-        let key = (
-            (xyz[0] * 1.0e9).round() as i64,
-            (xyz[1] * 1.0e9).round() as i64,
-            (xyz[2] * 1.0e9).round() as i64,
-        );
+        let key = ((xyz[0] * 1.0e9).round() as i64, (xyz[1] * 1.0e9).round() as i64, (xyz[2] * 1.0e9).round() as i64);
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -1529,15 +1283,15 @@ pub fn hex20_fixture_to_subdivided_hex8_model(
         let mut grid = [[0_u32; 9]; 2]; // [z_idx][3x3 in-plane]
         for (iz, &zeta) in [-1.0_f64, 1.0_f64].iter().enumerate() {
             let coords9 = [
-                xyz20[iz * 4],           // (-1, -1)
-                xyz20[8 + iz * 4],       // ( 0, -1)
-                xyz20[1 + iz * 4],       // (+1, -1)
-                xyz20[11 + iz * 4],      // (-1,  0)
+                xyz20[iz * 4],             // (-1, -1)
+                xyz20[8 + iz * 4],         // ( 0, -1)
+                xyz20[1 + iz * 4],         // (+1, -1)
+                xyz20[11 + iz * 4],        // (-1,  0)
                 eval_at([0.0, 0.0, zeta]), // ( 0,  0)
-                xyz20[9 + iz * 4],       // (+1,  0)
-                xyz20[3 + iz * 4],       // (-1, +1)
-                xyz20[10 + iz * 4],      // ( 0, +1)
-                xyz20[2 + iz * 4],       // (+1, +1)
+                xyz20[9 + iz * 4],         // (+1,  0)
+                xyz20[3 + iz * 4],         // (-1, +1)
+                xyz20[10 + iz * 4],        // ( 0, +1)
+                xyz20[2 + iz * 4],         // (+1, +1)
             ];
             for j in 0..9 {
                 grid[iz][j] = intern(coords9[j]);
@@ -1549,16 +1303,7 @@ pub fn hex20_fixture_to_subdivided_hex8_model(
                 let i10 = iy * 3 + ix + 1;
                 let i11 = (iy + 1) * 3 + ix + 1;
                 let i01 = (iy + 1) * 3 + ix;
-                let h8 = vec![
-                    grid[0][i00],
-                    grid[0][i10],
-                    grid[0][i11],
-                    grid[0][i01],
-                    grid[1][i00],
-                    grid[1][i10],
-                    grid[1][i11],
-                    grid[1][i01],
-                ];
+                let h8 = vec![grid[0][i00], grid[0][i10], grid[0][i11], grid[0][i01], grid[1][i00], grid[1][i10], grid[1][i11], grid[1][i01]];
                 elem_conns.push((el_lbl, h8));
                 el_lbl += 1;
             }
@@ -1610,11 +1355,7 @@ pub fn hex20_fixture_to_subdivided_hex8_model(
             set: "all".into(),
             material: "Mat".into(),
             kind: SectionKind::Solid {},
-            formulation: Formulation {
-                integration: Integration::Full,
-                hybrid,
-                ..Formulation::default()
-            },
+            formulation: Formulation { integration: Integration::Full, hybrid, ..Formulation::default() },
             reference_point: None,
         },
     );

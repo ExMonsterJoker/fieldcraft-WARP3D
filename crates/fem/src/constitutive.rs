@@ -219,9 +219,7 @@ impl MaterialModel {
     /// elastic or unsupported plastic materials.
     pub fn plastic_work(&self, history: &[f64]) -> Option<f64> {
         match self {
-            MaterialModel::Plastic(j2)
-                if !matches!(j2.flow, Some(crate::plasticity::Flow::JohnsonCook { .. })) =>
-            {
+            MaterialModel::Plastic(j2) if !matches!(j2.flow, Some(crate::plasticity::Flow::JohnsonCook { .. })) => {
                 Some(elastoplastic::value(history, elastoplastic::W_PLASTIC))
             }
             _ => None,
@@ -257,13 +255,7 @@ impl MaterialModel {
     }
 
     /// Closed-form reference-volume elastic strain energy density W_{e,0} at small strain.
-    pub fn elastic_energy_small(
-        &self,
-        strain: &[f64; 6],
-        history: &[f64],
-        initial: Option<(&[f64; 6], f64)>,
-        theta: Option<f64>,
-    ) -> Option<f64> {
+    pub fn elastic_energy_small(&self, strain: &[f64; 6], history: &[f64], initial: Option<(&[f64; 6], f64)>, theta: Option<f64>) -> Option<f64> {
         match self {
             MaterialModel::Plastic(j2) => elastoplastic::elastic_energy_small(j2, strain, history, initial, theta).ok(),
             MaterialModel::StVenantKirchhoff(d) => {
@@ -326,20 +318,13 @@ impl MaterialModel {
             }
             MaterialModel::Plastic(j2) => {
                 if initial_stress.is_some()
-                    && matches!(
-                        j2.flow,
-                        Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. })
-                    )
+                    && matches!(j2.flow, Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. }))
                 {
-                    return Err(Error::NotSupported(
-                        "initial stress on finite-strain kinematic or Johnson-Cook plasticity".into(),
-                    ));
+                    return Err(Error::NotSupported("initial stress on finite-strain kinematic or Johnson-Cook plasticity".into()));
                 }
                 let iso = self.isochoric(f, temperature, committed, updated)?;
                 let p0 = initial_stress.map_or(0.0, |s0| (s0[0] + s0[1] + s0[2]) / 3.0);
-                let (p, dp) = self
-                    .volumetric_with_initial(j, p0, false)
-                    .ok_or_else(|| Error::Invalid("volumetric response".into()))?;
+                let (p, dp) = self.volumetric_with_initial(j, p0, false).ok_or_else(|| Error::Invalid("volumetric response".into()))?;
                 Ok(add_pressure(&iso, j, p, j * dp))
             }
         }

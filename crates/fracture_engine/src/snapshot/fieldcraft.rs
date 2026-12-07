@@ -4,13 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fem::quadrature::{Rule, gauss_legendre};
 use model::{
-    Distribution, Elastic, ElementFace, ElementKind, Formulation, InitialField, Integration, Load,
-    Model, Procedure, SectionKind, Set, Step, Target, steps::MAX_STEP_ITEMS,
+    Distribution, Elastic, ElementFace, ElementKind, Formulation, InitialField, Integration, Load, Model, Procedure, SectionKind, Set, Step, Target,
+    steps::MAX_STEP_ITEMS,
 };
 
-use crate::snapshot::context::{
-    CrackFaceLoad, ElementEntry, FaceTractionField, FractureContext, LoadSchedule, TractionSpec,
-};
+use crate::snapshot::context::{CrackFaceLoad, ElementEntry, FaceTractionField, FractureContext, LoadSchedule, TractionSpec};
 use crate::{FractureError, Result};
 
 /// Opaque token returned by [`apply_consistent_face_tractions`] so solver loads and
@@ -37,9 +35,7 @@ impl CrackFaceTractionSet {
 /// Quad4 / Quad8 shape functions `(N, dN/dxi, dN/deta)` matching `model::nodal::quadrilateral`.
 pub(crate) fn quad_face_shape(nodes: usize, xi: f64, eta: f64) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     if !matches!(nodes, 4 | 8) {
-        return Err(FractureError::InvalidInput(format!(
-            "quadrilateral face must have 4 or 8 nodes, got {nodes}"
-        )));
+        return Err(FractureError::InvalidInput(format!("quadrilateral face must have 4 or 8 nodes, got {nodes}")));
     }
     const CORNERS: [(f64, f64); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
     let mut n = Vec::with_capacity(nodes);
@@ -87,9 +83,7 @@ pub fn apply_consistent_face_tractions(
     name_prefix: &str,
 ) -> Result<CrackFaceTractionSet> {
     if faces.is_empty() {
-        return Err(FractureError::InvalidInput(
-            "apply_consistent_face_tractions requires at least one ElementFace".into(),
-        ));
+        return Err(FractureError::InvalidInput("apply_consistent_face_tractions requires at least one ElementFace".into()));
     }
 
     let g4 = gauss_legendre(4);
@@ -97,41 +91,29 @@ pub fn apply_consistent_face_tractions(
     let mut face_pairs = Vec::with_capacity(faces.len());
 
     for ef in faces {
-        let elem = model.element(ef.element).ok_or_else(|| {
-            FractureError::InvalidInput(format!("missing element {}", ef.element))
-        })?;
+        let elem = model.element(ef.element).ok_or_else(|| FractureError::InvalidInput(format!("missing element {}", ef.element)))?;
         if !matches!(elem.kind, ElementKind::Hex8 | ElementKind::Hex20) {
-            return Err(FractureError::InvalidInput(format!(
-                "element {} has unsupported kind {:?} for crack-face tractions",
-                ef.element, elem.kind
-            )));
+            return Err(FractureError::InvalidInput(format!("element {} has unsupported kind {:?} for crack-face tractions", ef.element, elem.kind)));
         }
-        let face_idx = usize::from(ef.face).checked_sub(1).ok_or_else(|| {
-            FractureError::InvalidInput(format!(
-                "1-based face index must be >= 1 on element {}",
-                ef.element
-            ))
-        })?;
-        let local_face = elem.kind.faces().get(face_idx).ok_or_else(|| {
-            FractureError::InvalidInput(format!(
-                "face {} out of range for element {} ({:?})",
-                ef.face, ef.element, elem.kind
-            ))
-        })?;
+        let face_idx = usize::from(ef.face)
+            .checked_sub(1)
+            .ok_or_else(|| FractureError::InvalidInput(format!("1-based face index must be >= 1 on element {}", ef.element)))?;
+        let local_face = elem
+            .kind
+            .faces()
+            .get(face_idx)
+            .ok_or_else(|| FractureError::InvalidInput(format!("face {} out of range for element {} ({:?})", ef.face, ef.element, elem.kind)))?;
         face_pairs.push((ef.element, face_idx));
 
         let mut face_node_labels = Vec::with_capacity(local_face.len());
         let mut face_xyz = Vec::with_capacity(local_face.len());
         for &local_idx in *local_face {
-            let node_label = elem.nodes.get(local_idx).copied().ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "local node index {local_idx} out of range on element {}",
-                    ef.element
-                ))
-            })?;
-            let node = model.node(node_label).ok_or_else(|| {
-                FractureError::InvalidInput(format!("missing node {node_label}"))
-            })?;
+            let node_label = elem
+                .nodes
+                .get(local_idx)
+                .copied()
+                .ok_or_else(|| FractureError::InvalidInput(format!("local node index {local_idx} out of range on element {}", ef.element)))?;
+            let node = model.node(node_label).ok_or_else(|| FractureError::InvalidInput(format!("missing node {node_label}")))?;
             face_node_labels.push(node_label);
             face_xyz.push(node.xyz);
         }
@@ -142,35 +124,24 @@ pub fn apply_consistent_face_tractions(
                 let mut x = [0.0_f64; 3];
                 let mut t_xi = [0.0_f64; 3];
                 let mut t_eta = [0.0_f64; 3];
-                for ((p, ni), (dxi_i, deta_i)) in
-                    face_xyz.iter().zip(&n).zip(dxi.iter().zip(&deta))
-                {
+                for ((p, ni), (dxi_i, deta_i)) in face_xyz.iter().zip(&n).zip(dxi.iter().zip(&deta)) {
                     for k in 0..3 {
                         x[k] += ni * p[k];
                         t_xi[k] += dxi_i * p[k];
                         t_eta[k] += deta_i * p[k];
                     }
                 }
-                let cross = [
-                    t_xi[1] * t_eta[2] - t_xi[2] * t_eta[1],
-                    t_xi[2] * t_eta[0] - t_xi[0] * t_eta[2],
-                    t_xi[0] * t_eta[1] - t_xi[1] * t_eta[0],
-                ];
+                let cross =
+                    [t_xi[1] * t_eta[2] - t_xi[2] * t_eta[1], t_xi[2] * t_eta[0] - t_xi[0] * t_eta[2], t_xi[0] * t_eta[1] - t_xi[1] * t_eta[0]];
                 let norm = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
                 if !norm.is_finite() || norm <= 0.0 {
-                    return Err(FractureError::InvalidInput(format!(
-                        "degenerate face Jacobian on element {} face {}",
-                        ef.element, ef.face
-                    )));
+                    return Err(FractureError::InvalidInput(format!("degenerate face Jacobian on element {} face {}", ef.element, ef.face)));
                 }
                 let n_hat = [cross[0] / norm, cross[1] / norm, cross[2] / norm];
                 let d_area = norm * w_xi * w_eta;
                 let traction = field.evaluate_traction(x, n_hat);
                 if traction.iter().any(|c| !c.is_finite()) {
-                    return Err(FractureError::InvalidInput(format!(
-                        "non-finite traction evaluated on element {} face {}",
-                        ef.element, ef.face
-                    )));
+                    return Err(FractureError::InvalidInput(format!("non-finite traction evaluated on element {} face {}", ef.element, ef.face)));
                 }
                 for (&node_label, &ni) in face_node_labels.iter().zip(&n) {
                     let entry = nodal_forces.entry(node_label).or_insert([0.0; 3]);
@@ -182,49 +153,25 @@ pub fn apply_consistent_face_tractions(
         }
     }
 
-    let nonzero_forces: Vec<(u32, [f64; 3])> = nodal_forces
-        .into_iter()
-        .filter(|(_, f)| f[0] != 0.0 || f[1] != 0.0 || f[2] != 0.0)
-        .collect();
+    let nonzero_forces: Vec<(u32, [f64; 3])> = nodal_forces.into_iter().filter(|(_, f)| f[0] != 0.0 || f[1] != 0.0 || f[2] != 0.0).collect();
 
     let existing = step.loads.len();
     let adding = nonzero_forces.len();
     if existing + adding > MAX_STEP_ITEMS {
-        return Err(FractureError::StepLoadLimitExceeded {
-            existing,
-            adding,
-            limit: MAX_STEP_ITEMS,
-        });
+        return Err(FractureError::StepLoadLimitExceeded { existing, adding, limit: MAX_STEP_ITEMS });
     }
 
     let mut registered_load_names = Vec::with_capacity(adding);
     for (node_label, force_vec) in nonzero_forces {
         let set_name = format!("{name_prefix}_n{node_label}");
         let load_name = format!("{name_prefix}_f{node_label}");
-        model.add_set(
-            &set_name,
-            Set {
-                nodes: vec![node_label],
-                ..Set::default()
-            },
-        )?;
-        model.add_load(
-            &load_name,
-            Load::Force {
-                target: Target::Set(set_name),
-                vector: force_vec,
-                distribution: Distribution::PerNode,
-            },
-        )?;
+        model.add_set(&set_name, Set { nodes: vec![node_label], ..Set::default() })?;
+        model.add_load(&load_name, Load::Force { target: Target::Set(set_name), vector: force_vec, distribution: Distribution::PerNode })?;
         step.loads.insert(load_name.clone());
         registered_load_names.push(load_name);
     }
 
-    Ok(CrackFaceTractionSet {
-        faces: face_pairs,
-        field,
-        registered_load_names,
-    })
+    Ok(CrackFaceTractionSet { faces: face_pairs, field, registered_load_names })
 }
 
 /// Adapter building a [`FractureContext`] from a `fieldcraft_model::Model`.
@@ -233,19 +180,8 @@ pub struct FieldCraftContext;
 impl FieldCraftContext {
     /// Build a [`FractureContext`] from `model` for `step_name`, reading native
     /// `Load::Pressure` and `Load::Traction` entries named in `crack_face_load_names`.
-    pub fn from_model(
-        model: &Model,
-        step_name: &str,
-        crack_face_load_names: &[&str],
-        initial_stress_active: bool,
-    ) -> Result<FractureContext> {
-        Self::from_model_with_tractions(
-            model,
-            step_name,
-            crack_face_load_names,
-            &[],
-            initial_stress_active,
-        )
+    pub fn from_model(model: &Model, step_name: &str, crack_face_load_names: &[&str], initial_stress_active: bool) -> Result<FractureContext> {
+        Self::from_model_with_tractions(model, step_name, crack_face_load_names, &[], initial_stress_active)
     }
 
     /// Build a [`FractureContext`] from `model` for `step_name`, combining native
@@ -258,9 +194,7 @@ impl FieldCraftContext {
         initial_stress_active: bool,
     ) -> Result<FractureContext> {
         let resolved = model.resolve()?;
-        let step = model.step(step_name).ok_or_else(|| {
-            FractureError::InvalidInput(format!("missing step `{step_name}`"))
-        })?;
+        let step = model.step(step_name).ok_or_else(|| FractureError::InvalidInput(format!("missing step `{step_name}`")))?;
 
         let mut nodes = BTreeMap::new();
         for (&node_label, node) in model.nodes() {
@@ -279,69 +213,39 @@ impl FieldCraftContext {
         let mut elements = BTreeMap::new();
         for (&elem_label, elem) in model.elements() {
             if !matches!(elem.kind, ElementKind::Hex8 | ElementKind::Hex20) {
-                return Err(FractureError::InvalidInput(format!(
-                    "element {elem_label} has unsupported kind {:?}",
-                    elem.kind
-                )));
+                return Err(FractureError::InvalidInput(format!("element {elem_label} has unsupported kind {:?}", elem.kind)));
             }
-            let section = elem_to_section.get(&elem_label).copied().ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "element {elem_label} has no assigned section"
-                ))
-            })?;
+            let section = elem_to_section
+                .get(&elem_label)
+                .copied()
+                .ok_or_else(|| FractureError::InvalidInput(format!("element {elem_label} has no assigned section")))?;
             if !matches!(section.kind, SectionKind::Solid {}) {
-                return Err(FractureError::InvalidInput(format!(
-                    "element {elem_label} section is not Solid"
-                )));
+                return Err(FractureError::InvalidInput(format!("element {elem_label} section is not Solid")));
             }
-            let material = model.material(&section.material).ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "missing material `{}` for element {elem_label}",
-                    section.material
-                ))
-            })?;
+            let material = model
+                .material(&section.material)
+                .ok_or_else(|| FractureError::InvalidInput(format!("missing material `{}` for element {elem_label}", section.material)))?;
             let Some(Elastic::Isotropic { young, poisson }) = material.elastic else {
-                return Err(FractureError::InvalidInput(format!(
-                    "element {elem_label} material `{}` must be isotropic elastic",
-                    section.material
-                )));
+                return Err(FractureError::InvalidInput(format!("element {elem_label} material `{}` must be isotropic elastic", section.material)));
             };
             let rule = resolve_rule(elem.kind, &section.formulation)?;
-            elements.insert(
-                elem_label,
-                ElementEntry {
-                    kind: elem.kind,
-                    nodes: elem.nodes.clone(),
-                    rule,
-                    young,
-                    poisson,
-                },
-            );
+            elements.insert(elem_label, ElementEntry { kind: elem.kind, nodes: elem.nodes.clone(), rule, young, poisson });
         }
 
         let mut crack_faces = Vec::new();
         for &load_name in native_crack_face_load_names {
             if !step.loads.contains(load_name) {
-                return Err(FractureError::InvalidInput(format!(
-                    "crack-face load `{load_name}` is not active in step `{step_name}`"
-                )));
+                return Err(FractureError::InvalidInput(format!("crack-face load `{load_name}` is not active in step `{step_name}`")));
             }
-            let load = model.load(load_name).ok_or_else(|| {
-                FractureError::InvalidInput(format!("missing load `{load_name}`"))
-            })?;
+            let load = model.load(load_name).ok_or_else(|| FractureError::InvalidInput(format!("missing load `{load_name}`")))?;
             let schedule = resolve_load_schedule(model, step, load_name)?;
             match load {
                 Load::Pressure { set, magnitude } => {
-                    let rset = resolved.sets.get(set).ok_or_else(|| {
-                        FractureError::InvalidInput(format!("missing set `{set}`"))
-                    })?;
+                    let rset = resolved.sets.get(set).ok_or_else(|| FractureError::InvalidInput(format!("missing set `{set}`")))?;
                     for ef in &rset.faces {
-                        let face_idx = usize::from(ef.face).checked_sub(1).ok_or_else(|| {
-                            FractureError::InvalidInput(format!(
-                                "1-based face index must be >= 1 on element {}",
-                                ef.element
-                            ))
-                        })?;
+                        let face_idx = usize::from(ef.face)
+                            .checked_sub(1)
+                            .ok_or_else(|| FractureError::InvalidInput(format!("1-based face index must be >= 1 on element {}", ef.element)))?;
                         crack_faces.push(CrackFaceLoad {
                             elem_label: ef.element,
                             face_idx,
@@ -351,16 +255,11 @@ impl FieldCraftContext {
                     }
                 }
                 Load::Traction { set, vector } => {
-                    let rset = resolved.sets.get(set).ok_or_else(|| {
-                        FractureError::InvalidInput(format!("missing set `{set}`"))
-                    })?;
+                    let rset = resolved.sets.get(set).ok_or_else(|| FractureError::InvalidInput(format!("missing set `{set}`")))?;
                     for ef in &rset.faces {
-                        let face_idx = usize::from(ef.face).checked_sub(1).ok_or_else(|| {
-                            FractureError::InvalidInput(format!(
-                                "1-based face index must be >= 1 on element {}",
-                                ef.element
-                            ))
-                        })?;
+                        let face_idx = usize::from(ef.face)
+                            .checked_sub(1)
+                            .ok_or_else(|| FractureError::InvalidInput(format!("1-based face index must be >= 1 on element {}", ef.element)))?;
                         crack_faces.push(CrackFaceLoad {
                             elem_label: ef.element,
                             face_idx,
@@ -382,9 +281,7 @@ impl FieldCraftContext {
             let mut resolved_schedule = None;
             for load_name in &token.registered_load_names {
                 if !step.loads.contains(load_name) {
-                    return Err(FractureError::InvalidInput(format!(
-                        "traction-set load `{load_name}` is not active in step `{step_name}`"
-                    )));
+                    return Err(FractureError::InvalidInput(format!("traction-set load `{load_name}` is not active in step `{step_name}`")));
                 }
                 let sched = resolve_load_schedule(model, step, load_name)?;
                 let key = format!("{sched:?}");
@@ -395,11 +292,7 @@ impl FieldCraftContext {
             }
             if schedules.len() > 1 {
                 return Err(FractureError::UnsupportedLoadSchedule {
-                    load_name: token
-                        .registered_load_names
-                        .first()
-                        .cloned()
-                        .unwrap_or_default(),
+                    load_name: token.registered_load_names.first().cloned().unwrap_or_default(),
                     reason: "traction set loads have inconsistent schedules".into(),
                 });
             }
@@ -414,18 +307,9 @@ impl FieldCraftContext {
             }
         }
 
-        let has_initial_stress = initial_stress_active
-            || model
-                .initial_fields()
-                .values()
-                .any(|f| matches!(f, InitialField::Stress { .. }));
+        let has_initial_stress = initial_stress_active || model.initial_fields().values().any(|f| matches!(f, InitialField::Stress { .. }));
 
-        let ctx = FractureContext {
-            nodes,
-            elements,
-            crack_faces,
-            initial_stress_active: has_initial_stress,
-        };
+        let ctx = FractureContext { nodes, elements, crack_faces, initial_stress_active: has_initial_stress };
         ctx.validate()?;
         Ok(ctx)
     }
@@ -436,9 +320,7 @@ fn resolve_rule(kind: ElementKind, formulation: &Formulation) -> Result<Rule> {
         (ElementKind::Hex8, Integration::Full) => Ok(Rule::Hex(2)),
         (ElementKind::Hex20, Integration::Full) => Ok(Rule::Hex(3)),
         (ElementKind::Hex20, Integration::Reduced) => Ok(Rule::Hex(2)),
-        (k, int) => Err(FractureError::InvalidInput(format!(
-            "unsupported element/integration combination: {k:?} with {int:?}"
-        ))),
+        (k, int) => Err(FractureError::InvalidInput(format!("unsupported element/integration combination: {k:?} with {int:?}"))),
     }
 }
 

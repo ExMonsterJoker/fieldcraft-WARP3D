@@ -33,9 +33,7 @@ fn build_hex8_extrap_matrix() -> [[f64; 8]; 8] {
     for i in 0..8 {
         inv[i][i] = 1.0;
         let s = hex8(pts[i].xi);
-        for j in 0..8 {
-            a[i][j] = s.n[j];
-        }
+        a[i].copy_from_slice(&s.n[..8]);
     }
 
     for k in 0..8 {
@@ -77,9 +75,7 @@ fn build_hex20_ls_extrap_matrix() -> [[f64; 27]; 20] {
     let mut a = [[0.0_f64; 20]; 27];
     for (g, pt) in pts.iter().enumerate() {
         let s = hex20(pt.xi);
-        for n in 0..20 {
-            a[g][n] = s.n[n];
-        }
+        a[g].copy_from_slice(&s.n[..20]);
     }
 
     let mut ata = Matrix::zeros(20);
@@ -115,9 +111,7 @@ pub fn extrapolate_scalar_halo(
     let mut accum: BTreeMap<u32, (f64, usize)> = BTreeMap::new();
 
     for &elem_label in halo_elements {
-        let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("halo missing element {elem_label}"))
-        })?;
+        let entry = ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("halo missing element {elem_label}")))?;
         let n_gp = entry.expected_gp_count()?;
         let mut vals = Vec::with_capacity(n_gp);
         for g in 0..n_gp {
@@ -131,10 +125,7 @@ pub fn extrapolate_scalar_halo(
         }
     }
 
-    Ok(accum
-        .into_iter()
-        .map(|(n, (sum, cnt))| (n, sum / (cnt as f64)))
-        .collect())
+    Ok(accum.into_iter().map(|(n, (sum, cnt))| (n, sum / (cnt as f64))).collect())
 }
 
 /// Extrapolate a canonical Voigt6 Gauss-point field to nodes and uniformly average over `halo_elements`.
@@ -146,9 +137,7 @@ pub fn extrapolate_voigt6_halo(
     let mut accum: BTreeMap<u32, ([f64; 6], usize)> = BTreeMap::new();
 
     for &elem_label in halo_elements {
-        let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("halo missing element {elem_label}"))
-        })?;
+        let entry = ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("halo missing element {elem_label}")))?;
         let n_gp = entry.expected_gp_count()?;
         let mut vals = Vec::with_capacity(n_gp);
         for g in 0..n_gp {
@@ -164,8 +153,8 @@ pub fn extrapolate_voigt6_halo(
         }
         for (&node_label, val) in entry.nodes.iter().zip(nodal) {
             let slot = accum.entry(node_label).or_insert(([0.0; 6], 0));
-            for c in 0..6 {
-                slot.0[c] += val[c];
+            for (s, v) in slot.0.iter_mut().zip(val) {
+                *s += v;
             }
             slot.1 += 1;
         }
@@ -226,29 +215,18 @@ fn extrapolate_scalar_element(kind: ElementKind, rule: Rule, gp_vals: &[f64]) ->
             }
             Ok(out)
         }
-        _ => Err(FractureError::InvalidInput(format!(
-            "unsupported element/rule {kind:?}/{rule:?} in extrapolation"
-        ))),
+        _ => Err(FractureError::InvalidInput(format!("unsupported element/rule {kind:?}/{rule:?} in extrapolation"))),
     }
 }
 
 /// Evaluate `∂f/∂X_1` at each Gauss point of `elem_label` in `triad`'s local frame.
-pub fn eval_element_scalar_dx1(
-    ctx: &FractureContext,
-    elem_label: u32,
-    triad: &LocalTriad,
-    nodal_vals: &BTreeMap<u32, f64>,
-) -> Result<Vec<f64>> {
-    let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-        FractureError::InvalidInput(format!("missing element {elem_label}"))
-    })?;
+pub fn eval_element_scalar_dx1(ctx: &FractureContext, elem_label: u32, triad: &LocalTriad, nodal_vals: &BTreeMap<u32, f64>) -> Result<Vec<f64>> {
+    let entry = ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("missing element {elem_label}")))?;
     let mut xyz_local = Vec::with_capacity(entry.nodes.len());
     let mut vals = Vec::with_capacity(entry.nodes.len());
     for &n in &entry.nodes {
         xyz_local.push(triad.point_to_local(ctx.node_coords(n)?));
-        vals.push(nodal_vals.get(&n).copied().ok_or_else(|| {
-            FractureError::InvalidInput(format!("missing nodal value for node {n}"))
-        })?);
+        vals.push(nodal_vals.get(&n).copied().ok_or_else(|| FractureError::InvalidInput(format!("missing nodal value for node {n}")))?);
     }
 
     let pts = entry.rule.points();
@@ -258,9 +236,7 @@ pub fn eval_element_scalar_dx1(
             ElementKind::Hex8 => hex8(pt.xi),
             ElementKind::Hex20 => hex20(pt.xi),
             other => {
-                return Err(FractureError::InvalidInput(format!(
-                    "unsupported element kind {other:?}"
-                )));
+                return Err(FractureError::InvalidInput(format!("unsupported element kind {other:?}")));
             }
         };
         let mut jac = [[0.0_f64; 3]; 3];
@@ -272,14 +248,10 @@ pub fn eval_element_scalar_dx1(
             }
         }
         let Some((jac_inv, det_j)) = inverse3(&jac) else {
-            return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                format!("singular Jacobian in element {elem_label}"),
-            )));
+            return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
         };
         if det_j <= 0.0 {
-            return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                format!("non-positive det(J)={det_j:.3e} in element {elem_label}"),
-            )));
+            return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("non-positive det(J)={det_j:.3e} in element {elem_label}"))));
         }
         let mut df_dx1 = 0.0_f64;
         for (a, &dn) in shape.derivatives().iter().enumerate() {
@@ -298,16 +270,12 @@ pub fn eval_element_voigt6_dx1(
     triad: &LocalTriad,
     nodal_vals: &BTreeMap<u32, [f64; 6]>,
 ) -> Result<Vec<[f64; 6]>> {
-    let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-        FractureError::InvalidInput(format!("missing element {elem_label}"))
-    })?;
+    let entry = ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("missing element {elem_label}")))?;
     let mut out = vec![[0.0_f64; 6]; entry.expected_gp_count()?];
     for comp in 0..6 {
         let mut scalar_map = BTreeMap::new();
         for &n in &entry.nodes {
-            let v = nodal_vals.get(&n).ok_or_else(|| {
-                FractureError::InvalidInput(format!("missing nodal Voigt6 for node {n}"))
-            })?;
+            let v = nodal_vals.get(&n).ok_or_else(|| FractureError::InvalidInput(format!("missing nodal Voigt6 for node {n}")))?;
             scalar_map.insert(n, v[comp]);
         }
         let df = eval_element_scalar_dx1(ctx, elem_label, triad, &scalar_map)?;
@@ -320,25 +288,17 @@ pub fn eval_element_voigt6_dx1(
 
 /// Extrapolate small-strain total engineering strain `ε = sym(∇u)` in canonical
 /// Voigt6 `(xx, yy, zz, xy, xz, yz)` order to nodes and uniformly average over `halo_elements`.
-pub fn extrapolate_small_strain_halo(
-    ctx: &FractureContext,
-    cache: &DomainSubsetCache,
-    halo_elements: &[u32],
-) -> Result<BTreeMap<u32, [f64; 6]>> {
+pub fn extrapolate_small_strain_halo(ctx: &FractureContext, cache: &DomainSubsetCache, halo_elements: &[u32]) -> Result<BTreeMap<u32, [f64; 6]>> {
     let mut accum: BTreeMap<u32, ([f64; 6], usize)> = BTreeMap::new();
 
     for &elem_label in halo_elements {
-        let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("halo missing element {elem_label}"))
-        })?;
+        let entry = ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("halo missing element {elem_label}")))?;
         let n_nodes = entry.nodes.len();
         let mut xyz = Vec::with_capacity(n_nodes);
         let mut u = Vec::with_capacity(n_nodes);
         for &n in &entry.nodes {
             xyz.push(ctx.node_coords(n)?);
-            u.push(cache.displacement(n).ok_or_else(|| {
-                FractureError::InvalidInput(format!("cache missing displacement for node {n}"))
-            })?);
+            u.push(cache.displacement(n).ok_or_else(|| FractureError::InvalidInput(format!("cache missing displacement for node {n}")))?);
         }
 
         let pts = entry.rule.points();
@@ -348,9 +308,7 @@ pub fn extrapolate_small_strain_halo(
                 ElementKind::Hex8 => hex8(pt.xi),
                 ElementKind::Hex20 => hex20(pt.xi),
                 other => {
-                    return Err(FractureError::InvalidInput(format!(
-                        "unsupported element kind {other:?}"
-                    )));
+                    return Err(FractureError::InvalidInput(format!("unsupported element kind {other:?}")));
                 }
             };
             let mut jac = [[0.0_f64; 3]; 3];
@@ -362,14 +320,10 @@ pub fn extrapolate_small_strain_halo(
                 }
             }
             let Some((jac_inv, det_j)) = inverse3(&jac) else {
-                return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                    format!("singular Jacobian in element {elem_label}"),
-                )));
+                return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
             };
             if det_j <= 0.0 {
-                return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                    format!("non-positive det(J)={det_j:.3e} in element {elem_label}"),
-                )));
+                return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("non-positive det(J)={det_j:.3e} in element {elem_label}"))));
             }
 
             let mut grad_u = [[0.0_f64; 3]; 3];
@@ -405,8 +359,8 @@ pub fn extrapolate_small_strain_halo(
         }
         for (&node_label, val) in entry.nodes.iter().zip(nodal) {
             let slot = accum.entry(node_label).or_insert(([0.0; 6], 0));
-            for c in 0..6 {
-                slot.0[c] += val[c];
+            for (s, v) in slot.0.iter_mut().zip(val) {
+                *s += v;
             }
             slot.1 += 1;
         }

@@ -26,10 +26,7 @@ pub fn reorder_face_nodes_l603(
     front_local_segments: &[([f64; 3], [f64; 3])],
 ) -> Result<Vec<usize>> {
     if local_face.len() != 4 && local_face.len() != 8 {
-        return Err(FractureError::InvalidInput(format!(
-            "quadrilateral face must have 4 or 8 nodes, got {}",
-            local_face.len()
-        )));
+        return Err(FractureError::InvalidInput(format!("quadrilateral face must have 4 or 8 nodes, got {}", local_face.len())));
     }
 
     let mut r = [0.0_f64; 4];
@@ -99,9 +96,8 @@ pub fn evaluate_interaction_face_bar(
         let Some(face_indices) = crack_faces_by_elem.get(&elem_label) else {
             continue;
         };
-        let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("ring plan references missing element {elem_label}"))
-        })?;
+        let entry =
+            ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("ring plan references missing element {elem_label}")))?;
 
         let n_nodes = entry.nodes.len();
         let mut xyz_glob = Vec::with_capacity(n_nodes);
@@ -113,14 +109,7 @@ pub fn evaluate_interaction_face_bar(
         }
 
         let is_ring1 = ring1_elements.contains(&elem_label);
-        let q_elem = element_q_values(
-            entry,
-            &xyz_local,
-            ring_plan,
-            front,
-            is_ring1,
-            front_q_order,
-        );
+        let q_elem = element_q_values(entry, &xyz_local, ring_plan, front, is_ring1, front_q_order);
 
         let ave_x2 = xyz_local.iter().map(|p| p[1]).sum::<f64>() / (n_nodes as f64);
         let on_top_face = ave_x2 >= 0.0;
@@ -132,23 +121,20 @@ pub fn evaluate_interaction_face_bar(
                 continue;
             }
 
-            let local_face = entry.kind.faces().get(cf.face_idx).ok_or_else(|| {
-                FractureError::InvalidInput(format!(
-                    "face index {} out of range for element {elem_label}",
-                    cf.face_idx
-                ))
-            })?;
+            let local_face = entry
+                .kind
+                .faces()
+                .get(cf.face_idx)
+                .ok_or_else(|| FractureError::InvalidInput(format!("face index {} out of range for element {elem_label}", cf.face_idx)))?;
 
-            let reordered =
-                reorder_face_nodes_l603(local_face, &xyz_local, curvature, front_local_segments)?;
+            let reordered = reorder_face_nodes_l603(local_face, &xyz_local, curvature, front_local_segments)?;
             let q_face: Vec<f64> = reordered.iter().map(|&li| q_elem[li]).collect();
             if q_face.iter().all(|&qv| qv.abs() <= 1e-15) {
                 continue;
             }
 
-            let is_front_face = is_ring1
-                && front.all_front_nodes.contains(&entry.nodes[reordered[0]])
-                && front.all_front_nodes.contains(&entry.nodes[reordered[1]]);
+            let is_front_face =
+                is_ring1 && front.all_front_nodes.contains(&entry.nodes[reordered[0]]) && front.all_front_nodes.contains(&entry.nodes[reordered[1]]);
 
             let qp_face = if is_front_face && reordered.len() == 8 {
                 let d03 = norm(sub(xyz_local[reordered[3]], xyz_local[reordered[0]]));
@@ -180,11 +166,8 @@ pub fn evaluate_interaction_face_bar(
                     let mut t_xi_g = [0.0_f64; 3];
                     let mut t_eta_g = [0.0_f64; 3];
                     let mut gp_q = 0.0_f64;
-                    for (i, ((&pg, &pl), (&ni, (&dxi_i, &deta_i)))) in face_xyz_g
-                        .iter()
-                        .zip(&face_xyz_l)
-                        .zip(n_f.iter().zip(dxi_f.iter().zip(&deta_f)))
-                        .enumerate()
+                    for (i, ((&pg, &pl), (&ni, (&dxi_i, &deta_i)))) in
+                        face_xyz_g.iter().zip(&face_xyz_l).zip(n_f.iter().zip(dxi_f.iter().zip(&deta_f))).enumerate()
                     {
                         gp_q += ni * q_face[i];
                         for k in 0..3 {
@@ -205,9 +188,7 @@ pub fn evaluate_interaction_face_bar(
                     }
                     let n_hat_g = cross_g.map(|c| c / area_jac);
                     let n_hat_l = triad.vector_to_local(n_hat_g);
-                    if n_hat_l[1].abs() < 1.0e-6
-                        || (ave_x2.abs() > 1.0e-12 && ave_x2 * n_hat_l[1] >= 0.0)
-                    {
+                    if n_hat_l[1].abs() < 1.0e-6 || (ave_x2.abs() > 1.0e-12 && ave_x2 * n_hat_l[1] >= 0.0) {
                         return Err(FractureError::InvalidInput(format!(
                             "inverted or non-crack-plane outward normal {:?} on element {elem_label} face {}",
                             n_hat_l, cf.face_idx
@@ -218,11 +199,7 @@ pub fn evaluate_interaction_face_bar(
                     let t_l = triad.vector_to_local(t_g);
                     let polar = polar_coords(xyz_l, curvature, front_local_segments)?;
                     let (s_phi, c_phi) = polar.phi.sin_cos();
-                    let t_tilde = [
-                        c_phi * t_l[0] + s_phi * t_l[2],
-                        t_l[1],
-                        -s_phi * t_l[0] + c_phi * t_l[2],
-                    ];
+                    let t_tilde = [c_phi * t_l[0] + s_phi * t_l[2], t_l[1], -s_phi * t_l[0] + c_phi * t_l[2]];
                     let t_norm = norm(t_tilde);
                     if gp_q.abs() > 1e-15 && t_tilde[0].abs() > 1.0e-12 * t_norm.max(1.0) {
                         return Err(FractureError::UnsupportedTangentialTractionInTStress {
@@ -232,18 +209,12 @@ pub fn evaluate_interaction_face_bar(
                         });
                     }
 
-                    let theta = if on_top_face {
-                        polar.theta.abs()
-                    } else {
-                        -polar.theta.abs()
-                    };
+                    let theta = if on_top_face { polar.theta.abs() } else { -polar.theta.abs() };
                     let d_area = area_jac * w_xi * w_eta * duffy_jac;
 
                     for mode in ALL_AUX_MODES {
                         let aux = eval_aux_field(mode, polar.r, theta, young, poisson, plane_constraint);
-                        let t_dot_du = t_tilde[0] * aux.du_dx1[0]
-                            + t_tilde[1] * aux.du_dx1[1]
-                            + t_tilde[2] * aux.du_dx1[2];
+                        let t_dot_du = t_tilde[0] * aux.du_dx1[0] + t_tilde[1] * aux.du_dx1[1] + t_tilde[2] * aux.du_dx1[2];
                         i_face_bar[mode as usize] += -t_dot_du * gp_q * d_area;
                     }
                 }
@@ -294,22 +265,12 @@ mod tests {
         for (i, &c) in coords.iter().enumerate() {
             ctx.nodes.insert((i + 1) as u32, c);
         }
-        ctx.elements.insert(
-            1,
-            ElementEntry {
-                kind: ElementKind::Hex20,
-                nodes: (1..=20).collect(),
-                rule: Rule::Hex(3),
-                young: 200_000.0,
-                poisson: 0.3,
-            },
-        );
+        ctx.elements
+            .insert(1, ElementEntry { kind: ElementKind::Hex20, nodes: (1..=20).collect(), rule: Rule::Hex(3), young: 200_000.0, poisson: 0.3 });
         // Face 2 ([0, 1, 5, 4]) has crack-front edge 1-5 at eta = -1 already,
         // test cyclic permutation [5, 4, 0, 1, ...] as well.
         let face2 = ElementKind::Hex20.faces()[2];
-        let permuted = [
-            face2[2], face2[3], face2[0], face2[1], face2[6], face2[7], face2[4], face2[5],
-        ];
+        let permuted = [face2[2], face2[3], face2[0], face2[1], face2[6], face2[7], face2[4], face2[5]];
         let reordered = reorder_face_nodes_l603(&permuted, &coords, &CurvatureFit::Straight, &[])?;
         assert_eq!(reordered[0], 1);
         assert_eq!(reordered[1], 5);
@@ -338,27 +299,10 @@ mod tests {
             |_| [0.0; 3],
         )?;
         let cache = DomainSubsetCache::populate(&ctx, &[1], &snap)?;
-        let triad = LocalTriad::from_normal_and_tangent(
-            [0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0],
-        )?;
-        let front = CrackFront::build(
-            &ctx,
-            vec![2, 18, 6],
-            false,
-            FrontOrder::Quadratic,
-            [0.0, 1.0, 0.0],
-            SymmetryPlane::None,
-            DEFAULT_BOX_TOL_RELAT,
-        )?;
-        let ring_plan = RingPlan {
-            ring: 1,
-            elements: vec![1],
-            peak_nodes: BTreeSet::from([2, 6]),
-            zero_sheet_nodes: BTreeSet::new(),
-        };
+        let triad = LocalTriad::from_normal_and_tangent([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        let front =
+            CrackFront::build(&ctx, vec![2, 18, 6], false, FrontOrder::Quadratic, [0.0, 1.0, 0.0], SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
+        let ring_plan = RingPlan { ring: 1, elements: vec![1], peak_nodes: BTreeSet::from([2, 6]), zero_sheet_nodes: BTreeSet::new() };
         let mut by_elem = BTreeMap::new();
         by_elem.insert(1, vec![0]);
 
@@ -407,10 +351,7 @@ mod tests {
             PlaneConstraint::PlaneStrain,
             &by_elem,
         );
-        assert!(matches!(
-            err,
-            Err(FractureError::UnsupportedTangentialTractionInTStress { .. })
-        ));
+        assert!(matches!(err, Err(FractureError::UnsupportedTangentialTractionInTStress { .. })));
         Ok(())
     }
 }

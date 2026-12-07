@@ -6,8 +6,8 @@ use fem::shape::{hex8, hex20};
 use fem::snapshot::{GaussPointData, GaussPointSnapshot};
 use model::ElementKind;
 
-use crate::snapshot::context::FractureContext;
 use crate::Result;
+use crate::snapshot::context::FractureContext;
 
 /// In-memory [`GaussPointSnapshot`] implementation for analytical code verification (`BM-01a`).
 #[derive(Debug, Clone)]
@@ -21,12 +21,7 @@ pub struct AnalyticalSnapshot {
 impl AnalyticalSnapshot {
     /// Create an empty `AnalyticalSnapshot`.
     pub fn new(load_factor: f64, increment: usize) -> Self {
-        Self {
-            load_factor,
-            increment,
-            elements: BTreeMap::new(),
-            displacements: BTreeMap::new(),
-        }
+        Self { load_factor, increment, elements: BTreeMap::new(), displacements: BTreeMap::new() }
     }
 
     /// Insert Gauss-point data for `elem_label`.
@@ -99,9 +94,7 @@ impl GaussPointSnapshot for AnalyticalSnapshot {
     }
 
     fn element_gauss_points(&self, elem_label: u32) -> fem::Result<Vec<GaussPointData>> {
-        self.elements.get(&elem_label).cloned().ok_or_else(|| {
-            fem::Error::Invalid(format!("unknown element {elem_label} in AnalyticalSnapshot"))
-        })
+        self.elements.get(&elem_label).cloned().ok_or_else(|| fem::Error::Invalid(format!("unknown element {elem_label} in AnalyticalSnapshot")))
     }
 
     fn node_displacement(&self, node_label: u32) -> Option<[f64; 3]> {

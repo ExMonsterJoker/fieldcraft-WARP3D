@@ -155,33 +155,23 @@ fn evaluate_j_volume_bar_inner(
     let has_vol_q_terms = has_j6 || j7_j8.is_some();
 
     for &elem_label in &ring_plan.elements {
-        let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("ring plan references missing element {elem_label}"))
-        })?;
-        let gp_slice = cache.gauss_points(elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("cache missing Gauss points for element {elem_label}"))
-        })?;
+        let entry =
+            ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("ring plan references missing element {elem_label}")))?;
+        let gp_slice = cache
+            .gauss_points(elem_label)
+            .ok_or_else(|| FractureError::InvalidInput(format!("cache missing Gauss points for element {elem_label}")))?;
 
         let n_nodes = entry.nodes.len();
         let mut xyz_local = Vec::with_capacity(n_nodes);
         let mut u_local = Vec::with_capacity(n_nodes);
         for &n in &entry.nodes {
             xyz_local.push(triad.point_to_local(ctx.node_coords(n)?));
-            let u_g = cache.displacement(n).ok_or_else(|| {
-                FractureError::InvalidInput(format!("cache missing displacement for node {n}"))
-            })?;
+            let u_g = cache.displacement(n).ok_or_else(|| FractureError::InvalidInput(format!("cache missing displacement for node {n}")))?;
             u_local.push(triad.vector_to_local(u_g));
         }
 
         let is_ring1 = ring1_elements.contains(&elem_label);
-        let q_elem = element_q_values(
-            entry,
-            &xyz_local,
-            ring_plan,
-            front,
-            is_ring1,
-            front_q_order,
-        );
+        let q_elem = element_q_values(entry, &xyz_local, ring_plan, front, is_ring1, front_q_order);
 
         let q_min = q_elem.iter().copied().fold(f64::INFINITY, f64::min);
         let q_max = q_elem.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -189,19 +179,14 @@ fn evaluate_j_volume_bar_inner(
         if q_is_zero {
             continue;
         }
-        if !has_vol_q_terms
-            && (q_max - q_min).abs() <= 1e-15
-            && matches!(curvature, CurvatureFit::Straight)
-        {
+        if !has_vol_q_terms && (q_max - q_min).abs() <= 1e-15 && matches!(curvature, CurvatureFit::Straight) {
             if kinematics == KinematicsMode::FiniteStrain {
                 for gp in gp_slice {
                     let det_f = fem::dense::det3(&gp.f);
                     if !det_f.is_finite() || det_f <= 0.0 {
-                        return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                            format!(
-                                "non-positive or non-finite det(F)={det_f:.3e} in element {elem_label}"
-                            ),
-                        )));
+                        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+                            "non-positive or non-finite det(F)={det_f:.3e} in element {elem_label}"
+                        ))));
                     }
                 }
             }
@@ -211,11 +196,7 @@ fn evaluate_j_volume_bar_inner(
         let baseline_wp0_slice = if let Some(j78) = j7_j8
             && let Some(b) = j78.baseline
         {
-            let slice = b.w_plastic_0(elem_label).ok_or_else(|| {
-                FractureError::BaselineMismatch(format!(
-                    "baseline missing element {elem_label}"
-                ))
-            })?;
+            let slice = b.w_plastic_0(elem_label).ok_or_else(|| FractureError::BaselineMismatch(format!("baseline missing element {elem_label}")))?;
             if slice.len() != gp_slice.len() {
                 return Err(FractureError::BaselineMismatch(format!(
                     "element {elem_label} GP count mismatch: baseline={}, snapshot={}",
@@ -228,21 +209,20 @@ fn evaluate_j_volume_bar_inner(
             None
         };
 
-        let skip_j78_elem = j7_j8.is_some_and(|j78| {
-            j78.omit_front_elems && j78.front_elements.contains(&elem_label)
-        });
+        let skip_j78_elem = j7_j8.is_some_and(|j78| j78.omit_front_elems && j78.front_elements.contains(&elem_label));
         let (elem_w_eff, elem_tot_eps) = if let Some(j78) = j7_j8
             && !skip_j78_elem
         {
             let mut w_vec = Vec::with_capacity(n_nodes);
             let mut eps_vec = Vec::with_capacity(n_nodes);
             for &n in &entry.nodes {
-                w_vec.push(j78.nodal_w_eff.get(&n).copied().ok_or_else(|| {
-                    FractureError::InvalidInput(format!("missing nodal w_eff for node {n}"))
-                })?);
-                eps_vec.push(j78.nodal_total_strain.get(&n).copied().ok_or_else(|| {
-                    FractureError::InvalidInput(format!("missing nodal total_strain for node {n}"))
-                })?);
+                w_vec.push(j78.nodal_w_eff.get(&n).copied().ok_or_else(|| FractureError::InvalidInput(format!("missing nodal w_eff for node {n}")))?);
+                eps_vec.push(
+                    j78.nodal_total_strain
+                        .get(&n)
+                        .copied()
+                        .ok_or_else(|| FractureError::InvalidInput(format!("missing nodal total_strain for node {n}")))?,
+                );
             }
             (Some(w_vec), Some(eps_vec))
         } else {
@@ -252,11 +232,7 @@ fn evaluate_j_volume_bar_inner(
         let elem_eps_th = if let Some(map) = nodal_eps_thermal {
             let mut v = Vec::with_capacity(n_nodes);
             for &n in &entry.nodes {
-                v.push(map.get(&n).copied().ok_or_else(|| {
-                    FractureError::InvalidInput(format!(
-                        "missing nodal eps_thermal for node {n}"
-                    ))
-                })?);
+                v.push(map.get(&n).copied().ok_or_else(|| FractureError::InvalidInput(format!("missing nodal eps_thermal for node {n}")))?);
             }
             Some(v)
         } else {
@@ -265,11 +241,7 @@ fn evaluate_j_volume_bar_inner(
         let elem_eps_init = if let Some(map) = nodal_eps_initial {
             let mut v = Vec::with_capacity(n_nodes);
             for &n in &entry.nodes {
-                v.push(map.get(&n).copied().ok_or_else(|| {
-                    FractureError::InvalidInput(format!(
-                        "missing nodal eps_initial for node {n}"
-                    ))
-                })?);
+                v.push(map.get(&n).copied().ok_or_else(|| FractureError::InvalidInput(format!("missing nodal eps_initial for node {n}")))?);
             }
             Some(v)
         } else {
@@ -282,9 +254,7 @@ fn evaluate_j_volume_bar_inner(
                 ElementKind::Hex8 => hex8(pt.xi),
                 ElementKind::Hex20 => hex20(pt.xi),
                 other => {
-                    return Err(FractureError::InvalidInput(format!(
-                        "unsupported element kind {other:?}"
-                    )));
+                    return Err(FractureError::InvalidInput(format!("unsupported element kind {other:?}")));
                 }
             };
 
@@ -298,29 +268,20 @@ fn evaluate_j_volume_bar_inner(
             }
 
             let Some((jac_inv, det_j)) = inverse3(&jac) else {
-                return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                    format!("singular Jacobian in element {elem_label}"),
-                )));
+                return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
             };
             if det_j <= 0.0 {
-                return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                    format!("non-positive det(J)={det_j:.3e} in element {elem_label}"),
-                )));
+                return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("non-positive det(J)={det_j:.3e} in element {elem_label}"))));
             }
 
             let sig = match kinematics {
                 KinematicsMode::SmallStrain => triad.voigt_stress_to_local_mat3(&gp.sigma),
                 KinematicsMode::FiniteStrain => {
-                    let p_global = fem::snapshot::pk1_stress(&gp.f, &gp.sigma)
-                        .map_err(FractureError::SnapshotError)?;
+                    let p_global = fem::snapshot::pk1_stress(&gp.f, &gp.sigma).map_err(FractureError::SnapshotError)?;
                     triad.mat3_to_local(&p_global)
                 }
             };
-            let w_eff = if let Some(b_wp0) = baseline_wp0_slice {
-                gp.w_elastic_0 + (gp.w_plastic_0 - b_wp0[gp_idx])
-            } else {
-                gp.w_mech_0()
-            };
+            let w_eff = if let Some(b_wp0) = baseline_wp0_slice { gp.w_elastic_0 + (gp.w_plastic_0 - b_wp0[gp_idx]) } else { gp.w_mech_0() };
             if matches!(curvature, CurvatureFit::Straight) {
                 let mut du_dx1 = [0.0_f64; 3];
                 let mut dq_dx = [0.0_f64; 3];
@@ -355,33 +316,23 @@ fn evaluate_j_volume_bar_inner(
                     if let Some(ref eps_nodes) = elem_eps_th {
                         let mut deps = [0.0_f64; 6];
                         for (a, &dn) in shape.derivatives().iter().enumerate() {
-                            let dn_dx0 = dn[0] * jac_inv[0][0]
-                                + dn[1] * jac_inv[1][0]
-                                + dn[2] * jac_inv[2][0];
+                            let dn_dx0 = dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
                             for c in 0..6 {
                                 deps[c] += dn_dx0 * eps_nodes[a][c];
                             }
                         }
-                        let mut sig_deps = 0.0_f64;
-                        for c in 0..6 {
-                            sig_deps += gp.sigma[c] * deps[c];
-                        }
+                        let sig_deps = dot6(&gp.sigma, &deps);
                         j_therm_bar += sig_deps * q_gp * pt.weight * det_j;
                     }
                     if let Some(ref eps_nodes) = elem_eps_init {
                         let mut deps = [0.0_f64; 6];
                         for (a, &dn) in shape.derivatives().iter().enumerate() {
-                            let dn_dx0 = dn[0] * jac_inv[0][0]
-                                + dn[1] * jac_inv[1][0]
-                                + dn[2] * jac_inv[2][0];
+                            let dn_dx0 = dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
                             for c in 0..6 {
                                 deps[c] += dn_dx0 * eps_nodes[a][c];
                             }
                         }
-                        let mut sig_deps = 0.0_f64;
-                        for c in 0..6 {
-                            sig_deps += gp.sigma[c] * deps[c];
-                        }
+                        let sig_deps = dot6(&gp.sigma, &deps);
                         j_init_bar += sig_deps * q_gp * pt.weight * det_j;
                     }
                 }
@@ -393,18 +344,13 @@ fn evaluate_j_volume_bar_inner(
                     let mut deps = [0.0_f64; 6];
                     let mut dw_dx1 = 0.0_f64;
                     for (a, &dn) in shape.derivatives().iter().enumerate() {
-                        let dn_dx0 = dn[0] * jac_inv[0][0]
-                            + dn[1] * jac_inv[1][0]
-                            + dn[2] * jac_inv[2][0];
+                        let dn_dx0 = dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
                         dw_dx1 += dn_dx0 * w_nodes[a];
                         for c in 0..6 {
                             deps[c] += dn_dx0 * eps_nodes[a][c];
                         }
                     }
-                    let mut sig_deps = 0.0_f64;
-                    for c in 0..6 {
-                        sig_deps += gp.sigma[c] * deps[c];
-                    }
+                    let sig_deps = dot6(&gp.sigma, &deps);
                     j_init_bar += (sig_deps - dw_dx1) * q_gp * pt.weight * det_j;
                 }
             } else {
@@ -435,8 +381,7 @@ fn evaluate_j_volume_bar_inner(
                     dq_dx[2] += dn_dx[2] * q_elem[a];
                 }
 
-                let (x_signed, phi, kappa_local) =
-                    curvature.project_local(xyz_gp_local, front_local_segments);
+                let (x_signed, phi, kappa_local) = curvature.project_local(xyz_gp_local, front_local_segments);
                 let kappa_over_h3 = if kappa_local == 0.0 {
                     0.0
                 } else {
@@ -450,28 +395,19 @@ fn evaluate_j_volume_bar_inner(
                 };
 
                 let (s_phi, c_phi) = phi.sin_cos();
-                let dq_tilde = [
-                    c_phi * dq_dx[0] + s_phi * dq_dx[2],
-                    dq_dx[1],
-                    -s_phi * dq_dx[0] + c_phi * dq_dx[2],
-                ];
+                let dq_tilde = [c_phi * dq_dx[0] + s_phi * dq_dx[2], dq_dx[1], -s_phi * dq_dx[0] + c_phi * dq_dx[2]];
                 let sig_tilde = rotate_mat3_to_moving_triad(sig, c_phi, s_phi);
                 let grad_u_tilde = rotate_mat3_to_moving_triad(grad_u, c_phi, s_phi);
 
                 let j1 = -w_eff * dq_tilde[0];
                 let mut j2 = 0.0_f64;
                 for j in 0..3 {
-                    let sig_dq = sig_tilde[j][0] * dq_tilde[0]
-                        + sig_tilde[j][1] * dq_tilde[1]
-                        + sig_tilde[j][2] * dq_tilde[2];
+                    let sig_dq = sig_tilde[j][0] * dq_tilde[0] + sig_tilde[j][1] * dq_tilde[1] + sig_tilde[j][2] * dq_tilde[2];
                     j2 += sig_dq * grad_u_tilde[j][0];
                 }
                 let j_curv = kappa_over_h3
                     * q_gp
-                    * (sig_tilde[0][2] * grad_u_tilde[0][2]
-                        + sig_tilde[1][2] * grad_u_tilde[1][2]
-                        + sig_tilde[2][2] * grad_u_tilde[2][2]
-                        - w_eff);
+                    * (sig_tilde[0][2] * grad_u_tilde[0][2] + sig_tilde[1][2] * grad_u_tilde[1][2] + sig_tilde[2][2] * grad_u_tilde[2][2] - w_eff);
 
                 j_mech_bar += (j1 + j2 + j_curv) * pt.weight * det_j;
 
@@ -479,41 +415,27 @@ fn evaluate_j_volume_bar_inner(
                     if let Some(ref eps_nodes) = elem_eps_th {
                         let mut deps = [0.0_f64; 6];
                         for (a, &dn) in shape.derivatives().iter().enumerate() {
-                            let dn_dx0 = dn[0] * jac_inv[0][0]
-                                + dn[1] * jac_inv[1][0]
-                                + dn[2] * jac_inv[2][0];
-                            let dn_dx2 = dn[0] * jac_inv[0][2]
-                                + dn[1] * jac_inv[1][2]
-                                + dn[2] * jac_inv[2][2];
+                            let dn_dx0 = dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
+                            let dn_dx2 = dn[0] * jac_inv[0][2] + dn[1] * jac_inv[1][2] + dn[2] * jac_inv[2][2];
                             let dn_d = c_phi * dn_dx0 + s_phi * dn_dx2;
                             for c in 0..6 {
                                 deps[c] += dn_d * eps_nodes[a][c];
                             }
                         }
-                        let mut sig_deps = 0.0_f64;
-                        for c in 0..6 {
-                            sig_deps += gp.sigma[c] * deps[c];
-                        }
+                        let sig_deps = dot6(&gp.sigma, &deps);
                         j_therm_bar += sig_deps * q_gp * pt.weight * det_j;
                     }
                     if let Some(ref eps_nodes) = elem_eps_init {
                         let mut deps = [0.0_f64; 6];
                         for (a, &dn) in shape.derivatives().iter().enumerate() {
-                            let dn_dx0 = dn[0] * jac_inv[0][0]
-                                + dn[1] * jac_inv[1][0]
-                                + dn[2] * jac_inv[2][0];
-                            let dn_dx2 = dn[0] * jac_inv[0][2]
-                                + dn[1] * jac_inv[1][2]
-                                + dn[2] * jac_inv[2][2];
+                            let dn_dx0 = dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
+                            let dn_dx2 = dn[0] * jac_inv[0][2] + dn[1] * jac_inv[1][2] + dn[2] * jac_inv[2][2];
                             let dn_d = c_phi * dn_dx0 + s_phi * dn_dx2;
                             for c in 0..6 {
                                 deps[c] += dn_d * eps_nodes[a][c];
                             }
                         }
-                        let mut sig_deps = 0.0_f64;
-                        for c in 0..6 {
-                            sig_deps += gp.sigma[c] * deps[c];
-                        }
+                        let sig_deps = dot6(&gp.sigma, &deps);
                         j_init_bar += sig_deps * q_gp * pt.weight * det_j;
                     }
                 }
@@ -521,31 +443,28 @@ fn evaluate_j_volume_bar_inner(
                     let mut deps = [0.0_f64; 6];
                     let mut dw_dx1 = 0.0_f64;
                     for (a, &dn) in shape.derivatives().iter().enumerate() {
-                        let dn_dx0 = dn[0] * jac_inv[0][0]
-                            + dn[1] * jac_inv[1][0]
-                            + dn[2] * jac_inv[2][0];
-                        let dn_dx2 = dn[0] * jac_inv[0][2]
-                            + dn[1] * jac_inv[1][2]
-                            + dn[2] * jac_inv[2][2];
+                        let dn_dx0 = dn[0] * jac_inv[0][0] + dn[1] * jac_inv[1][0] + dn[2] * jac_inv[2][0];
+                        let dn_dx2 = dn[0] * jac_inv[0][2] + dn[1] * jac_inv[1][2] + dn[2] * jac_inv[2][2];
                         let dn_d = c_phi * dn_dx0 + s_phi * dn_dx2;
                         dw_dx1 += dn_d * w_nodes[a];
                         for c in 0..6 {
                             deps[c] += dn_d * eps_nodes[a][c];
                         }
                     }
-                    let mut sig_deps = 0.0_f64;
-                    for c in 0..6 {
-                        sig_deps += gp.sigma[c] * deps[c];
-                    }
+                    let sig_deps = dot6(&gp.sigma, &deps);
                     j_init_bar += (sig_deps - dw_dx1) * q_gp * pt.weight * det_j;
                 }
             }
         }
     }
 
-    Ok(SmallStrainVolumeJBar {
-        j_mech_bar,
-        j_therm_bar,
-        j_init_bar,
-    })
+    Ok(SmallStrainVolumeJBar { j_mech_bar, j_therm_bar, j_init_bar })
+}
+
+fn dot6(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    let mut s = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b) {
+        s += x * y;
+    }
+    s
 }

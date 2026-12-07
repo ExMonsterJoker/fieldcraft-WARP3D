@@ -612,7 +612,11 @@ impl<'a> Solid<'a> {
     }
 
     /// Point-indexed variant of [`Self::eigen_forces`].
-    fn eigen_forces_indexed(&self, j0: Option<&([[f64; 3]; 3], f64)>, sig: impl Fn(usize) -> [f64; 6]) -> Result<(Vec<[f64; 3]>, [f64; INCOMPATIBLE_DOFS])> {
+    fn eigen_forces_indexed(
+        &self,
+        j0: Option<&([[f64; 3]; 3], f64)>,
+        sig: impl Fn(usize) -> [f64; 6],
+    ) -> Result<(Vec<[f64; 3]>, [f64; INCOMPATIBLE_DOFS])> {
         let mut f = vec![[0.0; 3]; self.ty.nodes];
         let mut fa = [0.0; INCOMPATIBLE_DOFS];
         let add = |out: &mut [f64], g: &[f64; 3], sig: &[f64; 6], w: f64| {
@@ -698,11 +702,8 @@ impl<'a> Solid<'a> {
         if let Some(t) = thermal {
             t.check(self.ty.nodes)?;
         }
-        let hybrid = if let Formulation::Hybrid { .. } = self.formulation {
-            Some(self.pressure_field_with_initial(d, u, thermal, initial)?)
-        } else {
-            None
-        };
+        let hybrid =
+            if let Formulation::Hybrid { .. } = self.formulation { Some(self.pressure_field_with_initial(d, u, thermal, initial)?) } else { None };
         let alpha = if self.formulation == Formulation::IncompatibleModes {
             let IncompatibleParts { kua, kaa, j0, .. } = self.incompatible_parts(d, false)?;
             let flat: Vec<f64> = u.iter().flatten().copied().collect();
@@ -862,11 +863,8 @@ impl<'a> Solid<'a> {
                     }
                 }
             }
-            let f = [
-                [1.0 + grad[0][0], grad[0][1], grad[0][2]],
-                [grad[1][0], 1.0 + grad[1][1], grad[1][2]],
-                [grad[2][0], grad[2][1], 1.0 + grad[2][2]],
-            ];
+            let f =
+                [[1.0 + grad[0][0], grad[0][1], grad[0][2]], [grad[1][0], 1.0 + grad[1][1], grad[1][2]], [grad[2][0], grad[2][1], 1.0 + grad[2][2]]];
             let strain = [grad[0][0], grad[1][1], grad[2][2], grad[0][1] + grad[1][0], grad[0][2] + grad[2][0], grad[1][2] + grad[2][1]];
             let xyz_ref = self.position_of(g.shape.values());
             let eps_thermal = thermal.map_or([0.0; 6], |t| Self::thermal_strain(t, g.shape.values()));

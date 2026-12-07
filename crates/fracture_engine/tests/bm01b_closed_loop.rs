@@ -13,15 +13,11 @@ use std::f64::consts::PI;
 
 use fem::snapshot::GaussPointSnapshot;
 use fracture_engine::{
-    AdvanceHint, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField,
-    FieldCraftContext, FractureStepResult, FrontOrder, FrontQOrder, InteractionOutcome,
-    KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile,
-    ResidualFormulation, StepMetadata, SymmetryPlane, apply_consistent_face_tractions,
+    AdvanceHint, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField, FieldCraftContext, FractureStepResult, FrontOrder,
+    FrontQOrder, InteractionOutcome, KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, StepMetadata,
+    SymmetryPlane, apply_consistent_face_tractions,
 };
-use model::{
-    BoundaryCondition, Elastic, ElementFace, Material, NonlinearStatic, Procedure, Step, Symmetry,
-    Target,
-};
+use model::{BoundaryCondition, Elastic, ElementFace, Material, NonlinearStatic, Procedure, Step, Symmetry, Target};
 use solver::{Limits, NonlinearOptions, solve_nonlinear_with};
 
 use crate::common::{CrackMeshFixture, load_gzip_json_verified, observed_order_p, ring_spread_pct};
@@ -70,66 +66,26 @@ fn solve_embedded_crack(
     max_ring: usize,
     summary_ring_range: (usize, usize),
 ) -> FractureStepResult {
-    let mat = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson,
-        }),
-        ..Material::default()
-    };
+    let mat = Material { elastic: Some(Elastic::Isotropic { young: E, poisson }), ..Material::default() };
     let mut m = fixture.to_model(mat);
 
-    m.add_boundary_condition(
-        "sym_y",
-        BoundaryCondition::Symmetry {
-            target: Target::Set("sym_crack_plane".into()),
-            plane: Symmetry::Y,
-        },
-    )
-    .unwrap();
+    m.add_boundary_condition("sym_y", BoundaryCondition::Symmetry { target: Target::Set("sym_crack_plane".into()), plane: Symmetry::Y }).unwrap();
     if fixture.closed_loop {
         m.add_boundary_condition(
             "fix_ux",
-            BoundaryCondition::Displacement {
-                target: Target::Set("fix_ux_nodes".into()),
-                values: [Some(0.0), None, None, None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("fix_ux_nodes".into()), values: [Some(0.0), None, None, None, None, None] },
         )
         .unwrap();
         m.add_boundary_condition(
             "fix_uz",
-            BoundaryCondition::Displacement {
-                target: Target::Set("fix_uz_node".into()),
-                values: [None, None, Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("fix_uz_node".into()), values: [None, None, Some(0.0), None, None, None] },
         )
         .unwrap();
     } else {
-        m.add_boundary_condition(
-            "sym_x",
-            BoundaryCondition::Symmetry {
-                target: Target::Set("sym_x".into()),
-                plane: Symmetry::X,
-            },
-        )
-        .unwrap();
-        m.add_boundary_condition(
-            "sym_z",
-            BoundaryCondition::Symmetry {
-                target: Target::Set("sym_z".into()),
-                plane: Symmetry::Z,
-            },
-        )
-        .unwrap();
+        m.add_boundary_condition("sym_x", BoundaryCondition::Symmetry { target: Target::Set("sym_x".into()), plane: Symmetry::X }).unwrap();
+        m.add_boundary_condition("sym_z", BoundaryCondition::Symmetry { target: Target::Set("sym_z".into()), plane: Symmetry::Z }).unwrap();
     }
-    m.add_load(
-        "tension",
-        model::Load::Pressure {
-            set: "load_end".into(),
-            magnitude: -SIGMA_0,
-        },
-    )
-    .unwrap();
+    m.add_load("tension", model::Load::Pressure { set: "load_end".into(), magnitude: -SIGMA_0 }).unwrap();
 
     let mut step = Step::new(
         "Elastic",
@@ -161,11 +117,7 @@ fn solve_embedded_crack(
         advance_hint: AdvanceHint::AwayFromPoint([0.0, 0.0, 0.0]),
         tangent_override: None,
         curvature_mode,
-        q_profile: QProfile::PointwiseStation {
-            style: PointwiseStyle::Auto,
-            order: FrontQOrder::Linear,
-            include_midside_stations: false,
-        },
+        q_profile: QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
         min_ring: 1,
         max_ring,
         summary_ring_range,
@@ -180,29 +132,14 @@ fn solve_embedded_crack(
 
     let mut eval_out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        eval_out = Some(
-            domain
-                .evaluate_all(
-                    snap,
-                    StepMetadata {
-                        step_index: 0,
-                    },
-                )
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        eval_out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
     solve_nonlinear_with(
         &m,
         Some("Elastic"),
-        &Limits {
-            max_factor_entries: 750_000_000,
-            ..Limits::default()
-        },
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
+        &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
+        NonlinearOptions { initial: None, observer: Some(&mut observer) },
     )
     .unwrap();
     eval_out.unwrap()
@@ -214,8 +151,7 @@ fn bm01b_penny_crack_mode1_sneddon_and_exact_curvature() {
     assert!((elliptic_e(0.75_f64.sqrt()) - 1.2110560276).abs() < 1e-9);
     assert!((elliptic_e(0.96_f64.sqrt()) - 1.0505022266).abs() < 1e-9);
 
-    let fix: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny").unwrap();
+    let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny").unwrap();
     let a = fix.geometry["a"];
     let k_exact = sneddon_ki(SIGMA_0, a);
 
@@ -226,27 +162,11 @@ fn bm01b_penny_crack_mode1_sneddon_and_exact_curvature() {
     let mut t11_vals = Vec::with_capacity(res.stations.len());
     for st in &res.stations {
         let kappa_err = (st.kappa - 1.0 / a).abs() / (1.0 / a);
-        assert!(
-            kappa_err < 1e-10,
-            "nu={nu} station {} kappa={} expected {} (err={kappa_err})",
-            st.station_index,
-            st.kappa,
-            1.0 / a
-        );
+        assert!(kappa_err < 1e-10, "nu={nu} station {} kappa={} expected {} (err={kappa_err})", st.station_index, st.kappa, 1.0 / a);
         let k_err = (st.k_j - k_exact).abs() / k_exact;
-        assert!(
-            k_err < 0.005,
-            "nu={nu} station {} K_I={} expected {k_exact} (err={:.4}%)",
-            st.station_index,
-            st.k_j,
-            100.0 * k_err
-        );
+        assert!(k_err < 0.005, "nu={nu} station {} K_I={} expected {k_exact} (err={:.4}%)", st.station_index, st.k_j, 100.0 * k_err);
         let spread = st.ring_spread_pct.expect("ring_spread_pct");
-        assert!(
-            spread < 0.5,
-            "nu={nu} station {} ring_spread={spread:.4}% >= 0.5%",
-            st.station_index
-        );
+        assert!(spread < 0.5, "nu={nu} station {} ring_spread={spread:.4}% >= 0.5%", st.station_index);
         let InteractionOutcome::Computed(int_res) = &st.interaction else {
             panic!("expected Computed interaction outcome");
         };
@@ -261,54 +181,33 @@ fn bm01b_penny_crack_mode1_sneddon_and_exact_curvature() {
         assert_eq!(int_res.k_ii, 0.0);
         assert_eq!(int_res.k_iii, 0.0);
         let ec_err = int_res.energy_consistency_rel_err.expect("energy_consistency_rel_err");
-        assert!(
-            ec_err < 0.005,
-            "nu={nu} station {} energy consistency err={ec_err:.4e} >= 0.5%",
-            st.station_index
-        );
+        assert!(ec_err < 0.005, "nu={nu} station {} energy consistency err={ec_err:.4e} >= 0.5%", st.station_index);
         // On the coarse ns=6 bm01b_penny mesh, WARP3D 18.5.0 (fixed-triad) produces
         // T_11 = -81.46 MPa at nu=0.30, whereas curvilinear I_extra moves T_11 closer
         // to exact Wang (2004) T_11 = -(1+2*nu)/2 * sigma_0 = -80.00 MPa (within 1.5%;
         // exact < 0.5% Wang 2004 parity is verified on bm01b_penny_tstress).
         let t11_wang = -0.5 * (1.0 + 2.0 * nu) * SIGMA_0;
         assert!(
-            (int_res.t_11 - t11_wang).abs() < (warp3d_t11 - t11_wang).abs()
-                && (int_res.t_11 - t11_wang).abs() / t11_wang.abs() < 0.015,
+            (int_res.t_11 - t11_wang).abs() < (warp3d_t11 - t11_wang).abs() && (int_res.t_11 - t11_wang).abs() / t11_wang.abs() < 0.015,
             "nu={nu} station {} T_11={} expected closer to Wang {t11_wang} than WARP3D {warp3d_t11}",
             st.station_index,
             int_res.t_11,
         );
-        let t11_ring_vals: Vec<f64> = int_res
-            .rings
-            .iter()
-            .filter(|r| r.ring >= 2 && r.ring <= 6)
-            .map(|r| r.t_11)
-            .collect();
+        let t11_ring_vals: Vec<f64> = int_res.rings.iter().filter(|r| r.ring >= 2 && r.ring <= 6).map(|r| r.t_11).collect();
         let t11_ring_spread = ring_spread_pct(&t11_ring_vals).expect("t11_ring_spread");
-        assert!(
-            t11_ring_spread < 0.5,
-            "nu={nu} station {} T_11 ring_spread={t11_ring_spread:.4}% >= 0.5%",
-            st.station_index
-        );
+        assert!(t11_ring_spread < 0.5, "nu={nu} station {} T_11 ring_spread={t11_ring_spread:.4}% >= 0.5%", st.station_index);
         k_vals.push(st.k_j);
         t11_vals.push(int_res.t_11);
     }
     let az_spread = ring_spread_pct(&k_vals).unwrap();
-    assert!(
-        az_spread < 0.5,
-        "nu={nu} azimuthal K_I spread {az_spread:.4}% >= 0.5%"
-    );
+    assert!(az_spread < 0.5, "nu={nu} azimuthal K_I spread {az_spread:.4}% >= 0.5%");
     let t11_az_spread = ring_spread_pct(&t11_vals).unwrap();
-    assert!(
-        t11_az_spread < 0.5,
-        "nu={nu} azimuthal T_11 spread {t11_az_spread:.4}% >= 0.5%"
-    );
+    assert!(t11_az_spread < 0.5, "nu={nu} azimuthal T_11 spread {t11_az_spread:.4}% >= 0.5%");
 }
 
 #[test]
 fn bm01b_penny_tstress_wang_exact() {
-    let fix: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny_tstress").unwrap();
+    let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny_tstress").unwrap();
     let a = fix.geometry["a"];
     let k_exact = sneddon_ki(SIGMA_0, a);
 
@@ -318,21 +217,9 @@ fn bm01b_penny_tstress_wang_exact() {
         let mut t11_vals = Vec::with_capacity(res.stations.len());
         for st in &res.stations {
             let kappa_err = (st.kappa - 1.0 / a).abs() / (1.0 / a);
-            assert!(
-                kappa_err < 1e-10,
-                "nu={nu} station {} kappa={} expected {} (err={kappa_err})",
-                st.station_index,
-                st.kappa,
-                1.0 / a
-            );
+            assert!(kappa_err < 1e-10, "nu={nu} station {} kappa={} expected {} (err={kappa_err})", st.station_index, st.kappa, 1.0 / a);
             let k_err = (st.k_j - k_exact).abs() / k_exact;
-            assert!(
-                k_err < 0.005,
-                "nu={nu} station {} K_I={} expected {k_exact} (err={:.4}%)",
-                st.station_index,
-                st.k_j,
-                100.0 * k_err
-            );
+            assert!(k_err < 0.005, "nu={nu} station {} K_I={} expected {k_exact} (err={:.4}%)", st.station_index, st.k_j, 100.0 * k_err);
             let InteractionOutcome::Computed(int_res) = &st.interaction else {
                 panic!("expected Computed interaction outcome");
             };
@@ -347,38 +234,16 @@ fn bm01b_penny_tstress_wang_exact() {
             assert_eq!(int_res.k_ii, 0.0);
             assert_eq!(int_res.k_iii, 0.0);
             let ec_err = int_res.energy_consistency_rel_err.expect("energy_consistency_rel_err");
-            assert!(
-                ec_err < 0.005,
-                "nu={nu} station {} energy consistency err={ec_err:.4e} >= 0.5%",
-                st.station_index
-            );
+            assert!(ec_err < 0.005, "nu={nu} station {} energy consistency err={ec_err:.4e} >= 0.5%", st.station_index);
             let t11_err = (int_res.t_11 - t11_exact).abs() / t11_exact.abs();
-            assert!(
-                t11_err < 0.005,
-                "nu={nu} station {} T_11={} expected {t11_exact} (err={:.4}%)",
-                st.station_index,
-                int_res.t_11,
-                100.0 * t11_err
-            );
-            let t11_ring_vals: Vec<f64> = int_res
-                .rings
-                .iter()
-                .filter(|r| r.ring >= 5 && r.ring <= 10)
-                .map(|r| r.t_11)
-                .collect();
+            assert!(t11_err < 0.005, "nu={nu} station {} T_11={} expected {t11_exact} (err={:.4}%)", st.station_index, int_res.t_11, 100.0 * t11_err);
+            let t11_ring_vals: Vec<f64> = int_res.rings.iter().filter(|r| r.ring >= 5 && r.ring <= 10).map(|r| r.t_11).collect();
             let t11_ring_spread = ring_spread_pct(&t11_ring_vals).expect("t11_ring_spread");
-            assert!(
-                t11_ring_spread < 0.5,
-                "nu={nu} station {} T_11 ring_spread={t11_ring_spread:.4}% >= 0.5%",
-                st.station_index
-            );
+            assert!(t11_ring_spread < 0.5, "nu={nu} station {} T_11 ring_spread={t11_ring_spread:.4}% >= 0.5%", st.station_index);
             t11_vals.push(int_res.t_11);
         }
         let t11_az_spread = ring_spread_pct(&t11_vals).unwrap();
-        assert!(
-            t11_az_spread < 0.5,
-            "nu={nu} azimuthal T_11 spread {t11_az_spread:.4}% >= 0.5%"
-        );
+        assert!(t11_az_spread < 0.5, "nu={nu} azimuthal T_11 spread {t11_az_spread:.4}% >= 0.5%");
     }
 }
 
@@ -389,11 +254,7 @@ fn bm01b_elliptical_cracks_mode1_irwin() {
         let a = fix.geometry["a"];
         let c = fix.geometry["c"];
         let r_box = fix.geometry["r_box"];
-        assert!(
-            r_box < a * a / c,
-            "{name}: r_box={r_box} must be < a^2/c={}",
-            a * a / c
-        );
+        assert!(r_box < a * a / c, "{name}: r_box={r_box} must be < a^2/c={}", a * a / c);
 
         let res = solve_embedded_crack(&fix, 0.30, CurvatureMode::Auto, 6, (2, 6));
         for st in &res.stations {
@@ -410,11 +271,7 @@ fn bm01b_elliptical_cracks_mode1_irwin() {
                 100.0 * k_err
             );
             let spread = st.ring_spread_pct.expect("ring_spread_pct");
-            assert!(
-                spread < 0.5,
-                "{name} station {} ring_spread={spread:.4}% >= 0.5%",
-                st.station_index
-            );
+            assert!(spread < 0.5, "{name} station {} ring_spread={spread:.4}% >= 0.5%", st.station_index);
             let InteractionOutcome::Computed(int_res) = &st.interaction else {
                 panic!("expected Computed interaction outcome");
             };
@@ -429,11 +286,7 @@ fn bm01b_elliptical_cracks_mode1_irwin() {
             assert_eq!(int_res.k_ii, 0.0);
             assert_eq!(int_res.k_iii, 0.0);
             let ec_err = int_res.energy_consistency_rel_err.expect("energy_consistency_rel_err");
-            assert!(
-                ec_err < 0.005,
-                "{name} station {} energy consistency err={ec_err:.4e} >= 0.5%",
-                st.station_index
-            );
+            assert!(ec_err < 0.005, "{name} station {} energy consistency err={ec_err:.4e} >= 0.5%", st.station_index);
         }
     }
 }
@@ -448,9 +301,7 @@ fn bm01b_penny_three_mesh_observed_order_p_obs() {
     let a = k1.geometry["a"];
     let k_exact = sneddon_ki(SIGMA_0, a);
 
-    let mean_k = |res: &FractureStepResult| -> f64 {
-        res.stations.iter().map(|s| s.k_j).sum::<f64>() / (res.stations.len() as f64)
-    };
+    let mean_k = |res: &FractureStepResult| -> f64 { res.stations.iter().map(|s| s.k_j).sum::<f64>() / (res.stations.len() as f64) };
 
     let r1 = solve_embedded_crack(&k1, 0.30, CurvatureMode::Circular, 3, (2, 3));
     let r2 = solve_embedded_crack(&k2, 0.30, CurvatureMode::Circular, 6, (3, 6));
@@ -463,18 +314,12 @@ fn bm01b_penny_three_mesh_observed_order_p_obs() {
     let e_coarse = (w_coarse - k_exact).abs();
     let e_med = (w_med - k_exact).abs();
     let e_fine = (w_fine - k_exact).abs();
-    assert!(
-        e_fine < e_med && e_med < e_coarse,
-        "non-monotonic convergence: e_coarse={e_coarse:.4e}, e_med={e_med:.4e}, e_fine={e_fine:.4e}"
-    );
+    assert!(e_fine < e_med && e_med < e_coarse, "non-monotonic convergence: e_coarse={e_coarse:.4e}, e_med={e_med:.4e}, e_fine={e_fine:.4e}");
 
     let p_21 = observed_order_p(w_med, w_coarse, k_exact, 2.0);
     let p_32 = observed_order_p(w_fine, w_med, k_exact, 1.5);
     println!("BM-01b penny p_obs: k1->k2={p_21:.3}, k2->k3={p_32:.3}");
-    assert!(
-        p_32 > 0.85,
-        "observed order p_32={p_32:.3} below expected singular convergence"
-    );
+    assert!(p_32 > 0.85, "observed order p_32={p_32:.3} below expected singular convergence");
 
     let mean_t11 = |res: &FractureStepResult| -> f64 {
         res.stations
@@ -514,43 +359,23 @@ fn elliptic_k(k: f64) -> f64 {
 
 /// Solve a full 360-deg embedded crack fixture under arbitrary uniform remote stress
 /// `[s_xx, s_yy, s_zz, s_xy, s_xz, s_yz]` applied on all 6 outer faces.
-fn solve_full_3d_remote_stress(
-    fixture: &CrackMeshFixture,
-    poisson: f64,
-    curvature_mode: CurvatureMode,
-    stress: [f64; 6],
-) -> FractureStepResult {
-    let mat = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson,
-        }),
-        ..Material::default()
-    };
+fn solve_full_3d_remote_stress(fixture: &CrackMeshFixture, poisson: f64, curvature_mode: CurvatureMode, stress: [f64; 6]) -> FractureStepResult {
+    let mat = Material { elastic: Some(Elastic::Isotropic { young: E, poisson }), ..Material::default() };
     let mut m = fixture.to_model(mat);
 
     m.add_boundary_condition(
         "pin_0",
-        BoundaryCondition::Displacement {
-            target: Target::Set("pin_0".into()),
-            values: [Some(0.0), Some(0.0), Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("pin_0".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
     )
     .unwrap();
     m.add_boundary_condition(
         "pin_1",
-        BoundaryCondition::Displacement {
-            target: Target::Set("pin_1".into()),
-            values: [None, Some(0.0), Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("pin_1".into()), values: [None, Some(0.0), Some(0.0), None, None, None] },
     )
     .unwrap();
     m.add_boundary_condition(
         "pin_2",
-        BoundaryCondition::Displacement {
-            target: Target::Set("pin_2".into()),
-            values: [None, Some(0.0), None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("pin_2".into()), values: [None, Some(0.0), None, None, None, None] },
     )
     .unwrap();
 
@@ -579,26 +404,12 @@ fn solve_full_3d_remote_stress(
     ];
     for (key, n) in face_normals {
         if let Some(faces) = fixture.face_sets.get(key) {
-            let ef: Vec<ElementFace> = faces
-                .iter()
-                .map(|&(element, face)| ElementFace { element, face })
-                .collect();
+            let ef: Vec<ElementFace> = faces.iter().map(|&(element, face)| ElementFace { element, face }).collect();
             if ef.is_empty() {
                 continue;
             }
-            let t = [
-                sxx * n[0] + sxy * n[1] + sxz * n[2],
-                sxy * n[0] + syy * n[1] + syz * n[2],
-                sxz * n[0] + syz * n[1] + szz * n[2],
-            ];
-            let _ = apply_consistent_face_tractions(
-                &mut m,
-                &mut step,
-                &ef,
-                FaceTractionField::traction(move |_| t),
-                key,
-            )
-            .unwrap();
+            let t = [sxx * n[0] + sxy * n[1] + sxz * n[2], sxy * n[0] + syy * n[1] + syz * n[2], sxz * n[0] + syz * n[1] + szz * n[2]];
+            let _ = apply_consistent_face_tractions(&mut m, &mut step, &ef, FaceTractionField::traction(move |_| t), key).unwrap();
         }
     }
 
@@ -613,11 +424,7 @@ fn solve_full_3d_remote_stress(
         advance_hint: AdvanceHint::AwayFromPoint([0.0, 0.0, 0.0]),
         tangent_override: None,
         curvature_mode,
-        q_profile: QProfile::PointwiseStation {
-            style: PointwiseStyle::Auto,
-            order: FrontQOrder::Linear,
-            include_midside_stations: false,
-        },
+        q_profile: QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
         min_ring: 1,
         max_ring: fixture.n_rings,
         summary_ring_range: (2, fixture.n_rings),
@@ -632,24 +439,14 @@ fn solve_full_3d_remote_stress(
 
     let mut eval_out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        eval_out = Some(
-            domain
-                .evaluate_all(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        eval_out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
     solve_nonlinear_with(
         &m,
         Some("Elastic"),
-        &Limits {
-            max_factor_entries: 750_000_000,
-            ..Limits::default()
-        },
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
+        &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
+        NonlinearOptions { initial: None, observer: Some(&mut observer) },
     )
     .unwrap();
     eval_out.unwrap()
@@ -657,22 +454,14 @@ fn solve_full_3d_remote_stress(
 
 #[test]
 fn bm01b_tilted_penny_kassir_sih_mixed_mode() {
-    let fix: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny_full").unwrap();
+    let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny_full").unwrap();
     let a = fix.geometry["a"];
     let norm_k = SIGMA_0 * (PI * a).sqrt();
 
     for &(beta_deg, nu) in &[(45.0_f64, 0.25_f64), (45.0, 0.30), (30.0, 0.30), (60.0, 0.30)] {
         let beta = beta_deg.to_radians();
         let (sb, cb) = beta.sin_cos();
-        let stress = [
-            SIGMA_0 * cb * cb,
-            SIGMA_0 * sb * sb,
-            0.0,
-            SIGMA_0 * sb * cb,
-            0.0,
-            0.0,
-        ];
+        let stress = [SIGMA_0 * cb * cb, SIGMA_0 * sb * sb, 0.0, SIGMA_0 * sb * cb, 0.0, 0.0];
         let res = solve_full_3d_remote_stress(&fix, nu, CurvatureMode::Circular, stress);
 
         let ki_exact = (2.0 / PI) * norm_k * sb * sb;
@@ -683,22 +472,12 @@ fn bm01b_tilted_penny_kassir_sih_mixed_mode() {
         let mut max_kiii = 0.0_f64;
         for st in &res.stations {
             let spread = st.ring_spread_pct.expect("ring_spread_pct");
-            assert!(
-                spread < 0.5,
-                "beta={beta_deg} nu={nu} st={} ring_spread={spread:.4}% >= 0.5%",
-                st.station_index
-            );
+            assert!(spread < 0.5, "beta={beta_deg} nu={nu} st={} ring_spread={spread:.4}% >= 0.5%", st.station_index);
             let InteractionOutcome::Computed(int_res) = &st.interaction else {
                 panic!("expected Computed interaction outcome");
             };
-            let ec_err = int_res
-                .energy_consistency_rel_err
-                .expect("energy_consistency_rel_err");
-            assert!(
-                ec_err < 0.005,
-                "beta={beta_deg} nu={nu} st={} energy consistency err={ec_err:.4e} >= 0.5%",
-                st.station_index
-            );
+            let ec_err = int_res.energy_consistency_rel_err.expect("energy_consistency_rel_err");
+            assert!(ec_err < 0.005, "beta={beta_deg} nu={nu} st={} energy consistency err={ec_err:.4e} >= 0.5%", st.station_index);
             let ki_err = (int_res.k_i - ki_exact).abs() / ki_exact;
             assert!(
                 ki_err < 0.01,
@@ -712,22 +491,12 @@ fn bm01b_tilted_penny_kassir_sih_mixed_mode() {
         }
         let kii_err = (max_kii - kii_amp).abs() / kii_amp;
         let kiii_err = (max_kiii - kiii_amp).abs() / kiii_amp;
-        assert!(
-            kii_err < 0.01,
-            "beta={beta_deg} nu={nu} K_II,max={max_kii} expected {kii_amp} (err={:.3}%)",
-            100.0 * kii_err
-        );
-        assert!(
-            kiii_err < 0.01,
-            "beta={beta_deg} nu={nu} K_III,max={max_kiii} expected {kiii_amp} (err={:.3}%)",
-            100.0 * kiii_err
-        );
+        assert!(kii_err < 0.01, "beta={beta_deg} nu={nu} K_II,max={max_kii} expected {kii_amp} (err={:.3}%)", 100.0 * kii_err);
+        assert!(kiii_err < 0.01, "beta={beta_deg} nu={nu} K_III,max={max_kiii} expected {kiii_amp} (err={:.3}%)", 100.0 * kiii_err);
         if (beta_deg - 45.0).abs() < 1e-9 && (nu - 0.30).abs() < 1e-9 {
-            let golden: crate::common::Warp3dGoldenFixture = crate::common::load_json_verified(
-                "crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json",
-                "bm01b_penny_tilted45",
-            )
-            .unwrap();
+            let golden: crate::common::Warp3dGoldenFixture =
+                crate::common::load_json_verified("crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json", "bm01b_penny_tilted45")
+                    .unwrap();
             for gs in &golden.stations {
                 let st = &res.stations[gs.station_index];
                 let InteractionOutcome::Computed(ir) = &st.interaction else {
@@ -744,8 +513,7 @@ fn bm01b_tilted_penny_kassir_sih_mixed_mode() {
 
 #[test]
 fn bm01b_elliptical_shear_he_hutchinson() {
-    let fix: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01b_ellip_ac05_full").unwrap();
+    let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01b_ellip_ac05_full").unwrap();
     let a = fix.geometry["a"];
     let c = fix.geometry["c"];
     let nu = 0.30_f64;
@@ -759,19 +527,9 @@ fn bm01b_elliptical_shear_he_hutchinson() {
     let norm_k = tau_0 * (PI * a).sqrt();
 
     // Case 1: remote shear sigma_xy = tau_0 (parallel to major axis c)
-    let res_xy = solve_full_3d_remote_stress(
-        &fix,
-        nu,
-        CurvatureMode::Auto,
-        [0.0, 0.0, 0.0, tau_0, 0.0, 0.0],
-    );
+    let res_xy = solve_full_3d_remote_stress(&fix, nu, CurvatureMode::Auto, [0.0, 0.0, 0.0, tau_0, 0.0, 0.0]);
     // Case 2: remote shear sigma_yz = tau_0 (parallel to minor axis a)
-    let res_yz = solve_full_3d_remote_stress(
-        &fix,
-        nu,
-        CurvatureMode::Auto,
-        [0.0, 0.0, 0.0, 0.0, 0.0, tau_0],
-    );
+    let res_yz = solve_full_3d_remote_stress(&fix, nu, CurvatureMode::Auto, [0.0, 0.0, 0.0, 0.0, 0.0, tau_0]);
 
     for (label, res, is_major) in [("sigma_xy", &res_xy, true), ("sigma_yz", &res_yz, false)] {
         let mut max_kii_num = 0.0_f64;
@@ -784,57 +542,28 @@ fn bm01b_elliptical_shear_he_hutchinson() {
             let (sp, cp) = phi.sin_cos();
             let denom = (kp * kp * cp * cp + sp * sp).powf(0.25);
             let (kii_ref, kiii_ref) = if is_major {
-                (
-                    norm_k * k * k * kp * cp.abs() / (d1 * denom),
-                    norm_k * (1.0 - nu) * k * k * sp.abs() / (d1 * denom),
-                )
+                (norm_k * k * k * kp * cp.abs() / (d1 * denom), norm_k * (1.0 - nu) * k * k * sp.abs() / (d1 * denom))
             } else {
-                (
-                    norm_k * k * k * sp.abs() / (d2 * denom),
-                    norm_k * (1.0 - nu) * k * k * kp * cp.abs() / (d2 * denom),
-                )
+                (norm_k * k * k * sp.abs() / (d2 * denom), norm_k * (1.0 - nu) * k * k * kp * cp.abs() / (d2 * denom))
             };
             max_kii_ref = max_kii_ref.max(kii_ref);
             max_kiii_ref = max_kiii_ref.max(kiii_ref);
 
             let spread = st.ring_spread_pct.expect("ring_spread_pct");
-            assert!(
-                spread < 0.5,
-                "{label} st={} ring_spread={spread:.4}% >= 0.5%",
-                st.station_index
-            );
+            assert!(spread < 0.5, "{label} st={} ring_spread={spread:.4}% >= 0.5%", st.station_index);
             let InteractionOutcome::Computed(int_res) = &st.interaction else {
                 panic!("expected Computed interaction outcome");
             };
-            let ec_err = int_res
-                .energy_consistency_rel_err
-                .expect("energy_consistency_rel_err");
-            assert!(
-                ec_err < 0.005,
-                "{label} st={} energy consistency err={ec_err:.4e} >= 0.5%",
-                st.station_index
-            );
+            let ec_err = int_res.energy_consistency_rel_err.expect("energy_consistency_rel_err");
+            assert!(ec_err < 0.005, "{label} st={} energy consistency err={ec_err:.4e} >= 0.5%", st.station_index);
             let k_eff = (int_res.k_ii.powi(2) + int_res.k_iii.powi(2)).sqrt();
-            assert!(
-                int_res.k_i.abs() / k_eff.max(1.0) < 1e-3,
-                "{label} st={} spurious K_I={}",
-                st.station_index,
-                int_res.k_i
-            );
+            assert!(int_res.k_i.abs() / k_eff.max(1.0) < 1e-3, "{label} st={} spurious K_I={}", st.station_index, int_res.k_i);
             max_kii_num = max_kii_num.max(int_res.k_ii.abs());
             max_kiii_num = max_kiii_num.max(int_res.k_iii.abs());
         }
         let err_ii = (max_kii_num - max_kii_ref).abs() / max_kii_ref;
         let err_iii = (max_kiii_num - max_kiii_ref).abs() / max_kiii_ref;
-        assert!(
-            err_ii < 0.01,
-            "{label} K_II,max={max_kii_num} expected {max_kii_ref} (err={:.3}%)",
-            100.0 * err_ii
-        );
-        assert!(
-            err_iii < 0.01,
-            "{label} K_III,max={max_kiii_num} expected {max_kiii_ref} (err={:.3}%)",
-            100.0 * err_iii
-        );
+        assert!(err_ii < 0.01, "{label} K_II,max={max_kii_num} expected {max_kii_ref} (err={:.3}%)", 100.0 * err_ii);
+        assert!(err_iii < 0.01, "{label} K_III,max={max_kiii_num} expected {max_kiii_ref} (err={:.3}%)", 100.0 * err_iii);
     }
 }

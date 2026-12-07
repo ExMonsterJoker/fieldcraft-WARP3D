@@ -53,11 +53,7 @@ struct FixtureEntry {
 }
 
 fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn verify_positive_jacobians(fix: &CrackMeshFixture) -> Result<(), String> {
@@ -65,10 +61,7 @@ fn verify_positive_jacobians(fix: &CrackMeshFixture) -> Result<(), String> {
     for (e_idx, conn) in fix.elements.iter().enumerate() {
         let mut xyz = [[0.0_f64; 3]; 20];
         for (a, &nid) in conn.iter().enumerate() {
-            xyz[a] = *fix
-                .nodes
-                .get((nid as usize).saturating_sub(1))
-                .ok_or_else(|| format!("missing node {nid}"))?;
+            xyz[a] = *fix.nodes.get((nid as usize).saturating_sub(1)).ok_or_else(|| format!("missing node {nid}"))?;
         }
         for (gp_idx, pt) in pts.iter().enumerate() {
             let sh = fem::shape::hex20(pt.xi);
@@ -80,8 +73,7 @@ fn verify_positive_jacobians(fix: &CrackMeshFixture) -> Result<(), String> {
                     }
                 }
             }
-            let det_j = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
-                - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+            let det_j = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1]) - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
                 + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
             if !det_j.is_finite() || det_j <= 0.0 {
                 return Err(format!("element {} GP {gp_idx} det(J)={det_j}", e_idx + 1));
@@ -186,9 +178,7 @@ fn build_focused_2d_section(
         }
     }
 
-    let mut u_cols: Vec<f64> = (0..=3)
-        .map(|i| u_min + (u_tip - r_box - u_min) * (i as f64) / 3.0)
-        .collect();
+    let mut u_cols: Vec<f64> = (0..=3).map(|i| u_min + (u_tip - r_box - u_min) * (i as f64) / 3.0).collect();
     let iu_box_start = u_cols.len() - 1;
     for k in 1..=6 {
         u_cols.push(u_tip - r_box + 2.0 * r_box * (k as f64) / 6.0);
@@ -200,27 +190,9 @@ fn build_focused_2d_section(
     }
     let dv = v_max - r_box;
     let v_rows: Vec<f64> = if refined_outer {
-        vec![
-            0.0,
-            r_box / 3.0,
-            2.0 * r_box / 3.0,
-            r_box,
-            r_box + 0.04 * dv,
-            r_box + 0.12 * dv,
-            r_box + 0.28 * dv,
-            r_box + 0.55 * dv,
-            v_max,
-        ]
+        vec![0.0, r_box / 3.0, 2.0 * r_box / 3.0, r_box, r_box + 0.04 * dv, r_box + 0.12 * dv, r_box + 0.28 * dv, r_box + 0.55 * dv, v_max]
     } else {
-        vec![
-            0.0,
-            r_box / 3.0,
-            2.0 * r_box / 3.0,
-            r_box,
-            r_box + 0.15 * dv,
-            r_box + 0.45 * dv,
-            v_max,
-        ]
+        vec![0.0, r_box / 3.0, 2.0 * r_box / 3.0, r_box, r_box + 0.15 * dv, r_box + 0.45 * dv, v_max]
     };
     for iv in 0..(v_rows.len() - 1) {
         let (v0, v1) = (v_rows[iv], v_rows[iv + 1]);
@@ -251,15 +223,8 @@ fn build_secp_hex20(w: f64, half_h: f64, t: f64, a: f64, n_rings: usize) -> Crac
     let mut nodes = Vec::new();
     let mut node_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    let intern = |nodes: &mut Vec<[f64; 3]>,
-                  node_map: &mut BTreeMap<(i64, i64, i64), u32>,
-                  xyz: [f64; 3]|
-     -> u32 {
-        let key = (
-            (xyz[0] * 1.0e9).round() as i64,
-            (xyz[1] * 1.0e9).round() as i64,
-            (xyz[2] * 1.0e9).round() as i64,
-        );
+    let intern = |nodes: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<(i64, i64, i64), u32>, xyz: [f64; 3]| -> u32 {
+        let key = ((xyz[0] * 1.0e9).round() as i64, (xyz[1] * 1.0e9).round() as i64, (xyz[2] * 1.0e9).round() as i64);
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -268,12 +233,7 @@ fn build_secp_hex20(w: f64, half_h: f64, t: f64, a: f64, n_rings: usize) -> Crac
         node_map.insert(key, id);
         id
     };
-    let intern_tip = |nodes: &mut Vec<[f64; 3]>,
-                      tip_map: &mut BTreeMap<(usize, usize), u32>,
-                      z_slot: usize,
-                      ang_slot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
+    let intern_tip = |nodes: &mut Vec<[f64; 3]>, tip_map: &mut BTreeMap<(usize, usize), u32>, z_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
         if let Some(&id) = tip_map.get(&(z_slot, ang_slot)) {
             return id;
         }
@@ -345,9 +305,7 @@ fn build_secp_hex20(w: f64, half_h: f64, t: f64, a: f64, n_rings: usize) -> Crac
         geometry,
         closed_loop: false,
         n_rings,
-        ring_outer_radii: (1..=n_rings)
-            .map(|k| r_box * ((k as f64) / (n_rings as f64)).powf(1.25))
-            .collect(),
+        ring_outer_radii: (1..=n_rings).map(|k| r_box * ((k as f64) / (n_rings as f64)).powf(1.25)).collect(),
         nodes,
         elements,
         front_nodes,
@@ -365,11 +323,7 @@ fn build_bm04_thick_cylinder() -> Result<CrackMeshFixture, String> {
     let mut nodes = Vec::new();
     let mut node_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
     let intern_opt = |nodes: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<(i64, i64, i64), u32>, xyz: [f64; 3]| -> u32 {
-        let key = (
-            (xyz[0] * 1.0e8).round() as i64,
-            (xyz[1] * 1.0e8).round() as i64,
-            (xyz[2] * 1.0e8).round() as i64,
-        );
+        let key = ((xyz[0] * 1.0e8).round() as i64, (xyz[1] * 1.0e8).round() as i64, (xyz[2] * 1.0e8).round() as i64);
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -380,15 +334,16 @@ fn build_bm04_thick_cylinder() -> Result<CrackMeshFixture, String> {
     };
 
     let mut tip_map_3d: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    let intern_tip_3d = |nodes: &mut Vec<[f64; 3]>, tip_map_3d: &mut BTreeMap<(usize, usize), u32>, th_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
-        if let Some(&id) = tip_map_3d.get(&(th_slot, ang_slot)) {
-            return id;
-        }
-        let id = (nodes.len() + 1) as u32;
-        nodes.push(xyz);
-        tip_map_3d.insert((th_slot, ang_slot), id);
-        id
-    };
+    let intern_tip_3d =
+        |nodes: &mut Vec<[f64; 3]>, tip_map_3d: &mut BTreeMap<(usize, usize), u32>, th_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
+            if let Some(&id) = tip_map_3d.get(&(th_slot, ang_slot)) {
+                return id;
+            }
+            let id = (nodes.len() + 1) as u32;
+            nodes.push(xyz);
+            tip_map_3d.insert((th_slot, ang_slot), id);
+            id
+        };
 
     let cyl_xyz = |r: f64, z: f64, th: f64| [r * th.cos(), r * th.sin(), z];
 
@@ -469,9 +424,7 @@ fn build_bm04_thick_cylinder() -> Result<CrackMeshFixture, String> {
         geometry,
         closed_loop: false,
         n_rings,
-        ring_outer_radii: (1..=n_rings)
-            .map(|k| r_box * ((k as f64) / (n_rings as f64)).powf(1.25))
-            .collect(),
+        ring_outer_radii: (1..=n_rings).map(|k| r_box * ((k as f64) / (n_rings as f64)).powf(1.25)).collect(),
         nodes,
         elements,
         front_nodes,
@@ -490,12 +443,7 @@ fn write_gzip_fixture(meshes_dir: &Path, fix: &CrackMeshFixture) -> Result<Fixtu
     let file_name = format!("{}.json.gz", fix.name);
     fs::write(meshes_dir.join(&file_name), &gz).map_err(|e| format!("write failed: {e}"))?;
     let digest: String = Sha256::digest(&gz).iter().map(|b| format!("{b:02x}")).collect();
-    Ok(FixtureEntry {
-        name: fix.name.clone(),
-        path: file_name,
-        sha256: digest,
-        bytes: Some(gz.len() as u64),
-    })
+    Ok(FixtureEntry { name: fix.name.clone(), path: file_name, sha256: digest, bytes: Some(gz.len() as u64) })
 }
 
 fn load_gzip_fixture(path: &Path) -> Result<CrackMeshFixture, String> {
@@ -560,10 +508,7 @@ fn emit_secp_thermal_deck(out_dir: &Path, name: &str, aw: f64) -> Result<(), Str
     s.push_str("nonlinear analysis parameters\n  solution technique direct sparse\n  maximum iterations 2\n  minimum iterations 1\n  convergence test norm res tol 0.01\n  time step 1.0e6\n  extrapolate off\n");
     s.push_str("compute displacements for loading test step 1\n");
     s.push_str("domain one\n  symmetric\n");
-    s.push_str(&format!(
-        "  front nodes {} {} {} q3disop linear verify\n",
-        fix.front_nodes[0], fix.front_nodes[1], fix.front_nodes[2]
-    ));
+    s.push_str(&format!("  front nodes {} {} {} q3disop linear verify\n", fix.front_nodes[0], fix.front_nodes[1], fix.front_nodes[2]));
     s.push_str("  normal plane nx 0.0 ny 1.0 nz 0.0\n  function type d\n  q-values automatic rings 1-6\ncompute domain integral\nstop\n");
     fs::write(out_dir.join(format!("{name}.inp")), s).map_err(|e| format!("write deck failed: {e}"))
 }
@@ -599,15 +544,10 @@ fn emit_cyl_thermal_deck(out_dir: &Path, fix: &CrackMeshFixture) -> Result<(), S
     s.push_str("domain one\n  symmetric\n");
     s.push_str(&format!(
         "  front nodes {} {} {} {} {} q3disop linear verify\n",
-        fix.front_nodes[10],
-        fix.front_nodes[9],
-        fix.front_nodes[8],
-        fix.front_nodes[7],
-        fix.front_nodes[6],
+        fix.front_nodes[10], fix.front_nodes[9], fix.front_nodes[8], fix.front_nodes[7], fix.front_nodes[6],
     ));
     s.push_str("  normal plane nx 0.0 ny 0.0 nz 1.0\n  function type b\n  q-values automatic rings 1-6\ncompute domain integral\nstop\n");
-    fs::write(out_dir.join("bm04_cyl_circ_at025_thermal.inp"), s)
-        .map_err(|e| format!("write deck failed: {e}"))
+    fs::write(out_dir.join("bm04_cyl_circ_at025_thermal.inp"), s).map_err(|e| format!("write deck failed: {e}"))
 }
 
 fn emit_secp_residual_deck(out_dir: &Path, name: &str, aw: f64, is_cos: bool) -> Result<(), String> {
@@ -622,10 +562,7 @@ fn emit_secp_residual_deck(out_dir: &Path, name: &str, aw: f64, is_cos: bool) ->
     let ax = nu * (1.0 + nu) / e_mod;
     let ay = -(1.0 - nu * nu) / e_mod;
     s.push_str("thermal expansion coefficients\n");
-    s.push_str(&format!(
-        "  1-{} x {ax:.12e} y {ay:.12e} z 0.0 ,\n    xy 0.0 xz 0.0 yz 0.0\n",
-        fix.elements.len()
-    ));
+    s.push_str(&format!("  1-{} x {ax:.12e} y {ay:.12e} z 0.0 ,\n    xy 0.0 xz 0.0 yz 0.0\n", fix.elements.len()));
     s.push_str("coordinates\n");
     for (i, xyz) in fix.nodes.iter().enumerate() {
         s.push_str(&format!("  {} {:.12e} {:.12e} {:.12e}\n", i + 1, xyz[0], xyz[1], xyz[2]));
@@ -667,10 +604,7 @@ fn emit_secp_residual_deck(out_dir: &Path, name: &str, aw: f64, is_cos: bool) ->
     s.push_str("nonlinear analysis parameters\n  solution technique direct sparse\n  maximum iterations 2\n  minimum iterations 1\n  convergence test norm res tol 0.01\n  time step 1.0e6\n  extrapolate off\n");
     s.push_str("compute displacements for loading test step 1\n");
     s.push_str("domain one\n  symmetric\n");
-    s.push_str(&format!(
-        "  front nodes {} {} {} q3disop linear verify\n",
-        fix.front_nodes[0], fix.front_nodes[1], fix.front_nodes[2]
-    ));
+    s.push_str(&format!("  front nodes {} {} {} q3disop linear verify\n", fix.front_nodes[0], fix.front_nodes[1], fix.front_nodes[2]));
     s.push_str("  normal plane nx 0.0 ny 1.0 nz 0.0\n  function type d\n  q-values automatic rings 1-6\ncompute domain integral\nstop\n");
     fs::write(out_dir.join(format!("{name}.inp")), s).map_err(|e| format!("write deck failed: {e}"))
 }
@@ -688,10 +622,7 @@ fn emit_butt_weld_deck(out_dir: &Path, meshes_dir: &Path) -> Result<(), String> 
     let ay = -1.0 / e_mod;
     let az = nu / e_mod;
     s.push_str("thermal expansion coefficients\n");
-    s.push_str(&format!(
-        "  1-{} x {ax:.12e} y {ay:.12e} z {az:.12e} ,\n    xy 0.0 xz 0.0 yz 0.0\n",
-        fix.elements.len()
-    ));
+    s.push_str(&format!("  1-{} x {ax:.12e} y {ay:.12e} z {az:.12e} ,\n    xy 0.0 xz 0.0 yz 0.0\n", fix.elements.len()));
     s.push_str("coordinates\n");
     for (i, xyz) in fix.nodes.iter().enumerate() {
         s.push_str(&format!("  {} {:.12e} {:.12e} {:.12e}\n", i + 1, xyz[0], xyz[1], xyz[2]));
@@ -735,19 +666,24 @@ fn emit_butt_weld_deck(out_dir: &Path, meshes_dir: &Path) -> Result<(), String> 
         if c_idx + 1 == n_corners {
             s.push_str(&format!(
                 "  front nodes {} {} {} q3disop linear verify\n  q-values automatic rings 1-6\n  function type c\n",
-                fix.front_nodes[f_idx - 2], fix.front_nodes[f_idx - 1], fix.front_nodes[f_idx]
+                fix.front_nodes[f_idx - 2],
+                fix.front_nodes[f_idx - 1],
+                fix.front_nodes[f_idx]
             ));
         } else {
             s.push_str(&format!(
                 "  front nodes {} {} {} {} {} q3disop linear verify\n  q-values automatic rings 1-6\n  function type b\n",
-                fix.front_nodes[f_idx - 2], fix.front_nodes[f_idx - 1], fix.front_nodes[f_idx], fix.front_nodes[f_idx + 1], fix.front_nodes[f_idx + 2]
+                fix.front_nodes[f_idx - 2],
+                fix.front_nodes[f_idx - 1],
+                fix.front_nodes[f_idx],
+                fix.front_nodes[f_idx + 1],
+                fix.front_nodes[f_idx + 2]
             ));
         }
         s.push_str("  compute domain integral\n");
     }
     s.push_str("stop\n");
-    fs::write(out_dir.join("bm05_butt_weld_at02_ac02_p2.inp"), s)
-        .map_err(|e| format!("write deck failed: {e}"))
+    fs::write(out_dir.join("bm05_butt_weld_at02_ac02_p2.inp"), s).map_err(|e| format!("write deck failed: {e}"))
 }
 
 fn main() -> Result<(), String> {
@@ -756,8 +692,7 @@ fn main() -> Result<(), String> {
     let meshes_dir = root.join("crates/fracture_engine/tests/fixtures/meshes");
     let manifest_path = meshes_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path).map_err(|e| format!("read manifest failed: {e}"))?;
-    let mut manifest: FixtureManifest =
-        serde_json::from_str(&raw).map_err(|e| format!("parse manifest failed: {e}"))?;
+    let mut manifest: FixtureManifest = serde_json::from_str(&raw).map_err(|e| format!("parse manifest failed: {e}"))?;
 
     let cyl = build_bm04_thick_cylinder()?;
     let entry = write_gzip_fixture(&meshes_dir, &cyl)?;
@@ -773,10 +708,8 @@ fn main() -> Result<(), String> {
     if total_bytes > 26_214_400 {
         return Err(format!("total fixture bytes {total_bytes} exceeds 25 MiB"));
     }
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("manifest serialize failed: {e}"))?;
-    fs::write(&manifest_path, format!("{manifest_json}\n"))
-        .map_err(|e| format!("manifest write failed: {e}"))?;
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
+    fs::write(&manifest_path, format!("{manifest_json}\n")).map_err(|e| format!("manifest write failed: {e}"))?;
     println!("total fixture bytes: {total_bytes} / 26214400");
 
     if let Some(pos) = args.iter().position(|a| a == "--emit-warp3d-decks") {

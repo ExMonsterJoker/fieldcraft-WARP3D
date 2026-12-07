@@ -13,15 +13,11 @@ use std::f64::consts::PI;
 
 use fem::snapshot::GaussPointSnapshot;
 use fracture_engine::{
-    AdvanceHint, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField,
-    FieldCraftContext, FractureStepResult, FrontOrder, FrontQOrder, InteractionOutcome,
-    KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile,
-    ResidualFormulation, StepMetadata, SymmetryPlane, apply_consistent_face_tractions,
+    AdvanceHint, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField, FieldCraftContext, FractureStepResult, FrontOrder,
+    FrontQOrder, InteractionOutcome, KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, StepMetadata,
+    SymmetryPlane, apply_consistent_face_tractions,
 };
-use model::{
-    BoundaryCondition, Elastic, ElementFace, Material, NonlinearStatic, Procedure, Step, Symmetry,
-    Target,
-};
+use model::{BoundaryCondition, Elastic, ElementFace, Material, NonlinearStatic, Procedure, Step, Symmetry, Target};
 use solver::{Limits, NonlinearOptions, solve_nonlinear_with};
 
 use crate::common::{CrackMeshFixture, Warp3dGoldenFixture, load_gzip_json_verified, load_json_verified};
@@ -68,53 +64,32 @@ fn elliptic_k(k: f64) -> f64 {
 
 #[test]
 fn bm02_slanted_through_crack_beta30_beta45() {
-    for &(name, beta_deg) in &[
-        ("bm02_slanted_beta30", 30.0_f64),
-        ("bm02_slanted_beta45", 45.0_f64),
-    ] {
+    for &(name, beta_deg) in &[("bm02_slanted_beta30", 30.0_f64), ("bm02_slanted_beta45", 45.0_f64)] {
         let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, name).unwrap();
         let a = fix.geometry["a"];
         let beta = beta_deg.to_radians();
         let (sb, cb) = beta.sin_cos();
 
-        let mat = Material {
-            elastic: Some(Elastic::Isotropic {
-                young: E,
-                poisson: NU,
-            }),
-            ..Material::default()
-        };
+        let mat = Material { elastic: Some(Elastic::Isotropic { young: E, poisson: NU }), ..Material::default() };
         let mut m = fix.to_model(mat);
         m.add_boundary_condition(
             "z_min",
-            BoundaryCondition::Displacement {
-                target: Target::Set("z_min".into()),
-                values: [None, None, Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("z_min".into()), values: [None, None, Some(0.0), None, None, None] },
         )
         .unwrap();
         m.add_boundary_condition(
             "z_max",
-            BoundaryCondition::Displacement {
-                target: Target::Set("z_max".into()),
-                values: [None, None, Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("z_max".into()), values: [None, None, Some(0.0), None, None, None] },
         )
         .unwrap();
         m.add_boundary_condition(
             "pin_0",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_0".into()),
-                values: [Some(0.0), Some(0.0), None, None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_0".into()), values: [Some(0.0), Some(0.0), None, None, None, None] },
         )
         .unwrap();
         m.add_boundary_condition(
             "pin_1",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_1".into()),
-                values: [None, Some(0.0), None, None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_1".into()), values: [None, Some(0.0), None, None, None, None] },
         )
         .unwrap();
 
@@ -135,10 +110,7 @@ fn bm02_slanted_through_crack_beta30_beta45() {
 
         // Remote uniaxial Y-tension: traction t = [0, sigma_0 * n_y, 0]
         // Outer faces have constant normal per side; apply via Model::add_load or consistent tractions.
-        let rim_faces: Vec<ElementFace> = fix.face_sets["outer_rim"]
-            .iter()
-            .map(|&(element, face)| ElementFace { element, face })
-            .collect();
+        let rim_faces: Vec<ElementFace> = fix.face_sets["outer_rim"].iter().map(|&(element, face)| ElementFace { element, face }).collect();
         // Use consistent face tractions with outward normal approx: for a rotated square,
         // each face's outward normal is determined by its centroid relative to (0,0).
         let half_w = fix.geometry["half_w"];
@@ -175,14 +147,9 @@ fn bm02_slanted_through_crack_beta30_beta45() {
             let [nlx, nly] = side_normals_local[i];
             let ny_global = nlx * sb + nly * cb;
             let ty = SIGMA_0 * ny_global;
-            let _ = apply_consistent_face_tractions(
-                &mut m,
-                &mut step,
-                faces,
-                FaceTractionField::traction(move |_| [0.0, ty, 0.0]),
-                &format!("rim_{i}"),
-            )
-            .unwrap();
+            let _ =
+                apply_consistent_face_tractions(&mut m, &mut step, faces, FaceTractionField::traction(move |_| [0.0, ty, 0.0]), &format!("rim_{i}"))
+                    .unwrap();
         }
         m.add_step(step, None).unwrap();
 
@@ -195,11 +162,7 @@ fn bm02_slanted_through_crack_beta30_beta45() {
             advance_hint: AdvanceHint::Direction([cb, sb, 0.0]),
             tangent_override: None,
             curvature_mode: CurvatureMode::Auto,
-            q_profile: QProfile::PointwiseStation {
-                style: PointwiseStyle::Auto,
-                order: FrontQOrder::Linear,
-                include_midside_stations: false,
-            },
+            q_profile: QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
             min_ring: 1,
             max_ring: 5,
             summary_ring_range: (2, 5),
@@ -214,23 +177,10 @@ fn bm02_slanted_through_crack_beta30_beta45() {
 
         let mut eval_out: Option<FractureStepResult> = None;
         let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-            eval_out = Some(
-                domain
-                    .evaluate_all(snap, StepMetadata { step_index: 0 })
-                    .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-            );
+            eval_out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
             Ok(())
         };
-        solve_nonlinear_with(
-            &m,
-            Some("Elastic"),
-            &Limits::default(),
-            NonlinearOptions {
-                initial: None,
-                observer: Some(&mut observer),
-            },
-        )
-        .unwrap();
+        solve_nonlinear_with(&m, Some("Elastic"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
         let res = eval_out.unwrap();
 
         // Infinite-plate slanted crack: K_I = sigma * sqrt(pi*a) * cos^2(beta_crack_to_load)
@@ -242,49 +192,23 @@ fn bm02_slanted_through_crack_beta30_beta45() {
 
         for st in &res.stations {
             let spread = st.ring_spread_pct.expect("ring_spread_pct");
-            assert!(
-                spread < 1.0,
-                "{name} st={} ring_spread={spread:.4}% >= 1.0%",
-                st.station_index
-            );
+            assert!(spread < 1.0, "{name} st={} ring_spread={spread:.4}% >= 1.0%", st.station_index);
             let InteractionOutcome::Computed(int_res) = &st.interaction else {
                 panic!("expected Computed interaction outcome");
             };
-            let ec_err = int_res
-                .energy_consistency_rel_err
-                .expect("energy_consistency_rel_err");
-            let is_interior =
-                st.station_index > 0 && st.station_index + 1 < res.stations.len();
+            let ec_err = int_res.energy_consistency_rel_err.expect("energy_consistency_rel_err");
+            let is_interior = st.station_index > 0 && st.station_index + 1 < res.stations.len();
             if is_interior {
-                assert!(
-                    ec_err < 0.005,
-                    "{name} st={} energy consistency err={ec_err:.4e} >= 0.5%",
-                    st.station_index
-                );
+                assert!(ec_err < 0.005, "{name} st={} energy consistency err={ec_err:.4e} >= 0.5%", st.station_index);
             }
             let ki_err = (int_res.k_i - ki_ref).abs() / ki_ref;
             let kii_err = (int_res.k_ii.abs() - kii_ref).abs() / kii_ref;
-            assert!(
-                ki_err < 0.01,
-                "{name} st={} K_I={} expected {ki_ref} (err={:.3}%)",
-                st.station_index,
-                int_res.k_i,
-                100.0 * ki_err
-            );
-            assert!(
-                kii_err < 0.01,
-                "{name} st={} |K_II|={} expected {kii_ref} (err={:.3}%)",
-                st.station_index,
-                int_res.k_ii.abs(),
-                100.0 * kii_err
-            );
+            assert!(ki_err < 0.01, "{name} st={} K_I={} expected {ki_ref} (err={:.3}%)", st.station_index, int_res.k_i, 100.0 * ki_err);
+            assert!(kii_err < 0.01, "{name} st={} |K_II|={} expected {kii_ref} (err={:.3}%)", st.station_index, int_res.k_ii.abs(), 100.0 * kii_err);
         }
         if name == "bm02_slanted_beta45" {
-            let golden: Warp3dGoldenFixture = load_json_verified(
-                "crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json",
-                "bm02_slanted_beta45",
-            )
-            .unwrap();
+            let golden: Warp3dGoldenFixture =
+                load_json_verified("crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json", "bm02_slanted_beta45").unwrap();
             for gs in &golden.stations {
                 let st = &res.stations[gs.station_index];
                 let InteractionOutcome::Computed(ir) = &st.interaction else {
@@ -303,8 +227,7 @@ fn bm02_slanted_through_crack_beta30_beta45() {
 
 #[test]
 fn bm02_inclined_curved_elliptical_crack_gosz_moran() {
-    let fix: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01b_ellip_ac05_full").unwrap();
+    let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01b_ellip_ac05_full").unwrap();
     let a = fix.geometry["a"];
     let c = fix.geometry["c"];
     let kp = a / c;
@@ -313,36 +236,21 @@ fn bm02_inclined_curved_elliptical_crack_gosz_moran() {
     let e_e = elliptic_e(k);
     let d1 = (k * k - NU) * e_e + NU * kp * kp * e_k;
 
-    let mat = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson: NU,
-        }),
-        ..Material::default()
-    };
+    let mat = Material { elastic: Some(Elastic::Isotropic { young: E, poisson: NU }), ..Material::default() };
     let mut m = fix.to_model(mat);
     m.add_boundary_condition(
         "pin_0",
-        BoundaryCondition::Displacement {
-            target: Target::Set("pin_0".into()),
-            values: [Some(0.0), Some(0.0), Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("pin_0".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
     )
     .unwrap();
     m.add_boundary_condition(
         "pin_1",
-        BoundaryCondition::Displacement {
-            target: Target::Set("pin_1".into()),
-            values: [None, Some(0.0), Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("pin_1".into()), values: [None, Some(0.0), Some(0.0), None, None, None] },
     )
     .unwrap();
     m.add_boundary_condition(
         "pin_2",
-        BoundaryCondition::Displacement {
-            target: Target::Set("pin_2".into()),
-            values: [None, Some(0.0), None, None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("pin_2".into()), values: [None, Some(0.0), None, None, None, None] },
     )
     .unwrap();
 
@@ -372,23 +280,9 @@ fn bm02_inclined_curved_elliptical_crack_gosz_moran() {
         ("outer_pz", [0.0, 0.0, 1.0]),
         ("outer_nz", [0.0, 0.0, -1.0]),
     ] {
-        let ef: Vec<ElementFace> = fix.face_sets[key]
-            .iter()
-            .map(|&(element, face)| ElementFace { element, face })
-            .collect();
-        let t = [
-            sxx * n[0] + sxy * n[1] + sxz * n[2],
-            sxy * n[0] + syy * n[1] + syz * n[2],
-            sxz * n[0] + syz * n[1] + szz * n[2],
-        ];
-        let _ = apply_consistent_face_tractions(
-            &mut m,
-            &mut step,
-            &ef,
-            FaceTractionField::traction(move |_| t),
-            key,
-        )
-        .unwrap();
+        let ef: Vec<ElementFace> = fix.face_sets[key].iter().map(|&(element, face)| ElementFace { element, face }).collect();
+        let t = [sxx * n[0] + sxy * n[1] + sxz * n[2], sxy * n[0] + syy * n[1] + syz * n[2], sxz * n[0] + syz * n[1] + szz * n[2]];
+        let _ = apply_consistent_face_tractions(&mut m, &mut step, &ef, FaceTractionField::traction(move |_| t), key).unwrap();
     }
     m.add_step(step, None).unwrap();
 
@@ -401,11 +295,7 @@ fn bm02_inclined_curved_elliptical_crack_gosz_moran() {
         advance_hint: AdvanceHint::AwayFromPoint([0.0, 0.0, 0.0]),
         tangent_override: None,
         curvature_mode: CurvatureMode::Auto,
-        q_profile: QProfile::PointwiseStation {
-            style: PointwiseStyle::Auto,
-            order: FrontQOrder::Linear,
-            include_midside_stations: false,
-        },
+        q_profile: QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
         min_ring: 1,
         max_ring: 5,
         summary_ring_range: (2, 5),
@@ -420,24 +310,14 @@ fn bm02_inclined_curved_elliptical_crack_gosz_moran() {
 
     let mut eval_out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        eval_out = Some(
-            domain
-                .evaluate_all(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        eval_out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
     solve_nonlinear_with(
         &m,
         Some("Elastic"),
-        &Limits {
-            max_factor_entries: 750_000_000,
-            ..Limits::default()
-        },
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
+        &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
+        NonlinearOptions { initial: None, observer: Some(&mut observer) },
     )
     .unwrap();
     let res = eval_out.unwrap();
@@ -457,40 +337,21 @@ fn bm02_inclined_curved_elliptical_crack_gosz_moran() {
         max_kiii_ref = max_kiii_ref.max(norm_k * (1.0 - NU) * k * k * sp.abs() / (d1 * denom));
 
         let spread = st.ring_spread_pct.expect("ring_spread_pct");
-        assert!(
-            spread < 1.0,
-            "st={} ring_spread={spread:.4}% >= 1.0%",
-            st.station_index
-        );
+        assert!(spread < 1.0, "st={} ring_spread={spread:.4}% >= 1.0%", st.station_index);
         let InteractionOutcome::Computed(int_res) = &st.interaction else {
             panic!("expected Computed interaction outcome");
         };
-        let ec_err = int_res
-            .energy_consistency_rel_err
-            .expect("energy_consistency_rel_err");
-        assert!(
-            ec_err < 0.005,
-            "st={} energy consistency err={ec_err:.4e} >= 0.5%",
-            st.station_index
-        );
+        let ec_err = int_res.energy_consistency_rel_err.expect("energy_consistency_rel_err");
+        assert!(ec_err < 0.005, "st={} energy consistency err={ec_err:.4e} >= 0.5%", st.station_index);
         let ki_err = (int_res.k_i - ki_ref).abs() / ki_ref;
-        assert!(
-            ki_err < 0.01,
-            "st={} K_I={} expected {ki_ref} (err={:.3}%)",
-            st.station_index,
-            int_res.k_i,
-            100.0 * ki_err
-        );
+        assert!(ki_err < 0.01, "st={} K_I={} expected {ki_ref} (err={:.3}%)", st.station_index, int_res.k_i, 100.0 * ki_err);
         max_kii_num = max_kii_num.max(int_res.k_ii.abs());
         max_kiii_num = max_kiii_num.max(int_res.k_iii.abs());
     }
     assert!((max_kii_num - max_kii_ref).abs() / max_kii_ref < 0.01);
     assert!((max_kiii_num - max_kiii_ref).abs() / max_kiii_ref < 0.01);
-    let golden: Warp3dGoldenFixture = load_json_verified(
-        "crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json",
-        "bm02_inclined_ellip45",
-    )
-    .unwrap();
+    let golden: Warp3dGoldenFixture =
+        load_json_verified("crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json", "bm02_inclined_ellip45").unwrap();
     for gs in &golden.stations {
         let st = &res.stations[gs.station_index];
         let InteractionOutcome::Computed(ir) = &st.interaction else {
@@ -505,42 +366,14 @@ fn bm02_inclined_curved_elliptical_crack_gosz_moran() {
 
 #[test]
 fn bm02_traction_loaded_curved_crack_walters2005() {
-    let fix: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny_tstress").unwrap();
+    let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny_tstress").unwrap();
     let a = fix.geometry["a"];
 
-    let mat = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson: NU,
-        }),
-        ..Material::default()
-    };
+    let mat = Material { elastic: Some(Elastic::Isotropic { young: E, poisson: NU }), ..Material::default() };
     let mut m = fix.to_model(mat);
-    m.add_boundary_condition(
-        "sym_y",
-        BoundaryCondition::Symmetry {
-            target: Target::Set("sym_crack_plane".into()),
-            plane: Symmetry::Y,
-        },
-    )
-    .unwrap();
-    m.add_boundary_condition(
-        "sym_x",
-        BoundaryCondition::Symmetry {
-            target: Target::Set("sym_x".into()),
-            plane: Symmetry::X,
-        },
-    )
-    .unwrap();
-    m.add_boundary_condition(
-        "sym_z",
-        BoundaryCondition::Symmetry {
-            target: Target::Set("sym_z".into()),
-            plane: Symmetry::Z,
-        },
-    )
-    .unwrap();
+    m.add_boundary_condition("sym_y", BoundaryCondition::Symmetry { target: Target::Set("sym_crack_plane".into()), plane: Symmetry::Y }).unwrap();
+    m.add_boundary_condition("sym_x", BoundaryCondition::Symmetry { target: Target::Set("sym_x".into()), plane: Symmetry::X }).unwrap();
+    m.add_boundary_condition("sym_z", BoundaryCondition::Symmetry { target: Target::Set("sym_z".into()), plane: Symmetry::Z }).unwrap();
 
     let mut step = Step::new(
         "Elastic",
@@ -556,22 +389,11 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
     step.boundary_conditions.insert("sym_x".into());
     step.boundary_conditions.insert("sym_z".into());
 
-    let cf_faces: Vec<ElementFace> = fix.face_sets["crack_face"]
-        .iter()
-        .map(|&(element, face)| ElementFace { element, face })
-        .collect();
-    let tset = apply_consistent_face_tractions(
-        &mut m,
-        &mut step,
-        &cf_faces,
-        FaceTractionField::pressure(|_| SIGMA_0),
-        "cf_p0",
-    )
-    .unwrap();
+    let cf_faces: Vec<ElementFace> = fix.face_sets["crack_face"].iter().map(|&(element, face)| ElementFace { element, face }).collect();
+    let tset = apply_consistent_face_tractions(&mut m, &mut step, &cf_faces, FaceTractionField::pressure(|_| SIGMA_0), "cf_p0").unwrap();
     m.add_step(step, None).unwrap();
 
-    let ctx = FieldCraftContext::from_model_with_tractions(&m, "Elastic", &[], &[&tset], false)
-        .unwrap();
+    let ctx = FieldCraftContext::from_model_with_tractions(&m, "Elastic", &[], &[&tset], false).unwrap();
     let cfg = DomainConfig {
         front_nodes: fix.front_nodes.clone(),
         closed_loop: false,
@@ -580,11 +402,7 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
         advance_hint: AdvanceHint::AwayFromPoint([0.0, 0.0, 0.0]),
         tangent_override: None,
         curvature_mode: CurvatureMode::Circular,
-        q_profile: QProfile::PointwiseStation {
-            style: PointwiseStyle::Auto,
-            order: FrontQOrder::Linear,
-            include_midside_stations: false,
-        },
+        q_profile: QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
         min_ring: 1,
         max_ring: 10,
         summary_ring_range: (5, 10),
@@ -599,24 +417,14 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
 
     let mut eval_out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        eval_out = Some(
-            domain
-                .evaluate_all(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        eval_out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
     solve_nonlinear_with(
         &m,
         Some("Elastic"),
-        &Limits {
-            max_factor_entries: 750_000_000,
-            ..Limits::default()
-        },
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
+        &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
+        NonlinearOptions { initial: None, observer: Some(&mut observer) },
     )
     .unwrap();
     let res = eval_out.unwrap();
@@ -626,44 +434,19 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
     let t11_exact = (1.0 - 0.5 * (1.0 + 2.0 * NU)) * SIGMA_0;
     for st in &res.stations {
         let spread = st.ring_spread_pct.expect("ring_spread_pct");
-        assert!(
-            spread < 1.0,
-            "st={} ring_spread={spread:.4}% >= 1.0%",
-            st.station_index
-        );
+        assert!(spread < 1.0, "st={} ring_spread={spread:.4}% >= 1.0%", st.station_index);
         let InteractionOutcome::Computed(int_res) = &st.interaction else {
             panic!("expected Computed interaction outcome");
         };
-        let ec_err = int_res
-            .energy_consistency_rel_err
-            .expect("energy_consistency_rel_err");
-        assert!(
-            ec_err < 0.005,
-            "st={} energy consistency err={ec_err:.4e} >= 0.5%",
-            st.station_index
-        );
+        let ec_err = int_res.energy_consistency_rel_err.expect("energy_consistency_rel_err");
+        assert!(ec_err < 0.005, "st={} energy consistency err={ec_err:.4e} >= 0.5%", st.station_index);
         let k_err = (int_res.k_i - k_exact).abs() / k_exact;
-        assert!(
-            k_err < 0.005,
-            "st={} K_I={} expected {k_exact} (err={:.3}%)",
-            st.station_index,
-            int_res.k_i,
-            100.0 * k_err
-        );
-    let t_err = (int_res.t_11 - t11_exact).abs() / t11_exact.abs();
-        assert!(
-            t_err < 0.015,
-            "st={} T_11={} expected {t11_exact} (err={:.3}%)",
-            st.station_index,
-            int_res.t_11,
-            100.0 * t_err
-        );
+        assert!(k_err < 0.005, "st={} K_I={} expected {k_exact} (err={:.3}%)", st.station_index, int_res.k_i, 100.0 * k_err);
+        let t_err = (int_res.t_11 - t11_exact).abs() / t11_exact.abs();
+        assert!(t_err < 0.015, "st={} T_11={} expected {t11_exact} (err={:.3}%)", st.station_index, int_res.t_11, 100.0 * t_err);
     }
-    let golden_fp: Warp3dGoldenFixture = load_json_verified(
-        "crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json",
-        "bm02_penny_face_press",
-    )
-    .unwrap();
+    let golden_fp: Warp3dGoldenFixture =
+        load_json_verified("crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json", "bm02_penny_face_press").unwrap();
     for gs in &golden_fp.stations {
         let st = &res.stations[gs.station_index];
         let InteractionOutcome::Computed(ir) = &st.interaction else {
@@ -677,44 +460,28 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
 
     // Linear crack-face pressure p(x) = p0 + p1 * (x / a) on full 360-deg penny crack
     // Analytical: K_I(theta) = (2/pi) * sqrt(pi*a) * (p0 + (2/3) * p1 * cos(theta))
-    let fix_full: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny_full").unwrap();
+    let fix_full: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01b_penny_full").unwrap();
     let a_full = fix_full.geometry["a"];
     let p0 = 25.0_f64;
     let p1 = 10.0_f64;
-    let mat_full = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson: NU,
-        }),
-        ..Material::default()
-    };
+    let mat_full = Material { elastic: Some(Elastic::Isotropic { young: E, poisson: NU }), ..Material::default() };
     let mut m_full = fix_full.to_model(mat_full);
     m_full
         .add_boundary_condition(
             "pin_0",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_0".into()),
-                values: [Some(0.0), Some(0.0), Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_0".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
         )
         .unwrap();
     m_full
         .add_boundary_condition(
             "pin_1",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_1".into()),
-                values: [None, Some(0.0), Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_1".into()), values: [None, Some(0.0), Some(0.0), None, None, None] },
         )
         .unwrap();
     m_full
         .add_boundary_condition(
             "pin_2",
-            BoundaryCondition::Displacement {
-                target: Target::Set("pin_2".into()),
-                values: [None, Some(0.0), None, None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("pin_2".into()), values: [None, Some(0.0), None, None, None, None] },
         )
         .unwrap();
     let mut step_full = Step::new(
@@ -730,14 +497,8 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
     step_full.boundary_conditions.insert("pin_0".into());
     step_full.boundary_conditions.insert("pin_1".into());
     step_full.boundary_conditions.insert("pin_2".into());
-    let cf_top: Vec<ElementFace> = fix_full.face_sets["crack_face_top"]
-        .iter()
-        .map(|&(element, face)| ElementFace { element, face })
-        .collect();
-    let cf_bot: Vec<ElementFace> = fix_full.face_sets["crack_face_bot"]
-        .iter()
-        .map(|&(element, face)| ElementFace { element, face })
-        .collect();
+    let cf_top: Vec<ElementFace> = fix_full.face_sets["crack_face_top"].iter().map(|&(element, face)| ElementFace { element, face }).collect();
+    let cf_bot: Vec<ElementFace> = fix_full.face_sets["crack_face_bot"].iter().map(|&(element, face)| ElementFace { element, face }).collect();
     let ts_top = apply_consistent_face_tractions(
         &mut m_full,
         &mut step_full,
@@ -755,9 +516,7 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
     )
     .unwrap();
     m_full.add_step(step_full, None).unwrap();
-    let ctx_full =
-        FieldCraftContext::from_model_with_tractions(&m_full, "Elastic", &[], &[&ts_top, &ts_bot], false)
-            .unwrap();
+    let ctx_full = FieldCraftContext::from_model_with_tractions(&m_full, "Elastic", &[], &[&ts_top, &ts_bot], false).unwrap();
     let cfg_full = DomainConfig {
         front_nodes: fix_full.front_nodes.clone(),
         closed_loop: true,
@@ -766,11 +525,7 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
         advance_hint: AdvanceHint::AwayFromPoint([0.0, 0.0, 0.0]),
         tangent_override: None,
         curvature_mode: CurvatureMode::Circular,
-        q_profile: QProfile::PointwiseStation {
-            style: PointwiseStyle::Auto,
-            order: FrontQOrder::Linear,
-            include_midside_stations: false,
-        },
+        q_profile: QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
         min_ring: 1,
         max_ring: fix_full.n_rings,
         summary_ring_range: (2, fix_full.n_rings),
@@ -784,24 +539,14 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
     let domain_full = PreparedDomain::new(&ctx_full, cfg_full).unwrap();
     let mut eval_full: Option<FractureStepResult> = None;
     let mut obs_full = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        eval_full = Some(
-            domain_full
-                .evaluate_all(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        eval_full = Some(domain_full.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
     solve_nonlinear_with(
         &m_full,
         Some("Elastic"),
-        &Limits {
-            max_factor_entries: 750_000_000,
-            ..Limits::default()
-        },
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut obs_full),
-        },
+        &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
+        NonlinearOptions { initial: None, observer: Some(&mut obs_full) },
     )
     .unwrap();
     let res_full = eval_full.unwrap();
@@ -813,12 +558,6 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
             panic!("expected Computed");
         };
         let err = (ir.k_i - ki_ana).abs() / ki_ana;
-        assert!(
-            err < 0.01,
-            "linear p(x) st={} K_I={} expected {ki_ana} (err={:.3}%)",
-            st.station_index,
-            ir.k_i,
-            100.0 * err
-        );
+        assert!(err < 0.01, "linear p(x) st={} K_I={} expected {ki_ana} (err={:.3}%)", st.station_index, ir.k_i, 100.0 * err);
     }
 }

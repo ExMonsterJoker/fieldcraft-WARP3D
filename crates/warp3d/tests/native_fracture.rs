@@ -82,6 +82,9 @@ fn native_fracture_plate_surface_static_interaction_and_ffs() {
     assert_eq!(sol.step1_is_elastic, Some(true));
     assert!(!sol.fracture.is_empty(), "expected non-empty fracture domains");
 
+    println!("{:<8} {:>8} {:>12} {:>12} {:>12} {:>9} {:>8}", "domain", "s_pos", "j_mean", "k_j", "k_i", "rel_diff", "surface");
+    let mut saw_free_surface = false;
+    let mut interior_count = 0usize;
     for dom in &sol.fracture {
         assert!(
             dom.j_mean.is_finite() && dom.j_mean > 0.0,
@@ -96,8 +99,27 @@ fn native_fracture_plate_surface_static_interaction_and_ffs() {
         let ki = dom.k_i_mean.expect("k_i_mean");
         assert!(kj > 0.0 && ki > 0.0);
         let rel_diff = (ki - kj).abs() / kj;
-        assert!(rel_diff < 0.10, "K_I={ki} vs K_J={kj} rel_diff={rel_diff}");
+        let is_free_surface = dom.front_nodes.first().and_then(|&nid| model.node(nid)).is_some_and(|n| n.xyz[2].abs() < 1.0e-9);
+        println!(
+            "{:<8} {:>8.4} {:>12.4e} {:>12.4e} {:>12.4e} {:>8.3}% {:>8}",
+            dom.domain_id,
+            dom.s_position.unwrap_or(0.0),
+            dom.j_mean,
+            kj,
+            ki,
+            100.0 * rel_diff,
+            is_free_surface
+        );
+        if is_free_surface {
+            saw_free_surface = true;
+            assert!(rel_diff < 0.10, "free-surface {} K_I={ki} vs K_J={kj} rel_diff={rel_diff}", dom.domain_id);
+        } else {
+            interior_count += 1;
+            assert!(rel_diff < 0.03, "interior {} K_I={ki} vs K_J={kj} rel_diff={rel_diff}", dom.domain_id);
+        }
     }
+    assert!(saw_free_surface, "expected at least one free-surface station");
+    assert!(interior_count > 0, "expected at least one interior/deepest-point station");
 
     let req = FfsRequest {
         step: "Load".into(),
@@ -126,16 +148,35 @@ fn native_fracture_plate_surface_static_interaction_and_ffs() {
     assert!(!rep.active_profiles.is_empty());
     assert!(rep.fad.as_ref().and_then(|f| f.active_verdict.as_ref()).is_some());
 
-    if find_warp3d_binary().is_ok() {
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        if let Ok(warp_sol) = run_warp3d(&model, "Load", Some(&crack), 2, None, &cancel) {
-            let native_deep = sol.fracture.last().expect("native deepest");
-            let warp_deep = warp_sol.fracture.last().expect("warp3d deepest");
-            let kj_native = native_deep.k_j_plane_strain.unwrap();
-            let kj_warp = warp_deep.k_j_plane_strain.unwrap();
-            let rel = (kj_native - kj_warp).abs() / kj_warp;
-            assert!(rel < 0.02, "A/B parity K_J native={kj_native} vs warp3d={kj_warp} (rel={rel:.4})");
+    let require_warp3d = std::env::var_os("FIELDCRAFT_REQUIRE_WARP3D").is_some();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let warp_sol_opt = if require_warp3d {
+        let _bin = find_warp3d_binary().expect("FIELDCRAFT_REQUIRE_WARP3D is set but WARP3D binary was not found");
+        Some(run_warp3d(&model, "Load", Some(&crack), 2, None, &cancel).expect("run_warp3d failed under FIELDCRAFT_REQUIRE_WARP3D"))
+    } else if find_warp3d_binary().is_ok() {
+        match run_warp3d(&model, "Load", Some(&crack), 2, None, &cancel) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("optional warp3d A/B parity skipped after error: {e}");
+                None
+            }
         }
+    } else {
+        None
+    };
+    if let Some(warp_sol) = warp_sol_opt {
+        let native_deep = sol.fracture.last().expect("native deepest");
+        let warp_deep = warp_sol.fracture.last().expect("warp3d deepest");
+        let kj_native = native_deep.k_j_plane_strain.unwrap();
+        let kj_warp = warp_deep.k_j_plane_strain.unwrap();
+        let rel = (kj_native - kj_warp).abs() / kj_warp;
+        println!(
+            "A/B parity deepest ({} s={:.4}): native K_J={kj_native:.4e} vs warp3d K_J={kj_warp:.4e} (rel={:.3}%)",
+            native_deep.domain_id,
+            native_deep.s_position.unwrap_or(0.0),
+            100.0 * rel
+        );
+        assert!(rel < 0.02, "A/B parity K_J native={kj_native} vs warp3d={kj_warp} (rel={rel:.4})");
     }
 }
 

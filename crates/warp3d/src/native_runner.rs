@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fieldcraft_model::{BoundaryCondition, Load, Model, NonlinearStatic, Procedure, Resolved, Step, Target};
+use fieldcraft_model::{BoundaryCondition, InitialField, Load, Model, NonlinearStatic, Procedure, Resolved, Step, Target};
 use fieldcraft_solver::{Limits, NonlinearOptions, solve_nonlinear_with};
 use fracture_engine::{
     AdvanceHint, DomainConfig, FieldCraftContext, FractureError, FractureStepResult, FrontOrder, FrontQOrder, GaussPointSnapshot, InteractionOutcome,
@@ -24,6 +24,11 @@ const STEP1_ELASTIC_PEEQ_TOL: f64 = 1.0e-12; // unit-factors: dimensionless plas
 
 /// Solve `step` using FieldCraft's native nonlinear solver and `fracture_engine` domain integrals.
 pub fn run_native_fracture(model: &Model, step: &str, crack: Option<&CrackFrontSpec>, limits: &Limits) -> Result<Warp3dSolution> {
+    if model.initial_fields().values().any(|f| matches!(f, InitialField::Temperature { .. })) {
+        return Err(Warp3dError::Unsupported(
+            "native_fracture does not support InitialField::Temperature yet (solve_nonlinear_with does not apply initial temperatures)".into(),
+        ));
+    }
     let resolved = model.resolve()?;
     let orig_step = model.step(step).ok_or_else(|| Warp3dError::Unsupported(format!("step `{step}` does not exist")))?;
 
@@ -60,7 +65,7 @@ pub fn run_native_fracture(model: &Model, step: &str, crack: Option<&CrackFrontS
     let solve_resolved = if solve_model_owned.is_some() { solve_model.resolve()? } else { resolved };
     let solve_step = solve_model.step(step).ok_or_else(|| Warp3dError::Unsupported(format!("step `{step}` missing after preparation")))?;
 
-    let prepared = if let Some(spec) = crack {
+    let mut prepared = if let Some(spec) = crack {
         Some(prepare_domain(solve_model, &solve_resolved, solve_step, spec, kinematics, !is_static_step)?)
     } else {
         None
@@ -82,6 +87,27 @@ pub fn run_native_fracture(model: &Model, step: &str, crack: Option<&CrackFrontS
     let mut observer = |snap: &dyn GaussPointSnapshot| -> fieldcraft_solver::Result<()> {
         let inc = snap.increment();
         if inc == 0 {
+            if let Some(prep) = prepared.as_mut()
+                && prep.has_initial_stress
+            {
+                let baseline = match prep.domain.capture_baseline(snap) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        observer_err = Some(fracture_to_warp3d(e));
+                        return Err(fieldcraft_solver::Error::Internal("fracture_engine baseline capture failed".into()));
+                    }
+                };
+                prep.domain = match prep
+                    .domain
+                    .with_residual(ResidualFormulation::InitialStateJ7J8 { baseline: Some(baseline), omit_j7_j8_front_elems: false })
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        observer_err = Some(fracture_to_warp3d(e));
+                        return Err(fieldcraft_solver::Error::Internal("fracture_engine residual update failed".into()));
+                    }
+                };
+            }
             return Ok(());
         }
         step_numbers.push(inc);
@@ -105,7 +131,7 @@ pub fn run_native_fracture(model: &Model, step: &str, crack: Option<&CrackFrontS
             true
         } else if let Some(k) = increment_interval {
             let k = k.max(1);
-            inc == 1 || inc % k == 0 || (snap.load_factor() - final_target_lambda).abs() <= 1.0e-9
+            inc == 1 || inc.is_multiple_of(k) || (snap.load_factor() - final_target_lambda).abs() <= 1.0e-9
         } else {
             (is_static_step && inc == 1) || (snap.load_factor() - final_target_lambda).abs() <= 1.0e-9
         };
@@ -148,6 +174,7 @@ struct PreparedNativeDomain {
     ordered_corners: Vec<u32>,
     young: f64,
     poisson: f64,
+    has_initial_stress: bool,
 }
 
 fn prepare_domain(
@@ -222,9 +249,29 @@ fn prepare_domain(
         QProfile::PointwiseStation { .. } => AdvanceHint::PerStation(hints),
     };
 
+    let has_thermal = step_has_thermal(model, step);
+    let has_initial_stress = model.initial_fields().values().any(|f| matches!(f, InitialField::Stress { .. }));
+    if has_thermal && has_initial_stress {
+        return Err(Warp3dError::Unsupported(
+            "native_fracture does not support combining InitialField::Stress with active thermal loads in the same step".into(),
+        ));
+    }
+    if has_thermal && kinematics == KinematicsMode::FiniteStrain {
+        return Err(Warp3dError::Unsupported("native_fracture does not support active thermal loads with finite-strain kinematics".into()));
+    }
+
+    let front_normal_sym = detect_front_normal_symmetry(model, resolved, step, &ordered.corners, ordered.is_closed, normal);
+    let symmetry = resolve_symmetry_plane(symmetric, front_normal_sym);
+
     let crack_face_loads = detect_crack_face_loads(model, resolved, step, &ordered.corners, normal);
     let crack_face_refs: Vec<&str> = crack_face_loads.iter().map(String::as_str).collect();
-    let ctx = FieldCraftContext::from_model(model, &step.name, &crack_face_refs, false).map_err(fracture_to_warp3d)?;
+    let ctx = FieldCraftContext::from_model(model, &step.name, &crack_face_refs, has_initial_stress).map_err(fracture_to_warp3d)?;
+
+    let residual = if has_initial_stress {
+        ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: false }
+    } else {
+        ResidualFormulation::None
+    };
 
     let config = DomainConfig {
         front_nodes,
@@ -236,17 +283,18 @@ fn prepare_domain(
         min_ring,
         max_ring,
         summary_ring_range,
-        symmetry: if symmetric { SymmetryPlane::CrackPlaneX2 } else { SymmetryPlane::None },
+        symmetry,
         kinematics,
         plane_constraint,
-        residual: ResidualFormulation::None,
+        residual,
+        include_j_therm: has_thermal,
         ..DomainConfig::default()
     };
 
     let domain = PreparedDomain::new(&ctx, config).map_err(fracture_to_warp3d)?;
     let young = domain.young();
     let poisson = domain.poisson();
-    Ok(PreparedNativeDomain { domain, ordered_corners: ordered.corners, young, poisson })
+    Ok(PreparedNativeDomain { domain, ordered_corners: ordered.corners, young, poisson, has_initial_stress })
 }
 
 fn topological_ring_depth(model: &Model, front_nodes: &[u32], max_depth: usize) -> usize {
@@ -309,15 +357,15 @@ fn infer_advance_hints(
     let mut front_centroid = [0.0_f64; 3];
     for &c in corners {
         if let Some(n) = model.node(c) {
-            for k in 0..3 {
-                front_centroid[k] += n.xyz[k];
+            for (c, &x) in front_centroid.iter_mut().zip(&n.xyz) {
+                *c += x;
             }
         }
     }
     if !corners.is_empty() {
         let inv = 1.0 / (corners.len() as f64);
-        for k in 0..3 {
-            front_centroid[k] *= inv;
+        for c in &mut front_centroid {
+            *c *= inv;
         }
     }
 
@@ -377,8 +425,8 @@ fn infer_advance_hints(
             let mut cnt = 0usize;
             for &nid in &elem.nodes {
                 if let Some(n) = model.node(nid) {
-                    for k in 0..3 {
-                        ec[k] += n.xyz[k];
+                    for (c, &x) in ec.iter_mut().zip(&n.xyz) {
+                        *c += x;
                     }
                     cnt += 1;
                 }
@@ -431,8 +479,8 @@ fn detect_crack_face_loads(model: &Model, resolved: &Resolved, step: &Step, corn
                 if let Some(nid) = elem.nodes.get(li).copied()
                     && let Some(n) = model.node(nid)
                 {
-                    for k in 0..3 {
-                        fc[k] += n.xyz[k];
+                    for (c, &x) in fc.iter_mut().zip(&n.xyz) {
+                        *c += x;
                     }
                     cnt += 1;
                 }
@@ -550,6 +598,115 @@ fn signed_sqrt_je(j: f64, e_eff: f64) -> f64 {
     if j == 0.0 || !j.is_finite() || !e_eff.is_finite() || e_eff <= 0.0 { 0.0 } else { j.signum() * (j.abs() * e_eff).sqrt() }
 }
 
+fn step_has_thermal(model: &Model, step: &Step) -> bool {
+    step.loads.iter().any(|name| model.load(name).is_some_and(|l| matches!(l, Load::Temperature { .. }) || l.is_thermal()))
+        || step.boundary_conditions.iter().any(|name| model.boundary_condition(name).is_some_and(BoundaryCondition::is_thermal))
+}
+
+fn detect_front_normal_symmetry(model: &Model, resolved: &Resolved, step: &Step, corners: &[u32], is_closed: bool, normal: [f64; 3]) -> bool {
+    if is_closed || corners.len() < 2 {
+        return false;
+    }
+    let Some(&first) = corners.first() else {
+        return false;
+    };
+    let Some(&last) = corners.last() else {
+        return false;
+    };
+    for bc_name in &step.boundary_conditions {
+        let Some(BoundaryCondition::Symmetry { target, plane }) = model.boundary_condition(bc_name) else {
+            continue;
+        };
+        let Some(p_norm) = plane.unit_normal() else {
+            continue;
+        };
+        let dot_n = (p_norm[0] * normal[0] + p_norm[1] * normal[1] + p_norm[2] * normal[2]).abs();
+        if dot_n >= 0.01 {
+            continue;
+        }
+        let target_set: BTreeSet<u32> = resolved.target_nodes(target).iter().copied().collect();
+        if (target_set.contains(&first) || target_set.contains(&last)) && !corners.iter().all(|c| target_set.contains(c)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_symmetry_plane(crack_plane_sym: bool, front_normal_sym: bool) -> SymmetryPlane {
+    match (crack_plane_sym, front_normal_sym) {
+        (true, true) => SymmetryPlane::QuarterX2X3,
+        (true, false) => SymmetryPlane::CrackPlaneX2,
+        (false, true) => SymmetryPlane::FrontNormalX3,
+        (false, false) => SymmetryPlane::None,
+    }
+}
+
 fn fracture_to_warp3d(err: FractureError) -> Warp3dError {
     Warp3dError::Unsupported(format!("native_fracture: {err}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use fieldcraft_model::{Set, Symmetry};
+
+    #[test]
+    fn symmetry_plane_variants_and_front_normal_detection() {
+        assert_eq!(resolve_symmetry_plane(false, false), SymmetryPlane::None);
+        assert_eq!(resolve_symmetry_plane(true, false), SymmetryPlane::CrackPlaneX2);
+        assert_eq!(resolve_symmetry_plane(false, true), SymmetryPlane::FrontNormalX3);
+        assert_eq!(resolve_symmetry_plane(true, true), SymmetryPlane::QuarterX2X3);
+
+        let mut model = Model::default();
+        model.set_node(1, [0.0, 0.0, 1.0]).unwrap();
+        model.set_node(2, [1.0, 0.0, 0.0]).unwrap();
+        model.add_set("mid", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model.add_boundary_condition("sym_x", BoundaryCondition::Symmetry { target: Target::Set("mid".into()), plane: Symmetry::X }).unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.insert("sym_x".into());
+        model.add_step(step, None).unwrap();
+
+        let resolved = model.resolve().unwrap();
+        let step_ref = model.step("Load").unwrap();
+        assert!(detect_front_normal_symmetry(&model, &resolved, step_ref, &[1, 2], false, [0.0, 1.0, 0.0]));
+        assert!(!detect_front_normal_symmetry(&model, &resolved, step_ref, &[1, 2], true, [0.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn step_has_thermal_detects_loads_and_bcs() {
+        let mut model = Model::default();
+        model.set_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.add_set("all", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model.add_load("t_load", Load::Temperature { target: Target::Set("all".into()), value: 100.0 }).unwrap();
+        model.add_load("flux", Load::SurfaceFlux { set: "all".into(), flux: 10.0 }).unwrap();
+        model.add_boundary_condition("t_bc", BoundaryCondition::Temperature { target: Target::Set("all".into()), value: 50.0 }).unwrap();
+
+        let mut s_mech = Step::new("Mech", Procedure::Static {});
+        let s_mech_ref = {
+            model.add_step(s_mech.clone(), None).unwrap();
+            model.step("Mech").unwrap()
+        };
+        assert!(!step_has_thermal(&model, s_mech_ref));
+
+        s_mech.loads.insert("t_load".into());
+        assert!(step_has_thermal(&model, &s_mech));
+
+        let mut s_flux = Step::new("Flux", Procedure::Static {});
+        s_flux.loads.insert("flux".into());
+        assert!(step_has_thermal(&model, &s_flux));
+
+        let mut s_bc = Step::new("Tbc", Procedure::Static {});
+        s_bc.boundary_conditions.insert("t_bc".into());
+        assert!(step_has_thermal(&model, &s_bc));
+    }
+
+    #[test]
+    fn rejects_initial_temperature_and_combined_initial_stress_plus_thermal() {
+        let mut model = Model::default();
+        model.set_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.set_initial_field("t0", InitialField::Temperature { values: BTreeMap::from([(1, 20.0)]), source: String::new() }).unwrap();
+        let err = run_native_fracture(&model, "Load", None, &Limits::default()).unwrap_err();
+        assert!(matches!(err, Warp3dError::Unsupported(_)));
+    }
 }

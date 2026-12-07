@@ -53,54 +53,31 @@ struct FixtureEntry {
 }
 
 fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn write_gzip_fixture(
-    meshes_dir: &Path,
-    fixture: &CrackMeshFixture,
-) -> Result<FixtureEntry, String> {
+fn write_gzip_fixture(meshes_dir: &Path, fixture: &CrackMeshFixture) -> Result<FixtureEntry, String> {
     verify_fixture(fixture)?;
     let filename = format!("{}.json.gz", fixture.name);
     let out_path = meshes_dir.join(&filename);
-    let json_bytes = serde_json::to_vec(fixture)
-        .map_err(|e| format!("serialize {} failed: {e}", fixture.name))?;
+    let json_bytes = serde_json::to_vec(fixture).map_err(|e| format!("serialize {} failed: {e}", fixture.name))?;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
-    encoder
-        .write_all(&json_bytes)
-        .map_err(|e| format!("gzip write {} failed: {e}", fixture.name))?;
-    let gz_bytes = encoder
-        .finish()
-        .map_err(|e| format!("gzip finish {} failed: {e}", fixture.name))?;
-    fs::write(&out_path, &gz_bytes)
-        .map_err(|e| format!("write {} failed: {e}", out_path.display()))?;
-    Ok(FixtureEntry {
-        name: fixture.name.clone(),
-        path: filename,
-        sha256: sha256_hex(&gz_bytes),
-        bytes: Some(gz_bytes.len() as u64),
-    })
+    encoder.write_all(&json_bytes).map_err(|e| format!("gzip write {} failed: {e}", fixture.name))?;
+    let gz_bytes = encoder.finish().map_err(|e| format!("gzip finish {} failed: {e}", fixture.name))?;
+    fs::write(&out_path, &gz_bytes).map_err(|e| format!("write {} failed: {e}", out_path.display()))?;
+    Ok(FixtureEntry { name: fixture.name.clone(), path: filename, sha256: sha256_hex(&gz_bytes), bytes: Some(gz_bytes.len() as u64) })
 }
 
 fn hex20_from_3x3x3(g: [[[u32; 3]; 3]; 3]) -> [u32; 20] {
     [
-        g[0][0][0], g[2][0][0], g[2][2][0], g[0][2][0], g[0][0][2], g[2][0][2], g[2][2][2],
-        g[0][2][2], g[1][0][0], g[2][1][0], g[1][2][0], g[0][1][0], g[1][0][2], g[2][1][2],
-        g[1][2][2], g[0][1][2], g[0][0][1], g[2][0][1], g[2][2][1], g[0][2][1],
+        g[0][0][0], g[2][0][0], g[2][2][0], g[0][2][0], g[0][0][2], g[2][0][2], g[2][2][2], g[0][2][2], g[1][0][0], g[2][1][0], g[1][2][0],
+        g[0][1][0], g[1][0][2], g[2][1][2], g[1][2][2], g[0][1][2], g[0][0][1], g[2][0][1], g[2][2][1], g[0][2][1],
     ]
 }
 
@@ -109,23 +86,15 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 fn det3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
-        + a[2] * (b[0] * c[1] - b[1] * c[0])
+    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
 }
 
 fn orient_hex20_positive(nodes: &mut [u32; 20], points: &[[f64; 3]]) {
     let p = |i: usize| points[(nodes[i] - 1) as usize];
     let mut vol = 0.0_f64;
-    for &(c, u, v, w) in &[
-        (0usize, 1usize, 3usize, 4usize),
-        (1, 2, 0, 5),
-        (2, 3, 1, 6),
-        (3, 0, 2, 7),
-        (4, 7, 5, 0),
-        (5, 4, 6, 1),
-        (6, 5, 7, 2),
-        (7, 6, 4, 3),
-    ] {
+    for &(c, u, v, w) in
+        &[(0usize, 1usize, 3usize, 4usize), (1, 2, 0, 5), (2, 3, 1, 6), (3, 0, 2, 7), (4, 7, 5, 0), (5, 4, 6, 1), (6, 5, 7, 2), (7, 6, 4, 3)]
+    {
         vol += det3(sub3(p(u), p(c)), sub3(p(v), p(c)), sub3(p(w), p(c)));
     }
     if vol < 0.0 {
@@ -136,29 +105,14 @@ fn orient_hex20_positive(nodes: &mut [u32; 20], points: &[[f64; 3]]) {
     }
 }
 
-fn find_hex20_face<F: Fn([f64; 3]) -> bool>(
-    nodes: &[u32; 20],
-    points: &[[f64; 3]],
-    pred: F,
-) -> Option<u8> {
-    const FACE_CORNERS: [[usize; 4]; 6] = [
-        [0, 3, 2, 1],
-        [4, 5, 6, 7],
-        [0, 1, 5, 4],
-        [1, 2, 6, 5],
-        [2, 3, 7, 6],
-        [3, 0, 4, 7],
-    ];
+fn find_hex20_face<F: Fn([f64; 3]) -> bool>(nodes: &[u32; 20], points: &[[f64; 3]], pred: F) -> Option<u8> {
+    const FACE_CORNERS: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
     for (fi, fc) in FACE_CORNERS.iter().enumerate() {
         if fc.iter().all(|&ci| pred(points[(nodes[ci] - 1) as usize])) {
             let p = |i: usize| points[(nodes[fc[i]] - 1) as usize];
             let d02 = sub3(p(2), p(0));
             let d13 = sub3(p(3), p(1));
-            let c = [
-                d02[1] * d13[2] - d02[2] * d13[1],
-                d02[2] * d13[0] - d02[0] * d13[2],
-                d02[0] * d13[1] - d02[1] * d13[0],
-            ];
+            let c = [d02[1] * d13[2] - d02[2] * d13[1], d02[2] * d13[0] - d02[0] * d13[2], d02[0] * d13[1] - d02[1] * d13[0]];
             if (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) > 1e-30 {
                 return Some((fi + 1) as u8);
             }
@@ -173,11 +127,7 @@ fn verify_fixture(fix: &CrackMeshFixture) -> Result<(), String> {
         let mut uniq = BTreeSet::new();
         for &nid in conn {
             if !uniq.insert(nid) {
-                return Err(format!(
-                    "{}: element {} has duplicate node ID {nid}",
-                    fix.name,
-                    e_idx + 1
-                ));
+                return Err(format!("{}: element {} has duplicate node ID {nid}", fix.name, e_idx + 1));
             }
         }
         let mut xyz = [[0.0_f64; 3]; 20];
@@ -196,22 +146,11 @@ fn verify_fixture(fix: &CrackMeshFixture) -> Result<(), String> {
             }
             let det_j = det3(jac[0], jac[1], jac[2]);
             if !det_j.is_finite() || det_j <= 0.0 {
-                return Err(format!(
-                    "{}: element {} GP {gp_idx} has non-positive det(J)={det_j}",
-                    fix.name,
-                    e_idx + 1
-                ));
+                return Err(format!("{}: element {} GP {gp_idx} has non-positive det(J)={det_j}", fix.name, e_idx + 1));
             }
         }
     }
-    let hex_faces: [[usize; 4]; 6] = [
-        [0, 1, 2, 3],
-        [4, 5, 6, 7],
-        [0, 1, 5, 4],
-        [1, 2, 6, 5],
-        [2, 3, 7, 6],
-        [3, 0, 4, 7],
-    ];
+    let hex_faces: [[usize; 4]; 6] = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
     let mut face_counts: BTreeMap<[u32; 4], usize> = BTreeMap::new();
     for conn in &fix.elements {
         for f in &hex_faces {
@@ -254,9 +193,7 @@ fn geometric_graded_1d(start: f64, end: f64, n: usize, dy0: f64) -> Vec<f64> {
     }
     let span = end - start;
     if dy0 * (n as f64) >= span {
-        return (0..=n)
-            .map(|i| start + span * (i as f64) / (n as f64))
-            .collect();
+        return (0..=n).map(|i| start + span * (i as f64) / (n as f64)).collect();
     }
     let mut lo = 1.0_f64 + 1.0e-9;
     let mut hi = 4.0_f64;
@@ -285,9 +222,7 @@ fn geometric_graded_1d(start: f64, end: f64, n: usize, dy0: f64) -> Vec<f64> {
 
 fn uniform_ring_radii(r_box: f64, n_rings: usize) -> Vec<f64> {
     let max_r = 0.792 * r_box;
-    (1..=n_rings)
-        .map(|i| max_r * (i as f64) / (n_rings as f64))
-        .collect()
+    (1..=n_rings).map(|i| max_r * (i as f64) / (n_rings as f64)).collect()
 }
 
 fn build_embedded_elliptical_fixture(
@@ -315,15 +250,8 @@ fn build_embedded_elliptical_fixture(
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
 
     let scale = 1.0e9 / a.min(c).max(1.0);
-    let intern = |points: &mut Vec<[f64; 3]>,
-                  node_map: &mut BTreeMap<[i64; 3], u32>,
-                  xyz: [f64; 3]|
-     -> u32 {
-        let key = [
-            (xyz[0] * scale).round() as i64,
-            (xyz[1] * scale).round() as i64,
-            (xyz[2] * scale).round() as i64,
-        ];
+    let intern = |points: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<[i64; 3], u32>, xyz: [f64; 3]| -> u32 {
+        let key = [(xyz[0] * scale).round() as i64, (xyz[1] * scale).round() as i64, (xyz[2] * scale).round() as i64];
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -334,22 +262,18 @@ fn build_embedded_elliptical_fixture(
     };
 
     let total_phi_slots = 8 * n_phi_q;
-    let intern_tip = |points: &mut Vec<[f64; 3]>,
-                      tip_map: &mut BTreeMap<(usize, usize), u32>,
-                      global_phi_slot: usize,
-                      ang_slot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
-        let slot = global_phi_slot % total_phi_slots;
-        let key = (slot, ang_slot);
-        if let Some(&id) = tip_map.get(&key) {
-            return id;
-        }
-        let id = (points.len() + 1) as u32;
-        points.push(xyz);
-        tip_map.insert(key, id);
-        id
-    };
+    let intern_tip =
+        |points: &mut Vec<[f64; 3]>, tip_map: &mut BTreeMap<(usize, usize), u32>, global_phi_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
+            let slot = global_phi_slot % total_phi_slots;
+            let key = (slot, ang_slot);
+            if let Some(&id) = tip_map.get(&key) {
+                return id;
+            }
+            let id = (points.len() + 1) as u32;
+            points.push(xyz);
+            tip_map.insert(key, id);
+            id
+        };
 
     let n_v = (n_sectors + 2) / 4;
     let n_h = n_sectors - 2 * n_v;
@@ -359,9 +283,7 @@ fn build_embedded_elliptical_fixture(
     let ring_radii = if octant_only {
         smooth_graded_1d(0.0, 0.792 * r_box, n_rings, 0.25, 1.8)[1..].to_vec()
     } else if adaptive_sharp {
-        (1..=n_rings)
-            .map(|i| 0.80 * r_box * (i as f64) / (n_rings as f64))
-            .collect()
+        (1..=n_rings).map(|i| 0.80 * r_box * (i as f64) / (n_rings as f64)).collect()
     } else {
         uniform_ring_radii(r_box, n_rings)
     };
@@ -371,37 +293,20 @@ fn build_embedded_elliptical_fixture(
         (0.48 * a).min(0.70 * (half_w - c)).max(1.25 * r_box)
     };
     let u_box = (c + xi_out + 1.5 * c).min(0.85 * half_w);
-    let xi_grid = if adaptive_sharp {
-        smooth_graded_1d(r_box, xi_out, n_blend, 0.25, 2.0)
-    } else {
-        smooth_graded_1d(r_box, xi_out, n_blend, 1.0, 1.0)
-    };
+    let xi_grid =
+        if adaptive_sharp { smooth_graded_1d(r_box, xi_out, n_blend, 0.25, 2.0) } else { smooth_graded_1d(r_box, xi_out, n_blend, 1.0, 1.0) };
     let lig_frags = smooth_graded_1d(0.0, 1.0, n_lig, 0.15, 2.2);
     let u_far_grid = smooth_graded_1d(u_box, half_w, n_far, 0.15, 2.2);
-    let top_frags = if adaptive_sharp {
-        smooth_graded_1d(0.0, 1.0, n_top, 0.02, 2.8)
-    } else {
-        smooth_graded_1d(0.0, 1.0, n_top, 0.05, 3.0)
-    };
-    let sharp_corners = if adaptive_sharp {
-        Some(smooth_curvature_ellipse_phis(a, c, n_phi_q))
-    } else {
-        None
-    };
-    let rf_grid: Vec<f64> = (0..=n_rad)
-        .map(|i| (i as f64) / (n_rad as f64))
-        .collect();
+    let top_frags = if adaptive_sharp { smooth_graded_1d(0.0, 1.0, n_top, 0.02, 2.8) } else { smooth_graded_1d(0.0, 1.0, n_top, 0.05, 3.0) };
+    let sharp_corners = if adaptive_sharp { Some(smooth_curvature_ellipse_phis(a, c, n_phi_q)) } else { None };
+    let rf_grid: Vec<f64> = (0..=n_rad).map(|i| (i as f64) / (n_rad as f64)).collect();
 
     let ellipse_pt_norm = |phi: f64| -> ([f64; 2], [f64; 2]) {
         let (sp, cp) = phi.sin_cos();
         let p = [c * cp, a * sp];
         let raw = [a * cp, c * sp];
         let len = raw[0].hypot(raw[1]);
-        let n = if len > 0.0 {
-            [raw[0] / len, raw[1] / len]
-        } else {
-            [1.0, 0.0]
-        };
+        let n = if len > 0.0 { [raw[0] / len, raw[1] / len] } else { [1.0, 0.0] };
         (p, n)
     };
     let tube_pt = |phi: f64, xi: f64| -> [f64; 2] {
@@ -413,10 +318,7 @@ fn build_embedded_elliptical_fixture(
         let p_rad = [(c + xi) * phi.cos(), (a + xi) * phi.sin()];
         let t = ((xi - r_box) / (xi_out - r_box)).clamp(0.0, 1.0);
         let s = t * t * (3.0 - 2.0 * t);
-        [
-            p_norm[0] + s * (p_rad[0] - p_norm[0]),
-            p_norm[1] + s * (p_rad[1] - p_norm[1]),
-        ]
+        [p_norm[0] + s * (p_rad[0] - p_norm[0]), p_norm[1] + s * (p_rad[1] - p_norm[1])]
     };
     let outer_sq = |s_pos: f64| -> [f64; 2] {
         let nv = n_v as f64;
@@ -440,11 +342,8 @@ fn build_embedded_elliptical_fixture(
     let mut non_front_tips: BTreeSet<u32> = BTreeSet::new();
 
     let tol = 1e-9 * a.min(c);
-    let quadrants: &[(usize, f64, f64)] = if octant_only {
-        &[(0usize, 1.0_f64, 1.0_f64)]
-    } else {
-        &[(0usize, 1.0_f64, 1.0_f64), (1, -1.0, 1.0), (2, -1.0, -1.0), (3, 1.0, -1.0)]
-    };
+    let quadrants: &[(usize, f64, f64)] =
+        if octant_only { &[(0usize, 1.0_f64, 1.0_f64)] } else { &[(0usize, 1.0_f64, 1.0_f64), (1, -1.0, 1.0), (2, -1.0, -1.0), (3, 1.0, -1.0)] };
     for &(quad_idx, sx, sz) in quadrants {
         let map_xyz = |p: [f64; 3]| -> [f64; 3] { [sx * p[0], p[1], sz * p[2]] };
         let global_phi = |phi_slot: usize| -> usize {
@@ -460,18 +359,10 @@ fn build_embedded_elliptical_fixture(
                 return corners[idx];
             }
             let u = (idx as f64) / (n_phi_q as f64);
-            if (phi_clustering - 1.0).abs() < 1e-12 {
-                0.5 * PI * u
-            } else {
-                0.5 * PI * (0.02 * u + 0.98 * u.powf(phi_clustering))
-            }
+            if (phi_clustering - 1.0).abs() < 1e-12 { 0.5 * PI * u } else { 0.5 * PI * (0.02 * u + 0.98 * u.powf(phi_clustering)) }
         };
         let phi_at = |slot: usize| -> f64 {
-            if slot.is_multiple_of(2) {
-                phi_corner(slot / 2)
-            } else {
-                0.5 * (phi_corner(slot / 2) + phi_corner(slot / 2 + 1))
-            }
+            if slot.is_multiple_of(2) { phi_corner(slot / 2) } else { 0.5 * (phi_corner(slot / 2) + phi_corner(slot / 2 + 1)) }
         };
 
         let mut push_elem = |pts: &[[f64; 3]], g: [[[u32; 3]; 3]; 3], is_crack_face: bool, is_load_end: bool| {
@@ -479,15 +370,10 @@ fn build_embedded_elliptical_fixture(
             orient_hex20_positive(&mut conn, pts);
             let eid = (elements.len() + 1) as u32;
             elements.push(conn);
-            if is_crack_face
-                && let Some(face) = find_hex20_face(&conn, pts, |xyz| xyz[1].abs() <= tol)
-            {
+            if is_crack_face && let Some(face) = find_hex20_face(&conn, pts, |xyz| xyz[1].abs() <= tol) {
                 crack_face_elems.push((eid, face));
             }
-            if is_load_end
-                && let Some(face) =
-                    find_hex20_face(&conn, pts, |xyz| (xyz[1] - half_h).abs() <= tol)
-            {
+            if is_load_end && let Some(face) = find_hex20_face(&conn, pts, |xyz| (xyz[1] - half_h).abs() <= tol) {
                 load_end_elems.push((eid, face));
             }
         };
@@ -505,9 +391,7 @@ fn build_embedded_elliptical_fixture(
                         let gps = global_phi(ps);
                         for (ka, &aslot) in a_slots.iter().enumerate() {
                             for kr in 0usize..3 {
-                                if !kp.is_multiple_of(2)
-                                    && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2))
-                                {
+                                if !kp.is_multiple_of(2) && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2)) {
                                     continue;
                                 }
                                 if !ka.is_multiple_of(2) && !kr.is_multiple_of(2) {
@@ -544,17 +428,10 @@ fn build_embedded_elliptical_fixture(
                                         let r_in = ring_radii[n_rings - 1];
                                         let p_in = [r_in * th.cos(), r_in * th.sin()];
                                         let p_out = outer_sq(0.5 * (aslot as f64));
-                                        (
-                                            p_in[0] + tf * (p_out[0] - p_in[0]),
-                                            p_in[1] + tf * (p_out[1] - p_in[1]),
-                                        )
+                                        (p_in[0] + tf * (p_out[0] - p_in[0]), p_in[1] + tf * (p_out[1] - p_in[1]))
                                     };
                                     let p = tube_pt(phi, xi);
-                                    intern(
-                                        &mut points,
-                                        &mut node_map,
-                                        map_xyz([p[0], eta, p[1]]),
-                                    )
+                                    intern(&mut points, &mut node_map, map_xyz([p[0], eta, p[1]]))
                                 };
                                 g[ka][kr][kp] = nid;
                             }
@@ -580,17 +457,9 @@ fn build_embedded_elliptical_fixture(
         let phi_split = phi_at(2 * k_split);
         let p_c_raw = tube_pt(phi_split, -r_box);
         let (p_c, p10, p01) = if adaptive_sharp {
-            (
-                [0.78 * p_c_raw[0], 0.65 * p_c_raw[1]],
-                [0.78 * tube_pt(0.0, -r_box)[0], 0.0],
-                [0.0, 0.55 * tube_pt(0.5 * PI, -r_box)[1]],
-            )
+            ([0.78 * p_c_raw[0], 0.65 * p_c_raw[1]], [0.78 * tube_pt(0.0, -r_box)[0], 0.0], [0.0, 0.55 * tube_pt(0.5 * PI, -r_box)[1]])
         } else {
-            (
-                [0.5 * p_c_raw[0], 0.5 * p_c_raw[1]],
-                [0.5 * tube_pt(0.0, -r_box)[0], 0.0],
-                [0.0, 0.5 * tube_pt(0.5 * PI, -r_box)[1]],
-            )
+            ([0.5 * p_c_raw[0], 0.5 * p_c_raw[1]], [0.5 * tube_pt(0.0, -r_box)[0], 0.0], [0.0, 0.5 * tube_pt(0.5 * PI, -r_box)[1]])
         };
 
         let mut base_cols: Vec<[[[u32; 3]; 3]; 3]> = Vec::new();
@@ -608,11 +477,9 @@ fn build_embedded_elliptical_fixture(
             r_box + 0.10 * d_mm
         };
 
-        let intern_y = |points: &mut Vec<[f64; 3]>,
-                        node_map: &mut BTreeMap<[i64; 3], u32>,
-                        p2: [f64; 2],
-                        y: f64|
-         -> u32 { intern(points, node_map, map_xyz([p2[0], y, p2[1]])) };
+        let intern_y = |points: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<[i64; 3], u32>, p2: [f64; 2], y: f64| -> u32 {
+            intern(points, node_map, map_xyz([p2[0], y, p2[1]]))
+        };
 
         // b0: k_split x k_split
         for ii in 0..k_split {
@@ -623,17 +490,11 @@ fn build_embedded_elliptical_fixture(
                     for kj in 0usize..3 {
                         let j_f = ((2 * jj + kj) as f64) / ((2 * k_split) as f64);
                         let p2 = [
-                            i_f * (1.0 - j_f) * p10[0]
-                                + (1.0 - i_f) * j_f * p01[0]
-                                + i_f * j_f * p_c[0],
-                            i_f * (1.0 - j_f) * p10[1]
-                                + (1.0 - i_f) * j_f * p01[1]
-                                + i_f * j_f * p_c[1],
+                            i_f * (1.0 - j_f) * p10[0] + (1.0 - i_f) * j_f * p01[0] + i_f * j_f * p_c[0],
+                            i_f * (1.0 - j_f) * p10[1] + (1.0 - i_f) * j_f * p01[1] + i_f * j_f * p_c[1],
                         ];
                         for ky in 0usize..3 {
-                            if !ki.is_multiple_of(2)
-                                && (!kj.is_multiple_of(2) || !ky.is_multiple_of(2))
-                            {
+                            if !ki.is_multiple_of(2) && (!kj.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                 continue;
                             }
                             if !kj.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -659,31 +520,15 @@ fn build_embedded_elliptical_fixture(
                 for is in 0..k_split {
                     let mut g = [[[0u32; 3]; 3]; 3];
                     for kr in 0usize..3 {
-                        let rf = if kr == 1 {
-                            0.5 * (rf_grid[ir] + rf_grid[ir + 1])
-                        } else {
-                            rf_grid[ir + kr / 2]
-                        };
+                        let rf = if kr == 1 { 0.5 * (rf_grid[ir] + rf_grid[ir + 1]) } else { rf_grid[ir + kr / 2] };
                         for ks in 0usize..3 {
                             let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
-                            let phi_s = if is_b1 {
-                                phi_at(2 * is + ks)
-                            } else {
-                                phi_at(2 * n_phi_q - (2 * is + ks))
-                            };
-                            let p_in = [
-                                p_edge[0] + sf * (p_c[0] - p_edge[0]),
-                                p_edge[1] + sf * (p_c[1] - p_edge[1]),
-                            ];
+                            let phi_s = if is_b1 { phi_at(2 * is + ks) } else { phi_at(2 * n_phi_q - (2 * is + ks)) };
+                            let p_in = [p_edge[0] + sf * (p_c[0] - p_edge[0]), p_edge[1] + sf * (p_c[1] - p_edge[1])];
                             let p_out = tube_pt(phi_s, -r_box);
-                            let p2 = [
-                                p_in[0] + rf * (p_out[0] - p_in[0]),
-                                p_in[1] + rf * (p_out[1] - p_in[1]),
-                            ];
+                            let p2 = [p_in[0] + rf * (p_out[0] - p_in[0]), p_in[1] + rf * (p_out[1] - p_in[1])];
                             for ky in 0usize..3 {
-                                if !kr.is_multiple_of(2)
-                                    && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                                {
+                                if !kr.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                     continue;
                                 }
                                 if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -720,9 +565,7 @@ fn build_embedded_elliptical_fixture(
                         let phi = phi_at(2 * ip + kp);
                         let p2 = blend_pt(phi, xi);
                         for ky in 0usize..3 {
-                            if !kx.is_multiple_of(2)
-                                && (!kp.is_multiple_of(2) || !ky.is_multiple_of(2))
-                            {
+                            if !kx.is_multiple_of(2) && (!kp.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                 continue;
                             }
                             if !kp.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -751,25 +594,12 @@ fn build_embedded_elliptical_fixture(
                         let lf = l0 + 0.5 * (kl as f64) * (l1 - l0);
                         for ks in 0usize..3 {
                             let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
-                            let phi = if is_bot {
-                                phi_at(2 * is + ks)
-                            } else {
-                                phi_at(2 * n_phi_q - (2 * is + ks))
-                            };
+                            let phi = if is_bot { phi_at(2 * is + ks) } else { phi_at(2 * n_phi_q - (2 * is + ks)) };
                             let p_in = blend_pt(phi, xi_out);
-                            let p_out = if is_bot {
-                                [u_box, sf * u_box]
-                            } else {
-                                [sf * u_box, u_box]
-                            };
-                            let p2 = [
-                                p_in[0] + lf * (p_out[0] - p_in[0]),
-                                p_in[1] + lf * (p_out[1] - p_in[1]),
-                            ];
+                            let p_out = if is_bot { [u_box, sf * u_box] } else { [sf * u_box, u_box] };
+                            let p2 = [p_in[0] + lf * (p_out[0] - p_in[0]), p_in[1] + lf * (p_out[1] - p_in[1])];
                             for ky in 0usize..3 {
-                                if !kl.is_multiple_of(2)
-                                    && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                                {
+                                if !kl.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                     continue;
                                 }
                                 if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -802,15 +632,9 @@ fn build_embedded_elliptical_fixture(
                         let uf = u0 + 0.5 * (kf as f64) * (u1 - u0);
                         for ks in 0usize..3 {
                             let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
-                            let p2 = if is_right {
-                                [uf, sf * uf]
-                            } else {
-                                [sf * uf, uf]
-                            };
+                            let p2 = if is_right { [uf, sf * uf] } else { [sf * uf, uf] };
                             for ky in 0usize..3 {
-                                if !kf.is_multiple_of(2)
-                                    && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                                {
+                                if !kf.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                     continue;
                                 }
                                 if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -900,9 +724,7 @@ fn build_embedded_elliptical_fixture(
                             let [xi, _] = outer_sq(s_pos);
                             let p2 = tube_pt(phi, xi);
                             for ky in 0usize..3 {
-                                if !kp.is_multiple_of(2)
-                                    && (!kh.is_multiple_of(2) || !ky.is_multiple_of(2))
-                                {
+                                if !kp.is_multiple_of(2) && (!kh.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                     continue;
                                 }
                                 if !kh.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -916,11 +738,7 @@ fn build_embedded_elliptical_fixture(
                                     let tf = f0 + 0.5 * (ky as f64) * (f1 - f0);
                                     r_box + tf * (half_h - r_box)
                                 };
-                                g[kh][kp][ky] = intern(
-                                    &mut points,
-                                    &mut node_map,
-                                    map_xyz([p2[0], y, p2[1]]),
-                                );
+                                g[kh][kp][ky] = intern(&mut points, &mut node_map, map_xyz([p2[0], y, p2[1]]));
                             }
                         }
                     }
@@ -932,12 +750,7 @@ fn build_embedded_elliptical_fixture(
 
     let front_slot_count = if octant_only { 2 * n_phi_q + 1 } else { total_phi_slots };
     let front_nodes: Vec<u32> = (0..front_slot_count)
-        .map(|slot| {
-            tip_map
-                .get(&(slot, 0))
-                .copied()
-                .ok_or_else(|| format!("missing front node at slot {slot}"))
-        })
+        .map(|slot| tip_map.get(&(slot, 0)).copied().ok_or_else(|| format!("missing front node at slot {slot}")))
         .collect::<Result<Vec<_>, _>>()?;
 
     let tol = 1e-9 * a.min(c);
@@ -948,10 +761,7 @@ fn build_embedded_elliptical_fixture(
     let mut fix_uz_node = None;
     for (idx, &xyz) in points.iter().enumerate() {
         let nid = (idx + 1) as u32;
-        if xyz[1].abs() <= tol
-            && !crack_face_interior.contains(&nid)
-            && !non_front_tips.contains(&nid)
-        {
+        if xyz[1].abs() <= tol && !crack_face_interior.contains(&nid) && !non_front_tips.contains(&nid) {
             sym_crack_plane.push(nid);
         }
         if octant_only && xyz[0].abs() <= tol {
@@ -976,10 +786,7 @@ fn build_embedded_elliptical_fixture(
         node_sets.insert("sym_z".to_string(), sym_z);
     }
     node_sets.insert("fix_ux_nodes".to_string(), fix_ux_nodes);
-    node_sets.insert(
-        "fix_uz_node".to_string(),
-        vec![fix_uz_node.ok_or_else(|| "missing fix_uz_node at (+W, 0, 0)".to_string())?],
-    );
+    node_sets.insert("fix_uz_node".to_string(), vec![fix_uz_node.ok_or_else(|| "missing fix_uz_node at (+W, 0, 0)".to_string())?]);
 
     let mut face_sets = BTreeMap::new();
     face_sets.insert("crack_face".to_string(), crack_face_elems);
@@ -1008,23 +815,14 @@ fn build_embedded_elliptical_fixture(
     })
 }
 
-fn mirror_upper_to_full_y(
-    upper: &CrackMeshFixture,
-    name: &str,
-    description: &str,
-) -> Result<CrackMeshFixture, String> {
+fn mirror_upper_to_full_y(upper: &CrackMeshFixture, name: &str, description: &str) -> Result<CrackMeshFixture, String> {
     let a = upper.geometry["a"];
     let c = upper.geometry["c"];
     let hw = upper.nodes.iter().map(|p| p[0].abs()).fold(0.0_f64, f64::max);
     let hh = upper.nodes.iter().map(|p| p[1].abs()).fold(0.0_f64, f64::max);
 
-    let shared_y0: BTreeSet<u32> = upper
-        .node_sets
-        .get("sym_crack_plane")
-        .ok_or_else(|| format!("{name}: upper fixture missing sym_crack_plane"))?
-        .iter()
-        .copied()
-        .collect();
+    let shared_y0: BTreeSet<u32> =
+        upper.node_sets.get("sym_crack_plane").ok_or_else(|| format!("{name}: upper fixture missing sym_crack_plane"))?.iter().copied().collect();
 
     let mut nodes = upper.nodes.clone();
     let mut mirror_map = vec![0_u32; upper.nodes.len() + 1];
@@ -1093,9 +891,7 @@ fn mirror_upper_to_full_y(
         let mut best_id = 1_u32;
         let mut best_d2 = f64::INFINITY;
         for (i, &p) in nodes.iter().enumerate() {
-            let d2 = (p[0] - target[0]).powi(2)
-                + (p[1] - target[1]).powi(2)
-                + (p[2] - target[2]).powi(2);
+            let d2 = (p[0] - target[0]).powi(2) + (p[1] - target[1]).powi(2) + (p[2] - target[2]).powi(2);
             if d2 < best_d2 {
                 best_d2 = d2;
                 best_id = (i + 1) as u32;
@@ -1159,15 +955,8 @@ fn build_slanted_through_crack(
     let mut points: Vec<[f64; 3]> = Vec::new();
     let mut node_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    let intern = |pts: &mut Vec<[f64; 3]>,
-                  map: &mut BTreeMap<(i64, i64, i64), u32>,
-                  xyz: [f64; 3]|
-     -> u32 {
-        let key = (
-            (xyz[0] * 1.0e7).round() as i64,
-            (xyz[1] * 1.0e7).round() as i64,
-            (xyz[2] * 1.0e7).round() as i64,
-        );
+    let intern = |pts: &mut Vec<[f64; 3]>, map: &mut BTreeMap<(i64, i64, i64), u32>, xyz: [f64; 3]| -> u32 {
+        let key = ((xyz[0] * 1.0e7).round() as i64, (xyz[1] * 1.0e7).round() as i64, (xyz[2] * 1.0e7).round() as i64);
         if let Some(&id) = map.get(&key) {
             return id;
         }
@@ -1176,12 +965,7 @@ fn build_slanted_through_crack(
         map.insert(key, id);
         id
     };
-    let intern_tip = |pts: &mut Vec<[f64; 3]>,
-                      tmap: &mut BTreeMap<(usize, usize), u32>,
-                      kz: usize,
-                      aslot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
+    let intern_tip = |pts: &mut Vec<[f64; 3]>, tmap: &mut BTreeMap<(usize, usize), u32>, kz: usize, aslot: usize, xyz: [f64; 3]| -> u32 {
         let key = (kz, aslot);
         if let Some(&id) = tmap.get(&key) {
             return id;
@@ -1220,9 +1004,7 @@ fn build_slanted_through_crack(
                 for (ka, &aslot) in a_slots.iter().enumerate() {
                     for kr in 0usize..3 {
                         for kz in 0usize..3 {
-                            if !kz.is_multiple_of(2)
-                                && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2))
-                            {
+                            if !kz.is_multiple_of(2) && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2)) {
                                 continue;
                             }
                             if !ka.is_multiple_of(2) && !kr.is_multiple_of(2) {
@@ -1231,13 +1013,7 @@ fn build_slanted_through_crack(
                             let z = z0 + 0.5 * (kz as f64) * (z1 - z0);
                             let kz_global = 2 * iz + kz;
                             let nid = if ir == 0 && kr == 0 {
-                                let id = intern_tip(
-                                    &mut points,
-                                    &mut tip_map,
-                                    kz_global,
-                                    aslot,
-                                    [a, 0.0, z],
-                                );
+                                let id = intern_tip(&mut points, &mut tip_map, kz_global, aslot, [a, 0.0, z]);
                                 if aslot != 0 {
                                     non_front_tips.insert(id);
                                 }
@@ -1265,10 +1041,7 @@ fn build_slanted_through_crack(
                                     let r_in = ring_radii[n_rings - 1];
                                     let p_in = [r_in * th.cos(), r_in * th.sin()];
                                     let p_out = outer_sq(0.5 * (aslot as f64));
-                                    (
-                                        p_in[0] + tf * (p_out[0] - p_in[0]),
-                                        p_in[1] + tf * (p_out[1] - p_in[1]),
-                                    )
+                                    (p_in[0] + tf * (p_out[0] - p_in[0]), p_in[1] + tf * (p_out[1] - p_in[1]))
                                 };
                                 let id = intern(&mut points, &mut node_map, [a + xi, eta, z]);
                                 if isec == n_s - 1 && eta.abs() < 1e-10 && xi < 0.0 {
@@ -1305,9 +1078,7 @@ fn build_slanted_through_crack(
                         for ky in 0usize..3 {
                             let y = ys[iy] + 0.5 * (ky as f64) * (ys[iy + 1] - ys[iy]);
                             for kz in 0usize..3 {
-                                if !kx.is_multiple_of(2)
-                                    && (!ky.is_multiple_of(2) || !kz.is_multiple_of(2))
-                                {
+                                if !kx.is_multiple_of(2) && (!ky.is_multiple_of(2) || !kz.is_multiple_of(2)) {
                                     continue;
                                 }
                                 if !ky.is_multiple_of(2) && !kz.is_multiple_of(2) {
@@ -1341,12 +1112,7 @@ fn build_slanted_through_crack(
     push_rect_block(&x_all, &y_top, false);
 
     let front_nodes: Vec<u32> = (0..=2 * n_z)
-        .map(|kz| {
-            tip_map
-                .get(&(kz, 0))
-                .copied()
-                .ok_or_else(|| format!("{name}: missing front node kz={kz}"))
-        })
+        .map(|kz| tip_map.get(&(kz, 0)).copied().ok_or_else(|| format!("{name}: missing front node kz={kz}")))
         .collect::<Result<Vec<_>, _>>()?;
 
     // Mirror y' >= 0 across y' = 0 to y' <= 0:
@@ -1432,9 +1198,7 @@ fn build_slanted_through_crack(
         let mut best_id = 1_u32;
         let mut best_d2 = f64::INFINITY;
         for (i, &p) in points.iter().enumerate() {
-            let d2 = (p[0] - target[0]).powi(2)
-                + (p[1] - target[1]).powi(2)
-                + (p[2] - target[2]).powi(2);
+            let d2 = (p[0] - target[0]).powi(2) + (p[1] - target[1]).powi(2) + (p[2] - target[2]).powi(2);
             if d2 < best_d2 {
                 best_d2 = d2;
                 best_id = (i + 1) as u32;
@@ -1490,19 +1254,10 @@ fn build_slanted_through_crack(
 }
 
 fn benchmark_ring_radii(r_box: f64) -> Vec<f64> {
-    [0.042, 0.094, 0.188, 0.344, 0.583, 0.792]
-        .iter()
-        .map(|&r| r * r_box)
-        .collect()
+    [0.042, 0.094, 0.188, 0.344, 0.583, 0.792].iter().map(|&r| r * r_box).collect()
 }
 
-fn equidistribute_ellipse_phis(
-    a: f64,
-    c: f64,
-    r_box: f64,
-    n_seg: usize,
-    w_arc: f64,
-) -> Vec<f64> {
+fn equidistribute_ellipse_phis(a: f64, c: f64, r_box: f64, n_seg: usize, w_arc: f64) -> Vec<f64> {
     const M: usize = 20_000;
     let mut cum = Vec::with_capacity(M + 1);
     cum.push(0.0_f64);
@@ -1587,13 +1342,9 @@ fn build_plate_surface_fixture(
     let adaptive_sharp = a / c < 0.3;
     let rho_min = (a * a / c).min(c * c / a);
     let r_box = if adaptive_sharp {
-        (tube_radius_ratio * a)
-            .min(0.35 * rho_min)
-            .min(0.45 * (t - a))
+        (tube_radius_ratio * a).min(0.35 * rho_min).min(0.45 * (t - a))
     } else {
-        (tube_radius_ratio * a)
-            .min(0.768 * rho_min)
-            .min(0.45 * (t - a))
+        (tube_radius_ratio * a).min(0.768 * rho_min).min(0.45 * (t - a))
     };
     let xi_out = if adaptive_sharp {
         (0.48 * a).min(4.0 * r_box).min(0.70 * (t - a)).max(1.25 * r_box)
@@ -1607,15 +1358,8 @@ fn build_plate_surface_fixture(
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
 
     let scale = 1.0e9 / a.min(t).max(1.0);
-    let intern = |points: &mut Vec<[f64; 3]>,
-                  node_map: &mut BTreeMap<[i64; 3], u32>,
-                  xyz: [f64; 3]|
-     -> u32 {
-        let key = [
-            (xyz[0] * scale).round() as i64,
-            (xyz[1] * scale).round() as i64,
-            (xyz[2] * scale).round() as i64,
-        ];
+    let intern = |points: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<[i64; 3], u32>, xyz: [f64; 3]| -> u32 {
+        let key = [(xyz[0] * scale).round() as i64, (xyz[1] * scale).round() as i64, (xyz[2] * scale).round() as i64];
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -1625,46 +1369,31 @@ fn build_plate_surface_fixture(
         id
     };
 
-    let intern_tip = |points: &mut Vec<[f64; 3]>,
-                      tip_map: &mut BTreeMap<(usize, usize), u32>,
-                      phi_slot: usize,
-                      ang_slot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
-        let key = (phi_slot, ang_slot);
-        if let Some(&id) = tip_map.get(&key) {
-            return id;
-        }
-        let id = (points.len() + 1) as u32;
-        points.push(xyz);
-        tip_map.insert(key, id);
-        id
-    };
+    let intern_tip =
+        |points: &mut Vec<[f64; 3]>, tip_map: &mut BTreeMap<(usize, usize), u32>, phi_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
+            let key = (phi_slot, ang_slot);
+            if let Some(&id) = tip_map.get(&key) {
+                return id;
+            }
+            let id = (points.len() + 1) as u32;
+            points.push(xyz);
+            tip_map.insert(key, id);
+            id
+        };
 
     let n_v = (n_sectors + 2) / 4;
     let n_h = n_sectors - 2 * n_v;
     let k_split = n_phi / 2;
 
-    let ring_radii = if n_rings == 6 {
-        benchmark_ring_radii(r_box)
-    } else {
-        uniform_ring_radii(r_box, n_rings)
-    };
-    let xi_grid = if adaptive_sharp {
-        smooth_graded_1d(r_box, xi_out, n_blend, 0.25, 2.0)
-    } else {
-        smooth_graded_1d(r_box, xi_out, n_blend, 1.0, 1.0)
-    };
+    let ring_radii = if n_rings == 6 { benchmark_ring_radii(r_box) } else { uniform_ring_radii(r_box, n_rings) };
+    let xi_grid =
+        if adaptive_sharp { smooth_graded_1d(r_box, xi_out, n_blend, 0.25, 2.0) } else { smooth_graded_1d(r_box, xi_out, n_blend, 1.0, 1.0) };
     let lig_frags = smooth_graded_1d(0.0, 1.0, n_lig, 0.45, 1.6);
     let u_far_grid = smooth_graded_1d(u_box, width, n_far, 0.35, 1.8);
     let n_v = n_sectors / 4;
     let dy0_frac = (r_box / (n_v as f64)) / (height - r_box);
     let top_frags = geometric_graded_1d(0.0, 1.0, n_top, dy0_frac);
-    let sharp_corners = if adaptive_sharp {
-        Some(equidistribute_ellipse_phis(a, c, r_box, n_phi, 0.03))
-    } else {
-        None
-    };
+    let sharp_corners = if adaptive_sharp { Some(equidistribute_ellipse_phis(a, c, r_box, n_phi, 0.03)) } else { None };
     let rf_grid: Vec<f64> = if adaptive_sharp {
         (0..=n_rad)
             .map(|i| {
@@ -1673,9 +1402,7 @@ fn build_plate_surface_fixture(
             })
             .collect()
     } else {
-        (0..=n_rad)
-            .map(|i| (i as f64) / (n_rad as f64))
-            .collect()
+        (0..=n_rad).map(|i| (i as f64) / (n_rad as f64)).collect()
     };
 
     let phi_at = |slot: usize| -> f64 {
@@ -1694,11 +1421,7 @@ fn build_plate_surface_fixture(
         let p = [c * cp, a * sp];
         let raw = [a * cp, c * sp];
         let len = raw[0].hypot(raw[1]);
-        let n = if len > 0.0 {
-            [raw[0] / len, raw[1] / len]
-        } else {
-            [1.0, 0.0]
-        };
+        let n = if len > 0.0 { [raw[0] / len, raw[1] / len] } else { [1.0, 0.0] };
         (p, n)
     };
     let tube_pt = |phi: f64, xi: f64| -> [f64; 2] {
@@ -1710,10 +1433,7 @@ fn build_plate_surface_fixture(
         let p_rad = [(c + xi) * phi.cos(), (a + xi) * phi.sin()];
         let t_b = ((xi - r_box) / (xi_out - r_box)).clamp(0.0, 1.0);
         let s = t_b * t_b * (3.0 - 2.0 * t_b);
-        [
-            p_norm[0] + s * (p_rad[0] - p_norm[0]),
-            p_norm[1] + s * (p_rad[1] - p_norm[1]),
-        ]
+        [p_norm[0] + s * (p_rad[0] - p_norm[0]), p_norm[1] + s * (p_rad[1] - p_norm[1])]
     };
     let outer_sq = |s_pos: f64| -> [f64; 2] {
         let nv = n_v as f64;
@@ -1742,15 +1462,10 @@ fn build_plate_surface_fixture(
         orient_hex20_positive(&mut conn, pts);
         let eid = (elements.len() + 1) as u32;
         elements.push(conn);
-        if is_crack_face
-            && let Some(face) = find_hex20_face(&conn, pts, |xyz| xyz[1].abs() <= tol)
-        {
+        if is_crack_face && let Some(face) = find_hex20_face(&conn, pts, |xyz| xyz[1].abs() <= tol) {
             crack_face_elems.push((eid, face));
         }
-        if is_load_end
-            && let Some(face) =
-                find_hex20_face(&conn, pts, |xyz| (xyz[1] - height).abs() <= tol)
-        {
+        if is_load_end && let Some(face) = find_hex20_face(&conn, pts, |xyz| (xyz[1] - height).abs() <= tol) {
             load_end_elems.push((eid, face));
         }
     };
@@ -1767,9 +1482,7 @@ fn build_plate_surface_fixture(
                     let phi = phi_at(ps);
                     for (ka, &aslot) in a_slots.iter().enumerate() {
                         for kr in 0usize..3 {
-                            if !kp.is_multiple_of(2)
-                                && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2))
-                            {
+                            if !kp.is_multiple_of(2) && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2)) {
                                 continue;
                             }
                             if !ka.is_multiple_of(2) && !kr.is_multiple_of(2) {
@@ -1777,13 +1490,7 @@ fn build_plate_surface_fixture(
                             }
                             let nid = if ir == 0 && kr == 0 {
                                 let p = tube_pt(phi, 0.0);
-                                let id = intern_tip(
-                                    &mut points,
-                                    &mut tip_map,
-                                    ps,
-                                    aslot,
-                                    [p[0], 0.0, p[1]],
-                                );
+                                let id = intern_tip(&mut points, &mut tip_map, ps, aslot, [p[0], 0.0, p[1]]);
                                 if aslot != 0 {
                                     non_front_tips.insert(id);
                                 }
@@ -1811,10 +1518,7 @@ fn build_plate_surface_fixture(
                                     let r_in = ring_radii[n_rings - 1];
                                     let p_in = [r_in * th.cos(), r_in * th.sin()];
                                     let p_out = outer_sq(0.5 * (aslot as f64));
-                                    (
-                                        p_in[0] + tf * (p_out[0] - p_in[0]),
-                                        p_in[1] + tf * (p_out[1] - p_in[1]),
-                                    )
+                                    (p_in[0] + tf * (p_out[0] - p_in[0]), p_in[1] + tf * (p_out[1] - p_in[1]))
                                 };
                                 let p = tube_pt(phi, xi);
                                 intern(&mut points, &mut node_map, [p[0], eta, p[1]])
@@ -1848,11 +1552,9 @@ fn build_plate_surface_fixture(
 
     let mut base_cols: Vec<[[[u32; 3]; 3]; 3]> = Vec::new();
     let mut base_is_cf: Vec<bool> = Vec::new();
-    let intern_y = |points: &mut Vec<[f64; 3]>,
-                    node_map: &mut BTreeMap<[i64; 3], u32>,
-                    p2: [f64; 2],
-                    y: f64|
-     -> u32 { intern(points, node_map, [p2[0], y, p2[1]]) };
+    let intern_y = |points: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<[i64; 3], u32>, p2: [f64; 2], y: f64| -> u32 {
+        intern(points, node_map, [p2[0], y, p2[1]])
+    };
 
     // b0
     for ii in 0..k_split {
@@ -1863,17 +1565,11 @@ fn build_plate_surface_fixture(
                 for kj in 0usize..3 {
                     let j_f = ((2 * jj + kj) as f64) / ((2 * k_split) as f64);
                     let p2 = [
-                        i_f * (1.0 - j_f) * p10[0]
-                            + (1.0 - i_f) * j_f * p01[0]
-                            + i_f * j_f * p_c[0],
-                        i_f * (1.0 - j_f) * p10[1]
-                            + (1.0 - i_f) * j_f * p01[1]
-                            + i_f * j_f * p_c[1],
+                        i_f * (1.0 - j_f) * p10[0] + (1.0 - i_f) * j_f * p01[0] + i_f * j_f * p_c[0],
+                        i_f * (1.0 - j_f) * p10[1] + (1.0 - i_f) * j_f * p01[1] + i_f * j_f * p_c[1],
                     ];
                     for ky in 0usize..3 {
-                        if !ki.is_multiple_of(2)
-                            && (!kj.is_multiple_of(2) || !ky.is_multiple_of(2))
-                        {
+                        if !ki.is_multiple_of(2) && (!kj.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                             continue;
                         }
                         if !kj.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -1899,31 +1595,15 @@ fn build_plate_surface_fixture(
             for is in 0..k_split {
                 let mut g = [[[0u32; 3]; 3]; 3];
                 for kr in 0usize..3 {
-                    let rf = if kr == 1 {
-                        0.5 * (rf_grid[ir] + rf_grid[ir + 1])
-                    } else {
-                        rf_grid[ir + kr / 2]
-                    };
+                    let rf = if kr == 1 { 0.5 * (rf_grid[ir] + rf_grid[ir + 1]) } else { rf_grid[ir + kr / 2] };
                     for ks in 0usize..3 {
                         let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
-                        let phi_s = if is_b1 {
-                            phi_at(2 * is + ks)
-                        } else {
-                            phi_at(2 * n_phi - (2 * is + ks))
-                        };
-                        let p_in = [
-                            p_edge[0] + sf * (p_c[0] - p_edge[0]),
-                            p_edge[1] + sf * (p_c[1] - p_edge[1]),
-                        ];
+                        let phi_s = if is_b1 { phi_at(2 * is + ks) } else { phi_at(2 * n_phi - (2 * is + ks)) };
+                        let p_in = [p_edge[0] + sf * (p_c[0] - p_edge[0]), p_edge[1] + sf * (p_c[1] - p_edge[1])];
                         let p_out = tube_pt(phi_s, -r_box);
-                        let p2 = [
-                            p_in[0] + rf * (p_out[0] - p_in[0]),
-                            p_in[1] + rf * (p_out[1] - p_in[1]),
-                        ];
+                        let p2 = [p_in[0] + rf * (p_out[0] - p_in[0]), p_in[1] + rf * (p_out[1] - p_in[1])];
                         for ky in 0usize..3 {
-                            if !kr.is_multiple_of(2)
-                                && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                            {
+                            if !kr.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                 continue;
                             }
                             if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -1960,9 +1640,7 @@ fn build_plate_surface_fixture(
                     let phi = phi_at(2 * ip + kp);
                     let p2 = blend_pt(phi, xi);
                     for ky in 0usize..3 {
-                        if !kx.is_multiple_of(2)
-                            && (!kp.is_multiple_of(2) || !ky.is_multiple_of(2))
-                        {
+                        if !kx.is_multiple_of(2) && (!kp.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                             continue;
                         }
                         if !kp.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -1990,25 +1668,12 @@ fn build_plate_surface_fixture(
                     let lf = l0 + 0.5 * (kl as f64) * (l1 - l0);
                     for ks in 0usize..3 {
                         let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
-                        let phi = if is_bot {
-                            phi_at(2 * is + ks)
-                        } else {
-                            phi_at(2 * n_phi - (2 * is + ks))
-                        };
+                        let phi = if is_bot { phi_at(2 * is + ks) } else { phi_at(2 * n_phi - (2 * is + ks)) };
                         let p_in = blend_pt(phi, xi_out);
-                        let p_out = if is_bot {
-                            [u_box, sf * t]
-                        } else {
-                            [sf * u_box, t]
-                        };
-                        let p2 = [
-                            p_in[0] + lf * (p_out[0] - p_in[0]),
-                            p_in[1] + lf * (p_out[1] - p_in[1]),
-                        ];
+                        let p_out = if is_bot { [u_box, sf * t] } else { [sf * u_box, t] };
+                        let p2 = [p_in[0] + lf * (p_out[0] - p_in[0]), p_in[1] + lf * (p_out[1] - p_in[1])];
                         for ky in 0usize..3 {
-                            if !kl.is_multiple_of(2)
-                                && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                            {
+                            if !kl.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                 continue;
                             }
                             if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -2042,9 +1707,7 @@ fn build_plate_surface_fixture(
                     let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
                     let p2 = [uf, sf * t];
                     for ky in 0usize..3 {
-                        if !kf.is_multiple_of(2)
-                            && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                        {
+                        if !kf.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                             continue;
                         }
                         if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -2120,9 +1783,7 @@ fn build_plate_surface_fixture(
                         let [xi, _] = outer_sq(s_pos);
                         let p2 = tube_pt(phi, xi);
                         for ky in 0usize..3 {
-                            if !kp.is_multiple_of(2)
-                                && (!kh.is_multiple_of(2) || !ky.is_multiple_of(2))
-                            {
+                            if !kp.is_multiple_of(2) && (!kh.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                 continue;
                             }
                             if !kh.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -2130,8 +1791,7 @@ fn build_plate_surface_fixture(
                             }
                             let tf = f0 + 0.5 * (ky as f64) * (f1 - f0);
                             let y = r_box + tf * (height - r_box);
-                            g[kh][kp][ky] =
-                                intern(&mut points, &mut node_map, [p2[0], y, p2[1]]);
+                            g[kh][kp][ky] = intern(&mut points, &mut node_map, [p2[0], y, p2[1]]);
                         }
                     }
                 }
@@ -2141,12 +1801,7 @@ fn build_plate_surface_fixture(
     }
 
     let front_nodes: Vec<u32> = (0..=2 * n_phi)
-        .map(|slot| {
-            tip_map
-                .get(&(slot, 0))
-                .copied()
-                .ok_or_else(|| format!("missing front node at slot {slot}"))
-        })
+        .map(|slot| tip_map.get(&(slot, 0)).copied().ok_or_else(|| format!("missing front node at slot {slot}")))
         .collect::<Result<Vec<_>, _>>()?;
 
     let tol = 1e-9 * a.min(t);
@@ -2156,10 +1811,7 @@ fn build_plate_surface_fixture(
     let mut best_d2 = f64::INFINITY;
     for (idx, &xyz) in points.iter().enumerate() {
         let nid = (idx + 1) as u32;
-        if xyz[1].abs() <= tol
-            && !crack_face_interior.contains(&nid)
-            && !non_front_tips.contains(&nid)
-        {
+        if xyz[1].abs() <= tol && !crack_face_interior.contains(&nid) && !non_front_tips.contains(&nid) {
             sym_crack_plane.push(nid);
         }
         if xyz[0].abs() <= tol {
@@ -2234,15 +1886,8 @@ fn build_cyl_circumferential_crack(
     let mut points: Vec<[f64; 3]> = Vec::new();
     let mut node_map: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    let intern = |pts: &mut Vec<[f64; 3]>,
-                  map: &mut BTreeMap<(i64, i64, i64), u32>,
-                  xyz: [f64; 3]|
-     -> u32 {
-        let key = (
-            (xyz[0] * 1.0e7).round() as i64,
-            (xyz[1] * 1.0e7).round() as i64,
-            (xyz[2] * 1.0e7).round() as i64,
-        );
+    let intern = |pts: &mut Vec<[f64; 3]>, map: &mut BTreeMap<(i64, i64, i64), u32>, xyz: [f64; 3]| -> u32 {
+        let key = ((xyz[0] * 1.0e7).round() as i64, (xyz[1] * 1.0e7).round() as i64, (xyz[2] * 1.0e7).round() as i64);
         if let Some(&id) = map.get(&key) {
             return id;
         }
@@ -2251,12 +1896,7 @@ fn build_cyl_circumferential_crack(
         map.insert(key, id);
         id
     };
-    let intern_tip = |pts: &mut Vec<[f64; 3]>,
-                      tmap: &mut BTreeMap<(usize, usize), u32>,
-                      kz: usize,
-                      aslot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
+    let intern_tip = |pts: &mut Vec<[f64; 3]>, tmap: &mut BTreeMap<(usize, usize), u32>, kz: usize, aslot: usize, xyz: [f64; 3]| -> u32 {
         let key = (kz, aslot);
         if let Some(&id) = tmap.get(&key) {
             return id;
@@ -2302,9 +1942,7 @@ fn build_cyl_circumferential_crack(
                 for (ka, &aslot) in a_slots.iter().enumerate() {
                     for kr in 0usize..3 {
                         for kz in 0usize..3 {
-                            if !kz.is_multiple_of(2)
-                                && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2))
-                            {
+                            if !kz.is_multiple_of(2) && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2)) {
                                 continue;
                             }
                             if !ka.is_multiple_of(2) && !kr.is_multiple_of(2) {
@@ -2313,13 +1951,7 @@ fn build_cyl_circumferential_crack(
                             let rw = rw0 + 0.5 * (kz as f64) * (rw1 - rw0);
                             let kz_global = 2 * iz + kz;
                             let nid = if ir == 0 && kr == 0 {
-                                let id = intern_tip(
-                                    &mut points,
-                                    &mut tip_map,
-                                    kz_global,
-                                    aslot,
-                                    cyl_pt(0.0, 0.0, rw),
-                                );
+                                let id = intern_tip(&mut points, &mut tip_map, kz_global, aslot, cyl_pt(0.0, 0.0, rw));
                                 if aslot != 0 {
                                     non_front_tips.insert(id);
                                 }
@@ -2347,10 +1979,7 @@ fn build_cyl_circumferential_crack(
                                     let r_in = ring_radii[n_rings - 1];
                                     let p_in = [r_in * th.cos(), r_in * th.sin()];
                                     let p_out = outer_sq(0.5 * (aslot as f64));
-                                    (
-                                        p_in[0] + tf * (p_out[0] - p_in[0]),
-                                        p_in[1] + tf * (p_out[1] - p_in[1]),
-                                    )
+                                    (p_in[0] + tf * (p_out[0] - p_in[0]), p_in[1] + tf * (p_out[1] - p_in[1]))
                                 };
                                 let id = intern(&mut points, &mut node_map, cyl_pt(s_arc, y, rw));
                                 if isec == n_s - 1 && y.abs() < 1e-10 && s_arc < 0.0 {
@@ -2376,10 +2005,7 @@ fn build_cyl_circumferential_crack(
     }
 
     let dy0_cyl = r_box / (n_v as f64);
-    let mut s_left: Vec<f64> = geometric_graded_1d(r_box, arc_c, n_left, dy0_cyl)
-        .into_iter()
-        .map(|v| -v)
-        .collect();
+    let mut s_left: Vec<f64> = geometric_graded_1d(r_box, arc_c, n_left, dy0_cyl).into_iter().map(|v| -v).collect();
     s_left.reverse();
     let y_box_grid = smooth_graded_1d(0.0, r_box, n_v, 1.0, 1.0);
     let s_right = geometric_graded_1d(r_box, s_max_lig, n_lig, dy0_cyl);
@@ -2397,9 +2023,7 @@ fn build_cyl_circumferential_crack(
                         for ky in 0usize..3 {
                             let y = ys[iy] + 0.5 * (ky as f64) * (ys[iy + 1] - ys[iy]);
                             for kz in 0usize..3 {
-                                if !ks.is_multiple_of(2)
-                                    && (!ky.is_multiple_of(2) || !kz.is_multiple_of(2))
-                                {
+                                if !ks.is_multiple_of(2) && (!ky.is_multiple_of(2) || !kz.is_multiple_of(2)) {
                                     continue;
                                 }
                                 if !ky.is_multiple_of(2) && !kz.is_multiple_of(2) {
@@ -2425,8 +2049,7 @@ fn build_cyl_circumferential_crack(
                     }
                     if is_top
                         && iy + 2 == ys.len()
-                        && let Some(f) =
-                            find_hex20_face(&conn, &points, |p| (p[1] - half_len).abs() < 1e-7)
+                        && let Some(f) = find_hex20_face(&conn, &points, |p| (p[1] - half_len).abs() < 1e-7)
                     {
                         load_end_elems.push((eid, f));
                     }
@@ -2446,12 +2069,7 @@ fn build_cyl_circumferential_crack(
     push_cyl_block(&s_all, &y_top, false, true);
 
     let front_nodes: Vec<u32> = (0..=2 * n_r)
-        .map(|kz| {
-            tip_map
-                .get(&(kz, 0))
-                .copied()
-                .ok_or_else(|| format!("{name}: missing front node kz={kz}"))
-        })
+        .map(|kz| tip_map.get(&(kz, 0)).copied().ok_or_else(|| format!("{name}: missing front node kz={kz}")))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut sym_crack_plane = Vec::new();
@@ -2514,45 +2132,18 @@ fn main() -> Result<(), String> {
 
     let manifest_path = meshes_dir.join("manifest.json");
     let mut manifest: FixtureManifest = if manifest_path.exists() {
-        let raw = fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("read manifest failed: {e}"))?;
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| format!("read manifest failed: {e}"))?;
         serde_json::from_str(&raw).map_err(|e| format!("parse manifest failed: {e}"))?
     } else {
-        FixtureManifest {
-            schema_version: 1,
-            max_total_bytes: Some(26_214_400),
-            entries: Vec::new(),
-        }
+        FixtureManifest { schema_version: 1, max_total_bytes: Some(26_214_400), entries: Vec::new() }
     };
 
     let mut generated = Vec::new();
 
     // 1. Full 360-deg embedded penny & elliptical cracks (lean n_phi_q=8 + mirror)
-    let penny_upper = build_embedded_elliptical_fixture(
-        "bm01b_penny_upper_tmp",
-        "temp",
-        10.0,
-        10.0,
-        125.0,
-        125.0,
-        5,
-        6,
-        10,
-        1,
-        1,
-        1,
-        2,
-        3,
-        4,
-        1.5,
-        1.0,
-        false,
-    )?;
-    generated.push(mirror_upper_to_full_y(
-        &penny_upper,
-        "bm01b_penny_full",
-        "Full 360-deg embedded penny crack for tilted mixed-mode BM-01b",
-    )?);
+    let penny_upper =
+        build_embedded_elliptical_fixture("bm01b_penny_upper_tmp", "temp", 10.0, 10.0, 125.0, 125.0, 5, 6, 10, 1, 1, 1, 2, 3, 4, 1.5, 1.0, false)?;
+    generated.push(mirror_upper_to_full_y(&penny_upper, "bm01b_penny_full", "Full 360-deg embedded penny crack for tilted mixed-mode BM-01b")?);
 
     let ellip_upper = build_embedded_elliptical_fixture(
         "bm01b_ellip_ac05_upper_tmp",
@@ -2699,12 +2290,7 @@ fn main() -> Result<(), String> {
     let mut new_entries = Vec::new();
     for fix in &generated {
         let entry = write_gzip_fixture(&meshes_dir, fix)?;
-        println!(
-            "wrote {} ({} elems, {} bytes)",
-            entry.path,
-            fix.elements.len(),
-            entry.bytes.unwrap_or(0)
-        );
+        println!("wrote {} ({} elems, {} bytes)", entry.path, fix.elements.len(), entry.bytes.unwrap_or(0));
         new_entries.push(entry);
     }
 
@@ -2720,16 +2306,12 @@ fn main() -> Result<(), String> {
     if total_bytes > 26_214_400 {
         return Err(format!("total fixture bytes {total_bytes} exceeds 25 MiB"));
     }
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("manifest serialize failed: {e}"))?;
-    fs::write(&manifest_path, format!("{manifest_json}\n"))
-        .map_err(|e| format!("manifest write failed: {e}"))?;
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
+    fs::write(&manifest_path, format!("{manifest_json}\n")).map_err(|e| format!("manifest write failed: {e}"))?;
     println!("total fixture bytes: {total_bytes} / 26214400");
 
     if let Some(pos) = args.iter().position(|a| a == "--emit-warp3d-decks") {
-        let out_dir = args
-            .get(pos + 1)
-            .ok_or_else(|| "--emit-warp3d-decks requires <dir>".to_string())?;
+        let out_dir = args.get(pos + 1).ok_or_else(|| "--emit-warp3d-decks requires <dir>".to_string())?;
         fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
         println!("ready to emit WARP3D decks in {out_dir}");
     }

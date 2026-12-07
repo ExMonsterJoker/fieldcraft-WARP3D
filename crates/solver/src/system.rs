@@ -181,9 +181,7 @@ impl Kernel<'_> {
     pub fn initial_stress_load_points(&self, d: &Elasticity, initial: &[[f64; 6]]) -> fieldcraft_fem::Result<Vec<[f64; 3]>> {
         match self {
             Kernel::Solid(s) => s.initial_stress_load_points(d, initial),
-            Kernel::Plane(_) | Kernel::Twist(_) => {
-                Err(fieldcraft_fem::Error::NotSupported("per-Gauss-point initial stress in 2D elements".into()))
-            }
+            Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported("per-Gauss-point initial stress in 2D elements".into())),
         }
     }
 
@@ -276,19 +274,11 @@ impl Kernel<'_> {
         committed: &[f64],
     ) -> fieldcraft_fem::Result<Vec<fieldcraft_fem::snapshot::GaussPointData>> {
         match self {
-            Kernel::Solid(s) if reference.is_empty() => s.nonlinear_snapshot(
-                m,
-                u.as_chunks::<3>().0,
-                kin,
-                thermal,
-                initial_stress,
-                eigenstrain,
-                committed,
-            ),
+            Kernel::Solid(s) if reference.is_empty() => {
+                s.nonlinear_snapshot(m, u.as_chunks::<3>().0, kin, thermal, initial_stress, eigenstrain, committed)
+            }
             Kernel::Solid(_) => Err(fieldcraft_fem::Error::Invalid("reference node unknowns on a solid element".into())),
-            Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported(
-                "GaussPointSnapshot on 2D elements".into(),
-            )),
+            Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported("GaussPointSnapshot on 2D elements".into())),
         }
     }
 
@@ -305,9 +295,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) if reference.is_empty() => s.linear_snapshot(d, u, thermal, initial_stress, eigenstrain),
             Kernel::Solid(_) => Err(fieldcraft_fem::Error::Invalid("reference node unknowns on a solid element".into())),
-            Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported(
-                "GaussPointSnapshot on 2D elements".into(),
-            )),
+            Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported("GaussPointSnapshot on 2D elements".into())),
         }
     }
 

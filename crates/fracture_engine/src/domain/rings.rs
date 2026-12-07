@@ -172,12 +172,7 @@ pub fn expand_pointwise_rings(
             }
         }
 
-        plans.push(RingPlan {
-            ring,
-            elements: ring_elems.iter().copied().collect(),
-            peak_nodes: sheets[peak_idx].clone(),
-            zero_sheet_nodes,
-        });
+        plans.push(RingPlan { ring, elements: ring_elems.iter().copied().collect(), peak_nodes: sheets[peak_idx].clone(), zero_sheet_nodes });
     }
 
     // Ring max_ring + 1 exterior halo for nodal extrapolation

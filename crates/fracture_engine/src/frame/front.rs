@@ -54,45 +54,29 @@ impl CrackFront {
         symmetry: SymmetryPlane,
         box_tol_relat: f64,
     ) -> Result<Self> {
-        if closed_loop
-            && front_nodes.len() > 1
-            && front_nodes.first() == front_nodes.last()
-        {
+        if closed_loop && front_nodes.len() > 1 && front_nodes.first() == front_nodes.last() {
             front_nodes.pop();
         }
 
-        if matches!(
-            symmetry,
-            SymmetryPlane::FrontNormalX3 | SymmetryPlane::QuarterX2X3
-        ) && closed_loop
-        {
+        if matches!(symmetry, SymmetryPlane::FrontNormalX3 | SymmetryPlane::QuarterX2X3) && closed_loop {
             return Err(FractureError::DegenerateFront(
-                "closed-loop crack front cannot be combined with FrontNormalX3 or QuarterX2X3 symmetry"
-                    .to_string(),
+                "closed-loop crack front cannot be combined with FrontNormalX3 or QuarterX2X3 symmetry".to_string(),
             ));
         }
 
         let n = front_nodes.len();
         match (front_order, closed_loop) {
             (FrontOrder::Linear, false) if n < 2 => {
-                return Err(FractureError::DegenerateFront(format!(
-                    "open linear crack front requires at least 2 nodes, got {n}"
-                )));
+                return Err(FractureError::DegenerateFront(format!("open linear crack front requires at least 2 nodes, got {n}")));
             }
             (FrontOrder::Linear, true) if n < 3 => {
-                return Err(FractureError::DegenerateFront(format!(
-                    "closed linear crack front requires at least 3 nodes, got {n}"
-                )));
+                return Err(FractureError::DegenerateFront(format!("closed linear crack front requires at least 3 nodes, got {n}")));
             }
             (FrontOrder::Quadratic, false) if n < 3 || n.is_multiple_of(2) => {
-                return Err(FractureError::DegenerateFront(format!(
-                    "open quadratic crack front requires an odd node count >= 3, got {n}"
-                )));
+                return Err(FractureError::DegenerateFront(format!("open quadratic crack front requires an odd node count >= 3, got {n}")));
             }
             (FrontOrder::Quadratic, true) if n < 4 || !n.is_multiple_of(2) => {
-                return Err(FractureError::DegenerateFront(format!(
-                    "closed quadratic crack front requires an even node count >= 4, got {n}"
-                )));
+                return Err(FractureError::DegenerateFront(format!("closed quadratic crack front requires an even node count >= 4, got {n}")));
             }
             _ => {}
         }
@@ -118,11 +102,7 @@ impl CrackFront {
 
         // Coincident tip clustering (distup.f:113-201).
         let ref_dist = dist3(coords[0], coords[1]);
-        let tol_rel = if box_tol_relat > 0.0 {
-            box_tol_relat
-        } else {
-            DEFAULT_BOX_TOL_RELAT
-        };
+        let tol_rel = if box_tol_relat > 0.0 { box_tol_relat } else { DEFAULT_BOX_TOL_RELAT };
         let box_tol = tol_rel * ref_dist;
 
         let mut coincident_nodes = Vec::with_capacity(n);
@@ -134,10 +114,7 @@ impl CrackFront {
                 if snode == fnode {
                     continue;
                 }
-                if (x - x0).abs() <= box_tol
-                    && (y - y0).abs() <= box_tol
-                    && (z - z0).abs() <= box_tol
-                {
+                if (x - x0).abs() <= box_tol && (y - y0).abs() <= box_tol && (z - z0).abs() <= box_tol {
                     cluster.push(snode);
                 }
             }
@@ -149,27 +126,15 @@ impl CrackFront {
             coincident_nodes.push(cluster);
         }
 
-        let mut front = Self {
-            front_nodes,
-            closed_loop,
-            front_order,
-            coincident_nodes,
-            all_front_nodes,
-            arc_lengths: Vec::new(),
-            total_length: 0.0,
-        };
+        let mut front = Self { front_nodes, closed_loop, front_order, coincident_nodes, all_front_nodes, arc_lengths: Vec::new(), total_length: 0.0 };
 
         let (arc_lengths, total_length) = compute_arc_lengths(ctx, &front)?;
         front.arc_lengths = arc_lengths;
         front.total_length = total_length;
 
-        if matches!(
-            symmetry,
-            SymmetryPlane::CrackPlaneX2 | SymmetryPlane::QuarterX2X3
-        ) {
-            let n_norm = fem::frame::unit(crack_plane_normal).ok_or_else(|| {
-                FractureError::InvalidInput("crack_plane_normal must be non-zero".to_string())
-            })?;
+        if matches!(symmetry, SymmetryPlane::CrackPlaneX2 | SymmetryPlane::QuarterX2X3) {
+            let n_norm =
+                fem::frame::unit(crack_plane_normal).ok_or_else(|| FractureError::InvalidInput("crack_plane_normal must be non-zero".to_string()))?;
             let ref_pt = coords[0];
             let plane_tol = 1e-4 * total_length.max(1.0);
             for (idx, &pt) in coords.iter().enumerate() {
@@ -308,16 +273,8 @@ mod tests {
         for (id, xyz) in coords {
             ctx.nodes.insert(id, xyz);
         }
-        ctx.elements.insert(
-            1,
-            ElementEntry {
-                kind: ElementKind::Hex8,
-                nodes: (1..=8).collect(),
-                rule: Rule::Hex(2),
-                young: 200_000.0,
-                poisson: 0.3,
-            },
-        );
+        ctx.elements
+            .insert(1, ElementEntry { kind: ElementKind::Hex8, nodes: (1..=8).collect(), rule: Rule::Hex(2), young: 200_000.0, poisson: 0.3 });
         ctx
     }
 
@@ -350,15 +307,8 @@ mod tests {
         assert!(front.is_collinear(&ctx, 1e-6)?);
 
         // Closed loop rejects FrontNormalX3 symmetry
-        let err = CrackFront::build(
-            &ctx,
-            vec![1, 3, 5, 1],
-            true,
-            FrontOrder::Linear,
-            [0.0, 1.0, 0.0],
-            SymmetryPlane::FrontNormalX3,
-            DEFAULT_BOX_TOL_RELAT,
-        );
+        let err =
+            CrackFront::build(&ctx, vec![1, 3, 5, 1], true, FrontOrder::Linear, [0.0, 1.0, 0.0], SymmetryPlane::FrontNormalX3, DEFAULT_BOX_TOL_RELAT);
         assert!(matches!(err, Err(FractureError::DegenerateFront(_))));
         Ok(())
     }

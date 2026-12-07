@@ -10,29 +10,16 @@ use fem::snapshot::{GaussPointData, GaussPointSnapshot};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use fracture_engine::{
-    AnalyticalSnapshot, DomainSubsetCache, FaceTractionField, FieldCraftContext, FractureError,
-    InitialStateBaseline, apply_consistent_face_tractions,
+    AnalyticalSnapshot, DomainSubsetCache, FaceTractionField, FieldCraftContext, FractureError, InitialStateBaseline, apply_consistent_face_tractions,
 };
-use model::{
-    BoundaryCondition, Elastic, ElementFace, Load, Material, NonlinearStatic, Procedure, Set, Step,
-    Target,
-};
+use model::{BoundaryCondition, Elastic, ElementFace, Load, Material, NonlinearStatic, Procedure, Set, Step, Target};
 use sha2::{Digest, Sha256};
 use solver::{Limits, NonlinearOptions, solve_nonlinear_with};
 
-use crate::common::{
-    build_hex8_block, build_single_hex20_brick, load_manifest, observed_order_p, ring_spread_pct,
-    three_grid_gci, verify_sha256,
-};
+use crate::common::{build_hex8_block, build_single_hex20_brick, load_manifest, observed_order_p, ring_spread_pct, three_grid_gci, verify_sha256};
 
 fn isotropic_steel() -> Material {
-    Material {
-        elastic: Some(Elastic::Isotropic {
-            young: 210_000.0,
-            poisson: 0.3,
-        }),
-        ..Material::default()
-    }
+    Material { elastic: Some(Elastic::Isotropic { young: 210_000.0, poisson: 0.3 }), ..Material::default() }
 }
 
 fn zero_gp(xyz: [f64; 3]) -> GaussPointData {
@@ -56,11 +43,7 @@ struct CountingSnapshot<'a> {
 
 impl<'a> CountingSnapshot<'a> {
     fn new(inner: &'a dyn GaussPointSnapshot) -> Self {
-        Self {
-            inner,
-            elem_queries: RefCell::new(BTreeMap::new()),
-            node_queries: RefCell::new(BTreeMap::new()),
-        }
+        Self { inner, elem_queries: RefCell::new(BTreeMap::new()), node_queries: RefCell::new(BTreeMap::new()) }
     }
 }
 
@@ -87,14 +70,13 @@ impl GaussPointSnapshot for CountingSnapshot<'_> {
 #[test]
 fn domain_subset_cache_queries_each_element_and_node_once() {
     let (model, _) = build_hex8_block(2, 1, 1, 2.0, 1.0, 1.0, isotropic_steel());
-    let ctx = FieldCraftContext::from_model(&model, "none", &[], false)
-        .unwrap_or_else(|_| {
-            // Build directly when model has no step yet
-            let mut m = model.clone();
-            let step = Step::new("s1", Procedure::Static {});
-            m.add_step(step, None).unwrap();
-            FieldCraftContext::from_model(&m, "s1", &[], false).unwrap()
-        });
+    let ctx = FieldCraftContext::from_model(&model, "none", &[], false).unwrap_or_else(|_| {
+        // Build directly when model has no step yet
+        let mut m = model.clone();
+        let step = Step::new("s1", Procedure::Static {});
+        m.add_step(step, None).unwrap();
+        FieldCraftContext::from_model(&m, "s1", &[], false).unwrap()
+    });
 
     let snap = AnalyticalSnapshot::from_fields(&ctx, 1.0, 1, zero_gp, |xyz| xyz).unwrap();
     let counting = CountingSnapshot::new(&snap);
@@ -124,14 +106,7 @@ fn domain_subset_cache_rejects_rule_point_count_mismatch() {
     }
 
     let err = DomainSubsetCache::populate(&ctx, &[1], &bad_snap).unwrap_err();
-    assert_eq!(
-        err,
-        FractureError::RulePointCountMismatch {
-            elem_label: 1,
-            expected: 27,
-            actual: 8
-        }
-    );
+    assert_eq!(err, FractureError::RulePointCountMismatch { elem_label: 1, expected: 27, actual: 8 });
 }
 
 #[test]
@@ -142,9 +117,7 @@ fn analytical_snapshot_from_fields_interpolates_hex8_and_hex20_gps() {
     let snap8 = AnalyticalSnapshot::from_fields(&ctx8, 0.5, 1, zero_gp, |xyz| xyz).unwrap();
     let pts8 = snap8.element_gauss_points(1).unwrap();
     assert_eq!(pts8.len(), 8);
-    let centroid8 = pts8.iter().fold([0.0; 3], |acc, p| {
-        [acc[0] + p.xyz_ref[0], acc[1] + p.xyz_ref[1], acc[2] + p.xyz_ref[2]]
-    });
+    let centroid8 = pts8.iter().fold([0.0; 3], |acc, p| [acc[0] + p.xyz_ref[0], acc[1] + p.xyz_ref[1], acc[2] + p.xyz_ref[2]]);
     assert!((centroid8[0] / 8.0 - 1.0).abs() < 1e-12);
     assert!((centroid8[1] / 8.0 - 1.5).abs() < 1e-12);
     assert!((centroid8[2] / 8.0 - 2.0).abs() < 1e-12);
@@ -155,9 +128,7 @@ fn analytical_snapshot_from_fields_interpolates_hex8_and_hex20_gps() {
     let snap20 = AnalyticalSnapshot::from_fields(&ctx20, 0.5, 1, zero_gp, |xyz| xyz).unwrap();
     let pts20 = snap20.element_gauss_points(1).unwrap();
     assert_eq!(pts20.len(), 27);
-    let centroid20 = pts20.iter().fold([0.0; 3], |acc, p| {
-        [acc[0] + p.xyz_ref[0], acc[1] + p.xyz_ref[1], acc[2] + p.xyz_ref[2]]
-    });
+    let centroid20 = pts20.iter().fold([0.0; 3], |acc, p| [acc[0] + p.xyz_ref[0], acc[1] + p.xyz_ref[1], acc[2] + p.xyz_ref[2]]);
     assert!((centroid20[0] / 27.0 - 1.0).abs() < 1e-12);
     assert!((centroid20[1] / 27.0 - 1.5).abs() < 1e-12);
     assert!((centroid20[2] / 27.0 - 2.0).abs() < 1e-12);
@@ -189,10 +160,7 @@ fn initial_state_baseline_capture_and_validation() {
     let cache0 = DomainSubsetCache::populate(&ctx, &[1], &snap0).unwrap();
     assert_eq!(
         baseline.validate_against_cache(&cache0).unwrap_err(),
-        FractureError::InvalidBaselineIncrement {
-            baseline_increment: 0,
-            snapshot_increment: 0
-        }
+        FractureError::InvalidBaselineIncrement { baseline_increment: 0, snapshot_increment: 0 }
     );
 
     // Strictly later increment succeeds
@@ -234,27 +202,12 @@ fn consistent_face_tractions_quad4_and_quad8_exact_polynomial_resultants() {
 #[test]
 fn load_schedule_and_unsupported_load_paths_guard() {
     let mut m = build_hex8_block(1, 1, 1, 1.0, 1.0, 1.0, isotropic_steel()).0;
-    m.add_set(
-        "cf_face",
-        Set {
-            faces: vec![ElementFace { element: 1, face: 1 }],
-            ..Set::default()
-        },
-    )
-    .unwrap();
-    m.add_load(
-        "p_cf",
-        Load::Pressure {
-            set: "cf_face".into(),
-            magnitude: 10.0,
-        },
-    )
-    .unwrap();
+    m.add_set("cf_face", Set { faces: vec![ElementFace { element: 1, face: 1 }], ..Set::default() }).unwrap();
+    m.add_load("p_cf", Load::Pressure { set: "cf_face".into(), magnitude: 10.0 }).unwrap();
 
     // Valid per-load load_paths without step load_path
     let mut nl = NonlinearStatic::default();
-    nl.load_paths
-        .insert("p_cf".into(), vec![[0.0, 0.0], [0.5, 1.0], [1.0, 1.0]]);
+    nl.load_paths.insert("p_cf".into(), vec![[0.0, 0.0], [0.5, 1.0], [1.0, 1.0]]);
     let mut step = Step::new("s1", Procedure::NonlinearStatic(nl.clone()));
     step.loads.insert("p_cf".into());
     m.add_step(step, None).unwrap();
@@ -267,20 +220,12 @@ fn load_schedule_and_unsupported_load_paths_guard() {
     // Invalid: model-level load amplitude on a crack-face load
     m.add_amplitude(
         "amp1",
-        model::Amplitude::Tabular {
-            points: vec![
-                model::AmplitudePoint { time: 0.0, value: 0.0 },
-                model::AmplitudePoint { time: 1.0, value: 1.0 },
-            ],
-        },
+        model::Amplitude::Tabular { points: vec![model::AmplitudePoint { time: 0.0, value: 0.0 }, model::AmplitudePoint { time: 1.0, value: 1.0 }] },
     )
     .unwrap();
     m.set_load_amplitude("p_cf", Some("amp1")).unwrap();
     let err = FieldCraftContext::from_model(&m, "s1", &["p_cf"], false).unwrap_err();
-    assert!(matches!(
-        err,
-        FractureError::UnsupportedLoadSchedule { .. } | FractureError::ModelError(_)
-    ));
+    assert!(matches!(err, FractureError::UnsupportedLoadSchedule { .. } | FractureError::ModelError(_)));
 }
 
 #[test]
@@ -305,10 +250,7 @@ fn verification_helpers_and_manifest_round_trip() {
     assert!(!meshes.entries.is_empty());
     let total_mesh_bytes: u64 = meshes.entries.iter().filter_map(|e| e.bytes).sum();
     let max_bytes = meshes.max_total_bytes.unwrap_or(26_214_400);
-    assert!(
-        total_mesh_bytes <= max_bytes,
-        "mesh fixtures {total_mesh_bytes} exceed max_total_bytes {max_bytes}"
-    );
+    assert!(total_mesh_bytes <= max_bytes, "mesh fixtures {total_mesh_bytes} exceed max_total_bytes {max_bytes}");
 
     let goldens = load_manifest("crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json").unwrap();
     assert_eq!(goldens.schema_version, 1);
@@ -337,56 +279,32 @@ fn end_to_end_solver_with_consistent_face_tractions_and_cache() {
     m.add_set("fix_z0", Set { nodes: z0_nodes, ..Set::default() }).unwrap();
     m.add_boundary_condition(
         "bc_z0",
-        BoundaryCondition::Displacement {
-            target: Target::Set("fix_z0".into()),
-            values: [Some(0.0), Some(0.0), Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("fix_z0".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
     )
     .unwrap();
 
-    let mut step = Step::new(
-        "Step1",
-        Procedure::NonlinearStatic(NonlinearStatic {
-            initial_increment: 1.0,
-            max_increments: 5,
-            ..NonlinearStatic::default()
-        }),
-    );
+    let mut step =
+        Step::new("Step1", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 1.0, max_increments: 5, ..NonlinearStatic::default() }));
     step.output.clear();
     step.boundary_conditions.insert("bc_z0".into());
 
     // Apply uniform pressure p = 10.0 on top face (z = 1, face 2)
-    let token = apply_consistent_face_tractions(
-        &mut m,
-        &mut step,
-        &[ElementFace { element: 1, face: 2 }],
-        FaceTractionField::pressure(|_| 10.0),
-        "top_p",
-    )
-    .unwrap();
+    let token =
+        apply_consistent_face_tractions(&mut m, &mut step, &[ElementFace { element: 1, face: 2 }], FaceTractionField::pressure(|_| 10.0), "top_p")
+            .unwrap();
     m.add_step(step, None).unwrap();
 
-    let ctx = FieldCraftContext::from_model_with_tractions(&m, "Step1", &[], &[&token], false)
-        .unwrap();
+    let ctx = FieldCraftContext::from_model_with_tractions(&m, "Step1", &[], &[&token], false).unwrap();
 
     let mut observed_steps = 0_usize;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        let cache = DomainSubsetCache::populate(&ctx, &[1], snap)
-            .map_err(|e| solver::Error::Invalid(e.to_string()))?;
+        let cache = DomainSubsetCache::populate(&ctx, &[1], snap).map_err(|e| solver::Error::Invalid(e.to_string()))?;
         assert_eq!(cache.element_count(), 1);
         observed_steps += 1;
         Ok(())
     };
 
-    let _res = solve_nonlinear_with(
-        &m,
-        Some("Step1"),
-        &Limits::default(),
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
-    )
-    .unwrap();
+    let _res =
+        solve_nonlinear_with(&m, Some("Step1"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
     assert_eq!(observed_steps, 1);
 }

@@ -200,30 +200,18 @@ pub fn volumetric_with_initial(j2: &J2, j: f64, p0: f64, small: bool) -> Option<
         return None;
     }
     let k = j2.bulk;
-    Some(if small {
-        (k * (j - 1.0) + p0, k)
-    } else {
-        ((k * libm::log(j) + p0) / j, (k * (1.0 - libm::log(j)) - p0) / (j * j))
-    })
+    Some(if small { (k * (j - 1.0) + p0, k) } else { ((k * libm::log(j) + p0) / j, (k * (1.0 - libm::log(j)) - p0) / (j * j)) })
 }
 
 /// Seed finite-strain isotropic J2 Step-0 history once with C_p⁻¹ = exp(s⁰ / G).
 pub fn seed_finite_isotropic(j2: &J2, sigma0: &[f64; 6], history: &mut [f64]) -> Result<()> {
-    if matches!(
-        j2.flow,
-        Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. })
-    ) {
-        return Err(Error::NotSupported(
-            "initial stress seeding for finite-strain kinematic or Johnson-Cook plasticity".into(),
-        ));
+    if matches!(j2.flow, Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. })) {
+        return Err(Error::NotSupported("initial stress seeding for finite-strain kinematic or Johnson-Cook plasticity".into()));
     }
     let (s0, _) = crate::initial::split_dev_hydro(sigma0);
     let m = tensor(&s0.map(|v| v / j2.shear));
-    let (vals, q) = symmetric_eigen(&m)
-        .ok_or_else(|| Error::Degenerate("initial deviatoric stress eigendecomposition failed".into()))?;
-    let cp_inv: Mat3 = std::array::from_fn(|i| {
-        std::array::from_fn(|j| (0..3).map(|a| libm::exp(vals[a]) * q[i][a] * q[j][a]).sum())
-    });
+    let (vals, q) = symmetric_eigen(&m).ok_or_else(|| Error::Degenerate("initial deviatoric stress eigendecomposition failed".into()))?;
+    let cp_inv: Mat3 = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|a| libm::exp(vals[a]) * q[i][a] * q[j][a]).sum()));
     store_plastic_stretch(&cp_inv, history);
     Ok(())
 }
@@ -285,13 +273,7 @@ pub fn small_with_initial(
 }
 
 /// Closed-form small-strain elastic strain energy density W_{e,0} from post-return history.
-pub fn elastic_energy_small(
-    j2: &J2,
-    strain: &[f64; 6],
-    history: &[f64],
-    initial: Option<(&[f64; 6], f64)>,
-    theta: Option<f64>,
-) -> Result<f64> {
+pub fn elastic_energy_small(j2: &J2, strain: &[f64; 6], history: &[f64], initial: Option<(&[f64; 6], f64)>, theta: Option<f64>) -> Result<f64> {
     if matches!(j2.flow, Some(crate::plasticity::Flow::JohnsonCook { .. })) {
         return Err(Error::NotSupported("W_e,0 for Johnson-Cook plasticity".into()));
     }
@@ -305,10 +287,7 @@ pub fn elastic_energy_small(
     } else {
         0.0
     };
-    let norm2_s = s_el[0] * s_el[0]
-        + s_el[1] * s_el[1]
-        + s_el[2] * s_el[2]
-        + 2.0 * (s_el[3] * s_el[3] + s_el[4] * s_el[4] + s_el[5] * s_el[5]);
+    let norm2_s = s_el[0] * s_el[0] + s_el[1] * s_el[1] + s_el[2] * s_el[2] + 2.0 * (s_el[3] * s_el[3] + s_el[4] * s_el[4] + s_el[5] * s_el[5]);
     let w_dev = norm2_s / (4.0 * j2.shear);
     let tr = match theta {
         Some(th) => th - 1.0,
@@ -319,18 +298,8 @@ pub fn elastic_energy_small(
 }
 
 /// Closed-form finite-strain Hencky elastic strain energy density W_{e,0} per unit reference volume.
-pub fn elastic_energy_finite(
-    j2: &J2,
-    f: &Mat3,
-    history: &[f64],
-    p0: f64,
-    theta: Option<f64>,
-    j_theta: f64,
-) -> Result<f64> {
-    if matches!(
-        j2.flow,
-        Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. })
-    ) {
+pub fn elastic_energy_finite(j2: &J2, f: &Mat3, history: &[f64], p0: f64, theta: Option<f64>, j_theta: f64) -> Result<f64> {
+    if matches!(j2.flow, Some(crate::plasticity::Flow::Linear { kinematic: true, .. } | crate::plasticity::Flow::JohnsonCook { .. })) {
         return Err(Error::NotSupported("W_e,0 for finite-strain kinematic or Johnson-Cook plasticity".into()));
     }
     let b = mul(&mul(f, &plastic_stretch(history)), &transpose(f));

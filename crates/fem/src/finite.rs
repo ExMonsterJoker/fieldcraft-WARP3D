@@ -565,7 +565,18 @@ impl Solid<'_> {
                 let strain = heat.mechanical_strain(&small_strain(&total));
                 let j = 1.0 + strain[0] + strain[1] + strain[2];
                 let gradients = reference.to_vec();
-                out.push(PointKinematics { weight, total, f: total, j, strain, temperature: heat.temperature, gradients, x0, j_theta: 1.0, eps_thermal });
+                out.push(PointKinematics {
+                    weight,
+                    total,
+                    f: total,
+                    j,
+                    strain,
+                    temperature: heat.temperature,
+                    gradients,
+                    x0,
+                    j_theta: 1.0,
+                    eps_thermal,
+                });
                 continue;
             }
             let (inv, det) = inverse3(&total).ok_or_else(|| inverted(self.ty.kind.name(), 0.0))?;
@@ -575,7 +586,18 @@ impl Solid<'_> {
             }
             let gradients = reference.iter().map(|d| std::array::from_fn(|i| (0..3).map(|jj| d[jj] * inv[jj][i]).sum())).collect();
             let f = heat.mechanical(&total);
-            out.push(PointKinematics { weight: weight * heat.volume(), total, f, j, strain: [0.0; 6], temperature: heat.temperature, gradients, x0, j_theta: heat.volume(), eps_thermal });
+            out.push(PointKinematics {
+                weight: weight * heat.volume(),
+                total,
+                f,
+                j,
+                strain: [0.0; 6],
+                temperature: heat.temperature,
+                gradients,
+                x0,
+                j_theta: heat.volume(),
+                eps_thermal,
+            });
         }
         Ok(out)
     }
@@ -692,11 +714,10 @@ impl Solid<'_> {
         if initial_stress.is_some()
             && match m {
                 MaterialModel::NeoHookean { .. } | MaterialModel::Polynomial { .. } => true,
-                MaterialModel::Plastic(j2) => matches!(
-                    j2.flow,
-                    Some(crate::plasticity::Flow::JohnsonCook { .. })
-                ) || (kin == Kinematics::Finite
-                    && matches!(j2.flow, Some(crate::plasticity::Flow::Linear { kinematic: true, .. }))),
+                MaterialModel::Plastic(j2) => {
+                    matches!(j2.flow, Some(crate::plasticity::Flow::JohnsonCook { .. }))
+                        || (kin == Kinematics::Finite && matches!(j2.flow, Some(crate::plasticity::Flow::Linear { kinematic: true, .. })))
+                }
                 MaterialModel::StVenantKirchhoff(_) => true,
             }
         {
@@ -865,9 +886,7 @@ impl Solid<'_> {
         for (i, (p, r)) in points.iter().enumerate() {
             let h = point_history(committed, len, i);
             let w_plastic_0 = match m {
-                MaterialModel::Plastic(_) => m
-                    .plastic_work(h)
-                    .ok_or_else(|| Error::NotSupported("W_p,0 for this plastic material".into()))?,
+                MaterialModel::Plastic(_) => m.plastic_work(h).ok_or_else(|| Error::NotSupported("W_p,0 for this plastic material".into()))?,
                 MaterialModel::StVenantKirchhoff(_) => 0.0,
                 MaterialModel::NeoHookean { .. } | MaterialModel::Polynomial { .. } => {
                     return Err(Error::NotSupported(format!("GaussPointSnapshot for {} material", m.name())));
@@ -878,12 +897,9 @@ impl Solid<'_> {
             let s0_opt = initial_stress.and_then(|s| s.get(i));
             let w_elastic_0 = match kin {
                 Kinematics::Finite => m.elastic_energy_finite(&p.f, h, s0_opt, theta_opt, p.j_theta),
-                Kinematics::Small => m.elastic_energy_small(
-                    &p.strain,
-                    h,
-                    s0_opt.map(crate::initial::split_dev_hydro).as_ref().map(|(s, p0)| (s, *p0)),
-                    theta_opt,
-                ),
+                Kinematics::Small => {
+                    m.elastic_energy_small(&p.strain, h, s0_opt.map(crate::initial::split_dev_hydro).as_ref().map(|(s, p0)| (s, *p0)), theta_opt)
+                }
             }
             .ok_or_else(|| Error::NotSupported(format!("W_e,0 for {} material", m.name())))?;
             let sigma = if kin == Kinematics::Small { r.stress } else { r.stress.map(|v| v / p.j) };

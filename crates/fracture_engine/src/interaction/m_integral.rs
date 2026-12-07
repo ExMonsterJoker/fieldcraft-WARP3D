@@ -39,35 +39,23 @@ pub fn evaluate_interaction_bar(
     let mut i_vol_bar = [0.0_f64; 4];
 
     for &elem_label in &ring_plan.elements {
-        let entry = ctx.elements.get(&elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!("ring plan references missing element {elem_label}"))
-        })?;
-        let gp_slice = cache.gauss_points(elem_label).ok_or_else(|| {
-            FractureError::InvalidInput(format!(
-                "cache missing Gauss points for element {elem_label}"
-            ))
-        })?;
+        let entry =
+            ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("ring plan references missing element {elem_label}")))?;
+        let gp_slice = cache
+            .gauss_points(elem_label)
+            .ok_or_else(|| FractureError::InvalidInput(format!("cache missing Gauss points for element {elem_label}")))?;
 
         let n_nodes = entry.nodes.len();
         let mut xyz_local = Vec::with_capacity(n_nodes);
         let mut u_local = Vec::with_capacity(n_nodes);
         for &n in &entry.nodes {
             xyz_local.push(triad.point_to_local(ctx.node_coords(n)?));
-            let u_g = cache.displacement(n).ok_or_else(|| {
-                FractureError::InvalidInput(format!("cache missing displacement for node {n}"))
-            })?;
+            let u_g = cache.displacement(n).ok_or_else(|| FractureError::InvalidInput(format!("cache missing displacement for node {n}")))?;
             u_local.push(triad.vector_to_local(u_g));
         }
 
         let is_ring1 = ring1_elements.contains(&elem_label);
-        let q_elem = element_q_values(
-            entry,
-            &xyz_local,
-            ring_plan,
-            front,
-            is_ring1,
-            front_q_order,
-        );
+        let q_elem = element_q_values(entry, &xyz_local, ring_plan, front, is_ring1, front_q_order);
 
         let q_min = q_elem.iter().copied().fold(f64::INFINITY, f64::min);
         let q_max = q_elem.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -82,9 +70,7 @@ pub fn evaluate_interaction_bar(
                 ElementKind::Hex8 => hex8(pt.xi),
                 ElementKind::Hex20 => hex20(pt.xi),
                 other => {
-                    return Err(FractureError::InvalidInput(format!(
-                        "unsupported element kind {other:?}"
-                    )));
+                    return Err(FractureError::InvalidInput(format!("unsupported element kind {other:?}")));
                 }
             };
 
@@ -107,14 +93,10 @@ pub fn evaluate_interaction_bar(
             }
 
             let Some((jac_inv, det_j)) = inverse3(&jac) else {
-                return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                    format!("singular Jacobian in element {elem_label}"),
-                )));
+                return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
             };
             if det_j <= 0.0 {
-                return Err(FractureError::SnapshotError(fem::Error::Degenerate(
-                    format!("non-positive det(J)={det_j:.3e} in element {elem_label}"),
-                )));
+                return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("non-positive det(J)={det_j:.3e} in element {elem_label}"))));
             }
 
             let mut grad_u = [[0.0_f64; 3]; 3];
@@ -140,11 +122,7 @@ pub fn evaluate_interaction_bar(
             let sig = triad.voigt_stress_to_local_mat3(&gp.sigma);
             let polar = polar_coords(xyz_gp_local, curvature, front_local_segments)?;
             let (s_phi, c_phi) = polar.phi.sin_cos();
-            let dq_tilde = [
-                c_phi * dq_dx[0] + s_phi * dq_dx[2],
-                dq_dx[1],
-                -s_phi * dq_dx[0] + c_phi * dq_dx[2],
-            ];
+            let dq_tilde = [c_phi * dq_dx[0] + s_phi * dq_dx[2], dq_dx[1], -s_phi * dq_dx[0] + c_phi * dq_dx[2]];
             let sig_tilde = rotate_mat3_to_moving_triad(sig, c_phi, s_phi);
             let grad_u_tilde = rotate_mat3_to_moving_triad(grad_u, c_phi, s_phi);
 
@@ -162,44 +140,32 @@ pub fn evaluate_interaction_bar(
             };
 
             let sig_tilde_dq = [
-                sig_tilde[0][0] * dq_tilde[0]
-                    + sig_tilde[0][1] * dq_tilde[1]
-                    + sig_tilde[0][2] * dq_tilde[2],
-                sig_tilde[1][0] * dq_tilde[0]
-                    + sig_tilde[1][1] * dq_tilde[1]
-                    + sig_tilde[1][2] * dq_tilde[2],
-                sig_tilde[2][0] * dq_tilde[0]
-                    + sig_tilde[2][1] * dq_tilde[1]
-                    + sig_tilde[2][2] * dq_tilde[2],
+                sig_tilde[0][0] * dq_tilde[0] + sig_tilde[0][1] * dq_tilde[1] + sig_tilde[0][2] * dq_tilde[2],
+                sig_tilde[1][0] * dq_tilde[0] + sig_tilde[1][1] * dq_tilde[1] + sig_tilde[1][2] * dq_tilde[2],
+                sig_tilde[2][0] * dq_tilde[0] + sig_tilde[2][1] * dq_tilde[1] + sig_tilde[2][2] * dq_tilde[2],
             ];
             let w = pt.weight * det_j;
 
             for mode in ALL_AUX_MODES {
                 let aux = eval_aux_field(mode, polar.r, polar.theta, young, poisson, plane_constraint);
-                let term1 = sig_tilde_dq[0] * aux.du_dx1[0]
-                    + sig_tilde_dq[1] * aux.du_dx1[1]
-                    + sig_tilde_dq[2] * aux.du_dx1[2];
+                let term1 = sig_tilde_dq[0] * aux.du_dx1[0] + sig_tilde_dq[1] * aux.du_dx1[1] + sig_tilde_dq[2] * aux.du_dx1[2];
                 let mut term2 = 0.0_f64;
                 let mut sig_dot_eps_aux = 0.0_f64;
                 for j in 0..3 {
-                    let aux_dq_j = aux.stress[j][0] * dq_tilde[0]
-                        + aux.stress[j][1] * dq_tilde[1]
-                        + aux.stress[j][2] * dq_tilde[2];
+                    let aux_dq_j = aux.stress[j][0] * dq_tilde[0] + aux.stress[j][1] * dq_tilde[1] + aux.stress[j][2] * dq_tilde[2];
                     term2 += aux_dq_j * grad_u_tilde[j][0];
-                    for k in 0..3 {
-                        sig_dot_eps_aux += sig_tilde[j][k] * aux.strain[j][k];
+                    for (&s_jk, &e_jk) in sig_tilde[j].iter().zip(&aux.strain[j]) {
+                        sig_dot_eps_aux += s_jk * e_jk;
                     }
                 }
                 let term3 = -sig_dot_eps_aux * dq_tilde[0];
                 let term_extra = if kappa_over_h3 == 0.0 {
                     0.0
                 } else {
-                    let compat =
-                        sig_tilde[2][2] * aux.du_dx1[0] - sig_tilde[0][2] * aux.du_dx1[2];
-                    let l33_rem = aux.stress[0][2] * grad_u_tilde[0][2]
-                        + aux.stress[1][2] * grad_u_tilde[1][2]
-                        + aux.stress[2][2] * grad_u_tilde[2][2]
-                        - sig_dot_eps_aux;
+                    let compat = sig_tilde[2][2] * aux.du_dx1[0] - sig_tilde[0][2] * aux.du_dx1[2];
+                    let l33_rem =
+                        aux.stress[0][2] * grad_u_tilde[0][2] + aux.stress[1][2] * grad_u_tilde[1][2] + aux.stress[2][2] * grad_u_tilde[2][2]
+                            - sig_dot_eps_aux;
                     let div_sig_aux = (aux.stress[0][0] - aux.stress[2][2]) * grad_u_tilde[0][0]
                         + aux.stress[0][1] * grad_u_tilde[1][0]
                         + 2.0 * aux.stress[0][2] * grad_u_tilde[2][0];
@@ -230,10 +196,5 @@ pub fn evaluate_interaction_bar(
         )?
     };
 
-    Ok([
-        i_vol_bar[0] + i_face_bar[0],
-        i_vol_bar[1] + i_face_bar[1],
-        i_vol_bar[2] + i_face_bar[2],
-        i_vol_bar[3] + i_face_bar[3],
-    ])
+    Ok([i_vol_bar[0] + i_face_bar[0], i_vol_bar[1] + i_face_bar[1], i_vol_bar[2] + i_face_bar[2], i_vol_bar[3] + i_face_bar[3]])
 }

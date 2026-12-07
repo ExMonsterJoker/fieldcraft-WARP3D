@@ -56,10 +56,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn verify_positive_jacobians(nodes: &[[f64; 3]], elements: &[[u32; 20]]) -> Result<(), String> {
@@ -67,9 +64,7 @@ fn verify_positive_jacobians(nodes: &[[f64; 3]], elements: &[[u32; 20]]) -> Resu
     for (e_idx, conn) in elements.iter().enumerate() {
         let mut xyz = [[0.0_f64; 3]; 20];
         for (a, &nid) in conn.iter().enumerate() {
-            xyz[a] = *nodes
-                .get((nid as usize).saturating_sub(1))
-                .ok_or_else(|| format!("element {} references missing node {nid}", e_idx + 1))?;
+            xyz[a] = *nodes.get((nid as usize).saturating_sub(1)).ok_or_else(|| format!("element {} references missing node {nid}", e_idx + 1))?;
         }
         for (gp_idx, pt) in pts.iter().enumerate() {
             let sh = hex20(pt.xi);
@@ -81,14 +76,10 @@ fn verify_positive_jacobians(nodes: &[[f64; 3]], elements: &[[u32; 20]]) -> Resu
                     }
                 }
             }
-            let det_j = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
-                - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+            let det_j = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1]) - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
                 + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
             if !det_j.is_finite() || det_j <= 0.0 {
-                return Err(format!(
-                    "element {} GP {gp_idx} has non-positive det(J) = {det_j}",
-                    e_idx + 1
-                ));
+                return Err(format!("element {} GP {gp_idx} has non-positive det(J) = {det_j}", e_idx + 1));
             }
         }
     }
@@ -98,29 +89,17 @@ fn verify_positive_jacobians(nodes: &[[f64; 3]], elements: &[[u32; 20]]) -> Resu
 fn write_gzip_fixture(meshes_dir: &Path, fix: &CrackMeshFixture) -> Result<FixtureEntry, String> {
     let json_bytes = serde_json::to_vec(fix).map_err(|e| format!("serialize {}: {e}", fix.name))?;
     let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-    enc.write_all(&json_bytes)
-        .map_err(|e| format!("gzip write {}: {e}", fix.name))?;
-    let gz = enc
-        .finish()
-        .map_err(|e| format!("gzip finish {}: {e}", fix.name))?;
+    enc.write_all(&json_bytes).map_err(|e| format!("gzip write {}: {e}", fix.name))?;
+    let gz = enc.finish().map_err(|e| format!("gzip finish {}: {e}", fix.name))?;
     let filename = format!("{}.json.gz", fix.name);
-    fs::write(meshes_dir.join(&filename), &gz)
-        .map_err(|e| format!("write {filename} failed: {e}"))?;
-    Ok(FixtureEntry {
-        name: fix.name.clone(),
-        path: filename,
-        sha256: sha256_hex(&gz),
-        bytes: Some(gz.len() as u64),
-    })
+    fs::write(meshes_dir.join(&filename), &gz).map_err(|e| format!("write {filename} failed: {e}"))?;
+    Ok(FixtureEntry { name: fix.name.clone(), path: filename, sha256: sha256_hex(&gz), bytes: Some(gz.len() as u64) })
 }
 
 fn hex20_from_3x3x3(g: [[[u32; 3]; 3]; 3]) -> [u32; 20] {
     [
-        g[0][0][0], g[2][0][0], g[2][2][0], g[0][2][0],
-        g[0][0][2], g[2][0][2], g[2][2][2], g[0][2][2],
-        g[1][0][0], g[2][1][0], g[1][2][0], g[0][1][0],
-        g[1][0][2], g[2][1][2], g[1][2][2], g[0][1][2],
-        g[0][0][1], g[2][0][1], g[2][2][1], g[0][2][1],
+        g[0][0][0], g[2][0][0], g[2][2][0], g[0][2][0], g[0][0][2], g[2][0][2], g[2][2][2], g[0][2][2], g[1][0][0], g[2][1][0], g[1][2][0],
+        g[0][1][0], g[1][0][2], g[2][1][2], g[1][2][2], g[0][1][2], g[0][0][1], g[2][0][1], g[2][2][1], g[0][2][1],
     ]
 }
 
@@ -135,8 +114,7 @@ fn orient_hex20_positive(conn: &mut [u32; 20], points: &[[f64; 3]]) {
             }
         }
     }
-    let det_j = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
-        - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+    let det_j = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1]) - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
         + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
     if det_j < 0.0 {
         conn.swap(1, 3);
@@ -149,11 +127,7 @@ fn orient_hex20_positive(conn: &mut [u32; 20], points: &[[f64; 3]]) {
     }
 }
 
-fn find_hex20_face<F: Fn([f64; 3]) -> bool>(
-    conn: &[u32; 20],
-    points: &[[f64; 3]],
-    pred: F,
-) -> Option<u8> {
+fn find_hex20_face<F: Fn([f64; 3]) -> bool>(conn: &[u32; 20], points: &[[f64; 3]], pred: F) -> Option<u8> {
     const FACES: [[usize; 4]; 6] = [
         [0, 3, 2, 1], // 1: zeta = -1
         [4, 5, 6, 7], // 2: zeta = +1
@@ -186,10 +160,7 @@ fn smooth_graded_1d(start: f64, end: f64, n: usize, w_lin: f64, p: f64) -> Vec<f
 }
 
 fn benchmark_ring_radii(r_box: f64) -> Vec<f64> {
-    [0.042, 0.094, 0.188, 0.344, 0.583, 0.792]
-        .iter()
-        .map(|&r| r * r_box)
-        .collect()
+    [0.042, 0.094, 0.188, 0.344, 0.583, 0.792].iter().map(|&r| r * r_box).collect()
 }
 
 fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> {
@@ -224,15 +195,8 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
     let mut tip_map: BTreeMap<(usize, usize), u32> = BTreeMap::new();
 
     let scale = 1.0e9 / a.min(t).max(1.0);
-    let intern = |points: &mut Vec<[f64; 3]>,
-                  node_map: &mut BTreeMap<[i64; 3], u32>,
-                  xyz: [f64; 3]|
-     -> u32 {
-        let key = [
-            (xyz[0] * scale).round() as i64,
-            (xyz[1] * scale).round() as i64,
-            (xyz[2] * scale).round() as i64,
-        ];
+    let intern = |points: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<[i64; 3], u32>, xyz: [f64; 3]| -> u32 {
+        let key = [(xyz[0] * scale).round() as i64, (xyz[1] * scale).round() as i64, (xyz[2] * scale).round() as i64];
         if let Some(&id) = node_map.get(&key) {
             return id;
         }
@@ -242,21 +206,17 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
         id
     };
 
-    let intern_tip = |points: &mut Vec<[f64; 3]>,
-                      tip_map: &mut BTreeMap<(usize, usize), u32>,
-                      phi_slot: usize,
-                      ang_slot: usize,
-                      xyz: [f64; 3]|
-     -> u32 {
-        let key = (phi_slot, ang_slot);
-        if let Some(&id) = tip_map.get(&key) {
-            return id;
-        }
-        let id = (points.len() + 1) as u32;
-        points.push(xyz);
-        tip_map.insert(key, id);
-        id
-    };
+    let intern_tip =
+        |points: &mut Vec<[f64; 3]>, tip_map: &mut BTreeMap<(usize, usize), u32>, phi_slot: usize, ang_slot: usize, xyz: [f64; 3]| -> u32 {
+            let key = (phi_slot, ang_slot);
+            if let Some(&id) = tip_map.get(&key) {
+                return id;
+            }
+            let id = (points.len() + 1) as u32;
+            points.push(xyz);
+            tip_map.insert(key, id);
+            id
+        };
 
     let ring_radii = benchmark_ring_radii(r_box);
     let xi_grid = smooth_graded_1d(r_box, xi_out, n_blend, 1.0, 1.0);
@@ -282,11 +242,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
         let p = [c * cp, a * sp];
         let raw = [a * cp, c * sp];
         let len = raw[0].hypot(raw[1]);
-        let n = if len > 0.0 {
-            [raw[0] / len, raw[1] / len]
-        } else {
-            [1.0, 0.0]
-        };
+        let n = if len > 0.0 { [raw[0] / len, raw[1] / len] } else { [1.0, 0.0] };
         (p, n)
     };
     let tube_pt = |phi: f64, xi: f64| -> [f64; 2] {
@@ -298,10 +254,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
         let p_rad = [(c + xi) * phi.cos(), (a + xi) * phi.sin()];
         let t_b = ((xi - r_box) / (xi_out - r_box)).clamp(0.0, 1.0);
         let s = t_b * t_b * (3.0 - 2.0 * t_b);
-        [
-            p_norm[0] + s * (p_rad[0] - p_norm[0]),
-            p_norm[1] + s * (p_rad[1] - p_norm[1]),
-        ]
+        [p_norm[0] + s * (p_rad[0] - p_norm[0]), p_norm[1] + s * (p_rad[1] - p_norm[1])]
     };
     let outer_sq = |s_pos: f64| -> [f64; 2] {
         let nv = n_v as f64;
@@ -331,9 +284,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
         orient_hex20_positive(&mut conn, pts);
         let eid = (elements.len() + 1) as u32;
         elements.push(conn);
-        if is_crack_face
-            && let Some(face) = find_hex20_face(&conn, pts, |xyz| xyz[1].abs() <= tol)
-        {
+        if is_crack_face && let Some(face) = find_hex20_face(&conn, pts, |xyz| xyz[1].abs() <= tol) {
             crack_face_elems.push((eid, face));
         }
         if let Some(face) = find_hex20_face(&conn, pts, |xyz| xyz[2].abs() <= tol) {
@@ -356,9 +307,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                     let phi = phi_at(ps);
                     for (ka, &aslot) in a_slots.iter().enumerate() {
                         for kr in 0usize..3 {
-                            if !kp.is_multiple_of(2)
-                                && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2))
-                            {
+                            if !kp.is_multiple_of(2) && (!ka.is_multiple_of(2) || !kr.is_multiple_of(2)) {
                                 continue;
                             }
                             if !ka.is_multiple_of(2) && !kr.is_multiple_of(2) {
@@ -366,13 +315,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                             }
                             let nid = if ir == 0 && kr == 0 {
                                 let p = tube_pt(phi, 0.0);
-                                let id = intern_tip(
-                                    &mut points,
-                                    &mut tip_map,
-                                    ps,
-                                    aslot,
-                                    [p[0], 0.0, p[1]],
-                                );
+                                let id = intern_tip(&mut points, &mut tip_map, ps, aslot, [p[0], 0.0, p[1]]);
                                 if aslot != 0 {
                                     non_front_tips.insert(id);
                                 }
@@ -400,10 +343,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                                     let r_in = ring_radii[n_rings - 1];
                                     let p_in = [r_in * th.cos(), r_in * th.sin()];
                                     let p_out = outer_sq(0.5 * (aslot as f64));
-                                    (
-                                        p_in[0] + tf * (p_out[0] - p_in[0]),
-                                        p_in[1] + tf * (p_out[1] - p_in[1]),
-                                    )
+                                    (p_in[0] + tf * (p_out[0] - p_in[0]), p_in[1] + tf * (p_out[1] - p_in[1]))
                                 };
                                 let p = tube_pt(phi, xi);
                                 intern(&mut points, &mut node_map, [p[0], eta, p[1]])
@@ -437,11 +377,9 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
 
     let mut base_cols: Vec<[[[u32; 3]; 3]; 3]> = Vec::new();
     let mut base_is_cf: Vec<bool> = Vec::new();
-    let intern_y = |points: &mut Vec<[f64; 3]>,
-                    node_map: &mut BTreeMap<[i64; 3], u32>,
-                    p2: [f64; 2],
-                    y: f64|
-     -> u32 { intern(points, node_map, [p2[0], y, p2[1]]) };
+    let intern_y = |points: &mut Vec<[f64; 3]>, node_map: &mut BTreeMap<[i64; 3], u32>, p2: [f64; 2], y: f64| -> u32 {
+        intern(points, node_map, [p2[0], y, p2[1]])
+    };
 
     // b0
     for ii in 0..k_split {
@@ -452,17 +390,11 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                 for kj in 0usize..3 {
                     let j_f = ((2 * jj + kj) as f64) / ((2 * k_split) as f64);
                     let p2 = [
-                        i_f * (1.0 - j_f) * p10[0]
-                            + (1.0 - i_f) * j_f * p01[0]
-                            + i_f * j_f * p_c[0],
-                        i_f * (1.0 - j_f) * p10[1]
-                            + (1.0 - i_f) * j_f * p01[1]
-                            + i_f * j_f * p_c[1],
+                        i_f * (1.0 - j_f) * p10[0] + (1.0 - i_f) * j_f * p01[0] + i_f * j_f * p_c[0],
+                        i_f * (1.0 - j_f) * p10[1] + (1.0 - i_f) * j_f * p01[1] + i_f * j_f * p_c[1],
                     ];
                     for ky in 0usize..3 {
-                        if !ki.is_multiple_of(2)
-                            && (!kj.is_multiple_of(2) || !ky.is_multiple_of(2))
-                        {
+                        if !ki.is_multiple_of(2) && (!kj.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                             continue;
                         }
                         if !kj.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -488,31 +420,15 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
             for is in 0..k_split {
                 let mut g = [[[0u32; 3]; 3]; 3];
                 for kr in 0usize..3 {
-                    let rf = if kr == 1 {
-                        0.5 * (rf_grid[ir] + rf_grid[ir + 1])
-                    } else {
-                        rf_grid[ir + kr / 2]
-                    };
+                    let rf = if kr == 1 { 0.5 * (rf_grid[ir] + rf_grid[ir + 1]) } else { rf_grid[ir + kr / 2] };
                     for ks in 0usize..3 {
                         let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
-                        let phi_s = if is_b1 {
-                            phi_at(2 * is + ks)
-                        } else {
-                            phi_at(2 * n_phi - (2 * is + ks))
-                        };
-                        let p_in = [
-                            p_edge[0] + sf * (p_c[0] - p_edge[0]),
-                            p_edge[1] + sf * (p_c[1] - p_edge[1]),
-                        ];
+                        let phi_s = if is_b1 { phi_at(2 * is + ks) } else { phi_at(2 * n_phi - (2 * is + ks)) };
+                        let p_in = [p_edge[0] + sf * (p_c[0] - p_edge[0]), p_edge[1] + sf * (p_c[1] - p_edge[1])];
                         let p_out = tube_pt(phi_s, -r_box);
-                        let p2 = [
-                            p_in[0] + rf * (p_out[0] - p_in[0]),
-                            p_in[1] + rf * (p_out[1] - p_in[1]),
-                        ];
+                        let p2 = [p_in[0] + rf * (p_out[0] - p_in[0]), p_in[1] + rf * (p_out[1] - p_in[1])];
                         for ky in 0usize..3 {
-                            if !kr.is_multiple_of(2)
-                                && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                            {
+                            if !kr.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                 continue;
                             }
                             if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -549,9 +465,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                     let phi = phi_at(2 * ip + kp);
                     let p2 = blend_pt(phi, xi);
                     for ky in 0usize..3 {
-                        if !kx.is_multiple_of(2)
-                            && (!kp.is_multiple_of(2) || !ky.is_multiple_of(2))
-                        {
+                        if !kx.is_multiple_of(2) && (!kp.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                             continue;
                         }
                         if !kp.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -579,25 +493,12 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                     let lf = l0 + 0.5 * (kl as f64) * (l1 - l0);
                     for ks in 0usize..3 {
                         let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
-                        let phi = if is_bot {
-                            phi_at(2 * is + ks)
-                        } else {
-                            phi_at(2 * n_phi - (2 * is + ks))
-                        };
+                        let phi = if is_bot { phi_at(2 * is + ks) } else { phi_at(2 * n_phi - (2 * is + ks)) };
                         let p_in = blend_pt(phi, xi_out);
-                        let p_out = if is_bot {
-                            [u_box, sf * t]
-                        } else {
-                            [sf * u_box, t]
-                        };
-                        let p2 = [
-                            p_in[0] + lf * (p_out[0] - p_in[0]),
-                            p_in[1] + lf * (p_out[1] - p_in[1]),
-                        ];
+                        let p_out = if is_bot { [u_box, sf * t] } else { [sf * u_box, t] };
+                        let p2 = [p_in[0] + lf * (p_out[0] - p_in[0]), p_in[1] + lf * (p_out[1] - p_in[1])];
                         for ky in 0usize..3 {
-                            if !kl.is_multiple_of(2)
-                                && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                            {
+                            if !kl.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                 continue;
                             }
                             if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -631,9 +532,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                     let sf = ((2 * is + ks) as f64) / ((2 * k_split) as f64);
                     let p2 = [uf, sf * t];
                     for ky in 0usize..3 {
-                        if !kf.is_multiple_of(2)
-                            && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2))
-                        {
+                        if !kf.is_multiple_of(2) && (!ks.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                             continue;
                         }
                         if !ks.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -708,9 +607,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                         let [xi, _] = outer_sq(s_pos);
                         let p2 = tube_pt(phi, xi);
                         for ky in 0usize..3 {
-                            if !kp.is_multiple_of(2)
-                                && (!kh.is_multiple_of(2) || !ky.is_multiple_of(2))
-                            {
+                            if !kp.is_multiple_of(2) && (!kh.is_multiple_of(2) || !ky.is_multiple_of(2)) {
                                 continue;
                             }
                             if !kh.is_multiple_of(2) && !ky.is_multiple_of(2) {
@@ -718,8 +615,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
                             }
                             let tf = f0 + 0.5 * (ky as f64) * (f1 - f0);
                             let y = r_box + tf * (height - r_box);
-                            g[kh][kp][ky] =
-                                intern(&mut points, &mut node_map, [p2[0], y, p2[1]]);
+                            g[kh][kp][ky] = intern(&mut points, &mut node_map, [p2[0], y, p2[1]]);
                         }
                     }
                 }
@@ -729,12 +625,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
     }
 
     let front_nodes: Vec<u32> = (0..=2 * n_phi)
-        .map(|slot| {
-            tip_map
-                .get(&(slot, 0))
-                .copied()
-                .ok_or_else(|| format!("missing front node at slot {slot}"))
-        })
+        .map(|slot| tip_map.get(&(slot, 0)).copied().ok_or_else(|| format!("missing front node at slot {slot}")))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut sym_crack_plane = Vec::new();
@@ -743,11 +634,7 @@ fn build_pipe_axial_surface_crack_fixture() -> Result<CrackMeshFixture, String> 
     let mut best_d2 = f64::INFINITY;
     for (idx, &xyz) in points.iter().enumerate() {
         let nid = (idx + 1) as u32;
-        if (xyz[1].abs() <= tol
-            && !crack_face_interior.contains(&nid)
-            && !non_front_tips.contains(&nid))
-            || xyz[1] >= height - tol
-        {
+        if (xyz[1].abs() <= tol && !crack_face_interior.contains(&nid) && !non_front_tips.contains(&nid)) || xyz[1] >= height - tol {
             sym_crack_plane.push(nid);
         }
         if xyz[0].abs() <= tol {
@@ -811,22 +698,12 @@ fn emit_warp3d_ro_curve(s: &mut String, e: f64, sig0: f64, alpha: f64, n: f64, e
     let sig_max = sig0 * (eps_p_max / (alpha * eps_0)).powf(1.0 / n);
     s.push_str("stress-strain curve 1\n");
     for i in 0..=n_pts {
-        let sig = if i == 0 {
-            s_start
-        } else {
-            s_start * (sig_max / s_start).powf((i as f64) / (n_pts as f64))
-        };
-        let ep = if i == 0 {
-            0.0
-        } else {
-            alpha * eps_0 * (sig / sig0).powf(n)
-        };
+        let sig = if i == 0 { s_start } else { s_start * (sig_max / s_start).powf((i as f64) / (n_pts as f64)) };
+        let ep = if i == 0 { 0.0 } else { alpha * eps_0 * (sig / sig0).powf(n) };
         let eps_tot = sig / e + ep;
         s.push_str(&format!("  {eps_tot:.12e} {sig:.12e}\n"));
     }
-    s.push_str(&format!(
-        "material steel\n  properties mises e {e:.1} nu 0.3 yld_pt {s_start:.1} curve 1\n"
-    ));
+    s.push_str(&format!("material steel\n  properties mises e {e:.1} nu 0.3 yld_pt {s_start:.1} curve 1\n"));
 }
 
 fn emit_pipe_warp3d_deck(out_dir: &Path, name: &str, fix: &CrackMeshFixture, n_exp: f64) -> Result<(), String> {
@@ -842,15 +719,8 @@ fn emit_pipe_warp3d_deck(out_dir: &Path, name: &str, fix: &CrackMeshFixture, n_e
 
     let mut s = format!("structure {name}\n");
     emit_warp3d_ro_curve(&mut s, 200_000.0, 400.0, 1.0, n_exp, 2.0);
-    s.push_str(&format!(
-        "number of nodes {} elements {}\n",
-        fix.nodes.len(),
-        fix.elements.len()
-    ));
-    s.push_str(&format!(
-        "elements\n  1-{} type q3disop linear material steel order 2x2x2 bbar\n",
-        fix.elements.len()
-    ));
+    s.push_str(&format!("number of nodes {} elements {}\n", fix.nodes.len(), fix.elements.len()));
+    s.push_str(&format!("elements\n  1-{} type q3disop linear material steel order 2x2x2 bbar\n", fix.elements.len()));
     s.push_str("coordinates\n");
     for (i, xyz) in fix.nodes.iter().enumerate() {
         s.push_str(&format!("  {} {:.12e} {:.12e} {:.12e}\n", i + 1, xyz[0], xyz[1], xyz[2]));
@@ -913,9 +783,7 @@ fn emit_pipe_warp3d_deck(out_dir: &Path, name: &str, fix: &CrackMeshFixture, n_e
         if eval_steps.contains(&step) {
             for c_idx in 0..n_corners {
                 let f_idx = 2 * c_idx;
-                s.push_str(&format!(
-                    "domain p{step}_{c_idx}\n  symmetric\n  normal plane nx 0.0 ny 1.0 nz 0.0\n"
-                ));
+                s.push_str(&format!("domain p{step}_{c_idx}\n  symmetric\n  normal plane nx 0.0 ny 1.0 nz 0.0\n"));
                 if c_idx == 0 {
                     s.push_str("  tangent vector tx 0.0 ty 0.0 tz 1.0\n");
                     s.push_str(&format!(
@@ -953,8 +821,7 @@ fn main() -> Result<(), String> {
     let meshes_dir = root.join("crates/fracture_engine/tests/fixtures/meshes");
     let manifest_path = meshes_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path).map_err(|e| format!("read manifest failed: {e}"))?;
-    let mut manifest: FixtureManifest =
-        serde_json::from_str(&raw).map_err(|e| format!("parse manifest failed: {e}"))?;
+    let mut manifest: FixtureManifest = serde_json::from_str(&raw).map_err(|e| format!("parse manifest failed: {e}"))?;
 
     let pipe = build_pipe_axial_surface_crack_fixture()?;
     let entry = write_gzip_fixture(&meshes_dir, &pipe)?;
@@ -970,10 +837,8 @@ fn main() -> Result<(), String> {
     if total_bytes > 26_214_400 {
         return Err(format!("total fixture bytes {total_bytes} exceeds 25 MiB"));
     }
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("manifest serialize failed: {e}"))?;
-    fs::write(&manifest_path, format!("{manifest_json}\n").replace("\r\n", "\n"))
-        .map_err(|e| format!("manifest write failed: {e}"))?;
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
+    fs::write(&manifest_path, format!("{manifest_json}\n").replace("\r\n", "\n")).map_err(|e| format!("manifest write failed: {e}"))?;
     println!("total mesh fixture bytes: {total_bytes} / 26214400");
 
     if let Some(pos) = args.iter().position(|a| a == "--emit-warp3d-decks") {

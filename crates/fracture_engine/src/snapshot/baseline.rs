@@ -20,11 +20,7 @@ pub struct InitialStateBaseline {
 
 impl InitialStateBaseline {
     /// Capture a baseline directly from a `GaussPointSnapshot` over `halo_elements`.
-    pub fn capture(
-        ctx: &FractureContext,
-        halo_elements: &[u32],
-        snap: &dyn GaussPointSnapshot,
-    ) -> Result<Self> {
+    pub fn capture(ctx: &FractureContext, halo_elements: &[u32], snap: &dyn GaussPointSnapshot) -> Result<Self> {
         let cache = DomainSubsetCache::populate(ctx, halo_elements, snap)?;
         Ok(Self::capture_from_cache(&cache))
     }
@@ -36,18 +32,10 @@ impl InitialStateBaseline {
         for elem_label in cache.element_labels() {
             if let Some(pts) = cache.gauss_points(elem_label) {
                 element_gp_counts.insert(elem_label, pts.len());
-                w_plastic_0.insert(
-                    elem_label,
-                    pts.iter().map(|gp| gp.w_plastic_0).collect(),
-                );
+                w_plastic_0.insert(elem_label, pts.iter().map(|gp| gp.w_plastic_0).collect());
             }
         }
-        Self {
-            captured_increment: cache.increment(),
-            captured_load_factor: cache.load_factor(),
-            element_gp_counts,
-            w_plastic_0,
-        }
+        Self { captured_increment: cache.increment(), captured_load_factor: cache.load_factor(), element_gp_counts, w_plastic_0 }
     }
 
     /// Validate that `cache` is strictly later than this baseline and matches its element/GP layout.
@@ -60,9 +48,7 @@ impl InitialStateBaseline {
         }
         for elem_label in cache.element_labels() {
             let Some(&expected_count) = self.element_gp_counts.get(&elem_label) else {
-                return Err(FractureError::BaselineMismatch(format!(
-                    "baseline missing halo element {elem_label}"
-                )));
+                return Err(FractureError::BaselineMismatch(format!("baseline missing halo element {elem_label}")));
             };
             let actual_count = cache.gauss_points(elem_label).map_or(0, <[fem::snapshot::GaussPointData]>::len);
             if actual_count != expected_count {

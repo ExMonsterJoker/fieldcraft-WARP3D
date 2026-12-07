@@ -3,10 +3,7 @@
 use crate::domain::SmallStrainVolumeJBar;
 use crate::frame::front::SymmetryPlane;
 use crate::frame::triad::LocalTriad;
-use crate::result::{
-    InteractionOutcome, InteractionRingTerms, InteractionStationResult, PlaneConstraint,
-    RingJTerms, StationResult,
-};
+use crate::result::{InteractionOutcome, InteractionRingTerms, InteractionStationResult, PlaneConstraint, RingJTerms, StationResult};
 
 /// Symmetry multiplier applied to domain `J` (`dicmj.f` / `DOC-01`).
 ///
@@ -48,12 +45,7 @@ pub fn assemble_station_j(
     let mut rings = Vec::with_capacity(ring_numbers.len());
     let mut summary_vals = Vec::new();
 
-    for (((&ring, &vol), &j_face_bar), &a_q) in ring_numbers
-        .iter()
-        .zip(j_vol_bars)
-        .zip(j_face_bars)
-        .zip(a_qs)
-    {
+    for (((&ring, &vol), &j_face_bar), &a_q) in ring_numbers.iter().zip(j_vol_bars).zip(j_face_bars).zip(a_qs) {
         let j_mech = sym_factor * vol.j_mech_bar / a_q;
         let j_therm = sym_factor * vol.j_therm_bar / a_q;
         let j_init_or_j7_j8 = sym_factor * vol.j_init_bar / a_q;
@@ -62,29 +54,12 @@ pub fn assemble_station_j(
         if ring >= summary_ring_range.0 && ring <= summary_ring_range.1 {
             summary_vals.push(j_total);
         }
-        rings.push(RingJTerms {
-            ring,
-            j_mech,
-            j_therm,
-            j_init_or_j7_j8,
-            j_face,
-            j_total,
-            a_q,
-            symmetry_factor: sym_factor,
-        });
+        rings.push(RingJTerms { ring, j_mech, j_therm, j_init_or_j7_j8, j_face, j_total, a_q, symmetry_factor: sym_factor });
     }
 
-    let j_mean = if summary_vals.is_empty() {
-        0.0
-    } else {
-        summary_vals.iter().sum::<f64>() / (summary_vals.len() as f64)
-    };
+    let j_mean = if summary_vals.is_empty() { 0.0 } else { summary_vals.iter().sum::<f64>() / (summary_vals.len() as f64) };
 
-    let k_j = if j_mean == 0.0 {
-        0.0
-    } else {
-        j_mean.signum() * (j_mean.abs() * e_eff).sqrt()
-    };
+    let k_j = if j_mean == 0.0 { 0.0 } else { j_mean.signum() * (j_mean.abs() * e_eff).sqrt() };
 
     let ring_spread_pct = if summary_vals.len() < 2 || j_mean.abs() <= f64::EPSILON {
         None
@@ -127,10 +102,7 @@ pub fn assemble_station_interaction(
 ) -> InteractionStationResult {
     let e_eff = effective_modulus(young, poisson, plane_constraint);
     let mu = young / (2.0 * (1.0 + poisson));
-    let is_crack_plane_sym = matches!(
-        symmetry,
-        SymmetryPlane::CrackPlaneX2 | SymmetryPlane::QuarterX2X3
-    );
+    let is_crack_plane_sym = matches!(symmetry, SymmetryPlane::CrackPlaneX2 | SymmetryPlane::QuarterX2X3);
 
     let mut rings = Vec::with_capacity(ring_numbers.len());
     let mut sum_ki = 0.0_f64;
@@ -143,11 +115,7 @@ pub fn assemble_station_interaction(
     for ((&ring, i_bar), &a_q) in ring_numbers.iter().zip(i_bars).zip(a_qs) {
         let i_norm = [0, 1, 2, 3].map(|m| sym_factor * i_bar[m] / a_q);
         let k_i = 0.5 * e_eff * i_norm[0];
-        let (k_ii, k_iii) = if is_crack_plane_sym {
-            (0.0, 0.0)
-        } else {
-            (0.5 * e_eff * i_norm[1], mu * i_norm[2])
-        };
+        let (k_ii, k_iii) = if is_crack_plane_sym { (0.0, 0.0) } else { (0.5 * e_eff * i_norm[1], mu * i_norm[2]) };
         let (t_11, t_33) = match plane_constraint {
             PlaneConstraint::PlaneStrain => {
                 let t11 = (young / (1.0 - poisson * poisson)) * (i_norm[3] + poisson * e33);
@@ -166,14 +134,7 @@ pub fn assemble_station_interaction(
             count += 1;
         }
 
-        rings.push(InteractionRingTerms {
-            ring,
-            k_i,
-            k_ii,
-            k_iii,
-            t_11,
-            t_33,
-        });
+        rings.push(InteractionRingTerms { ring, k_i, k_ii, k_iii, t_11, t_33 });
     }
 
     let denom = if count == 0 { 1.0 } else { count as f64 };
@@ -183,18 +144,7 @@ pub fn assemble_station_interaction(
     let t_11 = sum_t11 / denom;
     let t_33 = sum_t33 / denom;
     let j_from_k = (k_i * k_i + k_ii * k_ii) / e_eff + (k_iii * k_iii) / (2.0 * mu);
-    let energy_consistency_rel_err = j_mean_opt
-        .filter(|j| j.abs() > f64::EPSILON)
-        .map(|j| (j_from_k - j).abs() / j.abs());
+    let energy_consistency_rel_err = j_mean_opt.filter(|j| j.abs() > f64::EPSILON).map(|j| (j_from_k - j).abs() / j.abs());
 
-    InteractionStationResult {
-        rings,
-        k_i,
-        k_ii,
-        k_iii,
-        t_11,
-        t_33,
-        j_from_k,
-        energy_consistency_rel_err,
-    }
+    InteractionStationResult { rings, k_i, k_ii, k_iii, t_11, t_33, j_from_k, energy_consistency_rel_err }
 }

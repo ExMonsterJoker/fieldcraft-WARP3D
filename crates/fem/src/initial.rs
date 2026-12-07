@@ -46,10 +46,7 @@ pub fn split_dev_hydro(sigma: &[f64; 6]) -> ([f64; 6], f64) {
 /// Validate a per-Gauss-point 6-vector slice against `expected_points` and finiteness.
 pub fn check_point_field(kind: &str, values: &[[f64; 6]], expected_points: usize) -> Result<()> {
     if values.len() != expected_points {
-        return Err(Error::Invalid(format!(
-            "{} {kind} values for a {expected_points}-point element",
-            values.len()
-        )));
+        return Err(Error::Invalid(format!("{} {kind} values for a {expected_points}-point element", values.len())));
     }
     if values.iter().flatten().any(|v| !v.is_finite()) {
         return Err(Error::Invalid(format!("{kind} values must be finite")));

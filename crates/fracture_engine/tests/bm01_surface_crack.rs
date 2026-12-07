@@ -15,21 +15,14 @@ use std::f64::consts::PI;
 
 use fem::snapshot::GaussPointSnapshot;
 use fracture_engine::{
-    AdvanceHint, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField,
-    FieldCraftContext, FractureStepResult, FrontOrder, FrontQOrder, KinematicsMode,
-    PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, StepMetadata,
-    SymmetryPlane, apply_consistent_face_tractions,
+    AdvanceHint, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, FaceTractionField, FieldCraftContext, FractureStepResult, FrontOrder,
+    FrontQOrder, KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, StepMetadata, SymmetryPlane,
+    apply_consistent_face_tractions,
 };
-use model::{
-    BoundaryCondition, Elastic, ElementFace, Material, NonlinearStatic, Procedure, Step, Symmetry,
-    Target,
-};
+use model::{BoundaryCondition, Elastic, ElementFace, Material, NonlinearStatic, Procedure, Step, Symmetry, Target};
 use solver::{Limits, NonlinearOptions, solve_nonlinear_with};
 
-use crate::common::{
-    CrackMeshFixture, Warp3dGoldenFixture, load_gzip_json_verified, load_json_verified,
-    three_grid_gci,
-};
+use crate::common::{CrackMeshFixture, Warp3dGoldenFixture, load_gzip_json_verified, load_json_verified, three_grid_gci};
 
 const E: f64 = 207_000.0;
 const NU: f64 = 0.3;
@@ -38,15 +31,7 @@ const MANIFEST_WARP3D: &str = "crates/fracture_engine/tests/fixtures/warp3d_gold
 
 /// Newman & Raju (1981) empirical SIF for semi-elliptical surface crack in plate
 /// under remote tension `s_t` and bending `s_b`.
-fn newman_raju_1981_ki(
-    a: f64,
-    c: f64,
-    t: f64,
-    width: f64,
-    phi: f64,
-    s_t: f64,
-    s_b: f64,
-) -> f64 {
+fn newman_raju_1981_ki(a: f64, c: f64, t: f64, width: f64, phi: f64, s_t: f64, s_b: f64) -> f64 {
     let ac = a / c;
     let at = a / t;
     let cw = c / width;
@@ -86,45 +71,16 @@ fn raju_newman_1979_ki90(a: f64, c: f64, f_t90: f64, s_t: f64) -> f64 {
     s_t * (PI * a / q).sqrt() * f_t90
 }
 
-fn solve_surface_crack(
-    fixture: &CrackMeshFixture,
-    s_t: f64,
-    s_b: f64,
-    max_ring: usize,
-    summary_ring_range: (usize, usize),
-) -> FractureStepResult {
-    let mat = Material {
-        elastic: Some(Elastic::Isotropic {
-            young: E,
-            poisson: NU,
-        }),
-        ..Material::default()
-    };
+fn solve_surface_crack(fixture: &CrackMeshFixture, s_t: f64, s_b: f64, max_ring: usize, summary_ring_range: (usize, usize)) -> FractureStepResult {
+    let mat = Material { elastic: Some(Elastic::Isotropic { young: E, poisson: NU }), ..Material::default() };
     let mut m = fixture.to_model(mat);
     let t = fixture.geometry["t"];
 
-    m.add_boundary_condition(
-        "sym_y",
-        BoundaryCondition::Symmetry {
-            target: Target::Set("sym_crack_plane".into()),
-            plane: Symmetry::Y,
-        },
-    )
-    .unwrap();
-    m.add_boundary_condition(
-        "sym_x",
-        BoundaryCondition::Symmetry {
-            target: Target::Set("sym_midplane".into()),
-            plane: Symmetry::X,
-        },
-    )
-    .unwrap();
+    m.add_boundary_condition("sym_y", BoundaryCondition::Symmetry { target: Target::Set("sym_crack_plane".into()), plane: Symmetry::Y }).unwrap();
+    m.add_boundary_condition("sym_x", BoundaryCondition::Symmetry { target: Target::Set("sym_midplane".into()), plane: Symmetry::X }).unwrap();
     m.add_boundary_condition(
         "fix_z",
-        BoundaryCondition::Displacement {
-            target: Target::Set("fix_rigid_z".into()),
-            values: [None, None, Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("fix_rigid_z".into()), values: [None, None, Some(0.0), None, None, None] },
     )
     .unwrap();
 
@@ -143,20 +99,10 @@ fn solve_surface_crack(
     step.boundary_conditions.insert("fix_z".into());
 
     if s_b.abs() < 1e-12 {
-        m.add_load(
-            "tension",
-            model::Load::Pressure {
-                set: "load_end".into(),
-                magnitude: -s_t,
-            },
-        )
-        .unwrap();
+        m.add_load("tension", model::Load::Pressure { set: "load_end".into(), magnitude: -s_t }).unwrap();
         step.loads.insert("tension".into());
     } else {
-        let faces: Vec<ElementFace> = fixture.face_sets["load_end"]
-            .iter()
-            .map(|&(element, face)| ElementFace { element, face })
-            .collect();
+        let faces: Vec<ElementFace> = fixture.face_sets["load_end"].iter().map(|&(element, face)| ElementFace { element, face }).collect();
         let _ = apply_consistent_face_tractions(
             &mut m,
             &mut step,
@@ -177,11 +123,7 @@ fn solve_surface_crack(
         advance_hint: AdvanceHint::AwayFromPoint([0.0, 0.0, 0.0]),
         tangent_override: None,
         curvature_mode: CurvatureMode::Auto,
-        q_profile: QProfile::PointwiseStation {
-            style: PointwiseStyle::Auto,
-            order: FrontQOrder::Linear,
-            include_midside_stations: false,
-        },
+        q_profile: QProfile::PointwiseStation { style: PointwiseStyle::Auto, order: FrontQOrder::Linear, include_midside_stations: false },
         min_ring: 1,
         max_ring,
         summary_ring_range,
@@ -196,23 +138,10 @@ fn solve_surface_crack(
 
     let mut eval_out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
-        eval_out = Some(
-            domain
-                .evaluate_j(snap, StepMetadata { step_index: 0 })
-                .map_err(|e| solver::Error::Invalid(e.to_string()))?,
-        );
+        eval_out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(
-        &m,
-        Some("Elastic"),
-        &Limits::default(),
-        NonlinearOptions {
-            initial: None,
-            observer: Some(&mut observer),
-        },
-    )
-    .unwrap();
+    solve_nonlinear_with(&m, Some("Elastic"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
     eval_out.unwrap()
 }
 
@@ -223,11 +152,7 @@ fn check_plate_case(name: &str, s_t: f64, s_b: f64) {
     let t = fix.geometry["t"];
     let w = fix.geometry["width"];
     let r_box = fix.geometry["r_box"];
-    assert!(
-        r_box < a * a / c,
-        "{name}: r_box={r_box} must be < a^2/c={}",
-        a * a / c
-    );
+    assert!(r_box < a * a / c, "{name}: r_box={r_box} must be < a^2/c={}", a * a / c);
 
     let res = solve_surface_crack(&fix, s_t, s_b, fix.n_rings, (2, fix.n_rings.min(5)));
     let at = a / t;
@@ -242,10 +167,7 @@ fn check_plate_case(name: &str, s_t: f64, s_b: f64) {
             continue;
         }
         let spread = st.ring_spread_pct.expect("ring_spread_pct");
-        assert!(
-            spread < 1.0,
-            "{name} (s_t={s_t}, s_b={s_b}) phi={phi_deg:.1} deg ring_spread={spread:.4}% >= 1.0%"
-        );
+        assert!(spread < 1.0, "{name} (s_t={s_t}, s_b={s_b}) phi={phi_deg:.1} deg ring_spread={spread:.4}% >= 1.0%");
 
         if !skip_nr81_overshoot {
             let k_nr81 = newman_raju_1981_ki(a, c, t, w, phi, s_t, s_b);
@@ -258,28 +180,18 @@ fn check_plate_case(name: &str, s_t: f64, s_b: f64) {
             );
         }
 
-        if (phi_deg - 90.0).abs() < 0.5 && s_b == 0.0
+        if (phi_deg - 90.0).abs() < 0.5
+            && s_b == 0.0
             && let Some(ft90) = raju_newman_1979_ft90(ac, at)
         {
             let k_rn79 = raju_newman_1979_ki90(a, c, ft90, s_t);
             let err_rn79 = (st.k_j - k_rn79).abs() / k_rn79;
-            assert!(
-                err_rn79 < 0.015,
-                "{name} phi=90 deg K_I={:.3} vs RN79={k_rn79:.3} (err={:.2}% >= 1.5%)",
-                st.k_j,
-                100.0 * err_rn79
-            );
+            assert!(err_rn79 < 0.015, "{name} phi=90 deg K_I={:.3} vs RN79={k_rn79:.3} (err={:.2}% >= 1.5%)", st.k_j, 100.0 * err_rn79);
         }
     }
 }
 
-fn check_plate_warp3d_golden(
-    mesh_name: &str,
-    golden_name: &str,
-    s_t: f64,
-    s_b: f64,
-    check_nr81_phi90: bool,
-) {
+fn check_plate_warp3d_golden(mesh_name: &str, golden_name: &str, s_t: f64, s_b: f64, check_nr81_phi90: bool) {
     let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, mesh_name).unwrap();
     let golden: Warp3dGoldenFixture = load_json_verified(MANIFEST_WARP3D, golden_name).unwrap();
     let a = fix.geometry["a"];
@@ -287,11 +199,7 @@ fn check_plate_warp3d_golden(
     let t = fix.geometry["t"];
     let w = fix.geometry["width"];
     let r_box = fix.geometry["r_box"];
-    assert!(
-        r_box < a * a / c,
-        "{mesh_name}: r_box={r_box} must be < a^2/c={}",
-        a * a / c
-    );
+    assert!(r_box < a * a / c, "{mesh_name}: r_box={r_box} must be < a^2/c={}", a * a / c);
 
     let res = solve_surface_crack(&fix, s_t, s_b, fix.n_rings, (2, fix.n_rings.min(5)));
     assert_eq!(res.stations.len(), golden.stations.len());
@@ -303,11 +211,7 @@ fn check_plate_warp3d_golden(
             continue;
         }
         let spread = st.ring_spread_pct.expect("ring_spread_pct");
-        assert!(
-            spread < 1.0,
-            "{mesh_name} ({s_t}, {s_b}) phi={:.1} deg ring_spread={spread:.4}% >= 1.0%",
-            g.phi_deg
-        );
+        assert!(spread < 1.0, "{mesh_name} ({s_t}, {s_b}) phi={:.1} deg ring_spread={spread:.4}% >= 1.0%", g.phi_deg);
         let rel_k = (st.k_j - g.k_i).abs() / g.k_i;
         assert!(
             rel_k < 0.005,
@@ -335,12 +239,7 @@ fn check_plate_warp3d_golden(
             {
                 let k_rn79 = raju_newman_1979_ki90(a, c, ft90, s_t);
                 let err_rn79 = (st.k_j - k_rn79).abs() / k_rn79;
-                assert!(
-                    err_rn79 < 0.015,
-                    "{mesh_name} phi=90 deg K_I={:.3} vs RN79={k_rn79:.3} (err={:.2}% >= 1.5%)",
-                    st.k_j,
-                    100.0 * err_rn79
-                );
+                assert!(err_rn79 < 0.015, "{mesh_name} phi=90 deg K_I={:.3} vs RN79={k_rn79:.3} (err={:.2}% >= 1.5%)", st.k_j, 100.0 * err_rn79);
             }
         }
     }
@@ -349,80 +248,29 @@ fn check_plate_warp3d_golden(
 #[test]
 fn bm01_core_tension_bending_and_raju_newman() {
     check_plate_case("bm01_plate_at05_ac05_gci_k3", 100.0, 0.0);
-    check_plate_warp3d_golden(
-        "bm01_plate_at05_ac05_gci_k2",
-        "bm01_plate_at05_ac05_bending",
-        0.0,
-        100.0,
-        false,
-    );
-    check_plate_warp3d_golden(
-        "bm01_plate_at02_ac02",
-        "bm01_plate_at02_ac02_tension",
-        100.0,
-        0.0,
-        true,
-    );
-    check_plate_warp3d_golden(
-        "bm01_plate_at02_ac02",
-        "bm01_plate_at02_ac02_bending",
-        0.0,
-        100.0,
-        true,
-    );
+    check_plate_warp3d_golden("bm01_plate_at05_ac05_gci_k2", "bm01_plate_at05_ac05_bending", 0.0, 100.0, false);
+    check_plate_warp3d_golden("bm01_plate_at02_ac02", "bm01_plate_at02_ac02_tension", 100.0, 0.0, true);
+    check_plate_warp3d_golden("bm01_plate_at02_ac02", "bm01_plate_at02_ac02_bending", 0.0, 100.0, true);
     check_plate_case("bm01_plate_at02_ac10", 100.0, 0.0);
-    check_plate_warp3d_golden(
-        "bm01_plate_at02_ac10",
-        "bm01_plate_at02_ac10_bending",
-        0.0,
-        100.0,
-        true,
-    );
+    check_plate_warp3d_golden("bm01_plate_at02_ac10", "bm01_plate_at02_ac10_bending", 0.0, 100.0, true);
     check_plate_case("bm01_plate_at08_ac02", 100.0, 0.0);
-    check_plate_warp3d_golden(
-        "bm01_plate_at08_ac02",
-        "bm01_plate_at08_ac02_bending",
-        100.0,
-        100.0,
-        false,
-    );
+    check_plate_warp3d_golden("bm01_plate_at08_ac02", "bm01_plate_at08_ac02_bending", 100.0, 100.0, false);
     check_plate_case("bm01_plate_at08_ac10", 100.0, 0.0);
-    check_plate_warp3d_golden(
-        "bm01_plate_at08_ac10",
-        "bm01_plate_at08_ac10_bending",
-        100.0,
-        100.0,
-        false,
-    );
+    check_plate_warp3d_golden("bm01_plate_at08_ac10", "bm01_plate_at08_ac10_bending", 100.0, 100.0, false);
 }
 
 #[test]
 fn bm01_warp3d_golden_parity() {
-    check_plate_warp3d_golden(
-        "bm01_plate_at05_ac05_gci_k2",
-        "bm01_plate_at05_ac05_tension",
-        100.0,
-        0.0,
-        true,
-    );
-    check_plate_warp3d_golden(
-        "bm01_plate_at05_ac05_gci_k2",
-        "bm01_plate_at05_ac05_bending",
-        0.0,
-        100.0,
-        false,
-    );
+    check_plate_warp3d_golden("bm01_plate_at05_ac05_gci_k2", "bm01_plate_at05_ac05_tension", 100.0, 0.0, true);
+    check_plate_warp3d_golden("bm01_plate_at05_ac05_gci_k2", "bm01_plate_at05_ac05_bending", 0.0, 100.0, false);
 }
 
 #[test]
 #[ignore = "Tier 3: 3-grid GCI at (a/t=0.5, a/c=0.5)"]
 fn bm01_three_grid_gci_at05_ac05() {
-    let k2: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01_plate_at05_ac05_gci_k2").unwrap();
-    let k3: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01_plate_at05_ac05_gci_k3").unwrap();
-    let k4: CrackMeshFixture =
-        load_gzip_json_verified(MANIFEST_MESHES, "bm01_plate_at05_ac05_gci_k4").unwrap();
+    let k2: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01_plate_at05_ac05_gci_k2").unwrap();
+    let k3: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01_plate_at05_ac05_gci_k3").unwrap();
+    let k4: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm01_plate_at05_ac05_gci_k4").unwrap();
 
     let r2 = solve_surface_crack(&k2, 100.0, 0.0, 6, (3, 6));
     let r3 = solve_surface_crack(&k3, 100.0, 0.0, 9, (4, 9));
@@ -436,9 +284,7 @@ fn bm01_three_grid_gci_at05_ac05() {
             .min_by(|s1, s2| {
                 let p1 = (s1.coords[2] / a).atan2(s1.coords[0] / c).to_degrees();
                 let p2 = (s2.coords[2] / a).atan2(s2.coords[0] / c).to_degrees();
-                (p1 - target_deg)
-                    .abs()
-                    .total_cmp(&(p2 - target_deg).abs())
+                (p1 - target_deg).abs().total_cmp(&(p2 - target_deg).abs())
             })
             .unwrap()
             .k_j
@@ -449,16 +295,8 @@ fn bm01_three_grid_gci_at05_ac05() {
         let w3 = k_at_phi(&r3, target_deg);
         let w4 = k_at_phi(&r4, target_deg);
         let gci = three_grid_gci(w4, w3, w2, 4.0 / 3.0, 1.5, 1.25).expect("GCI converged");
-        println!(
-            "BM-01 GCI at phi={target_deg:.0} deg: w2={w2:.4}, w3={w3:.4}, w4={w4:.4}, p={:.3}, GCI_fine={:.4}%",
-            gci.p,
-            100.0 * gci.gci_fine
-        );
-        assert!(
-            gci.gci_fine <= 0.003,
-            "phi={target_deg:.0} deg GCI_fine={:.4}% > 0.3%",
-            100.0 * gci.gci_fine
-        );
+        println!("BM-01 GCI at phi={target_deg:.0} deg: w2={w2:.4}, w3={w3:.4}, w4={w4:.4}, p={:.3}, GCI_fine={:.4}%", gci.p, 100.0 * gci.gci_fine);
+        assert!(gci.gci_fine <= 0.003, "phi={target_deg:.0} deg GCI_fine={:.4}% > 0.3%", 100.0 * gci.gci_fine);
     }
 }
 
@@ -467,40 +305,10 @@ fn bm01_three_grid_gci_at05_ac05() {
 fn bm01_full_parametric_matrix_tension_and_bending() {
     check_plate_case("bm01_plate_at02_ac05", 100.0, 0.0);
     check_plate_case("bm01_plate_at02_ac05", 0.0, 100.0);
-    check_plate_warp3d_golden(
-        "bm01_plate_at05_ac02",
-        "bm01_plate_at05_ac02_tension",
-        100.0,
-        0.0,
-        true,
-    );
-    check_plate_warp3d_golden(
-        "bm01_plate_at05_ac02",
-        "bm01_plate_at05_ac02_bending",
-        0.0,
-        100.0,
-        false,
-    );
+    check_plate_warp3d_golden("bm01_plate_at05_ac02", "bm01_plate_at05_ac02_tension", 100.0, 0.0, true);
+    check_plate_warp3d_golden("bm01_plate_at05_ac02", "bm01_plate_at05_ac02_bending", 0.0, 100.0, false);
     check_plate_case("bm01_plate_at05_ac10", 100.0, 0.0);
-    check_plate_warp3d_golden(
-        "bm01_plate_at05_ac10",
-        "bm01_plate_at05_ac10_bending",
-        0.0,
-        100.0,
-        false,
-    );
-    check_plate_warp3d_golden(
-        "bm01_plate_at08_ac05",
-        "bm01_plate_at08_ac05_tension",
-        100.0,
-        0.0,
-        false,
-    );
-    check_plate_warp3d_golden(
-        "bm01_plate_at08_ac05",
-        "bm01_plate_at08_ac05_bending",
-        100.0,
-        100.0,
-        false,
-    );
+    check_plate_warp3d_golden("bm01_plate_at05_ac10", "bm01_plate_at05_ac10_bending", 0.0, 100.0, false);
+    check_plate_warp3d_golden("bm01_plate_at08_ac05", "bm01_plate_at08_ac05_tension", 100.0, 0.0, false);
+    check_plate_warp3d_golden("bm01_plate_at08_ac05", "bm01_plate_at08_ac05_bending", 100.0, 100.0, false);
 }
