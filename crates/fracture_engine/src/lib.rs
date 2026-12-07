@@ -27,6 +27,7 @@ pub mod driver;
 mod assemble;
 
 pub use driver::{DomainConfig, PreparedDomain, ResidualFormulation};
+pub use fem::snapshot::GaussPointSnapshot;
 pub use frame::{
     AdvanceHint, CrackFront, CurvatureFit, CurvatureMode, DEFAULT_BOX_TOL_RELAT, FrontOrder,
     LocalTriad, SymmetryPlane,

@@ -18,6 +18,7 @@ pub mod check;
 pub mod deck;
 pub mod ffs;
 pub mod fracture;
+pub mod native_runner;
 pub mod reader;
 pub mod results;
 pub mod runner;
@@ -42,6 +43,7 @@ pub use ffs::{
     SpreadStatus, StationProfile, StationSelection, StepStationPoint, ToughnessInput, build_station_profiles, evaluate_fad_curve, evaluate_step_ffs,
     evaluate_step_ffs_detailed, evaluate_step_ffs_with_elastic, extract_material_defaults, reserve_factor,
 };
+pub use native_runner::run_native_fracture;
 pub use results::{parse_domain_integrals, read_results_dir};
 pub use runner::{Warp3dBinarySource, Warp3dBinaryStatus, find_warp3d_binary, resolve_warp3d_binary, run_warp3d, run_warp3d_with_override};
 
@@ -50,6 +52,9 @@ pub use runner::{Warp3dBinarySource, Warp3dBinaryStatus, find_warp3d_binary, res
 pub enum Warp3dError {
     #[error(transparent)]
     Model(#[from] fieldcraft_model::Error),
+
+    #[error("native solver error: {0}")]
+    NativeSolver(#[from] fieldcraft_solver::Error),
 
     #[error("WARP3D cannot express this model: {0}")]
     Unsupported(String),
