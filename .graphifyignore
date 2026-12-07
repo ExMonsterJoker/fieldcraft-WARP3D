@@ -11,8 +11,8 @@ flake.lock
 flake.nix
 
 # Optional Tier-2 cuts (uncomment if still above 25,000 nodes)
-# crates/fcm/
-# crates/explicit/
+crates/fcm/
+crates/explicit/
 
 # Tests, fixtures, and benchmarks
 crates/testkit/
