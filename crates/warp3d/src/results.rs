@@ -1526,6 +1526,7 @@ fn read_results_dir_inner(
             load_factor: 0.0,
             displacement: vec![[0.0; 3]; n_nodes],
             reaction: Vec::new(),
+            reference_points: Vec::new(),
             stress: f0_stress,
             contacts: Vec::new(),
         });
@@ -1645,6 +1646,7 @@ fn read_results_dir_inner(
                         load_factor,
                         displacement: disp.clone(),
                         reaction: sparse_rx,
+                        reference_points: Vec::new(),
                         stress: f_stress,
                         contacts: Vec::new(),
                     });

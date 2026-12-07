@@ -9,27 +9,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use fieldcraft_model::{BoundaryCondition, Load, Model, NonlinearStatic, Procedure, Resolved, Step, Target};
 use fieldcraft_solver::{Limits, NonlinearOptions, solve_nonlinear_with};
 use fracture_engine::{
-    AdvanceHint, DomainConfig, FieldCraftContext, FractureError, FractureStepResult, FrontOrder, FrontQOrder, GaussPointSnapshot,
-    InteractionOutcome, KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, StepMetadata, SymmetryPlane,
+    AdvanceHint, DomainConfig, FieldCraftContext, FractureError, FractureStepResult, FrontOrder, FrontQOrder, GaussPointSnapshot, InteractionOutcome,
+    KinematicsMode, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, StepMetadata, SymmetryPlane,
 };
 
 use crate::fracture::{order_crack_front, resolve_crack_normal_and_symmetry};
 use crate::results::MIN_J_DENOM;
-use crate::{CrackFrontSpec, CrackFunctionType, DomainIntegralResult, InteractionStressState, MAX_RINGS_PER_DOMAIN, Result, RingIntegral, Warp3dError, Warp3dSolution};
+use crate::{
+    CrackFrontSpec, CrackFunctionType, DomainIntegralResult, InteractionStressState, MAX_RINGS_PER_DOMAIN, Result, RingIntegral, Warp3dError,
+    Warp3dSolution,
+};
 
 const STEP1_ELASTIC_PEEQ_TOL: f64 = 1.0e-12; // unit-factors: dimensionless plastic strain zero threshold
 
 /// Solve `step` using FieldCraft's native nonlinear solver and `fracture_engine` domain integrals.
-pub fn run_native_fracture(
-    model: &Model,
-    step: &str,
-    crack: Option<&CrackFrontSpec>,
-    limits: &Limits,
-) -> Result<Warp3dSolution> {
+pub fn run_native_fracture(model: &Model, step: &str, crack: Option<&CrackFrontSpec>, limits: &Limits) -> Result<Warp3dSolution> {
     let resolved = model.resolve()?;
-    let orig_step = model
-        .step(step)
-        .ok_or_else(|| Warp3dError::Unsupported(format!("step `{step}` does not exist")))?;
+    let orig_step = model.step(step).ok_or_else(|| Warp3dError::Unsupported(format!("step `{step}` does not exist")))?;
 
     let (solve_model_owned, is_static_step, kinematics, final_target_lambda) = match &orig_step.procedure {
         Procedure::Static {} => {
@@ -62,9 +58,7 @@ pub fn run_native_fracture(
 
     let solve_model = solve_model_owned.as_ref().unwrap_or(model);
     let solve_resolved = if solve_model_owned.is_some() { solve_model.resolve()? } else { resolved };
-    let solve_step = solve_model
-        .step(step)
-        .ok_or_else(|| Warp3dError::Unsupported(format!("step `{step}` missing after preparation")))?;
+    let solve_step = solve_model.step(step).ok_or_else(|| Warp3dError::Unsupported(format!("step `{step}` missing after preparation")))?;
 
     let prepared = if let Some(spec) = crack {
         Some(prepare_domain(solve_model, &solve_resolved, solve_step, spec, kinematics, !is_static_step)?)
@@ -131,24 +125,11 @@ pub fn run_native_fracture(
             }
         };
 
-        map_step_result(
-            &step_res,
-            prep,
-            function_type,
-            interaction_stress_state,
-            &mut fracture,
-            &mut warnings,
-            &mut warned_inapplicable,
-        );
+        map_step_result(&step_res, prep, function_type, interaction_stress_state, &mut fracture, &mut warnings, &mut warned_inapplicable);
         Ok(())
     };
 
-    let solve_res = solve_nonlinear_with(
-        solve_model,
-        Some(step),
-        limits,
-        NonlinearOptions { initial: None, observer: Some(&mut observer) },
-    );
+    let solve_res = solve_nonlinear_with(solve_model, Some(step), limits, NonlinearOptions { initial: None, observer: Some(&mut observer) });
 
     if let Some(err) = observer_err {
         return Err(err);
@@ -159,15 +140,7 @@ pub fn run_native_fracture(
         static_result.nonlinear = None;
     }
 
-    Ok(Warp3dSolution {
-        static_result,
-        fracture,
-        step_numbers,
-        domains_truncated: false,
-        step1_is_elastic,
-        warnings,
-        stdout_log: String::new(),
-    })
+    Ok(Warp3dSolution { static_result, fracture, step_numbers, domains_truncated: false, step1_is_elastic, warnings, stdout_log: String::new() })
 }
 
 struct PreparedNativeDomain {
@@ -189,10 +162,7 @@ fn prepare_domain(
         return Err(Warp3dError::Unsupported("crack front `interaction_stress_state` requires `interaction_integral: true`".into()));
     }
 
-    let rset = resolved
-        .sets
-        .get(&spec.set)
-        .ok_or_else(|| Warp3dError::Unsupported(format!("crack front node set `{}` not found", spec.set)))?;
+    let rset = resolved.sets.get(&spec.set).ok_or_else(|| Warp3dError::Unsupported(format!("crack front node set `{}` not found", spec.set)))?;
     let ordered = order_crack_front(model, &spec.set, &rset.nodes)?;
     let (normal, symmetric) = resolve_crack_normal_and_symmetry(model, resolved, step, spec, &ordered.corners)?;
 
@@ -224,15 +194,11 @@ fn prepare_domain(
         None => crate::DEFAULT_ELASTIC_DOMAIN_RINGS.1,
     };
     if !(2..=MAX_RINGS_PER_DOMAIN).contains(&max_ring) {
-        return Err(Warp3dError::Unsupported(format!(
-            "native_fracture domain `rings` must be in 2..={MAX_RINGS_PER_DOMAIN}, got {max_ring}"
-        )));
+        return Err(Warp3dError::Unsupported(format!("native_fracture domain `rings` must be in 2..={MAX_RINGS_PER_DOMAIN}, got {max_ring}")));
     }
     let min_ring = spec.ring_start.unwrap_or(1);
     if !(1..=max_ring).contains(&min_ring) {
-        return Err(Warp3dError::Unsupported(format!(
-            "crack front domain `ring_start` ({min_ring}) must be in 1..={max_ring}"
-        )));
+        return Err(Warp3dError::Unsupported(format!("crack front domain `ring_start` ({min_ring}) must be in 1..={max_ring}")));
     }
     let summary_ring_range = if min_ring == 1 && max_ring >= 2 { (2, max_ring) } else { (min_ring, max_ring) };
 
@@ -250,7 +216,7 @@ fn prepare_domain(
         InteractionStressState::PlaneStress => PlaneConstraint::PlaneStress,
     };
 
-    let hints = infer_advance_hints(model, resolved, step, &ordered.corners, ordered.is_closed, normal)?;
+    let hints = infer_advance_hints(model, resolved, step, &ordered.corners, &front_nodes, ordered.is_closed, normal)?;
     let advance_hint = match q_profile {
         QProfile::UniformFrontAdvance => AdvanceHint::Direction(hints.first().copied().unwrap_or([1.0, 0.0, 0.0])),
         QProfile::PointwiseStation { .. } => AdvanceHint::PerStation(hints),
@@ -280,12 +246,7 @@ fn prepare_domain(
     let domain = PreparedDomain::new(&ctx, config).map_err(fracture_to_warp3d)?;
     let young = domain.young();
     let poisson = domain.poisson();
-    Ok(PreparedNativeDomain {
-        domain,
-        ordered_corners: ordered.corners,
-        young,
-        poisson,
-    })
+    Ok(PreparedNativeDomain { domain, ordered_corners: ordered.corners, young, poisson })
 }
 
 fn topological_ring_depth(model: &Model, front_nodes: &[u32], max_depth: usize) -> usize {
@@ -325,10 +286,11 @@ fn infer_advance_hints(
     resolved: &Resolved,
     step: &Step,
     corners: &[u32],
+    all_front: &[u32],
     is_closed: bool,
     normal: [f64; 3],
 ) -> Result<Vec<[f64; 3]>> {
-    let front_set: BTreeSet<u32> = corners.iter().copied().collect();
+    let front_set: BTreeSet<u32> = all_front.iter().copied().collect();
     let mut sym_nodes = BTreeSet::new();
     for bc_name in &step.boundary_conditions {
         let Some(BoundaryCondition::Symmetry { target: Target::Set(bc_set), plane }) = model.boundary_condition(bc_name) else {
@@ -338,7 +300,7 @@ fn infer_advance_hints(
         let dot_n = (p_norm[0] * normal[0] + p_norm[1] * normal[1] + p_norm[2] * normal[2]).abs();
         if dot_n > 0.99
             && let Some(rset) = resolved.sets.get(bc_set)
-            && corners.iter().all(|c| rset.nodes.contains(c))
+            && corners.iter().any(|c| rset.nodes.contains(c))
         {
             sym_nodes.extend(rset.nodes.iter().copied());
         }
@@ -361,10 +323,7 @@ fn infer_advance_hints(
 
     let mut hints = Vec::with_capacity(corners.len());
     for &c in corners {
-        let p = model
-            .node(c)
-            .ok_or_else(|| Warp3dError::Unsupported(format!("crack front node {c} missing")))?
-            .xyz;
+        let p = model.node(c).ok_or_else(|| Warp3dError::Unsupported(format!("crack front node {c} missing")))?.xyz;
 
         let mut dir = [0.0_f64; 3];
         if !sym_nodes.is_empty() {
@@ -372,12 +331,23 @@ fn infer_advance_hints(
                 if !elem.nodes.contains(&c) {
                     continue;
                 }
-                for &nid in &elem.nodes {
-                    if !front_set.contains(&nid) && sym_nodes.contains(&nid)
-                        && let Some(q) = model.node(nid)
-                    {
-                        for k in 0..3 {
-                            dir[k] += q.xyz[k] - p[k];
+                for edge in elem.kind.edges() {
+                    let edge_nodes: Vec<u32> = edge.iter().filter_map(|&idx| elem.nodes.get(idx).copied()).collect();
+                    if !edge_nodes.contains(&c) {
+                        continue;
+                    }
+                    for nid in edge_nodes {
+                        if nid != c
+                            && !front_set.contains(&nid)
+                            && sym_nodes.contains(&nid)
+                            && let Some(q) = model.node(nid)
+                        {
+                            let v = [q.xyz[0] - p[0], q.xyz[1] - p[1], q.xyz[2] - p[2]];
+                            if let Some(u) = normalize_nonzero(project_onto_plane(v, normal)) {
+                                for k in 0..3 {
+                                    dir[k] += u[k];
+                                }
+                            }
                         }
                     }
                 }
@@ -436,11 +406,7 @@ fn project_onto_plane(v: [f64; 3], normal: [f64; 3]) -> [f64; 3] {
 
 fn normalize_nonzero(v: [f64; 3]) -> Option<[f64; 3]> {
     let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if norm.is_finite() && norm > 1.0e-12 {
-        Some([v[0] / norm, v[1] / norm, v[2] / norm])
-    } else {
-        None
-    }
+    if norm.is_finite() && norm > 1.0e-12 { Some([v[0] / norm, v[1] / norm, v[2] / norm]) } else { None }
 }
 
 fn detect_crack_face_loads(model: &Model, resolved: &Resolved, step: &Step, corners: &[u32], normal: [f64; 3]) -> Vec<String> {
@@ -528,20 +494,10 @@ fn map_step_result(
         let j_max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let (j_min, j_max) = if j_min.is_finite() && j_max.is_finite() { (j_min, j_max) } else { (st.j_mean, st.j_mean) };
 
-        let ring_spread = st
-            .ring_spread_pct
-            .map(|pct| pct / 100.0)
-            .unwrap_or_else(|| (j_max - j_min).abs() / st.j_mean.abs().max(MIN_J_DENOM));
+        let ring_spread = st.ring_spread_pct.map(|pct| pct / 100.0).unwrap_or_else(|| (j_max - j_min).abs() / st.j_mean.abs().max(MIN_J_DENOM));
 
         let (k_i_mean, k_ii_mean, k_iii_mean, t_11_mean, t_33_mean, int_state) = match &st.interaction {
-            InteractionOutcome::Computed(ir) => (
-                Some(ir.k_i),
-                Some(ir.k_ii),
-                Some(ir.k_iii),
-                Some(ir.t_11),
-                Some(ir.t_33),
-                stress_state,
-            ),
+            InteractionOutcome::Computed(ir) => (Some(ir.k_i), Some(ir.k_ii), Some(ir.k_iii), Some(ir.t_11), Some(ir.t_33), stress_state),
             InteractionOutcome::Inapplicable(diag) => {
                 if !*warned_inapplicable {
                     *warned_inapplicable = true;
@@ -591,11 +547,7 @@ fn map_step_result(
 }
 
 fn signed_sqrt_je(j: f64, e_eff: f64) -> f64 {
-    if j == 0.0 || !j.is_finite() || !e_eff.is_finite() || e_eff <= 0.0 {
-        0.0
-    } else {
-        j.signum() * (j.abs() * e_eff).sqrt()
-    }
+    if j == 0.0 || !j.is_finite() || !e_eff.is_finite() || e_eff <= 0.0 { 0.0 } else { j.signum() * (j.abs() * e_eff).sqrt() }
 }
 
 fn fracture_to_warp3d(err: FractureError) -> Warp3dError {

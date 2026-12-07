@@ -498,6 +498,7 @@ pub(crate) fn build_model(
                 material: fc_mat,
                 kind: SectionKind::Solid {},
                 formulation: Formulation { integration, ..Formulation::default() },
+                reference_point: None,
             },
         )?;
     }

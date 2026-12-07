@@ -82,6 +82,7 @@ pub fn crack_mesh_to_model(mesh: &CrackMesh, template: CrackTemplate, mat: Mater
                 material: "Steel".into(),
                 kind: SectionKind::Solid {},
                 formulation: Formulation { integration: Integration::Reduced, ..Default::default() },
+                reference_point: None,
             },
         )
         .unwrap();
