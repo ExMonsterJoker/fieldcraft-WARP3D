@@ -1231,9 +1231,78 @@ pub fn evaluate_step_ffs_detailed(
     evaluate_step_ffs_with_elastic(model, static_result, domains, step_numbers, domains_truncated, req, None)
 }
 
+fn resolve_paired_elastic_je(
+    model: &Model,
+    eref: &ElasticReference<'_>,
+    req: &FfsRequest,
+    elastic_override: Option<(f64, f64)>,
+    matched_steps: &[MatchedStep],
+    profiles_by_step: &BTreeMap<usize, Vec<&StationProfile>>,
+    diags: &mut Vec<FfsDiagnostic>,
+) -> std::result::Result<(BTreeMap<String, f64>, f64), FfsError> {
+    if !eref.load_scale.is_finite() || eref.load_scale <= 0.0 {
+        return Err(FfsError::param("fad/elastic_load_scale", "`elastic_load_scale` must be a positive finite number"));
+    }
+    if eref.domains.is_empty() {
+        return Err(FfsError::param("fad/elastic_step", "paired elastic step contains no fracture domain results"));
+    }
+    let distinct_e_steps: BTreeSet<usize> = eref.domains.iter().map(|d| d.step).collect();
+    if distinct_e_steps.len() > 1 {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.step_frame_mismatch",
+            "paired linear static elastic step contains multiple WARP3D domain steps; selecting step 1",
+        );
+    }
+    let Some(&e_warp_step) = (if distinct_e_steps.contains(&1) { distinct_e_steps.get(&1) } else { distinct_e_steps.first() }) else {
+        return Err(FfsError::param("fad/elastic_step", "paired elastic step contains no fracture domain results"));
+    };
+    let e_step_domains: Vec<DomainIntegralResult> = eref.domains.iter().filter(|d| d.step == e_warp_step).cloned().collect();
+    let (e_profiles, _, _, _) = build_station_profiles(model, &e_step_domains, req.ring_exclusion, elastic_override);
+    let mut e_by_dom: BTreeMap<String, &StationProfile> = BTreeMap::new();
+    for ep in &e_profiles {
+        if e_by_dom.insert(ep.domain_id.clone(), ep).is_some() {
+            return Err(FfsError::param("fad/elastic_step", format!("paired elastic step contains duplicate domain `{}`", ep.domain_id)));
+        }
+    }
+    let mut j_ref_by_domain = BTreeMap::new();
+    for ms in matched_steps {
+        let step_profs = profiles_by_step.get(&ms.warp_step).map(Vec::as_slice).unwrap_or(&[]);
+        if step_profs.len() != e_by_dom.len() {
+            return Err(FfsError::param(
+                "fad/elastic_step",
+                format!(
+                    "paired elastic step has {} crack-front station(s), whereas step `{}` increment {} has {}",
+                    e_by_dom.len(),
+                    req.step,
+                    ms.warp_step,
+                    step_profs.len()
+                ),
+            ));
+        }
+        for prof in step_profs {
+            let Some(e_prof) = e_by_dom.get(&prof.domain_id) else {
+                return Err(FfsError::param(
+                    "fad/elastic_step",
+                    format!("crack-front domain `{}` is missing from paired elastic step", prof.domain_id),
+                ));
+            };
+            if e_prof.front_nodes != prof.front_nodes {
+                return Err(FfsError::param(
+                    "fad/elastic_step",
+                    format!("crack-front node topology mismatch on domain `{}` between paired elastic and EPFM steps", prof.domain_id),
+                ));
+            }
+            j_ref_by_domain.entry(prof.domain_id.clone()).or_insert(e_prof.j_mean);
+        }
+    }
+    Ok((j_ref_by_domain, eref.load_scale))
+}
+
 /// Evaluate complete crack-front fracture profiles and optional API 579 Option 1 / Option 2 /
 /// Option 3 FAD assessment on SI inputs, with an optional paired linear-elastic reference step
-/// (`elastic_ref`) for Option 3 Mode A.
+/// (`elastic_ref`) for Option 3 Mode A (or Option 1 / Option 2 elastic $J_e$ scaling).
 pub fn evaluate_step_ffs_with_elastic(
     model: &Model,
     static_result: &StaticResult,
@@ -1325,23 +1394,21 @@ pub fn evaluate_step_ffs_with_elastic(
                     format!("step `{}` has frames 0 to {}; there is no frame {frame_idx}", req.step, hist.frames.len().saturating_sub(1)),
                 ));
             }
+            let converged_incs: Vec<_> = hist.increments.iter().filter(|inc| inc.converged).collect();
             for &dom_step in &distinct_domain_steps {
                 let pos = if !step_numbers.is_empty() {
                     step_numbers.iter().position(|&s| s == dom_step)
-                } else if hist.frames.len() >= 2 && hist.increments.len() + 1 == hist.frames.len() {
-                    dom_step.checked_sub(1).filter(|&p| p < hist.increments.len())
+                } else if hist.frames.len() >= 2 && converged_incs.len() + 1 == hist.frames.len() {
+                    dom_step.checked_sub(1).filter(|&p| p < converged_incs.len())
                 } else {
                     None
                 };
                 if let Some(p) = pos {
                     let frame_idx = p + 1;
-                    let load_factor = hist
-                        .increments
-                        .get(p)
-                        .map(|inc| inc.load_factor)
-                        .or_else(|| hist.frames.get(frame_idx).map(|f| f.load_factor))
-                        .unwrap_or(1.0);
-                    let increment = hist.increments.get(p).map_or(p + 1, |inc| inc.number);
+                    let conv_inc = converged_incs.get(p).copied();
+                    let load_factor =
+                        hist.frames.get(frame_idx).map(|f| f.load_factor).or_else(|| conv_inc.map(|inc| inc.load_factor)).unwrap_or(1.0);
+                    let increment = conv_inc.map_or(p + 1, |inc| inc.number);
                     let frame_index = (frame_idx < hist.frames.len()).then_some(frame_idx);
                     matched_steps.push(MatchedStep { warp_step: dom_step, frame_index, increment, load_factor });
                 } else {
@@ -1711,8 +1778,8 @@ pub fn evaluate_step_ffs_with_elastic(
                     "Option 3 FAD requires `kr_source: \"elastic_je\"` (or `\"auto\"`) so K_r = sqrt(E' J_e) / K_mat preserves K_r <= sqrt(J_e / J_ep) <=> J_ep <= J_mat",
                 ));
             }
-        } else if fad.kr_source == KrSource::ElasticJe {
-            return Err(FfsError::param("fad/kr_source", "`elastic_je` is only supported with `option: \"option3\"`"));
+        } else if fad.kr_source == KrSource::ElasticJe && elastic_ref.is_none() {
+            return Err(FfsError::param("fad/kr_source", "`elastic_je` requires a paired `fad/elastic_step` (or `option: \"option3\"`)"));
         }
 
         if fad.option != FadOption::Option3 && fad.kr_source == KrSource::LinearScaledStep1Ki && !can_linear_scale_step1 {
@@ -1727,7 +1794,9 @@ pub fn evaluate_step_ffs_with_elastic(
         } else {
             match fad.kr_source {
                 KrSource::Auto => {
-                    if !has_plasticity {
+                    if elastic_ref.is_some() {
+                        KrSource::ElasticJe
+                    } else if !has_plasticity {
                         KrSource::ElasticKi
                     } else if can_linear_scale_step1 {
                         KrSource::LinearScaledStep1Ki
@@ -1932,64 +2001,9 @@ pub fn evaluate_step_ffs_with_elastic(
             }
 
             let elastic_source = if let Some(eref) = elastic_ref {
-                if !eref.load_scale.is_finite() || eref.load_scale <= 0.0 {
-                    return Err(FfsError::param("fad/elastic_load_scale", "`elastic_load_scale` must be a positive finite number"));
-                }
-                if eref.domains.is_empty() {
-                    return Err(FfsError::param("fad/elastic_step", "paired elastic step contains no fracture domain results"));
-                }
-                let distinct_e_steps: BTreeSet<usize> = eref.domains.iter().map(|d| d.step).collect();
-                if distinct_e_steps.len() > 1 {
-                    push_diag(
-                        &mut diags,
-                        DiagnosticSeverity::Warning,
-                        "ffs.step_frame_mismatch",
-                        "paired linear static elastic step contains multiple WARP3D domain steps; selecting step 1",
-                    );
-                }
-                let Some(&e_warp_step) = (if distinct_e_steps.contains(&1) { distinct_e_steps.get(&1) } else { distinct_e_steps.first() }) else {
-                    return Err(FfsError::param("fad/elastic_step", "paired elastic step contains no fracture domain results"));
-                };
-                let e_step_domains: Vec<DomainIntegralResult> = eref.domains.iter().filter(|d| d.step == e_warp_step).cloned().collect();
-                let (e_profiles, _, _, _) = build_station_profiles(model, &e_step_domains, req.ring_exclusion, elastic_override);
-                let mut e_by_dom: BTreeMap<String, &StationProfile> = BTreeMap::new();
-                for ep in &e_profiles {
-                    if e_by_dom.insert(ep.domain_id.clone(), ep).is_some() {
-                        return Err(FfsError::param("fad/elastic_step", format!("paired elastic step contains duplicate domain `{}`", ep.domain_id)));
-                    }
-                }
-                let mut j_ref_by_domain = BTreeMap::new();
-                for ms in &matched_steps {
-                    let step_profs = profiles_by_step.get(&ms.warp_step).map(Vec::as_slice).unwrap_or(&[]);
-                    if step_profs.len() != e_by_dom.len() {
-                        return Err(FfsError::param(
-                            "fad/elastic_step",
-                            format!(
-                                "paired elastic step has {} crack-front station(s), whereas step `{}` increment {} has {}",
-                                e_by_dom.len(),
-                                req.step,
-                                ms.warp_step,
-                                step_profs.len()
-                            ),
-                        ));
-                    }
-                    for prof in step_profs {
-                        let Some(e_prof) = e_by_dom.get(&prof.domain_id) else {
-                            return Err(FfsError::param(
-                                "fad/elastic_step",
-                                format!("crack-front domain `{}` is missing from paired elastic step", prof.domain_id),
-                            ));
-                        };
-                        if e_prof.front_nodes != prof.front_nodes {
-                            return Err(FfsError::param(
-                                "fad/elastic_step",
-                                format!("crack-front node topology mismatch on domain `{}` between paired elastic and EPFM steps", prof.domain_id),
-                            ));
-                        }
-                        j_ref_by_domain.entry(prof.domain_id.clone()).or_insert(e_prof.j_mean);
-                    }
-                }
-                ElasticJSource::Paired { j_ref_by_domain, load_scale: eref.load_scale }
+                let (j_ref_by_domain, load_scale) =
+                    resolve_paired_elastic_je(model, &eref, req, elastic_override, &matched_steps, &profiles_by_step, &mut diags)?;
+                ElasticJSource::Paired { j_ref_by_domain, load_scale }
             } else {
                 if req.step1_is_elastic != Some(true) {
                     return Err(FfsError::param(
@@ -2176,6 +2190,15 @@ pub fn evaluate_step_ffs_with_elastic(
             };
             option3_envelope = Some(envelope_station.and_then(|id| option3_curves.get(id)).cloned().unwrap_or_default());
         } else {
+            let paired_elastic_je = if kr_source_effective == KrSource::ElasticJe {
+                let eref = elastic_ref.as_ref().ok_or_else(|| {
+                    FfsError::param("fad/kr_source", "`elastic_je` requires a paired `fad/elastic_step` (or `option: \"option3\"`)")
+                })?;
+                Some(resolve_paired_elastic_je(model, eref, req, elastic_override, &matched_steps, &profiles_by_step, &mut diags)?)
+            } else {
+                None
+            };
+
             let kr_allow_fn = |lr: f64| evaluate_fad_curve_with_ys(fad.option, lr, effective_lr_max, sigma_ys, opt2_eval.as_ref());
 
             for (step_idx, &ms) in matched_steps.iter().enumerate() {
@@ -2200,12 +2223,22 @@ pub fn evaluate_step_ffs_with_elastic(
                 let mut step_points = Vec::with_capacity(step_profiles.len());
                 for prof in step_profiles {
                     let (used_src, raw_k) = match kr_source_effective {
-                        KrSource::Auto | KrSource::ElasticKi | KrSource::ElasticJe => {
+                        KrSource::Auto | KrSource::ElasticKi => {
                             if let Some(ki) = prof.k_i_mean {
                                 (KrSource::ElasticKi, Some(ki))
                             } else {
                                 (KrSource::KjPlaneStrain, prof.k_j_plane_strain)
                             }
+                        }
+                        KrSource::ElasticJe => {
+                            let k_e = paired_elastic_je.as_ref().and_then(|(j_ref_by_domain, load_scale)| {
+                                j_ref_by_domain.get(&prof.domain_id).map(|&j_ref| {
+                                    let factor = load_scale * ms.load_factor;
+                                    let j_e = factor * factor * j_ref;
+                                    (e_eff_toughness * j_e).sqrt()
+                                })
+                            });
+                            (KrSource::ElasticJe, k_e)
                         }
                         KrSource::LinearScaledStep1Ki => {
                             let lambda_1 = first_step.map_or(1.0, |fs| fs.load_factor);
@@ -3373,14 +3406,13 @@ mod tests {
 
     #[test]
     fn option3_partial_convergence_preserves_deck_load_factors() {
-        let mut model = hex8_test_model(Some(Plastic::Bilinear {
-            yield_stress: 400.0e6,
-            hardening_modulus: 2.0e9,
-            hardening: Hardening::Isotropic,
-        }));
+        let mut model = hex8_test_model(Some(Plastic::Bilinear { yield_stress: 400.0e6, hardening_modulus: 2.0e9, hardening: Hardening::Isotropic }));
         model.add_set("top", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
         model
-            .add_load("pull", fieldcraft_model::Load::Force { target: Target::Set("top".into()), vector: [0.0, 0.0, 100.0], distribution: Default::default() })
+            .add_load(
+                "pull",
+                fieldcraft_model::Load::Force { target: Target::Set("top".into()), vector: [0.0, 0.0, 100.0], distribution: Default::default() },
+            )
             .unwrap();
         let mut nl_step = Step::new(
             "EPFM",
@@ -3468,5 +3500,167 @@ mod tests {
         assert!((fad.trajectory[0].load_factor - 0.04).abs() < 1e-12, "got {}", fad.trajectory[0].load_factor);
         assert!((fad.trajectory[17].load_factor - 0.72).abs() < 1e-12, "got {}", fad.trajectory[17].load_factor);
         assert!((fad.effective_lr_max - 0.72 * target_lr).abs() < 1e-12, "got {}", fad.effective_lr_max);
+    }
+
+    #[test]
+    fn ffs_skips_failed_cutback_attempts_when_matching_converged_steps() {
+        let model = base_model(Some(Plasticity {
+            yield_stress: 300.0e6,
+            hardening: Hardening::Isotropic { modulus: 1.0e9 },
+            flow: Flow::default(),
+            temperature_table: Vec::new(),
+        }));
+        let mk_inc = |number, load_factor, converged, cutback: Option<&str>| Increment {
+            number,
+            load_factor,
+            size: 0.25,
+            iterations: vec![],
+            converged,
+            cutback: cutback.map(str::to_string),
+            negative_pivots: 0,
+            augmentations: 0,
+        };
+        let mk_frame = |load_factor| Frame {
+            load_factor,
+            displacement: vec![[0.0; 3]; 4],
+            reaction: vec![],
+            stress: vec![],
+            contacts: vec![],
+            reference_points: vec![],
+        };
+        let hist = History {
+            increments: vec![
+                mk_inc(1, 0.25, true, None),
+                mk_inc(2, 0.75, false, Some("cutback")),
+                mk_inc(3, 0.50, false, Some("cutback")),
+                mk_inc(4, 0.40, true, None),
+                mk_inc(5, 0.65, true, None),
+            ],
+            frames: vec![mk_frame(0.0), mk_frame(0.25), mk_frame(0.40), mk_frame(0.65)],
+            iterations: 5,
+            critical_points: vec![],
+            end_state: None,
+            step0: None,
+        };
+        let sr = base_static_result("Pull", vec![1, 2, 3, 4], Some(hist));
+        let domains = vec![
+            sample_domain("cf_0001", 1, vec![1], &[(2, 2.0e3), (3, 2.0e3)], Some(&[20.0e6, 20.0e6])),
+            sample_domain("cf_0001", 4, vec![1], &[(2, 6.0e3), (3, 6.0e3)], Some(&[35.0e6, 35.0e6])),
+            sample_domain("cf_0001", 5, vec![1], &[(2, 20.0e3), (3, 20.0e3)], Some(&[60.0e6, 60.0e6])),
+        ];
+        let req = FfsRequest {
+            step: "Pull".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            domain_id: None,
+            step1_is_elastic: Some(true),
+            fad: Some(FadConfig {
+                option: FadOption::Option2,
+                option2_curve: Option2Curve::ModelMaterial,
+                elastic_step: None,
+                elastic_load_scale: None,
+                lr_input: LrInput::DirectLoadRatio { l_r_full: 1.0 },
+                toughness: ToughnessInput::KMat { value: 100.0e6 },
+                kr_source: KrSource::Auto,
+                station_selection: StationSelection::Governing,
+                sigma_ys: None,
+                sigma_uts: Some(500.0e6),
+                l_r_max: Some(1.33),
+                young: None,
+                poisson: None,
+            }),
+        };
+
+        let rep = evaluate_step_ffs_detailed(&model, &sr, &domains, &[1, 4, 5], false, &req).unwrap();
+        let fad = rep.fad.as_ref().unwrap();
+        let lfs: Vec<f64> = fad.trajectory.iter().map(|p| p.load_factor).collect();
+        assert_eq!(lfs, vec![0.25, 0.40, 0.65]);
+        assert_eq!(fad.trajectory[1].increment, 4);
+        assert_eq!(fad.trajectory[2].increment, 5);
+        assert_eq!(fad.trajectory[2].kr_source_used, KrSource::LinearScaledStep1Ki);
+    }
+
+    #[test]
+    fn option2_with_paired_elastic_step_uses_elastic_je_without_double_counting() {
+        let model = base_model(Some(Plasticity {
+            yield_stress: 300.0e6,
+            hardening: Hardening::Isotropic { modulus: 1.0e9 },
+            flow: Flow::default(),
+            temperature_table: Vec::new(),
+        }));
+        let e_prime = 210.0e9 / (1.0 - 0.3_f64 * 0.3);
+        let mk_inc = |number, load_factor| Increment {
+            number,
+            load_factor,
+            size: 0.5,
+            iterations: vec![],
+            converged: true,
+            cutback: None,
+            negative_pivots: 0,
+            augmentations: 0,
+        };
+        let mk_frame = |load_factor| Frame {
+            load_factor,
+            displacement: vec![[0.0; 3]; 4],
+            reaction: vec![],
+            stress: vec![],
+            contacts: vec![],
+            reference_points: vec![],
+        };
+        let hist = History {
+            increments: vec![mk_inc(1, 0.5), mk_inc(2, 1.0)],
+            frames: vec![mk_frame(0.0), mk_frame(0.5), mk_frame(1.0)],
+            iterations: 2,
+            critical_points: vec![],
+            end_state: None,
+            step0: None,
+        };
+        let sr = base_static_result("Pull", vec![1, 2, 3, 4], Some(hist));
+        let e_domains = vec![sample_domain("cf_0001", 1, vec![1], &[(2, 2.5e3), (3, 2.5e3)], None)];
+        let ep_domains = vec![
+            sample_domain("cf_0001", 1, vec![1], &[(2, 3.0e3), (3, 3.0e3)], None),
+            sample_domain("cf_0001", 2, vec![1], &[(2, 20.0e3), (3, 20.0e3)], None),
+        ];
+        let req = FfsRequest {
+            step: "Pull".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            domain_id: None,
+            step1_is_elastic: Some(false),
+            fad: Some(FadConfig {
+                option: FadOption::Option2,
+                option2_curve: Option2Curve::ModelMaterial,
+                elastic_step: Some("Elastic".into()),
+                elastic_load_scale: None,
+                lr_input: LrInput::DirectLoadRatio { l_r_full: 1.0 },
+                toughness: ToughnessInput::KMat { value: 100.0e6 },
+                kr_source: KrSource::Auto,
+                station_selection: StationSelection::Governing,
+                sigma_ys: None,
+                sigma_uts: Some(500.0e6),
+                l_r_max: Some(1.33),
+                young: None,
+                poisson: None,
+            }),
+        };
+
+        let rep = evaluate_step_ffs_with_elastic(
+            &model,
+            &sr,
+            &ep_domains,
+            &[1, 2],
+            false,
+            &req,
+            Some(ElasticReference { domains: &e_domains, load_scale: 2.0 }),
+        )
+        .unwrap();
+        assert!(!rep.diagnostics.iter().any(|d| d.code == "ffs.epfm_double_count"), "{:?}", rep.diagnostics);
+        let fad = rep.fad.as_ref().unwrap();
+        let pt = &fad.trajectory[1];
+        assert_eq!(pt.kr_source_used, KrSource::ElasticJe);
+        let expected_kr = (e_prime * (2.0_f64 * 1.0).powi(2) * 2.5e3).sqrt() / 100.0e6;
+        let expected_kj_ratio = (e_prime * 20.0e3).sqrt() / 100.0e6;
+        assert!((pt.k_r - expected_kr).abs() < 1e-12, "got {}, expected {}", pt.k_r, expected_kr);
+        assert!((pt.epfm_k_j_ratio.unwrap() - expected_kj_ratio).abs() < 1e-12);
     }
 }

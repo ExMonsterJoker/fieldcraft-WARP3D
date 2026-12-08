@@ -170,10 +170,10 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
     let req = FfsRequest { step: step_name.clone(), ring_exclusion, active_frame, fad, domain_id, step1_is_elastic: fdata.step1_is_elastic };
 
     let mut manual_override_scale: Option<f64> = None;
-    let mut report = if let Some(fad_cfg) = req.fad.as_ref().filter(|f| f.option == FadOption::Option3) {
+    let mut report = if let Some(fad_cfg) = req.fad.as_ref() {
         if let Some(elastic_name) = fad_cfg.elastic_step.as_deref() {
             if elastic_name == step_name {
-                return Err(EngineError::invalid("fad/elastic_step", "Option 3 `elastic_step` cannot be the same as `step`"));
+                return Err(EngineError::invalid("fad/elastic_step", "`elastic_step` cannot be the same as `step`"));
             }
             let Some(elastic_step_def) = s.model.step(elastic_name) else {
                 return Err(EngineError::invalid("fad/elastic_step", format!("elastic reference step `{elastic_name}` does not exist")));
@@ -1583,6 +1583,31 @@ mod tests {
             rep_override["diagnostics"]
         );
 
+        // Option 2 with paired elastic_step uses elastic_je even when step1_is_elastic == Some(false).
+        let rep_opt2_el = s
+            .execute(
+                "results.ffs",
+                &json!({
+                    "step": "Load",
+                    "fad": {
+                        "option": "option2",
+                        "elastic_step": "Elastic",
+                        "lr_mode": "direct_load_ratio",
+                        "l_r_full": 0.9,
+                        "toughness_mode": "k_mat",
+                        "k_mat": 100.0
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(rep_opt2_el["fad"]["option"], "option2");
+        assert_eq!(rep_opt2_el["fad"]["active_verdict"]["kr_source_used"], "elastic_je");
+        assert!(
+            !rep_opt2_el["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "ffs.epfm_double_count"),
+            "{:?}",
+            rep_opt2_el["diagnostics"]
+        );
+
         // Non-proportional load (extra load on Elastic) refused unless overridden, and mismatched fixed BC refused even with override.
         s.run_script(&json!([
             {"command": "model.load.create", "params": {"name": "pull_extra", "type": "force", "target": {"set": "load_face"}, "vector": [1.0e3, 0.0, 0.0]}},
@@ -1697,5 +1722,61 @@ mod tests {
         assert!(matches!(err_bc, EngineError::Param(ref p) if p.path == "fad/elastic_step"), "{err_bc:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn results_ffs_skips_failed_cutback_attempts() {
+        let mut s = seeded_fracture_session(true);
+        let Some((_, r_arc)) = s.results.get_mut("Load") else {
+            panic!("missing Load static result");
+        };
+        let StepResult::Implicit(fieldcraft_solver::StepResult::Static(sr)) = std::sync::Arc::make_mut(r_arc) else {
+            panic!("expected StaticResult");
+        };
+        let hist = sr.nonlinear.as_mut().unwrap();
+        // Insert a failed cutback attempt at number=2 (load_factor=0.95) and shift converged step 2 -> number=3.
+        hist.increments[1].number = 3;
+        hist.increments.insert(
+            1,
+            fieldcraft_solver::nonlinear::Increment {
+                number: 2,
+                load_factor: 0.95,
+                size: 0.45,
+                iterations: vec![],
+                converged: false,
+                cutback: Some("cutback".into()),
+                negative_pivots: 0,
+                augmentations: 0,
+            },
+        );
+        let (_, fd) = s.fracture_results.get_mut("Load").unwrap();
+        for dom in &mut fd.domains {
+            if dom.step == 2 {
+                dom.step = 3;
+            }
+        }
+        fd.step_numbers = vec![1, 3];
+
+        let rep = s
+            .execute(
+                "results.ffs",
+                &json!({
+                    "step": "Load",
+                    "fad": {
+                        "option": "option2",
+                        "lr_mode": "direct_load_ratio",
+                        "l_r_full": 1.0,
+                        "toughness_mode": "k_mat",
+                        "k_mat": 100.0
+                    }
+                }),
+            )
+            .unwrap();
+        let traj = rep["fad"]["trajectory"].as_array().unwrap();
+        assert_eq!(traj.len(), 2);
+        assert_eq!(traj[0]["load_factor"].as_f64().unwrap(), 0.5);
+        assert_eq!(traj[1]["load_factor"].as_f64().unwrap(), 1.0);
+        assert_eq!(traj[1]["increment"], 3);
+        assert_eq!(traj[1]["kr_source_used"], "linear_scaled_step1_ki");
     }
 }
