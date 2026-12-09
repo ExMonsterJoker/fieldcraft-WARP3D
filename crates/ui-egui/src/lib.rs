@@ -1555,7 +1555,7 @@ impl ModelApp {
         }
         let (command, params) = self.dialog_params()?;
         let pending_created = self.create_pending_set(&params)?;
-        match self.run_form(command, params, true) {
+        match self.run_command(command, params, Invocation::Form) {
             Ok(v) => {
                 self.form_done();
                 Ok(v)

@@ -95,7 +95,7 @@ pub struct Services {
     pub system_fonts: bool,
 }
 
-enum PickerAction {
+pub(crate) enum PickerAction {
     Open,
     Save {
         params: Value,
@@ -1092,7 +1092,7 @@ impl ModelApp {
     }
 
     /// Only user actions call this. A pending chooser never blocks commands or the event loop.
-    fn pick_file(&mut self, request: FilePicker, action: PickerAction) -> bool {
+    pub(crate) fn pick_file(&mut self, request: FilePicker, action: PickerAction) -> bool {
         if self.picker.is_some() {
             self.set_status("Finish or cancel the open file chooser first", false);
             return false;
@@ -1702,7 +1702,7 @@ impl ModelApp {
                     self.set_status(format!("{}: the model changed while running; result discarded", l.title), true);
                 } else {
                     self.session.store_solved_step(result, fracture);
-                    if self.dialog.as_ref().is_some_and(|d| l.form == Some(d.command)) {
+                    if self.dialog.as_ref().is_some_and(|d| l.form == Some((d.command, d.opening))) {
                         self.form_done();
                     }
                     let label = crate::command_label(l.command);
@@ -1726,14 +1726,15 @@ impl ModelApp {
                     _ => self.take_opened(opened),
                 }
             }
-            Some(Err(e)) => {
+            Some(Err(crate::Failure { message, refused })) => {
                 if l.pending_set_created {
                     self.rollback_pending_set();
                 }
                 let what = l.recent.as_deref().map_or_else(|| l.title.clone(), file_name);
-                self.set_status(format!("{what}: {e}"), true);
+                self.set_status(format!("{what}: {message}"), true);
                 if let Some(d) = self.dialog.as_mut().filter(|d| l.form == Some((d.command, d.opening))) {
-                    d.error = Some(e);
+                    d.error = Some(message);
+                    d.refused = refused;
                 }
             }
             None => {

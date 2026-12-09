@@ -789,8 +789,8 @@ fn general(ui: &mut egui::Ui, app: &mut ModelApp) {
                 if let Some(err) = &status.error {
                     kit::status_line(ui, err, kit::StatusTone::Error);
                 }
-                let can_browse = app.has_path_picker() && app.busy().is_none();
-                let browse_tip = if !app.has_path_picker() {
+                let can_browse = app.has_open_picker() && app.busy().is_none();
+                let browse_tip = if !app.has_open_picker() {
                     tr("settings.warp3d_browse_no_picker")
                 } else if app.busy().is_some() {
                     tr("settings.warp3d_browse_busy")
