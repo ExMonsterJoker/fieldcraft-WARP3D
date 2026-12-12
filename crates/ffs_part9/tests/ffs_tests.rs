@@ -1,0 +1,639 @@
+use ffs_part9::fad::curves::build_option3_curve;
+use ffs_part9::{
+    DrivingForceSeries, ElasticPairing, EvaluatedStep, FadConfig, FadOption, FfsAssessmentInput, IncrementSample, KinematicsMode, KrSource,
+    LimitingMode, LrInput, MaterialInput, Option2Curve, Option2Evaluator, ReactionComponent, RingExclusion, RingSample, SpreadStatus, StationSample,
+    StationSelection, StressState, StressStrainCurve, ToughnessInput, build_station_profiles, evaluate, evaluate_fad_curve, reserve_factor,
+};
+
+fn sample_rings(rings: &[(usize, f64)], k_is: Option<&[f64]>) -> Vec<RingSample> {
+    rings
+        .iter()
+        .enumerate()
+        .map(|(i, &(ring, j))| RingSample { ring, j, k_i: k_is.and_then(|ks| ks.get(i).copied()), k_ii: None, k_iii: None, t_11: None, t_33: None })
+        .collect()
+}
+
+fn sample_station(domain_id: &str, front_nodes: Vec<u32>, rings: &[(usize, f64)], k_is: Option<&[f64]>) -> StationSample {
+    StationSample {
+        domain_id: domain_id.to_string(),
+        front_nodes,
+        focus_node: None,
+        s_norm: 0.0,
+        s_length: None,
+        rings: sample_rings(rings, k_is),
+        interaction_stress_state: None,
+    }
+}
+
+fn default_material(model_curve: Option<StressStrainCurve>) -> MaterialInput {
+    let has_plasticity = model_curve.is_some();
+    MaterialInput {
+        young: Some(210.0e9),
+        poisson: Some(0.3),
+        sigma_ys: Some(400.0e6),
+        sigma_uts: None,
+        has_plasticity,
+        model_curve,
+        material_names: vec!["Steel".to_string()],
+    }
+}
+
+fn single_step_series(step_name: &str, stations: Vec<StationSample>) -> DrivingForceSeries {
+    DrivingForceSeries {
+        step_name: step_name.to_string(),
+        is_nonlinear: false,
+        kinematics: KinematicsMode::SmallStrain,
+        increments: vec![IncrementSample {
+            increment: 1,
+            frame_index: None,
+            converged_increment: 1,
+            load_factor: 1.0,
+            stations,
+            reaction_scalar: None,
+        }],
+        active_frame: None,
+        domains_truncated: false,
+        step1_is_elastic: None,
+        planned_steps: Some(1),
+        completed_steps: Some(1),
+        reaction_truncated: false,
+        reaction_bc_has_mpc: false,
+    }
+}
+
+#[test]
+fn api579_option1_closed_form_oracle_and_cutoff() {
+    let lr_max = 1.15;
+    assert!((evaluate_fad_curve(FadOption::Option1, 0.0, lr_max, None) - 1.0).abs() < 1e-12);
+    for lr in [0.0_f64, 0.25, 0.5, 0.8, 1.0, 1.15] {
+        let expected = (1.0 - 0.14 * lr * lr) * (0.3 + 0.7 * (-0.65 * lr.powi(6)).exp());
+        let got = evaluate_fad_curve(FadOption::Option1, lr, lr_max, None);
+        assert!((got - expected).abs() < 1e-12, "lr={lr}: got {got}, expected {expected}");
+    }
+    assert_eq!(evaluate_fad_curve(FadOption::Option1, 1.1500001, lr_max, None), 0.0);
+    assert_eq!(evaluate_fad_curve(FadOption::Option1, -0.1, lr_max, None), 0.0);
+}
+
+#[test]
+fn api579_option2_elastic_equivalence_bilinear_table_ro_and_refusals() {
+    let young = 200.0e9;
+    let sigma_ys = 400.0e6;
+
+    // 1. Bilinear with H > 0: strictly elastic segment (Lr <= 1.0) matches (1 + 0.5 Lr^2)^(-1/2).
+    let bil = Option2Evaluator::Bilinear { young, yield_stress: sigma_ys, hardening_modulus: 2.0e9 };
+    for lr in [0.2_f64, 0.5, 0.9, 1.0] {
+        let expected = (1.0_f64 + 0.5 * lr * lr).powf(-0.5);
+        let got = evaluate_fad_curve(FadOption::Option2, lr, 1.25, Some(&bil));
+        assert!((got - expected).abs() < 1e-12, "bilinear elastic lr={lr}: got {got}, expected {expected}");
+    }
+    let got_plastic = evaluate_fad_curve(FadOption::Option2, 1.1, 1.25, Some(&bil));
+    assert!(got_plastic < (1.0_f64 + 0.5 * 1.1 * 1.1).powf(-0.5) && got_plastic > 0.0);
+
+    // 2. Table below sigma_0 / sigma_ys matches (1 + 0.5 Lr^2)^(-1/2) to 1e-12.
+    let tbl = Option2Evaluator::Table { young, points: vec![(0.0, 0.0), (sigma_ys / young, sigma_ys), (500.0e6 / young + 0.02, 500.0e6)] };
+    for lr in [0.1_f64, 0.6, 1.0] {
+        let expected = (1.0_f64 + 0.5 * lr * lr).powf(-0.5);
+        let got = evaluate_fad_curve(FadOption::Option2, lr, 1.25, Some(&tbl));
+        assert!((got - expected).abs() < 1e-12, "table elastic lr={lr}: got {got}, expected {expected}");
+    }
+
+    // 3. Ramberg-Osgood includes plastic strain alpha * Lr^n for all Lr > 0.
+    let (alpha, n) = (0.002 * young / sigma_ys, 5.0);
+    let ro = Option2Evaluator::RambergOsgood { young, sigma_ys, alpha, n };
+    for lr in [0.5_f64, 1.0, 1.2] {
+        let eps_ratio = 1.0 + alpha * lr.powf(n - 1.0);
+        let expected = (eps_ratio + 0.5 * lr * lr / eps_ratio).powf(-0.5);
+        let got = evaluate_fad_curve(FadOption::Option2, lr, 1.3, Some(&ro));
+        assert!((got - expected).abs() < 1e-12, "RO lr={lr}: got {got}, expected {expected}");
+    }
+
+    // 4. Perfectly plastic Bilinear (H == 0) clamps lr_max_eff = min(lr_max, 1.0).
+    let st = sample_station("cf_0001", vec![1], &[(1, 10.0e3), (2, 10.0e3)], Some(&[40.0e6, 40.0e6]));
+    let mut fad_cfg = FadConfig {
+        option: FadOption::Option2,
+        option2_curve: Option2Curve::ModelMaterial,
+        elastic_step: None,
+        elastic_load_scale: None,
+        lr_input: LrInput::DirectLoadRatio { l_r_full: 1.0 },
+        toughness: ToughnessInput::KMat { value: 100.0e6 },
+        kr_source: KrSource::Auto,
+        station_selection: StationSelection::Governing,
+        sigma_ys: None,
+        sigma_uts: Some(550.0e6),
+        l_r_max: None,
+        young: None,
+        poisson: None,
+    };
+    let req_pp = FfsAssessmentInput {
+        series: single_step_series("Load", vec![st.clone()]),
+        material: default_material(Some(StressStrainCurve::Bilinear { young: 210.0e9, yield_stress: sigma_ys, tangent_modulus: 0.0 })),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cfg.clone()),
+        elastic_pairing: None,
+    };
+    let rep_pp = evaluate(&req_pp).unwrap();
+    let fad_pp = rep_pp.fad.unwrap();
+    assert!((fad_pp.effective_lr_max - 1.0).abs() < 1e-12);
+    assert!(!fad_pp.toughness_is_estimated);
+    assert!(rep_pp.diagnostics.iter().any(|d| d.code == "ffs.option2_perfectly_plastic_cutoff"));
+    let v_at_1 = fad_pp.active_verdict.unwrap();
+    assert!((v_at_1.k_r_allow - (1.5_f64).powf(-0.5)).abs() < 1e-12);
+
+    // 5. Table plateau clamping when l_r_max > sigma_last / sigma_ys.
+    fad_cfg.l_r_max = Some(1.3);
+    let req_tbl = FfsAssessmentInput {
+        series: single_step_series("Load", vec![st.clone()]),
+        material: default_material(Some(StressStrainCurve::Table { young: 210.0e9, points: vec![(0.0, 400.0e6), (0.05, 440.0e6)] })),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cfg.clone()),
+        elastic_pairing: None,
+    };
+    let rep_tbl = evaluate(&req_tbl).unwrap();
+    let fad_tbl = rep_tbl.fad.unwrap();
+    assert!((fad_tbl.effective_lr_max - 1.1).abs() < 1e-12);
+    assert!(rep_tbl.diagnostics.iter().any(|d| d.code == "ffs.option2_table_plateau"));
+
+    // 6. Rejection of softening Table and missing curve.
+    let req_soft = FfsAssessmentInput {
+        series: single_step_series("Load", vec![st.clone()]),
+        material: default_material(Some(StressStrainCurve::Table { young: 210.0e9, points: vec![(0.0, 400.0e6), (0.05, 380.0e6)] })),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cfg.clone()),
+        elastic_pairing: None,
+    };
+    assert_eq!(evaluate(&req_soft).unwrap_err().path, Some("fad/option2_source"));
+
+    let req_none = FfsAssessmentInput {
+        series: single_step_series("Load", vec![st]),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cfg),
+        elastic_pairing: None,
+    };
+    assert_eq!(evaluate(&req_none).unwrap_err().path, Some("fad/option2_source"));
+}
+
+#[test]
+fn radial_reserve_factor_invariants_across_all_limiting_modes() {
+    let lr_max = 1.15;
+    let curve = |lr: f64| evaluate_fad_curve(FadOption::Option1, lr, lr_max, None);
+
+    let (rf, sm, ok, mode, inter) = reserve_factor(0.0, 0.0, lr_max, curve);
+    assert_eq!((rf, sm, ok, mode, inter), (None, None, true, LimitingMode::Unloaded, None));
+
+    let (rf, _, ok, mode, inter) = reserve_factor(0.0, 0.5, lr_max, curve);
+    assert!((rf.unwrap() - 2.0).abs() < 1e-12);
+    assert!(ok);
+    assert_eq!(mode, LimitingMode::Fracture);
+    assert_eq!(inter, Some([0.0, 1.0]));
+
+    let (rf, _, ok, mode, inter) = reserve_factor(0.5, 0.0, lr_max, curve);
+    assert!((rf.unwrap() - 2.3).abs() < 1e-12);
+    assert!(ok);
+    assert_eq!(mode, LimitingMode::PlasticCollapse);
+    assert_eq!(inter, Some([lr_max, 0.0]));
+
+    let cases = [
+        (0.05, 0.80, true, LimitingMode::Fracture),
+        (0.05, 1.20, false, LimitingMode::Fracture),
+        (0.50, 0.50, true, LimitingMode::ElasticPlastic),
+        (0.75, 0.95, false, LimitingMode::ElasticPlastic),
+        (1.00, 0.20, true, LimitingMode::PlasticCollapse),
+        (1.20, 0.15, false, LimitingMode::PlasticCollapse),
+    ];
+    for (lr, kr, expect_ok, expect_mode) in cases {
+        let (rf_opt, sm_opt, ok, mode, inter_opt) = reserve_factor(lr, kr, lr_max, curve);
+        let rf = rf_opt.unwrap();
+        assert_eq!(ok, expect_ok, "lr={lr}, kr={kr}, rf={rf}");
+        assert_eq!(rf >= 1.0, ok, "RF >= 1 <=> acceptable failed at ({lr}, {kr})");
+        assert!((sm_opt.unwrap() - (rf - 1.0)).abs() < 1e-12);
+        assert_eq!(mode, expect_mode, "lr={lr}, kr={kr}");
+        let inter = inter_opt.unwrap();
+        if mode == LimitingMode::PlasticCollapse {
+            assert!((inter[0] - lr_max).abs() < 1e-12);
+            assert!(inter[1] <= curve(lr_max) + 1e-12);
+        } else {
+            assert!((inter[1] - curve(inter[0])).abs() < 1e-12);
+        }
+    }
+
+    for lr in [0.1, 0.6, 1.15] {
+        let kr = curve(lr);
+        let (rf, _, ok, _, _) = reserve_factor(lr, kr, lr_max, curve);
+        assert!(ok);
+        assert!((rf.unwrap() - 1.0).abs() < 1e-12);
+    }
+    let (rf_cut, _, ok_cut, mode_cut, _) = reserve_factor(lr_max, curve(lr_max) * 0.5, lr_max, curve);
+    assert!(ok_cut);
+    assert!((rf_cut.unwrap() - 1.0).abs() < 1e-12);
+    assert_eq!(mode_cut, LimitingMode::PlasticCollapse);
+
+    let bil_pp = Option2Evaluator::Bilinear { young: 200e9, yield_stress: 400e6, hardening_modulus: 0.0 };
+    let curve_pp = |lr: f64| evaluate_fad_curve(FadOption::Option2, lr, 1.0, Some(&bil_pp));
+    let (rf_pp, _, ok_pp, mode_pp, inter_pp) = reserve_factor(0.8, 0.4, 1.0, curve_pp);
+    assert!(ok_pp);
+    assert_eq!(mode_pp, LimitingMode::PlasticCollapse);
+    assert!((rf_pp.unwrap() - 1.25).abs() < 1e-12);
+    assert!((inter_pp.unwrap()[0] - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn ring_exclusion_spread_boundaries_empty_rings_and_multi_material_defaults() {
+    let mat = MaterialInput {
+        young: Some(70.0e9),
+        poisson: Some(0.33),
+        sigma_ys: Some(250.0e6),
+        sigma_uts: None,
+        has_plasticity: true,
+        model_curve: Some(StressStrainCurve::Bilinear { young: 70.0e9, yield_stress: 250.0e6, tangent_modulus: 500.0e6 }),
+        material_names: vec!["Alu".to_string(), "Steel".to_string()],
+    };
+    let stations = vec![
+        sample_station("d0_empty", vec![], &[], None),
+        sample_station("d1_one", vec![10], &[(1, 100.0)], None),
+        sample_station("d2_two", vec![10, 11, 12], &[(2, 100.0), (4, 105.0)], None),
+        sample_station("d3_three", vec![11], &[(1, 50.0), (2, 100.0), (3, 105.0)], None),
+        sample_station("d5_five", vec![12], &[(5, 100.0), (1, 80.0), (2, 100.0), (3, 104.0), (4, 105.0)], None),
+        sample_station("b_good", vec![10], &[(2, 97.5), (3, 102.5)], None),
+        sample_station("b_caut_lo", vec![10], &[(2, 97.499995), (3, 102.500005)], None),
+        sample_station("b_caut_hi", vec![10], &[(2, 95.0), (3, 105.0)], None),
+        sample_station("b_poor", vec![10], &[(2, 94.999995), (3, 105.000005)], None),
+        sample_station("b_neg", vec![10], &[(2, -5.0), (3, -5.2)], None),
+        sample_station("b_zero", vec![10], &[(2, 1e-15), (3, -1e-15)], None),
+    ];
+    let series = single_step_series("Load", stations);
+    let (profs, _, worst, diags) = build_station_profiles(&series, &mat, RingExclusion::Auto, None);
+    assert_eq!(profs[0].total_rings, 0);
+    assert_eq!(profs[0].kept_rings, 0);
+    assert_eq!(profs[0].focus_node, None);
+    assert_eq!(profs[0].spread_status, SpreadStatus::Unverified);
+
+    assert_eq!(profs[1].kept_rings, 1);
+    assert_eq!(profs[1].spread_status, SpreadStatus::Unverified);
+
+    assert_eq!(profs[2].focus_node, Some(11));
+    assert!(profs[2].excluded_rings.is_empty());
+    assert_eq!(profs[2].kept_rings, 2);
+
+    assert_eq!(profs[3].excluded_rings, vec![1]);
+    assert_eq!(profs[3].kept_rings, 2);
+    assert_eq!(profs[3].spread_status, SpreadStatus::Good);
+    assert_eq!(profs[4].excluded_rings, vec![1]);
+    assert_eq!(profs[4].kept_rings, 4);
+
+    assert_eq!(profs[5].spread_status, SpreadStatus::Good);
+    assert_eq!(profs[6].spread_status, SpreadStatus::Caution);
+    assert_eq!(profs[7].spread_status, SpreadStatus::Caution);
+    assert_eq!(profs[8].spread_status, SpreadStatus::Poor);
+    assert_eq!(profs[9].spread_status, SpreadStatus::Good);
+    assert_eq!(profs[10].spread_status, SpreadStatus::Unverified);
+    assert_eq!(worst, SpreadStatus::Poor);
+    assert!(diags.iter().any(|d| d.code == "ffs.multiple_crack_materials"));
+    assert!(diags.iter().any(|d| d.code == "ffs.insufficient_rings"));
+    assert!(diags.iter().any(|d| d.code == "ffs.nonpositive_j"));
+
+    let single = single_step_series("Load", vec![sample_station("one_r", vec![10], &[(1, 10.0)], None)]);
+    let (p_clamp, _, _, d_clamp) = build_station_profiles(&single, &mat, RingExclusion::Count { count: 99 }, None);
+    assert_eq!(p_clamp[0].kept_rings, 1);
+    assert!(d_clamp.iter().any(|d| d.code == "ffs.rings_clamped"));
+
+    // Auto excludes Ring 1 only when Ring 1 is present.
+    let inner = sample_station("cf_0001", vec![1], &[(1, 1.0e3), (2, 2.0e3), (3, 2.0e3), (4, 2.0e3)], None);
+    let outer = sample_station("cf_0002", vec![2], &[(5, 5.0e3), (6, 5.1e3), (7, 5.2e3), (8, 5.3e3)], None);
+    let (profs2, _, _, _) = build_station_profiles(&single_step_series("Load", vec![inner, outer]), &mat, RingExclusion::Auto, None);
+    assert_eq!(profs2[0].excluded_rings, vec![1]);
+    assert_eq!(profs2[0].kept_rings, 3);
+    assert!(profs2[1].excluded_rings.is_empty());
+    assert_eq!(profs2[1].kept_rings, 4);
+}
+
+#[test]
+fn sparse_steps_frame_truncation_reaction_ratio_and_epfm_guard() {
+    let series = DrivingForceSeries {
+        step_name: "Pull".to_string(),
+        is_nonlinear: true,
+        kinematics: KinematicsMode::SmallStrain,
+        increments: vec![
+            IncrementSample {
+                increment: 1,
+                frame_index: Some(1),
+                converged_increment: 1,
+                load_factor: 0.25,
+                stations: vec![sample_station("cf_0001", vec![1], &[(2, 2.0e3), (3, 2.0e3)], Some(&[20.0e6, 20.0e6]))],
+                reaction_scalar: Some(50.0e3),
+            },
+            IncrementSample {
+                increment: 10,
+                frame_index: Some(2),
+                converged_increment: 2,
+                load_factor: 0.60,
+                stations: vec![sample_station("cf_0001", vec![1], &[(2, 14.0e3), (3, 14.0e3)], Some(&[48.0e6, 48.0e6]))],
+                reaction_scalar: Some(120.0e3),
+            },
+            IncrementSample {
+                increment: 15,
+                frame_index: None,
+                converged_increment: 3,
+                load_factor: 1.00,
+                stations: vec![sample_station("cf_0001", vec![1], &[(2, 45.0e3), (3, 45.0e3)], Some(&[80.0e6, 80.0e6]))],
+                reaction_scalar: None,
+            },
+        ],
+        active_frame: Some(2),
+        domains_truncated: true,
+        step1_is_elastic: Some(true),
+        planned_steps: Some(3),
+        completed_steps: Some(3),
+        reaction_truncated: true,
+        reaction_bc_has_mpc: true,
+    };
+
+    let fad_cfg = FadConfig {
+        option: FadOption::Option1,
+        option2_curve: Option2Curve::ModelMaterial,
+        elastic_step: None,
+        elastic_load_scale: None,
+        lr_input: LrInput::ReactionRatio { bc_set: "fix".into(), component: ReactionComponent::Z, limit_load: 200.0e3 },
+        toughness: ToughnessInput::JIc { value: 100.0e3, plane_strain: true },
+        kr_source: KrSource::Auto,
+        station_selection: StationSelection::Governing,
+        sigma_ys: None,
+        sigma_uts: Some(500.0e6),
+        l_r_max: None,
+        young: None,
+        poisson: None,
+    };
+
+    let mat = default_material(Some(StressStrainCurve::Bilinear { young: 210.0e9, yield_stress: 400.0e6, tangent_modulus: 1.0e9 }));
+    let rep = evaluate(&FfsAssessmentInput {
+        series: series.clone(),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cfg.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep.diagnostics.iter().any(|d| d.code == "ffs.domains_truncated"));
+    assert!(rep.diagnostics.iter().any(|d| d.code == "ffs.reaction_mpc_warning"));
+    assert!(rep.diagnostics.iter().any(|d| d.code == "ffs.reaction_truncated"));
+    let fad = rep.fad.unwrap();
+    assert_eq!(fad.trajectory.len(), 2);
+    assert_eq!(fad.trajectory[0].step_number, 1);
+    assert!((fad.trajectory[0].l_r - 0.25).abs() < 1e-12);
+    assert!((fad.trajectory[1].l_r - 0.60).abs() < 1e-12);
+    assert_eq!(fad.trajectory[1].kr_source_used, KrSource::LinearScaledStep1Ki);
+    assert!((fad.trajectory[1].k_eff.unwrap() - 20.0e6 * (0.60 / 0.25)).abs() < 1e-6);
+
+    // Frame 0 gives unloaded verdict with zero spurious reaction warning.
+    let mut series_f0 = series.clone();
+    series_f0.active_frame = Some(0);
+    let rep_f0 = evaluate(&FfsAssessmentInput {
+        series: series_f0,
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cfg.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(!rep_f0.diagnostics.iter().any(|d| d.code == "ffs.reaction_zero_or_missing"));
+    let v0 = rep_f0.fad.unwrap().active_verdict.unwrap();
+    assert_eq!(v0.limiting_mode, LimitingMode::Unloaded);
+    assert_eq!(v0.l_r, 0.0);
+    assert_eq!(v0.reaction_value, Some(0.0));
+
+    // Explicit KjPlaneStrain on plastic step emits ffs.epfm_double_count.
+    let mut fad_kj = fad_cfg;
+    fad_kj.kr_source = KrSource::KjPlaneStrain;
+    let rep_kj = evaluate(&FfsAssessmentInput {
+        series,
+        material: mat,
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_kj),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep_kj.diagnostics.iter().any(|d| d.code == "ffs.epfm_double_count"));
+}
+
+#[test]
+fn ffs_report_rings_step_history_evaluated_steps_and_domain_id_precedence() {
+    let mut d_a_1 = sample_station("cf_0001", vec![1], &[(3, 3.0e3), (1, 1.0e3), (2, 2.0e3)], Some(&[21.0e6, 19.0e6, 20.0e6]));
+    d_a_1.interaction_stress_state = Some(StressState::PlaneStress);
+    let d_b_1 = sample_station("cf_0002", vec![2], &[(1, 4.0e3), (2, 5.0e3), (3, 5.0e3)], Some(&[25.0e6, 26.0e6, 27.0e6]));
+    let mut d_a_3 = sample_station("cf_0001", vec![1], &[(1, 10.0e3), (2, 12.0e3), (3, 12.0e3)], Some(&[40.0e6, 42.0e6, 42.0e6]));
+    d_a_3.interaction_stress_state = Some(StressState::PlaneStress);
+    let d_b_3 = sample_station("cf_0002", vec![2], &[(1, 20.0e3), (2, 24.0e3), (3, 24.0e3)], Some(&[55.0e6, 56.0e6, 56.0e6]));
+
+    let mut series = DrivingForceSeries {
+        step_name: "Pull".to_string(),
+        is_nonlinear: true,
+        kinematics: KinematicsMode::SmallStrain,
+        increments: vec![
+            IncrementSample {
+                increment: 1,
+                frame_index: Some(1),
+                converged_increment: 1,
+                load_factor: 0.25,
+                stations: vec![d_a_1, d_b_1],
+                reaction_scalar: None,
+            },
+            IncrementSample {
+                increment: 3,
+                frame_index: Some(3),
+                converged_increment: 3,
+                load_factor: 1.00,
+                stations: vec![d_a_3, d_b_3],
+                reaction_scalar: None,
+            },
+        ],
+        active_frame: Some(2),
+        domains_truncated: false,
+        step1_is_elastic: Some(true),
+        planned_steps: Some(3),
+        completed_steps: Some(3),
+        reaction_truncated: false,
+        reaction_bc_has_mpc: false,
+    };
+
+    let rep = evaluate(&FfsAssessmentInput {
+        series: series.clone(),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: None,
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep.active_profiles.is_empty());
+    assert_eq!(rep.step1_is_elastic, Some(true));
+    assert_eq!(rep.evaluated_steps.len(), 2);
+    assert_eq!(rep.evaluated_steps[0], EvaluatedStep { increment: 1, frame_index: Some(1), load_factor: 0.25 });
+    assert_eq!(rep.evaluated_steps[1], EvaluatedStep { increment: 3, frame_index: Some(3), load_factor: 1.00 });
+    assert_eq!(rep.step_history_domain_id.as_deref(), Some("cf_0002"));
+    assert_eq!(rep.step_history.len(), 2);
+    assert!((rep.step_history[0].j_mean - 5.0e3).abs() < 1e-6);
+    assert!((rep.step_history[1].j_mean - 24.0e3).abs() < 1e-6);
+
+    series.active_frame = Some(1);
+    series.step1_is_elastic = Some(false);
+    let rep_dom = evaluate(&FfsAssessmentInput {
+        series: series.clone(),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: Some("cf_0001".to_string()),
+        fad: None,
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert_eq!(rep_dom.step1_is_elastic, Some(false));
+    assert_eq!(rep_dom.step_history_domain_id.as_deref(), Some("cf_0001"));
+    assert_eq!(rep_dom.active_profiles[0].interaction_stress_state, Some(StressState::PlaneStress));
+    let ring_ids: Vec<usize> = rep_dom.active_profiles[0].rings.iter().map(|r| r.ring).collect();
+    assert_eq!(ring_ids, vec![1, 2, 3]);
+
+    // Check JSON wire compatibility for `warp_step`
+    let json = serde_json::to_value(&rep_dom).unwrap();
+    assert_eq!(json["evaluated_steps"][0]["warp_step"], 1);
+    assert_eq!(json["active_profiles"][0]["warp_step"], 1);
+    assert_eq!(json["step_history"][0]["warp_step"], 1);
+
+    let err_unknown = evaluate(&FfsAssessmentInput {
+        series,
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: Some("cf_9999".to_string()),
+        fad: None,
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err_unknown.path, Some("domain_id"));
+}
+
+#[test]
+fn api579_option3_equivalence_mode_a_mode_b_guards_and_envelope() {
+    let young = 210.0e9;
+    let poisson = 0.3;
+    let e_prime = young / (1.0 - poisson * poisson);
+    let sigma_ys = 400.0e6;
+    let mat = default_material(Some(StressStrainCurve::Bilinear { young, yield_stress: sigma_ys, tangent_modulus: 2.0e9 }));
+
+    let e_series = single_step_series(
+        "Elastic",
+        vec![
+            sample_station("cf_0001", vec![1], &[(1, 1.0e3), (2, 2.5e3), (3, 2.5e3)], Some(&[20.0e6, 22.0e6, 22.0e6])),
+            sample_station("cf_0002", vec![2], &[(1, 1.0e3), (2, 5.0e3), (3, 5.0e3)], Some(&[30.0e6, 32.0e6, 32.0e6])),
+        ],
+    );
+
+    let ep_series = DrivingForceSeries {
+        step_name: "Pull".to_string(),
+        is_nonlinear: true,
+        kinematics: KinematicsMode::SmallStrain,
+        increments: vec![
+            IncrementSample {
+                increment: 1,
+                frame_index: Some(1),
+                converged_increment: 1,
+                load_factor: 0.25,
+                stations: vec![
+                    sample_station("cf_0001", vec![1], &[(1, 100.0), (2, 625.0), (3, 625.0)], Some(&[1.0e6, 1.0e6, 1.0e6])),
+                    sample_station("cf_0002", vec![2], &[(1, 100.0), (2, 1250.0), (3, 1250.0)], None),
+                ],
+                reaction_scalar: None,
+            },
+            IncrementSample {
+                increment: 2,
+                frame_index: Some(2),
+                converged_increment: 2,
+                load_factor: 0.50,
+                stations: vec![
+                    sample_station("cf_0001", vec![1], &[(1, 500.0), (2, 3125.0), (3, 3125.0)], Some(&[2.0e6, 2.0e6, 2.0e6])),
+                    sample_station("cf_0002", vec![2], &[(1, 500.0), (2, 10_000.0), (3, 10_000.0)], None),
+                ],
+                reaction_scalar: None,
+            },
+            IncrementSample {
+                increment: 3,
+                frame_index: Some(3),
+                converged_increment: 3,
+                load_factor: 1.00,
+                stations: vec![
+                    sample_station("cf_0001", vec![1], &[(1, 1000.0), (2, 20_000.0), (3, 20_000.0)], Some(&[3.0e6, 3.0e6, 3.0e6])),
+                    sample_station("cf_0002", vec![2], &[(1, 1000.0), (2, 50_000.0), (3, 50_000.0)], None),
+                ],
+                reaction_scalar: None,
+            },
+        ],
+        active_frame: None,
+        domains_truncated: false,
+        step1_is_elastic: Some(false),
+        planned_steps: Some(3),
+        completed_steps: Some(3),
+        reaction_truncated: false,
+        reaction_bc_has_mpc: false,
+    };
+
+    let base_opt3_fad = |toughness: ToughnessInput, lr_full: f64, l_r_max: Option<f64>| FadConfig {
+        option: FadOption::Option3,
+        option2_curve: Option2Curve::ModelMaterial,
+        elastic_step: Some("Elastic".into()),
+        elastic_load_scale: None,
+        lr_input: LrInput::DirectLoadRatio { l_r_full: lr_full },
+        toughness,
+        kr_source: KrSource::Auto,
+        station_selection: StationSelection::Governing,
+        sigma_ys: None,
+        sigma_uts: None,
+        l_r_max,
+        young: None,
+        poisson: None,
+    };
+
+    for (toughness, j_crit) in [
+        (ToughnessInput::KMat { value: (50_000.0_f64 * e_prime).sqrt() }, 50_000.0_f64),
+        (ToughnessInput::JIc { value: 50_000.0_f64, plane_strain: true }, 50_000.0_f64),
+        (ToughnessInput::JIc { value: 50_000.0_f64, plane_strain: false }, 50_000.0_f64),
+    ] {
+        let rep_on = evaluate(&FfsAssessmentInput {
+            series: ep_series.clone(),
+            material: mat.clone(),
+            ring_exclusion: RingExclusion::Auto,
+            domain_id: None,
+            fad: Some(base_opt3_fad(toughness, 1.0, Some(1.2))),
+            elastic_pairing: Some(ElasticPairing { series: e_series.clone(), load_scale: 2.0 }),
+        })
+        .unwrap();
+        let fad_on = rep_on.fad.as_ref().unwrap();
+        let v_on = fad_on.active_verdict.as_ref().unwrap();
+        assert_eq!(v_on.domain_id, "cf_0002");
+        assert_eq!(v_on.kr_source_used, KrSource::ElasticJe);
+        assert!(v_on.acceptable);
+        assert!((v_on.k_r - v_on.k_r_allow).abs() < 1e-12);
+        assert!((v_on.reserve_factor.unwrap() - 1.0).abs() < 1e-12);
+        assert!(v_on.k_r_elastic.is_some());
+        assert!(v_on.k_r_epfm.is_some());
+        assert!(v_on.f_opt3.is_some());
+        assert!((fad_on.effective_lr_max - 1.0).abs() < 1e-12);
+        assert!(rep_on.diagnostics.iter().any(|d| d.code == "ffs.option3_lr_truncated"));
+        assert_eq!(fad_on.envelope[0], [0.0, 1.0]);
+        assert_eq!(fad_on.envelope.len(), 4);
+        assert!((fad_on.envelope[3][1] - (20_000.0_f64 / j_crit).sqrt()).abs() < 1e-12);
+
+        // Verify FadPoint JSON preserves both `warp_step` and `increment`.
+        let v_json = serde_json::to_value(v_on).unwrap();
+        assert_eq!(v_json["warp_step"], 3);
+        assert_eq!(v_json["increment"], 3);
+    }
+
+    // Duplicate L_r takes minimum K_{r,allow}
+    let dedup_curve = build_option3_curve(&[(0.5, 0.9), (0.5, 0.7), (1.0, 0.6)], 1.0);
+    assert_eq!(dedup_curve.len(), 3);
+    assert!((dedup_curve[1][1] - 0.7).abs() < 1e-12);
+}

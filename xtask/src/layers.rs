@@ -43,6 +43,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("update", Class::Standalone),
     // L0, no workspace dependencies: 3D-mouse motion processing (pure, no I/O).
     ("spacemouse", Class::Standalone),
+    // L0, no workspace dependencies: API 579-1 / ASME FFS-1 Part 9 FAD & profile math.
+    ("ffs_part9", Class::Standalone),
     // L1: geometry and math kernels.
     ("geometry", Class::Layer(1)),
     ("mesh", Class::Layer(1)),

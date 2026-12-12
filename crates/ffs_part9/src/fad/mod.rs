@@ -1,0 +1,1119 @@
+//! API 579-1 / ASME FFS-1 Part 9 Failure Assessment Diagram (FAD) evaluation.
+
+pub mod curves;
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::fad::curves::{
+    FAD_CURVE_POINTS, Option2Evaluator, build_option3_curve, eval_option3_curve, evaluate_fad_curve_with_ys, validate_table_points,
+};
+use crate::input::{
+    DrivingForceSeries, ElasticPairing, IncrementSample, KinematicsMode, MIN_J_DENOM, MaterialInput, RingExclusion, StressStrainCurve,
+};
+use crate::profile::{StationProfile, build_station_profiles};
+use crate::report::{DiagnosticSeverity, FfsDiagnostic, FfsError, push_diag, sample_ids};
+use crate::toughness::{ToughnessInput, resolve_toughness};
+
+const ACCEPT_TOL: f64 = 1e-12; // unit-factors: dimensionless FAD acceptance tolerance
+const OPTION3_JE_EXCEEDS_JEP_WARN: f64 = 1.02;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FadOption {
+    #[default]
+    Option1,
+    Option2,
+    Option3,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum Option2Curve {
+    /// Derive true stress-strain curve from crack-zone solid material (`MaterialInput::model_curve`).
+    #[default]
+    ModelMaterial,
+    /// Ramberg-Osgood: eps = sigma/E + alpha * (sigma_ys/E) * (sigma/sigma_ys)^n.
+    RambergOsgood { alpha: f64, n: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactionComponent {
+    X,
+    Y,
+    Z,
+    #[default]
+    Magnitude,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LrInput {
+    ReferenceStress { sigma_ref_full: f64 },
+    DirectLoadRatio { l_r_full: f64 },
+    ReactionRatio { bc_set: String, component: ReactionComponent, limit_load: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KrSource {
+    #[default]
+    Auto,
+    ElasticKi,
+    LinearScaledStep1Ki,
+    KjPlaneStrain,
+    KjPlaneStress,
+    ElasticJe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum StationSelection {
+    /// Worst station at each increment: lowest Reserve Factor (tie-break: highest radial
+    /// distance sqrt(Lr^2 + Kr^2), then highest Lr, then earliest traversal index).
+    #[default]
+    Governing,
+    DomainId {
+        domain_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitingMode {
+    Unloaded,
+    Fracture,
+    ElasticPlastic,
+    PlasticCollapse,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FadConfig {
+    #[serde(default)]
+    pub option: FadOption,
+    #[serde(default)]
+    pub option2_curve: Option2Curve,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastic_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastic_load_scale: Option<f64>,
+    pub lr_input: LrInput,
+    pub toughness: ToughnessInput,
+    #[serde(default)]
+    pub kr_source: KrSource,
+    #[serde(default)]
+    pub station_selection: StationSelection,
+    #[serde(default)]
+    pub sigma_ys: Option<f64>,
+    #[serde(default)]
+    pub sigma_uts: Option<f64>,
+    #[serde(default)]
+    pub l_r_max: Option<f64>,
+    #[serde(default)]
+    pub young: Option<f64>,
+    #[serde(default)]
+    pub poisson: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FadPoint {
+    pub domain_id: String,
+    #[serde(rename = "warp_step")]
+    pub step_number: usize,
+    pub frame_index: Option<usize>,
+    pub increment: usize,
+    pub load_factor: f64,
+    pub l_r: f64,
+    pub k_r: f64,
+    pub k_r_allow: f64,
+    pub k_eff: Option<f64>,
+    pub kr_source_used: KrSource,
+    pub reserve_factor: Option<f64>,
+    pub safety_margin: Option<f64>,
+    pub acceptable: bool,
+    pub limiting_mode: LimitingMode,
+    pub intersection: Option<[f64; 2]>,
+    pub epfm_k_j_ratio: Option<f64>,
+    pub epfm_j_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_r_elastic: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_r_epfm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_opt3: Option<f64>,
+    pub reaction_value: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FadSummary {
+    pub option: FadOption,
+    pub effective_lr_max: f64,
+    pub k_mat: f64,
+    pub j_mat: Option<f64>,
+    #[serde(default)]
+    pub toughness_is_estimated: bool,
+    pub sigma_ys: f64,
+    pub sigma_uts: Option<f64>,
+    pub envelope: Vec<[f64; 2]>,
+    pub trajectory: Vec<FadPoint>,
+    pub active_stations: Vec<FadPoint>,
+    pub active_verdict: Option<FadPoint>,
+}
+
+/// Compute radial Reserve Factor (`RF`), safety margin (`RF - 1`), acceptability, limiting mode,
+/// and FAD envelope intersection `(RF * L_r, RF * K_r)`.
+pub fn reserve_factor(
+    l_r: f64,
+    k_r: f64,
+    lr_max_eff: f64,
+    kr_allow_fn: impl Fn(f64) -> f64,
+) -> (Option<f64>, Option<f64>, bool, LimitingMode, Option<[f64; 2]>) {
+    if !l_r.is_finite() || !k_r.is_finite() || !lr_max_eff.is_finite() || l_r < 0.0 || k_r < 0.0 || lr_max_eff <= 0.0 {
+        return (None, None, false, LimitingMode::Fracture, None);
+    }
+
+    let kr_at_lr = kr_allow_fn(l_r);
+    let acceptable = (l_r <= lr_max_eff) && (k_r <= kr_at_lr + ACCEPT_TOL);
+
+    if l_r == 0.0 && k_r == 0.0 {
+        return (None, None, true, LimitingMode::Unloaded, None);
+    }
+    if k_r == 0.0 {
+        let rf = lr_max_eff / l_r;
+        return (Some(rf), Some(rf - 1.0), acceptable, LimitingMode::PlasticCollapse, Some([lr_max_eff, 0.0]));
+    }
+    if l_r == 0.0 {
+        let rf = 1.0 / k_r;
+        return (Some(rf), Some(rf - 1.0), acceptable, LimitingMode::Fracture, Some([0.0, 1.0]));
+    }
+
+    let s_max = lr_max_eff / l_r;
+    let k_cut = kr_allow_fn(lr_max_eff);
+    if s_max * k_r <= k_cut {
+        let rf = s_max;
+        return (Some(rf), Some(rf - 1.0), acceptable, LimitingMode::PlasticCollapse, Some([lr_max_eff, rf * k_r]));
+    }
+
+    // Exact boundary check so a point placed exactly on K_{r,allow}(L_r) evaluates RF == 1.0.
+    let rf = if l_r <= lr_max_eff && (k_r - kr_at_lr).abs() == 0.0 {
+        1.0
+    } else {
+        let mut lo = 0.0_f64;
+        let mut hi = s_max;
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            let g = mid * k_r - kr_allow_fn(mid * l_r);
+            if !g.is_finite() || g >= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let inter = [rf * l_r, rf * k_r];
+    let mode = if inter[0] < 0.2 * lr_max_eff { LimitingMode::Fracture } else { LimitingMode::ElasticPlastic };
+    (Some(rf), Some(rf - 1.0), acceptable, mode, Some(inter))
+}
+
+fn pick_governing_index(points: &[FadPoint]) -> Option<usize> {
+    let mut best: Option<(usize, &FadPoint)> = None;
+    for (idx, pt) in points.iter().enumerate() {
+        let replace = match best {
+            None => true,
+            Some((best_idx, best_pt)) => {
+                let better_rf = match (pt.reserve_factor, best_pt.reserve_factor) {
+                    (Some(a), Some(b)) => a.total_cmp(&b),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                match better_rf {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Equal => {
+                        let r_a = (pt.l_r * pt.l_r + pt.k_r * pt.k_r).sqrt();
+                        let r_b = (best_pt.l_r * best_pt.l_r + best_pt.k_r * best_pt.k_r).sqrt();
+                        match r_b.total_cmp(&r_a) {
+                            std::cmp::Ordering::Less => true,
+                            std::cmp::Ordering::Greater => false,
+                            std::cmp::Ordering::Equal => match best_pt.l_r.total_cmp(&pt.l_r) {
+                                std::cmp::Ordering::Less => true,
+                                std::cmp::Ordering::Greater => false,
+                                std::cmp::Ordering::Equal => idx < best_idx,
+                            },
+                        }
+                    }
+                }
+            }
+        };
+        if replace {
+            best = Some((idx, pt));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn resolve_paired_elastic_je(
+    pairing: &ElasticPairing,
+    material: &MaterialInput,
+    ring_exclusion: RingExclusion,
+    elastic_override: Option<(f64, f64)>,
+    step_name: &str,
+    increments: &[IncrementSample],
+    profiles_by_step: &BTreeMap<usize, Vec<&StationProfile>>,
+    diags: &mut Vec<FfsDiagnostic>,
+) -> Result<(BTreeMap<String, f64>, f64), FfsError> {
+    if !pairing.load_scale.is_finite() || pairing.load_scale <= 0.0 {
+        return Err(FfsError::param("fad/elastic_load_scale", "`elastic_load_scale` must be a positive finite number"));
+    }
+    let has_stations = pairing.series.increments.iter().any(|i| !i.stations.is_empty());
+    if !has_stations {
+        return Err(FfsError::param("fad/elastic_step", "paired elastic step contains no fracture domain results"));
+    }
+    if pairing.series.increments.len() > 1 {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.step_frame_mismatch",
+            "paired linear static elastic step contains multiple domain steps; selecting step 1",
+        );
+    }
+    let selected_inc = pairing
+        .series
+        .increments
+        .iter()
+        .find(|i| i.increment == 1)
+        .or_else(|| pairing.series.increments.first())
+        .ok_or_else(|| FfsError::param("fad/elastic_step", "paired elastic step contains no fracture domain results"))?;
+    let single_series = DrivingForceSeries {
+        step_name: pairing.series.step_name.clone(),
+        is_nonlinear: false,
+        kinematics: pairing.series.kinematics,
+        increments: vec![selected_inc.clone()],
+        active_frame: None,
+        domains_truncated: false,
+        step1_is_elastic: Some(true),
+        planned_steps: Some(1),
+        completed_steps: Some(1),
+        reaction_truncated: false,
+        reaction_bc_has_mpc: false,
+    };
+    let (e_profiles, _, _, _) = build_station_profiles(&single_series, material, ring_exclusion, elastic_override);
+    let mut e_by_dom: BTreeMap<String, &StationProfile> = BTreeMap::new();
+    for ep in &e_profiles {
+        if e_by_dom.insert(ep.domain_id.clone(), ep).is_some() {
+            return Err(FfsError::param("fad/elastic_step", format!("paired elastic step contains duplicate domain `{}`", ep.domain_id)));
+        }
+    }
+    let mut j_ref_by_domain = BTreeMap::new();
+    for inc in increments {
+        let step_profs = profiles_by_step.get(&inc.increment).map(Vec::as_slice).unwrap_or(&[]);
+        if step_profs.len() != e_by_dom.len() {
+            return Err(FfsError::param(
+                "fad/elastic_step",
+                format!(
+                    "paired elastic step has {} crack-front station(s), whereas step `{}` increment {} has {}",
+                    e_by_dom.len(),
+                    step_name,
+                    inc.increment,
+                    step_profs.len()
+                ),
+            ));
+        }
+        for prof in step_profs {
+            let Some(e_prof) = e_by_dom.get(&prof.domain_id) else {
+                return Err(FfsError::param(
+                    "fad/elastic_step",
+                    format!("crack-front domain `{}` is missing from paired elastic step", prof.domain_id),
+                ));
+            };
+            if e_prof.front_nodes != prof.front_nodes {
+                return Err(FfsError::param(
+                    "fad/elastic_step",
+                    format!("crack-front node topology mismatch on domain `{}` between paired elastic and EPFM steps", prof.domain_id),
+                ));
+            }
+            j_ref_by_domain.entry(prof.domain_id.clone()).or_insert(e_prof.j_mean);
+        }
+    }
+    Ok((j_ref_by_domain, pairing.load_scale))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_fad(
+    fad: &FadConfig,
+    series: &DrivingForceSeries,
+    material: &MaterialInput,
+    ring_exclusion: RingExclusion,
+    elastic_override: Option<(f64, f64)>,
+    elastic_pairing: Option<&ElasticPairing>,
+    all_profiles: &[StationProfile],
+    active_step_num: usize,
+    active_frame: Option<usize>,
+    active_load_factor: f64,
+    diags: &mut Vec<FfsDiagnostic>,
+) -> Result<FadSummary, FfsError> {
+    let Some((young, poisson)) = elastic_override else {
+        return Err(FfsError::param("fad/young", "elastic properties could not be resolved"));
+    };
+    let sigma_ys = fad
+        .sigma_ys
+        .or(material.sigma_ys)
+        .ok_or_else(|| FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`"))?;
+    if !sigma_ys.is_finite() || sigma_ys <= 0.0 {
+        return Err(FfsError::param("fad/sigma_ys", "yield strength must be a positive finite number"));
+    }
+
+    if let Some(uts) = fad.sigma_uts {
+        if !uts.is_finite() || uts <= 0.0 {
+            return Err(FfsError::param("fad/sigma_uts", "ultimate tensile strength must be a positive finite number"));
+        }
+        if uts < sigma_ys {
+            return Err(FfsError::param("fad/sigma_uts", "ultimate tensile strength must be greater than or equal to yield strength"));
+        }
+    }
+
+    if let Some(lrm) = fad.l_r_max
+        && (!lrm.is_finite() || lrm < 1.0)
+    {
+        return Err(FfsError::param("fad/l_r_max", "`l_r_max` must be a finite number >= 1.0"));
+    }
+
+    let base_lr_max = if let Some(lrm) = fad.l_r_max {
+        lrm
+    } else if let Some(uts) = fad.sigma_uts {
+        (sigma_ys + uts) / (2.0 * sigma_ys)
+    } else {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.default_lr_max",
+            "neither `sigma_uts` nor `l_r_max` specified; using conservative plastic collapse cutoff L_r_max = 1.0",
+        );
+        1.0
+    };
+
+    let mat_label = material.material_names.first().map(String::as_str).unwrap_or("crack-zone");
+    let (base_eff_lr_max, opt2_eval) = match fad.option {
+        FadOption::Option1 | FadOption::Option3 => (base_lr_max, None),
+        FadOption::Option2 => match &fad.option2_curve {
+            Option2Curve::RambergOsgood { alpha, n } => {
+                if !alpha.is_finite() || *alpha <= 0.0 {
+                    return Err(FfsError::param("fad/ramberg_alpha", "Ramberg-Osgood alpha must be > 0"));
+                }
+                if !n.is_finite() || *n <= 1.0 {
+                    return Err(FfsError::param("fad/ramberg_n", "Ramberg-Osgood exponent n must be > 1"));
+                }
+                (base_lr_max, Some(Option2Evaluator::RambergOsgood { young, sigma_ys, alpha: *alpha, n: *n }))
+            }
+            Option2Curve::ModelMaterial => {
+                let Some(curve) = material.model_curve.as_ref() else {
+                    return Err(FfsError::param(
+                        "fad/option2_source",
+                        if material.material_names.is_empty() {
+                            "Option 2 (Model Material) requires a solid material in the model; use Option 1 or Ramberg-Osgood".to_string()
+                        } else {
+                            format!("material `{mat_label}` has no supported plasticity curve for Option 2; use Option 1 or Ramberg-Osgood")
+                        },
+                    ));
+                };
+                match curve {
+                    StressStrainCurve::Bilinear { young: curve_e, yield_stress, tangent_modulus } => {
+                        if !yield_stress.is_finite() || *yield_stress <= 0.0 || !tangent_modulus.is_finite() || *tangent_modulus < 0.0 {
+                            return Err(FfsError::param(
+                                "fad/option2_source",
+                                format!("material `{mat_label}` has invalid bilinear plasticity parameters"),
+                            ));
+                        }
+                        let eff = if *tangent_modulus == 0.0 {
+                            let plateau = *yield_stress / sigma_ys;
+                            let clamped = base_lr_max.min(plateau);
+                            if clamped < base_lr_max {
+                                push_diag(
+                                    diags,
+                                    DiagnosticSeverity::Warning,
+                                    "ffs.option2_perfectly_plastic_cutoff",
+                                    format!(
+                                        "perfectly plastic bilinear material `{mat_label}` (H = 0) caps Option 2 cutoff at L_r_max,eff = {clamped:.4}"
+                                    ),
+                                );
+                            }
+                            clamped
+                        } else {
+                            base_lr_max
+                        };
+                        (eff, Some(Option2Evaluator::Bilinear { young: *curve_e, yield_stress: *yield_stress, hardening_modulus: *tangent_modulus }))
+                    }
+                    StressStrainCurve::Table { young: curve_e, points } => {
+                        if let Err(msg) = validate_table_points(points) {
+                            return Err(FfsError::param("fad/option2_source", msg));
+                        }
+                        let mut curve_pts = Vec::with_capacity(points.len() + 1);
+                        curve_pts.push((0.0_f64, 0.0_f64));
+                        for &(p_strain, stress) in points {
+                            curve_pts.push((stress / curve_e + p_strain, stress));
+                        }
+                        let last_stress = points.last().map_or(sigma_ys, |p| p.1);
+                        let plateau = last_stress / sigma_ys;
+                        let eff = base_lr_max.min(plateau);
+                        if eff < base_lr_max {
+                            push_diag(
+                                diags,
+                                DiagnosticSeverity::Warning,
+                                "ffs.option2_table_plateau",
+                                format!("hardening table for `{mat_label}` caps Option 2 collapse cutoff at table plateau L_r_max,eff = {eff:.4}"),
+                            );
+                        }
+                        (eff, Some(Option2Evaluator::Table { young: *curve_e, points: curve_pts }))
+                    }
+                    StressStrainCurve::RambergOsgood { young: curve_e, sigma_ys: curve_ys, alpha, n } => {
+                        (base_lr_max, Some(Option2Evaluator::RambergOsgood { young: *curve_e, sigma_ys: *curve_ys, alpha: *alpha, n: *n }))
+                    }
+                }
+            }
+        },
+    };
+
+    let (k_mat, j_mat, toughness_is_estimated, e_eff_toughness) = resolve_toughness(fad.toughness, young, poisson)?;
+
+    match &fad.lr_input {
+        LrInput::ReferenceStress { sigma_ref_full } => {
+            if !sigma_ref_full.is_finite() || *sigma_ref_full < 0.0 {
+                return Err(FfsError::param("fad/sigma_ref_full", "`sigma_ref_full` must be a finite number >= 0"));
+            }
+        }
+        LrInput::DirectLoadRatio { l_r_full } => {
+            if !l_r_full.is_finite() || *l_r_full < 0.0 {
+                return Err(FfsError::param("fad/l_r_full", "`l_r_full` must be a finite number >= 0"));
+            }
+        }
+        LrInput::ReactionRatio { bc_set, limit_load, .. } => {
+            if !limit_load.is_finite() || *limit_load <= 0.0 {
+                return Err(FfsError::param("fad/limit_load", "`limit_load` must be a positive finite number"));
+            }
+            if series.reaction_bc_has_mpc {
+                push_diag(
+                    diags,
+                    DiagnosticSeverity::Warning,
+                    "ffs.reaction_mpc_warning",
+                    format!("BC set `{bc_set}` includes inclined/MPC symmetry nodes; verify reaction component alignment"),
+                );
+            }
+        }
+    }
+
+    if let StationSelection::DomainId { domain_id } = &fad.station_selection
+        && !all_profiles.iter().any(|p| p.domain_id == *domain_id)
+    {
+        return Err(FfsError::param(
+            "fad/domain_id",
+            format!("domain `{domain_id}` was not found in fracture results for step `{}`", series.step_name),
+        ));
+    }
+
+    let first_step = series.increments.first();
+    let step1_k_by_domain: BTreeMap<String, f64> = if let Some(fs) = first_step {
+        all_profiles
+            .iter()
+            .filter(|p| p.increment == fs.increment)
+            .filter_map(|p| p.k_i_mean.or(p.k_j_plane_strain).map(|k| (p.domain_id.clone(), k)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let monotonic_positive_lambdas = series.increments.first().is_some_and(|fs| fs.load_factor > 0.0)
+        && series.increments.windows(2).all(|w| match (w.first(), w.get(1)) {
+            (Some(a), Some(b)) => b.load_factor >= a.load_factor && a.load_factor > 0.0,
+            _ => true,
+        });
+    let can_linear_scale_step1 = series.increments.len() >= 2
+        && first_step.is_some_and(|fs| fs.increment == 1)
+        && series.step1_is_elastic != Some(false)
+        && monotonic_positive_lambdas
+        && !step1_k_by_domain.is_empty();
+
+    if fad.option == FadOption::Option3 {
+        if !matches!(fad.kr_source, KrSource::Auto | KrSource::ElasticJe) {
+            return Err(FfsError::param(
+                "fad/kr_source",
+                "Option 3 FAD requires `kr_source: \"elastic_je\"` (or `\"auto\"`) so K_r = sqrt(E' J_e) / K_mat preserves K_r <= sqrt(J_e / J_ep) <=> J_ep <= J_mat",
+            ));
+        }
+    } else if fad.kr_source == KrSource::ElasticJe && elastic_pairing.is_none() {
+        return Err(FfsError::param("fad/kr_source", "`elastic_je` requires a paired `fad/elastic_step` (or `option: \"option3\"`)"));
+    }
+
+    if fad.option != FadOption::Option3 && fad.kr_source == KrSource::LinearScaledStep1Ki && !can_linear_scale_step1 {
+        return Err(FfsError::param(
+            "fad/kr_source",
+            "`linear_scaled_step1_ki` requires at least 2 matched increments with positive monotonic load factors and Step-1 fracture results",
+        ));
+    }
+
+    let kr_source_effective = if fad.option == FadOption::Option3 {
+        KrSource::ElasticJe
+    } else {
+        match fad.kr_source {
+            KrSource::Auto => {
+                if elastic_pairing.is_some() {
+                    KrSource::ElasticJe
+                } else if !material.has_plasticity {
+                    KrSource::ElasticKi
+                } else if can_linear_scale_step1 {
+                    KrSource::LinearScaledStep1Ki
+                } else {
+                    KrSource::KjPlaneStrain
+                }
+            }
+            explicit => explicit,
+        }
+    };
+
+    if fad.option != FadOption::Option3
+        && fad.kr_source == KrSource::ElasticKi
+        && !all_profiles.is_empty()
+        && all_profiles.iter().all(|p| p.k_i_mean.is_none())
+    {
+        return Err(FfsError::param(
+            "fad/kr_source",
+            "`elastic_ki` requires interaction integral output (`interaction_integral: true`), which is absent on this step",
+        ));
+    }
+
+    if fad.option != FadOption::Option3
+        && material.has_plasticity
+        && matches!(kr_source_effective, KrSource::KjPlaneStrain | KrSource::KjPlaneStress)
+        && !all_profiles.is_empty()
+    {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.epfm_double_count",
+            "plotting elastic-plastic K_J on an Option 1 / Option 2 FAD double-counts crack-tip plasticity already embedded in f(L_r); prefer multi-increment Step-1 elastic K_I scaling",
+        );
+    }
+
+    let nlgeom_active = series.kinematics == KinematicsMode::FiniteStrain;
+    let mut negative_lambda_warned = false;
+    let mut nonpositive_k_ids = Vec::new();
+    let mut reaction_truncated_warned = false;
+    let mut reaction_zero_warned = false;
+    let mut step1_plastic_warned = false;
+
+    let mut eval_step_lr = |inc: &IncrementSample, diags: &mut Vec<FfsDiagnostic>| -> Option<(f64, Option<f64>)> {
+        if inc.load_factor < 0.0 && !negative_lambda_warned {
+            push_diag(
+                diags,
+                DiagnosticSeverity::Warning,
+                "ffs.negative_load_factor",
+                "negative load factor encountered; L_r uses |lambda| magnitude",
+            );
+            negative_lambda_warned = true;
+        }
+        match &fad.lr_input {
+            LrInput::ReferenceStress { sigma_ref_full } => Some((inc.load_factor.abs() * (*sigma_ref_full) / sigma_ys, None)),
+            LrInput::DirectLoadRatio { l_r_full } => Some((inc.load_factor.abs() * (*l_r_full), None)),
+            LrInput::ReactionRatio { bc_set, limit_load, .. } => match inc.reaction_scalar {
+                None => {
+                    if series.is_nonlinear {
+                        if inc.frame_index == Some(0) {
+                            return Some((0.0, Some(0.0)));
+                        }
+                        if series.reaction_truncated {
+                            if !reaction_truncated_warned {
+                                push_diag(
+                                    diags,
+                                    DiagnosticSeverity::Warning,
+                                    "ffs.reaction_truncated",
+                                    format!(
+                                        "frame reactions unavailable past MAX_FRAME_VALUES at step {}; omitting ReactionRatio FAD point(s)",
+                                        inc.increment
+                                    ),
+                                );
+                                reaction_truncated_warned = true;
+                            }
+                            return None;
+                        }
+                        if inc.load_factor.abs() > 0.0 && !reaction_zero_warned {
+                            push_diag(
+                                diags,
+                                DiagnosticSeverity::Warning,
+                                "ffs.reaction_zero_or_missing",
+                                format!("frame has no nodal reactions on `{bc_set}`"),
+                            );
+                            reaction_zero_warned = true;
+                        }
+                        Some((0.0, Some(0.0)))
+                    } else {
+                        if !reaction_zero_warned {
+                            push_diag(
+                                diags,
+                                DiagnosticSeverity::Warning,
+                                "ffs.reaction_zero_or_missing",
+                                format!("no nodal reactions stored for step `{}` on `{bc_set}`", series.step_name),
+                            );
+                            reaction_zero_warned = true;
+                        }
+                        Some((0.0, Some(0.0)))
+                    }
+                }
+                Some(r_val) => {
+                    if r_val == 0.0 && (!series.is_nonlinear || inc.load_factor.abs() > 0.0) && !reaction_zero_warned {
+                        push_diag(
+                            diags,
+                            DiagnosticSeverity::Warning,
+                            "ffs.reaction_zero_or_missing",
+                            format!("nodal reaction sum on `{bc_set}` is zero at load factor {}", inc.load_factor),
+                        );
+                        reaction_zero_warned = true;
+                    }
+                    Some((r_val / (*limit_load), Some(r_val)))
+                }
+            },
+        }
+    };
+
+    let mut profiles_by_step: BTreeMap<usize, Vec<&StationProfile>> = BTreeMap::new();
+    for p in all_profiles {
+        profiles_by_step.entry(p.increment).or_default().push(p);
+    }
+
+    let mut trajectory = Vec::with_capacity(series.increments.len());
+    let mut active_stations = Vec::new();
+    let mut effective_lr_max = base_eff_lr_max;
+    let mut option3_envelope: Option<Vec<[f64; 2]>> = None;
+
+    if fad.option == FadOption::Option3 {
+        if let (Some(planned), Some(completed)) = (series.planned_steps, series.completed_steps)
+            && completed < planned
+        {
+            push_diag(
+                diags,
+                DiagnosticSeverity::Warning,
+                "ffs.option3_partial_convergence",
+                format!(
+                    "Option 3 FAD evaluated on partial nonlinear convergence ({completed} of {planned} planned increments completed); preserving deck load factors"
+                ),
+            );
+        }
+        if series.increments.is_empty() {
+            return Err(FfsError::other("Option 3 FAD requires at least one matched fracture increment"));
+        }
+
+        enum ElasticJSource {
+            Paired { j_ref_by_domain: BTreeMap<String, f64>, load_scale: f64 },
+            Step1 { j1_by_domain: BTreeMap<String, f64>, lambda_1: f64 },
+        }
+
+        let elastic_source = if let Some(pairing) = elastic_pairing {
+            let (j_ref_by_domain, load_scale) = resolve_paired_elastic_je(
+                pairing,
+                material,
+                ring_exclusion,
+                elastic_override,
+                &series.step_name,
+                &series.increments,
+                &profiles_by_step,
+                diags,
+            )?;
+            ElasticJSource::Paired { j_ref_by_domain, load_scale }
+        } else {
+            if series.step1_is_elastic != Some(true) {
+                return Err(FfsError::param(
+                    "fad/elastic_step",
+                    "Option 3 single-run Step-1 scaling requires verified elastic Increment 1 (`step1_is_elastic == true`); pair a linear-elastic `Static` step via `fad/elastic_step`",
+                ));
+            }
+            let Some(step1_ms) = series.increments.iter().find(|m| m.increment == 1) else {
+                return Err(FfsError::param(
+                    "fad/elastic_step",
+                    "Option 3 single-run Step-1 scaling requires Increment 1 fracture results; pair a linear-elastic `Static` step via `fad/elastic_step`",
+                ));
+            };
+            if !step1_ms.load_factor.is_finite() || step1_ms.load_factor <= 0.0 {
+                return Err(FfsError::param(
+                    "fad/elastic_step",
+                    "Option 3 single-run Step-1 scaling requires positive finite Increment-1 load factor",
+                ));
+            }
+            let step1_profs = profiles_by_step.get(&1).map(Vec::as_slice).unwrap_or(&[]);
+            let mut j1_by_domain = BTreeMap::new();
+            for p in step1_profs {
+                if !p.j_mean.is_finite() || p.j_mean <= 0.0 {
+                    return Err(FfsError::param(
+                        "fad/elastic_step",
+                        format!("Option 3 Step-1 scaling requires positive finite J_1 on station `{}` (got {})", p.domain_id, p.j_mean),
+                    ));
+                }
+                j1_by_domain.insert(p.domain_id.clone(), p.j_mean);
+            }
+            for ms in &series.increments {
+                for prof in profiles_by_step.get(&ms.increment).map(Vec::as_slice).unwrap_or(&[]) {
+                    if !j1_by_domain.contains_key(&prof.domain_id) {
+                        return Err(FfsError::param(
+                            "fad/elastic_step",
+                            format!("station `{}` at step {} is missing from Increment 1", prof.domain_id, ms.increment),
+                        ));
+                    }
+                }
+            }
+            ElasticJSource::Step1 { j1_by_domain, lambda_1: step1_ms.load_factor }
+        };
+
+        let eval_je = |domain_id: &str, load_factor: f64| -> f64 {
+            match &elastic_source {
+                ElasticJSource::Paired { j_ref_by_domain, load_scale } => {
+                    let j_ref = j_ref_by_domain.get(domain_id).copied().unwrap_or(f64::NAN);
+                    let factor = load_scale * load_factor;
+                    factor * factor * j_ref
+                }
+                ElasticJSource::Step1 { j1_by_domain, lambda_1 } => {
+                    let j_1 = j1_by_domain.get(domain_id).copied().unwrap_or(f64::NAN);
+                    let factor = load_factor / *lambda_1;
+                    factor * factor * j_1
+                }
+            }
+        };
+
+        let mut valid_steps: Vec<(&IncrementSample, f64, Option<f64>)> = Vec::with_capacity(series.increments.len());
+        for ms in &series.increments {
+            if let Some((l_r, reaction_value)) = eval_step_lr(ms, diags) {
+                valid_steps.push((ms, l_r, reaction_value));
+            }
+        }
+        if valid_steps.is_empty() {
+            return Err(FfsError::other("Option 3 FAD could not evaluate L_r on any matched fracture increment"));
+        }
+        let max_evaluated_lr = valid_steps.iter().map(|(_, lr, _)| *lr).filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
+        if max_evaluated_lr <= 0.0 {
+            return Err(FfsError::param("fad/lr_mode", "Option 3 FAD requires at least one evaluated increment with positive L_r"));
+        }
+        effective_lr_max = base_eff_lr_max.min(max_evaluated_lr);
+        if effective_lr_max < base_eff_lr_max {
+            push_diag(
+                diags,
+                DiagnosticSeverity::Warning,
+                "ffs.option3_lr_truncated",
+                format!("Option 3 FAD envelope capped at max evaluated L_r = {effective_lr_max:.4} (below requested L_r,max = {base_eff_lr_max:.4})"),
+            );
+        }
+
+        let mut station_raw_vertices: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
+        let mut je_exceeds_jep_ids: Vec<String> = Vec::new();
+        for &(ms, l_r, _) in &valid_steps {
+            let step_profiles = profiles_by_step.get(&ms.increment).map(Vec::as_slice).unwrap_or(&[]);
+            for prof in step_profiles {
+                let j_e = eval_je(&prof.domain_id, ms.load_factor);
+                let j_ep = prof.j_mean;
+                if !j_e.is_finite() || !j_ep.is_finite() || j_e <= 0.0 || j_ep <= MIN_J_DENOM {
+                    return Err(FfsError::other(format!(
+                        "Option 3 FAD requires positive finite J_e and J_ep > {MIN_J_DENOM:.1e} on station `{}` at step {} (got J_e = {j_e:.4e}, J_ep = {j_ep:.4e})",
+                        prof.domain_id, ms.increment
+                    )));
+                }
+                let ratio = j_e / j_ep;
+                if ratio > OPTION3_JE_EXCEEDS_JEP_WARN {
+                    je_exceeds_jep_ids.push(format!("{}@step{}", prof.domain_id, ms.increment));
+                }
+                let kr_allow_v = ratio.sqrt().min(1.0);
+                station_raw_vertices.entry(prof.domain_id.clone()).or_default().push((l_r, kr_allow_v));
+            }
+        }
+        if !je_exceeds_jep_ids.is_empty() {
+            push_diag(
+                diags,
+                DiagnosticSeverity::Warning,
+                "ffs.option3_je_exceeds_jep",
+                format!("elastic J_e exceeded elastic-plastic J_ep by > 2% (clamped to K_r,allow <= 1.0) on: {}", sample_ids(&je_exceeds_jep_ids)),
+            );
+        }
+
+        let option3_curves: BTreeMap<String, Vec<[f64; 2]>> =
+            station_raw_vertices.iter().map(|(id, raw)| (id.clone(), build_option3_curve(raw, effective_lr_max))).collect();
+
+        for (ms, l_r, reaction_value) in valid_steps {
+            let step_profiles = profiles_by_step.get(&ms.increment).map(Vec::as_slice).unwrap_or(&[]);
+            let mut step_points = Vec::with_capacity(step_profiles.len());
+            for prof in step_profiles {
+                let j_e = eval_je(&prof.domain_id, ms.load_factor);
+                let k_eff_val = (e_eff_toughness * j_e).sqrt();
+                let k_eff = Some(k_eff_val);
+                let k_r = k_eff_val / k_mat;
+                let curve_pts = option3_curves.get(&prof.domain_id).map(Vec::as_slice).unwrap_or(&[]);
+                let station_kr_allow = |lr: f64| eval_option3_curve(curve_pts, lr, effective_lr_max);
+                let k_r_allow = station_kr_allow(l_r);
+                let (reserve_factor, safety_margin, acceptable, limiting_mode, intersection) =
+                    reserve_factor(l_r, k_r, effective_lr_max, station_kr_allow);
+                let epfm_k_j_ratio = prof.k_j_plane_strain.filter(|k| k.is_finite()).map(|kj| kj.max(0.0) / k_mat);
+                let epfm_j_ratio = match (prof.j_mean, j_mat) {
+                    (jm, Some(jmat)) if jm.is_finite() && jm >= 0.0 && jmat > 0.0 => Some(jm / jmat),
+                    _ => None,
+                };
+                let f_opt3 = epfm_k_j_ratio.filter(|&kp| kp > 0.0).map(|kp| k_r / kp);
+                step_points.push(FadPoint {
+                    domain_id: prof.domain_id.clone(),
+                    step_number: ms.increment,
+                    frame_index: ms.frame_index,
+                    increment: ms.converged_increment,
+                    load_factor: ms.load_factor,
+                    l_r,
+                    k_r,
+                    k_r_allow,
+                    k_eff,
+                    kr_source_used: KrSource::ElasticJe,
+                    reserve_factor,
+                    safety_margin,
+                    acceptable,
+                    limiting_mode,
+                    intersection,
+                    epfm_k_j_ratio,
+                    epfm_j_ratio,
+                    k_r_elastic: Some(k_r),
+                    k_r_epfm: epfm_k_j_ratio,
+                    f_opt3,
+                    reaction_value,
+                });
+            }
+
+            let selected_idx = match &fad.station_selection {
+                StationSelection::Governing => pick_governing_index(&step_points),
+                StationSelection::DomainId { domain_id } => step_points.iter().position(|pt| pt.domain_id == *domain_id),
+            };
+            if let Some(idx) = selected_idx
+                && let Some(pt) = step_points.get(idx).cloned()
+            {
+                trajectory.push(pt);
+            }
+
+            if ms.increment == active_step_num {
+                active_stations = step_points;
+            }
+        }
+
+        let envelope_station = match &fad.station_selection {
+            StationSelection::DomainId { domain_id } => Some(domain_id.as_str()),
+            StationSelection::Governing => pick_governing_index(&active_stations)
+                .and_then(|i| active_stations.get(i))
+                .map(|p| p.domain_id.as_str())
+                .or_else(|| trajectory.last().map(|p| p.domain_id.as_str()))
+                .or_else(|| option3_curves.keys().next().map(String::as_str)),
+        };
+        option3_envelope = Some(envelope_station.and_then(|id| option3_curves.get(id)).cloned().unwrap_or_default());
+    } else {
+        let paired_elastic_je = if kr_source_effective == KrSource::ElasticJe {
+            let pairing = elastic_pairing
+                .ok_or_else(|| FfsError::param("fad/kr_source", "`elastic_je` requires a paired `fad/elastic_step` (or `option: \"option3\"`)"))?;
+            Some(resolve_paired_elastic_je(
+                pairing,
+                material,
+                ring_exclusion,
+                elastic_override,
+                &series.step_name,
+                &series.increments,
+                &profiles_by_step,
+                diags,
+            )?)
+        } else {
+            None
+        };
+
+        let kr_allow_fn = |lr: f64| evaluate_fad_curve_with_ys(fad.option, lr, effective_lr_max, sigma_ys, opt2_eval.as_ref());
+
+        for (step_idx, ms) in series.increments.iter().enumerate() {
+            let Some((l_r, reaction_value)) = eval_step_lr(ms, diags) else {
+                continue;
+            };
+            if step_idx == 0 && kr_source_effective == KrSource::LinearScaledStep1Ki && !step1_plastic_warned && (l_r >= 0.5 || nlgeom_active) {
+                push_diag(
+                    diags,
+                    DiagnosticSeverity::Warning,
+                    "ffs.epfm_step1_may_be_plastic",
+                    "proportional scaling from Step-1 K_I assumes Increment 1 is linear-elastic; Step-1 L_r >= 0.5 or finite strain may introduce approximation",
+                );
+                step1_plastic_warned = true;
+            }
+
+            let step_profiles = profiles_by_step.get(&ms.increment).map(Vec::as_slice).unwrap_or(&[]);
+            let mut step_points = Vec::with_capacity(step_profiles.len());
+            for prof in step_profiles {
+                let (used_src, raw_k) = match kr_source_effective {
+                    KrSource::Auto | KrSource::ElasticKi => {
+                        if let Some(ki) = prof.k_i_mean {
+                            (KrSource::ElasticKi, Some(ki))
+                        } else {
+                            (KrSource::KjPlaneStrain, prof.k_j_plane_strain)
+                        }
+                    }
+                    KrSource::ElasticJe => {
+                        let k_e = paired_elastic_je.as_ref().and_then(|(j_ref_by_domain, load_scale)| {
+                            j_ref_by_domain.get(&prof.domain_id).map(|&j_ref| {
+                                let factor = load_scale * ms.load_factor;
+                                let j_e = factor * factor * j_ref;
+                                (e_eff_toughness * j_e).sqrt()
+                            })
+                        });
+                        (KrSource::ElasticJe, k_e)
+                    }
+                    KrSource::LinearScaledStep1Ki => {
+                        let lambda_1 = first_step.map_or(1.0, |fs| fs.load_factor);
+                        let k_1 = step1_k_by_domain.get(&prof.domain_id).copied();
+                        let scaled = k_1.filter(|_| lambda_1 > 0.0).map(|k1| k1 * (ms.load_factor / lambda_1));
+                        (KrSource::LinearScaledStep1Ki, scaled)
+                    }
+                    KrSource::KjPlaneStrain => (KrSource::KjPlaneStrain, prof.k_j_plane_strain),
+                    KrSource::KjPlaneStress => (KrSource::KjPlaneStress, prof.k_j_plane_stress),
+                };
+
+                let k_eff = raw_k.filter(|k| k.is_finite()).map(|k| {
+                    if k < 0.0 {
+                        nonpositive_k_ids.push(prof.domain_id.clone());
+                        0.0
+                    } else {
+                        k
+                    }
+                });
+
+                let k_r = k_eff.map_or(0.0, |k| k / k_mat);
+                let k_r_allow = kr_allow_fn(l_r);
+                let (reserve_factor, safety_margin, acceptable, limiting_mode, intersection) =
+                    reserve_factor(l_r, k_r, effective_lr_max, kr_allow_fn);
+
+                let epfm_k_j_ratio = prof.k_j_plane_strain.filter(|k| k.is_finite()).map(|kj| kj.max(0.0) / k_mat);
+                let epfm_j_ratio = match (prof.j_mean, j_mat) {
+                    (jm, Some(jmat)) if jm.is_finite() && jm >= 0.0 && jmat > 0.0 => Some(jm / jmat),
+                    _ => None,
+                };
+                let k_elastic_scaled = paired_elastic_je
+                    .as_ref()
+                    .and_then(|(j_ref_by_domain, load_scale)| {
+                        j_ref_by_domain.get(&prof.domain_id).map(|&j_ref| {
+                            let factor = load_scale * ms.load_factor;
+                            (e_eff_toughness * factor * factor * j_ref).sqrt()
+                        })
+                    })
+                    .or_else(|| {
+                        let lambda_1 = first_step.map_or(1.0, |fs| fs.load_factor);
+                        let k_1 = step1_k_by_domain.get(&prof.domain_id).copied();
+                        k_1.filter(|_| lambda_1 > 0.0).map(|k1| k1 * (ms.load_factor / lambda_1))
+                    });
+                let k_r_elastic = k_elastic_scaled.filter(|k| k.is_finite()).map(|k| k.max(0.0) / k_mat);
+                let k_r_epfm = epfm_k_j_ratio;
+                let f_opt3 = match (k_r_elastic, k_r_epfm) {
+                    (Some(ke), Some(kp)) if kp > 0.0 => Some(ke / kp),
+                    _ => None,
+                };
+
+                step_points.push(FadPoint {
+                    domain_id: prof.domain_id.clone(),
+                    step_number: ms.increment,
+                    frame_index: ms.frame_index,
+                    increment: ms.converged_increment,
+                    load_factor: ms.load_factor,
+                    l_r,
+                    k_r,
+                    k_r_allow,
+                    k_eff,
+                    kr_source_used: used_src,
+                    reserve_factor,
+                    safety_margin,
+                    acceptable,
+                    limiting_mode,
+                    intersection,
+                    epfm_k_j_ratio,
+                    epfm_j_ratio,
+                    k_r_elastic,
+                    k_r_epfm,
+                    f_opt3,
+                    reaction_value,
+                });
+            }
+
+            let selected_idx = match &fad.station_selection {
+                StationSelection::Governing => pick_governing_index(&step_points),
+                StationSelection::DomainId { domain_id } => step_points.iter().position(|pt| pt.domain_id == *domain_id),
+            };
+            if let Some(idx) = selected_idx
+                && let Some(pt) = step_points.get(idx).cloned()
+            {
+                trajectory.push(pt);
+            }
+
+            if ms.increment == active_step_num {
+                active_stations = step_points;
+            }
+        }
+    }
+
+    if !nonpositive_k_ids.is_empty() {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.nonpositive_k",
+            format!("negative effective stress intensity clamped to K_r = 0 on: {}", sample_ids(&nonpositive_k_ids)),
+        );
+    }
+
+    let active_verdict = if active_frame == Some(0) && series.is_nonlinear {
+        Some(FadPoint {
+            domain_id: String::new(),
+            step_number: 0,
+            frame_index: Some(0),
+            increment: 0,
+            load_factor: active_load_factor,
+            l_r: 0.0,
+            k_r: 0.0,
+            k_r_allow: 1.0,
+            k_eff: Some(0.0),
+            kr_source_used: kr_source_effective,
+            reserve_factor: None,
+            safety_margin: None,
+            acceptable: true,
+            limiting_mode: LimitingMode::Unloaded,
+            intersection: None,
+            epfm_k_j_ratio: None,
+            epfm_j_ratio: None,
+            k_r_elastic: Some(0.0),
+            k_r_epfm: Some(0.0),
+            f_opt3: None,
+            reaction_value: matches!(fad.lr_input, LrInput::ReactionRatio { .. }).then_some(0.0),
+        })
+    } else {
+        let idx = match &fad.station_selection {
+            StationSelection::Governing => pick_governing_index(&active_stations),
+            StationSelection::DomainId { domain_id } => active_stations.iter().position(|pt| pt.domain_id == *domain_id),
+        };
+        idx.and_then(|i| active_stations.get(i).cloned())
+    };
+
+    let envelope = if let Some(opt3_env) = option3_envelope {
+        opt3_env
+    } else {
+        let kr_allow_fn = |lr: f64| evaluate_fad_curve_with_ys(fad.option, lr, effective_lr_max, sigma_ys, opt2_eval.as_ref());
+        let mut env = Vec::with_capacity(FAD_CURVE_POINTS);
+        for i in 0..FAD_CURVE_POINTS {
+            let lr = effective_lr_max * (i as f64) / ((FAD_CURVE_POINTS - 1) as f64);
+            let kr = kr_allow_fn(lr);
+            env.push([lr, kr]);
+        }
+        env
+    };
+
+    Ok(FadSummary {
+        option: fad.option,
+        effective_lr_max,
+        k_mat,
+        j_mat,
+        toughness_is_estimated,
+        sigma_ys,
+        sigma_uts: fad.sigma_uts,
+        envelope,
+        trajectory,
+        active_stations,
+        active_verdict,
+    })
+}

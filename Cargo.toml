@@ -25,6 +25,8 @@ fieldcraft-fcm-step = { path = "crates/fcm-step" }
 fieldcraft-fv = { path = "crates/fv" }
 fieldcraft-explicit = { path = "crates/explicit" }
 fieldcraft-warp3d = { path = "crates/warp3d" }
+fracture_engine = { path = "crates/fracture_engine" }
+ffs_part9 = { path = "crates/ffs_part9" }
 fieldcraft-lbm = { path = "crates/lbm" }
 fieldcraft-engine = { path = "crates/engine" }
 fieldcraft-testkit = { path = "crates/testkit" }

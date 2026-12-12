@@ -2121,6 +2121,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ffs_part9"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2183,6 +2192,7 @@ dependencies = [
 name = "fieldcraft-engine"
 version = "0.10.1"
 dependencies = [
+ "ffs_part9",
  "fieldcraft-decks",
  "fieldcraft-explicit",
  "fieldcraft-fcm",
@@ -2200,6 +2210,7 @@ dependencies = [
  "fieldcraft-spacemouse",
  "fieldcraft-update",
  "fieldcraft-warp3d",
+ "fracture_engine",
  "libm",
  "log",
  "png",
@@ -2531,6 +2542,7 @@ dependencies = [
 name = "fieldcraft-warp3d"
 version = "0.9.1"
 dependencies = [
+ "ffs_part9",
  "fieldcraft-mesh",
  "fieldcraft-model",
  "fieldcraft-solver",
