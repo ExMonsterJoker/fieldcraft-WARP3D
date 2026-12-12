@@ -90,11 +90,11 @@ pub struct DrivingForceSeries {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StressStrainCurve {
-    /// Bilinear plasticity with plastic hardening modulus `tangent_modulus` (SI, Pa).
+    /// Bilinear plasticity with plastic hardening modulus `hardening_modulus` (SI, Pa).
     Bilinear {
         young: f64,
         yield_stress: f64,
-        tangent_modulus: f64,
+        hardening_modulus: f64,
     },
     /// Monotonic `(plastic_strain, true_stress)` pairs in SI.
     Table {

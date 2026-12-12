@@ -126,7 +126,7 @@ fn api579_option2_elastic_equivalence_bilinear_table_ro_and_refusals() {
     };
     let req_pp = FfsAssessmentInput {
         series: single_step_series("Load", vec![st.clone()]),
-        material: default_material(Some(StressStrainCurve::Bilinear { young: 210.0e9, yield_stress: sigma_ys, tangent_modulus: 0.0 })),
+        material: default_material(Some(StressStrainCurve::Bilinear { young: 210.0e9, yield_stress: sigma_ys, hardening_modulus: 0.0 })),
         ring_exclusion: RingExclusion::Auto,
         domain_id: None,
         fad: Some(fad_cfg.clone()),
@@ -249,7 +249,7 @@ fn ring_exclusion_spread_boundaries_empty_rings_and_multi_material_defaults() {
         sigma_ys: Some(250.0e6),
         sigma_uts: None,
         has_plasticity: true,
-        model_curve: Some(StressStrainCurve::Bilinear { young: 70.0e9, yield_stress: 250.0e6, tangent_modulus: 500.0e6 }),
+        model_curve: Some(StressStrainCurve::Bilinear { young: 70.0e9, yield_stress: 250.0e6, hardening_modulus: 500.0e6 }),
         material_names: vec!["Alu".to_string(), "Steel".to_string()],
     };
     let stations = vec![
@@ -368,7 +368,7 @@ fn sparse_steps_frame_truncation_reaction_ratio_and_epfm_guard() {
         poisson: None,
     };
 
-    let mat = default_material(Some(StressStrainCurve::Bilinear { young: 210.0e9, yield_stress: 400.0e6, tangent_modulus: 1.0e9 }));
+    let mat = default_material(Some(StressStrainCurve::Bilinear { young: 210.0e9, yield_stress: 400.0e6, hardening_modulus: 1.0e9 }));
     let rep = evaluate(&FfsAssessmentInput {
         series: series.clone(),
         material: mat.clone(),
@@ -522,7 +522,7 @@ fn api579_option3_equivalence_mode_a_mode_b_guards_and_envelope() {
     let poisson = 0.3;
     let e_prime = young / (1.0 - poisson * poisson);
     let sigma_ys = 400.0e6;
-    let mat = default_material(Some(StressStrainCurve::Bilinear { young, yield_stress: sigma_ys, tangent_modulus: 2.0e9 }));
+    let mat = default_material(Some(StressStrainCurve::Bilinear { young, yield_stress: sigma_ys, hardening_modulus: 2.0e9 }));
 
     let e_series = single_step_series(
         "Elastic",

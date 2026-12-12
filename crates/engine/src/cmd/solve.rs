@@ -332,7 +332,7 @@ fn run_all(s: &mut Session, p: &Value) -> Result<Value> {
                 json!({"step": name, "backend": "native"}),
                 Some(format!("step `{name}` fell back to native solver (WARP3D does not support coupled temperature-displacement)")),
             )
-        } else if auto_crack_front && matches!(id, "solve.static" | "solve.nonlinear") {
+        } else if auto_crack_front && !coupled && matches!(id, "solve.static" | "solve.nonlinear") {
             (json!({"step": name, "auto_crack_front": true}), None)
         } else {
             (json!({"step": name}), None)
@@ -342,7 +342,11 @@ fn run_all(s: &mut Session, p: &Value) -> Result<Value> {
         let outcome = match solve(s, &params) {
             Err(e) if env_warp3d && matches!(id, "solve.static" | "solve.nonlinear") && is_warp3d_unsupported(&e) => {
                 notice = Some(format!("step `{name}` fell back to native solver ({e})"));
-                solve(s, &json!({"step": name, "backend": "native"}))
+                let mut fallback = json!({"step": name, "backend": "native"});
+                if auto_crack_front && !coupled && crate::native_fracture::native_fracture_eligible(s, Some(&name)) {
+                    fallback["auto_crack_front"] = json!(true);
+                }
+                solve(s, &fallback)
             }
             other => other,
         };
@@ -640,9 +644,10 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     if crack_front.is_some() {
-        let sol =
+        let mut sol =
             with_threads(thread_count, || crate::native_fracture::run_native_fracture(&s.model, &chosen, crack_front.as_ref(), first_pred, &limits))?;
         drop(predecessor);
+        sol.static_result.warnings.extend(sol.warnings);
         let view_was_empty = s.results_view.is_none();
         for anc in sol.ancestor_results {
             s.store_result(StepResult::Implicit(ImplicitResult::Static(anc)));
@@ -788,8 +793,9 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     let _ = deck_path;
     if crack_front.is_some() {
         let step_name = s.model.select_step(step.as_deref(), |p| matches!(p, Procedure::Static {}), "static")?.name.clone();
-        let sol =
+        let mut sol =
             with_threads(thread_count, || crate::native_fracture::run_native_fracture(&s.model, &step_name, crack_front.as_ref(), None, &limits))?;
+        sol.static_result.warnings.extend(sol.warnings);
         let view_was_empty = s.results_view.is_none();
         let mut summary = static_summary(&sol.static_result, s.units());
         summary["backend"] = json!("native");
@@ -6791,5 +6797,101 @@ pub(crate) mod tests {
         let csv_reply = s.execute("results.export.csv", &json!({"what": "fracture", "step": "Load", "path": csv_path.to_string_lossy()})).unwrap();
         assert!(csv_reply["rows"].as_u64().unwrap() > 0);
         let _ = std::fs::remove_file(&csv_path);
+
+        // Plasticity with interaction_integral: true emits a native_fracture warning that must
+        // surface in both the command reply and the stored StaticResult.
+        s.execute(
+            "model.material.plasticity",
+            &json!({"name": "Steel", "plastic": {"type": "bilinear", "yield_stress": 0.1, "hardening_modulus": 1000.0}}),
+        )
+        .unwrap();
+        let warn_reply = s
+            .execute(
+                "solve.nonlinear",
+                &json!({
+                    "step": "Load",
+                    "backend": "native",
+                    "crack_front": {"set": "crack_front", "rings": 2, "interaction_integral": true}
+                }),
+            )
+            .unwrap();
+        let reply_warnings = warn_reply["warnings"].as_array().expect("warnings array");
+        assert!(
+            reply_warnings.iter().any(|w| w.as_str().is_some_and(|m| m.contains("interaction integral skipped"))),
+            "expected native_fracture warning in reply: {warn_reply}"
+        );
+        let stored_res = match s.result("Load").map(std::sync::Arc::as_ref) {
+            Some(StepResult::Implicit(ImplicitResult::Static(r))) => r,
+            other => panic!("expected stored Static result, got {other:?}"),
+        };
+        assert!(
+            stored_res.warnings.iter().any(|m| m.contains("interaction integral skipped")),
+            "expected native_fracture warning in stored StaticResult: {:?}",
+            stored_res.warnings
+        );
+    }
+
+    #[test]
+    fn solve_run_auto_crack_front_skips_coupled_temperature_displacement() {
+        let mut s = Session::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+        ] {
+            s.model.set_node(id, xyz).unwrap();
+        }
+        s.model.set_element(1, fieldcraft_model::ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        s.model.add_set("all", fieldcraft_model::Set { elements: vec![1], ..Default::default() }).unwrap();
+        s.model.add_set("crack_front", fieldcraft_model::Set { nodes: vec![1, 2], ..Default::default() }).unwrap();
+        s.model.add_set("fix_nodes", fieldcraft_model::Set { nodes: vec![1, 2, 3, 4], ..Default::default() }).unwrap();
+        s.model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    thermal: Some(fieldcraft_model::Thermal {
+                        conductivity: Some(fieldcraft_model::Directional::Isotropic(50.0)),
+                        expansion: Some(fieldcraft_model::Directional::Isotropic(1.2e-5)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        s.model
+            .add_section(
+                "solid",
+                fieldcraft_model::Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        s.model
+            .add_boundary_condition("fix", fieldcraft_model::BoundaryCondition::Fixed { target: fieldcraft_model::Target::Set("fix_nodes".into()) })
+            .unwrap();
+        s.model
+            .add_boundary_condition(
+                "t_fix",
+                fieldcraft_model::BoundaryCondition::Temperature { target: fieldcraft_model::Target::Set("fix_nodes".into()), value: 100.0 },
+            )
+            .unwrap();
+        let mut step = fieldcraft_model::Step::new("Coupled", fieldcraft_model::Procedure::CoupledTemperatureDisplacement {});
+        step.boundary_conditions.insert("fix".into());
+        step.boundary_conditions.insert("t_fix".into());
+        s.model.add_step(step, None).unwrap();
+
+        let reply = s.execute("solve.run", &json!({"auto_crack_front": true})).unwrap();
+        assert_eq!(reply["steps"].as_array().unwrap().len(), 1, "{reply}");
+        assert!(s.fracture_results("Coupled").is_none());
     }
 }

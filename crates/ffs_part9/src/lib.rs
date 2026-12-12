@@ -33,8 +33,8 @@ fn is_option2_curve_supported(material: &MaterialInput) -> bool {
         return false;
     }
     match &material.model_curve {
-        Some(StressStrainCurve::Bilinear { yield_stress, tangent_modulus, .. }) => {
-            yield_stress.is_finite() && *yield_stress > 0.0 && tangent_modulus.is_finite() && *tangent_modulus >= 0.0
+        Some(StressStrainCurve::Bilinear { yield_stress, hardening_modulus, .. }) => {
+            yield_stress.is_finite() && *yield_stress > 0.0 && hardening_modulus.is_finite() && *hardening_modulus >= 0.0
         }
         Some(StressStrainCurve::Table { points, .. }) => validate_tbl(points).is_ok(),
         Some(StressStrainCurve::RambergOsgood { sigma_ys, alpha, n, .. }) => {

@@ -149,7 +149,7 @@ fn to_material_input(model: &Model) -> MaterialInput {
     let sigma_ys = mat.and_then(|m| m.plastic.as_ref()).map(Plastic::initial_yield);
     let model_curve = match (young, mat.and_then(|m| m.plastic.as_ref())) {
         (Some(e), Some(Plastic::Bilinear { yield_stress, hardening_modulus, .. })) => {
-            Some(StressStrainCurve::Bilinear { young: e, yield_stress: *yield_stress, tangent_modulus: *hardening_modulus })
+            Some(StressStrainCurve::Bilinear { young: e, yield_stress: *yield_stress, hardening_modulus: *hardening_modulus })
         }
         (Some(e), Some(Plastic::Table { points })) => {
             Some(StressStrainCurve::Table { young: e, points: points.iter().map(|p| (p.strain, p.stress)).collect() })

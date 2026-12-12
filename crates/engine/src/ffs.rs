@@ -276,7 +276,7 @@ fn build_material_input(
     };
     let model_curve = match (young, mat_plastic) {
         (Some(e), Some(Plastic::Bilinear { yield_stress, hardening_modulus, .. })) => {
-            Some(StressStrainCurve::Bilinear { young: e, yield_stress: *yield_stress, tangent_modulus: *hardening_modulus })
+            Some(StressStrainCurve::Bilinear { young: e, yield_stress: *yield_stress, hardening_modulus: *hardening_modulus })
         }
         (Some(e), Some(Plastic::Table { points })) => {
             Some(StressStrainCurve::Table { young: e, points: points.iter().map(|p| (p.strain, p.stress)).collect() })
@@ -556,12 +556,13 @@ fn build_series(
         });
     }
 
+    let completed_nl = history.map(|h| h.increments.iter().filter(|inc| inc.converged).count());
     let (planned_steps, completed_steps) = match (model.step(&static_result.step), history) {
-        (Some(step_def), Some(hist)) if matches!(step_def.procedure, Procedure::NonlinearStatic(_)) => {
-            (Some(step_increment_count(step_def)), Some(hist.increments.len()))
+        (Some(step_def), Some(_)) if matches!(step_def.procedure, Procedure::NonlinearStatic(_)) => {
+            (Some(step_increment_count(step_def)), completed_nl)
         }
         (Some(_), None) => (Some(1), Some(usize::from(!increments.is_empty()))),
-        _ => (None, history.map(|h| h.increments.len())),
+        _ => (None, completed_nl),
     };
 
     Ok(DrivingForceSeries {
@@ -617,4 +618,99 @@ fn build_elastic_pairing(model: &Model, eref: ElasticReference<'_>, extra_diags:
         reaction_bc_has_mpc: false,
     };
     Ok(ElasticPairing { series, load_scale: eref.load_scale })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use fieldcraft_solver::Stats;
+    use fieldcraft_solver::nonlinear::{History, Increment};
+
+    #[test]
+    fn completed_steps_excludes_cutback_increments() {
+        let mut model = Model::default();
+        model
+            .add_step(
+                Step::new(
+                    "NL",
+                    Procedure::NonlinearStatic(fieldcraft_model::NonlinearStatic { initial_increment: 0.5, max_increments: 4, ..Default::default() }),
+                ),
+                None,
+            )
+            .unwrap();
+
+        let inc = |number: usize, load_factor: f64, converged: bool| Increment {
+            number,
+            load_factor,
+            size: 0.5,
+            iterations: Vec::new(),
+            converged,
+            cutback: (!converged).then(|| "cutback".to_string()),
+            negative_pivots: 0,
+            augmentations: 0,
+        };
+        let static_result = StaticResult {
+            step: "NL".into(),
+            nodes: vec![1],
+            displacement: vec![[0.0; 3]],
+            rotation: vec![[0.0; 3]],
+            reaction: vec![[0.0; 3]],
+            reaction_moment: vec![[0.0; 3]],
+            stress: vec![[0.0; 6]],
+            von_mises: vec![0.0],
+            elements: Vec::new(),
+            shells: Vec::new(),
+            beams: Vec::new(),
+            contacts: Vec::new(),
+            applied_total: [0.0; 3],
+            reaction_total: [0.0; 3],
+            reference_points: Vec::new(),
+            temperature: None,
+            table_ranges: Vec::new(),
+            nonlinear: Some(History {
+                increments: vec![inc(1, 0.5, true), inc(2, 0.75, false), inc(2, 1.0, true)],
+                iterations: 9,
+                ..Default::default()
+            }),
+            stats: Stats { dofs: 3, equations: 3, factor_entries: 6, lanczos_vectors: 0 },
+            warnings: Vec::new(),
+        };
+        let dom = DomainIntegralResult {
+            domain_id: "cf_0001".into(),
+            step: 1,
+            front_nodes: vec![1],
+            s_position: Some(0.0),
+            normal: [0.0, 1.0, 0.0],
+            tangent: [0.0, 0.0, 1.0],
+            advance: [1.0, 0.0, 0.0],
+            area_aq: 1.0,
+            rings: vec![RingIntegral { ring: 2, j: 100.0, k_i: None, k_ii: None, k_iii: None, t_11: None, t_33: None }],
+            j_mean: 100.0,
+            j_min: 100.0,
+            j_max: 100.0,
+            ring_spread: 0.0,
+            j_total: Some(100.0),
+            k_j_plane_strain: None,
+            k_j_plane_stress: None,
+            k_i_mean: None,
+            k_ii_mean: None,
+            k_iii_mean: None,
+            t_11_mean: None,
+            t_33_mean: None,
+            interaction_stress_state: None,
+        };
+        let req = FfsRequest {
+            step: "NL".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            fad: None,
+            domain_id: None,
+            step1_is_elastic: None,
+        };
+        let mut diags = Vec::new();
+        let series = build_series(&model, &static_result, &[dom], &[1, 2], false, &req, &mut diags).unwrap();
+        assert_eq!(series.planned_steps, Some(2));
+        assert_eq!(series.completed_steps, Some(2));
+    }
 }

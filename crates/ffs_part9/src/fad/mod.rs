@@ -423,14 +423,14 @@ pub(crate) fn evaluate_fad(
                     ));
                 };
                 match curve {
-                    StressStrainCurve::Bilinear { young: curve_e, yield_stress, tangent_modulus } => {
-                        if !yield_stress.is_finite() || *yield_stress <= 0.0 || !tangent_modulus.is_finite() || *tangent_modulus < 0.0 {
+                    StressStrainCurve::Bilinear { young: curve_e, yield_stress, hardening_modulus } => {
+                        if !yield_stress.is_finite() || *yield_stress <= 0.0 || !hardening_modulus.is_finite() || *hardening_modulus < 0.0 {
                             return Err(FfsError::param(
                                 "fad/option2_source",
                                 format!("material `{mat_label}` has invalid bilinear plasticity parameters"),
                             ));
                         }
-                        let eff = if *tangent_modulus == 0.0 {
+                        let eff = if *hardening_modulus == 0.0 {
                             let plateau = *yield_stress / sigma_ys;
                             let clamped = base_lr_max.min(plateau);
                             if clamped < base_lr_max {
@@ -447,7 +447,10 @@ pub(crate) fn evaluate_fad(
                         } else {
                             base_lr_max
                         };
-                        (eff, Some(Option2Evaluator::Bilinear { young: *curve_e, yield_stress: *yield_stress, hardening_modulus: *tangent_modulus }))
+                        (
+                            eff,
+                            Some(Option2Evaluator::Bilinear { young: *curve_e, yield_stress: *yield_stress, hardening_modulus: *hardening_modulus }),
+                        )
                     }
                     StressStrainCurve::Table { young: curve_e, points } => {
                         if let Err(msg) = validate_table_points(points) {

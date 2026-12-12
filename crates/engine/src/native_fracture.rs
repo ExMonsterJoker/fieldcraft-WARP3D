@@ -39,35 +39,29 @@ pub struct NativeFractureSolution {
 }
 
 /// Single source of truth for whether `session` (and optional `step`) is eligible for
-/// native pure-Rust fracture evaluation (no `Tet4`/`Tet10`, no thermal fields/loads/BCs,
-/// and no active `imperfection` in the `continues_from` chain).
+/// native pure-Rust fracture evaluation (only `Hex8`/`Hex20` elements, no thermal
+/// fields/loads/BCs, and no active `imperfection` in the `continues_from` chain).
 pub fn native_fracture_eligible(session: &Session, step: Option<&str>) -> bool {
     let model = &session.model;
-    if model.elements().values().any(|e| matches!(e.kind, ElementKind::Tet4 | ElementKind::Tet10)) {
+    if model.elements().values().any(|e| !matches!(e.kind, ElementKind::Hex8 | ElementKind::Hex20)) {
         return false;
     }
     if model.initial_fields().values().any(|f| matches!(f, InitialField::Temperature { .. })) {
         return false;
     }
-    let resolved_step = match step {
-        Some(name) => model.step(name),
-        None => {
-            if model.steps().len() == 1 {
-                model.steps().first()
-            } else {
-                None
-            }
-        }
+    let step_eligible = |st: &Step| -> bool {
+        matches!(st.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_))
+            && !step_has_thermal(model, st)
+            && !(matches!(st.procedure, Procedure::NonlinearStatic(_)) && chain_has_imperfection(model, &st.name))
     };
-    if let Some(st) = resolved_step {
-        if step_has_thermal(model, st) {
-            return false;
-        }
-        if matches!(st.procedure, Procedure::NonlinearStatic(_)) && chain_has_imperfection(model, &st.name) {
-            return false;
+    match step {
+        Some(name) => model.step(name).is_some_and(step_eligible),
+        None => {
+            let mut candidates =
+                model.steps().iter().filter(|st| matches!(st.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_))).peekable();
+            if candidates.peek().is_none() { model.steps().is_empty() } else { candidates.all(step_eligible) }
         }
     }
-    true
 }
 
 fn thermal_unsupported_message(kind: &str) -> String {
@@ -1085,5 +1079,42 @@ mod tests {
         let step_ref = model.step("Load").unwrap();
         let detected = detect_crack_face_loads(&model, &resolved, step_ref, &[2, 3], [0.0, 1.0, 0.0]);
         assert_eq!(detected, vec!["crack_p".to_string()]);
+    }
+
+    #[test]
+    fn native_fracture_eligible_rejects_non_hex_and_ineligible_multistep_none() {
+        let mut session = Session::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+        ] {
+            session.model.set_node(id, xyz).unwrap();
+        }
+        session.model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        session.model.add_set("all", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        session.model.add_load("t_load", Load::Temperature { target: Target::Set("all".into()), value: 50.0 }).unwrap();
+
+        session.model.add_step(Step::new("Mech", Procedure::Static {}), None).unwrap();
+        assert!(native_fracture_eligible(&session, None));
+
+        // Multi-step model with `step: None`: an ineligible step makes `None` ineligible, while naming `"Mech"` stays eligible.
+        let mut therm_step = Step::new("Therm", Procedure::Static {});
+        therm_step.loads.insert("t_load".into());
+        session.model.add_step(therm_step, None).unwrap();
+        assert!(!native_fracture_eligible(&session, None));
+        assert!(native_fracture_eligible(&session, Some("Mech")));
+        assert!(!native_fracture_eligible(&session, Some("Therm")));
+
+        // Replace Hex8 with Wedge6 -> ineligible regardless of step.
+        session.model.remove_element(1).unwrap();
+        session.model.set_element(1, ElementKind::Wedge6, vec![1, 2, 3, 5, 6, 7]).unwrap();
+        assert!(!native_fracture_eligible(&session, Some("Mech")));
+        assert!(!native_fracture_eligible(&session, None));
     }
 }
