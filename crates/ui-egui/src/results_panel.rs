@@ -1682,9 +1682,9 @@ fn fracture_section(
     t: &Tokens,
 ) -> Option<Value> {
     let (all_profiles, _, _, _) = fieldcraft_engine::ffs::summarize_fracture_spread(model, domains, fieldcraft_engine::ffs::RingExclusion::Auto);
-    let target_step = active_warp_step.or_else(|| all_profiles.iter().map(|p| p.warp_step).max());
+    let target_step = active_warp_step.or_else(|| all_profiles.iter().map(|p| p.increment).max());
     let profiles: Vec<&fieldcraft_engine::ffs::StationProfile> = match target_step {
-        Some(ws) => all_profiles.iter().filter(|p| p.warp_step == ws).collect(),
+        Some(ws) => all_profiles.iter().filter(|p| p.increment == ws).collect(),
         None => all_profiles.iter().collect(),
     };
     let worst_status = profiles

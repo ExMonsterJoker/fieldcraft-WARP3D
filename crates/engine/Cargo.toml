@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["warp3d"]
+warp3d = ["dep:fieldcraft-warp3d"]
+
 [dependencies]
 fieldcraft-model = { workspace = true }
 # Samples build their geometry from SolidCraft scripts (sample.rs).
@@ -18,7 +22,9 @@ fieldcraft-decks = { workspace = true }
 fieldcraft-solver = { workspace = true }
 fieldcraft-fcm = { workspace = true }
 fieldcraft-fcm-step = { workspace = true }
-fieldcraft-warp3d = { workspace = true }
+fieldcraft-warp3d = { workspace = true, optional = true }
+fracture_engine = { workspace = true }
+ffs_part9 = { workspace = true }
 fieldcraft-explicit = { workspace = true }
 fieldcraft-fem = { workspace = true }
 fieldcraft-fv = { workspace = true }

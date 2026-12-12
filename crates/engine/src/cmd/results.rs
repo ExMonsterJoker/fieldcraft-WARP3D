@@ -1314,7 +1314,7 @@ fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 match steps.as_slice() {
                     [only] => (*only).to_string(),
-                    [] => return Err(EngineError::Params("no step has WARP3D fracture results to export".into())),
+                    [] => return Err(EngineError::Params("no step has fracture results to export".into())),
                     _ => return Err(EngineError::Params("multiple steps have fracture results; specify `step`".into())),
                 }
             };
@@ -1325,7 +1325,7 @@ fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
                         "the fracture result of step `{step}` is stale (the model changed since it was solved); solve it again"
                     )));
                 }
-                _ => return Err(EngineError::Params(format!("step `{step}` has no WARP3D fracture results to export"))),
+                _ => return Err(EngineError::Params(format!("step `{step}` has no fracture results to export"))),
             };
             (json!(step), fracture_table(&step, domains, &display)?)
         }
@@ -1560,8 +1560,8 @@ fn fracture_table(step: &str, domains: &[crate::results::DomainIntegralResult], 
                 d.interaction_stress_state.map_or(Cell::Empty, |st| {
                     Cell::Text(
                         match st {
-                            fieldcraft_warp3d::InteractionStressState::PlaneStrain => "plane_strain",
-                            fieldcraft_warp3d::InteractionStressState::PlaneStress => "plane_stress",
+                            fracture_engine::InteractionStressState::PlaneStrain => "plane_strain",
+                            fracture_engine::InteractionStressState::PlaneStress => "plane_stress",
                         }
                         .to_string(),
                     )
@@ -1577,34 +1577,44 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     if format != "warp3d" {
         return Err(EngineError::invalid("format", "only `warp3d` is supported by results.read"));
     }
-    let path = super::file_param(s, p, "path", fieldcraft_io::roots::Access::Read)?;
-    let step = opt::<String>(p, "step")?;
-    let units = match opt::<String>(p, "units")? {
-        Some(label) => Some(
-            fieldcraft_model::units::Preset::from_label(&label)
-                .ok_or_else(|| EngineError::invalid("units", "choose a known consistent unit preset"))?,
-        ),
-        None => None,
-    };
-    let sol =
-        fieldcraft_warp3d::read_results_dir(&s.model, step.as_deref().unwrap_or(""), std::path::Path::new(&path), units).map_err(|e| match e {
-            fieldcraft_warp3d::Warp3dError::Model(m) => EngineError::Model(m),
-            other => EngineError::Params(format!("cannot read WARP3D results: {other}")),
-        })?;
-    let step_name = sol.static_result.step.clone();
-    let mut summary = if sol.static_result.nonlinear.is_some() {
-        super::solve::nonlinear_summary(&sol.static_result, s.units())
-    } else {
-        super::solve::static_summary(&sol.static_result, s.units())
-    };
-    summary["format"] = json!("warp3d");
-    summary["path"] = json!(path);
-    if !sol.fracture.is_empty() {
-        summary["fracture"] = json!(&sol.fracture);
+    #[cfg(not(feature = "warp3d"))]
+    {
+        let _ = (s, p);
+        Err(EngineError::Params("WARP3D results import is disabled (built without the `warp3d` feature)".into()))
     }
-    s.store_result(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Static(sol.static_result)));
-    s.store_fracture_results(step_name, sol.fracture, sol.step_numbers, sol.domains_truncated, sol.step1_is_elastic, None);
-    Ok(summary)
+    #[cfg(feature = "warp3d")]
+    {
+        let path = super::file_param(s, p, "path", fieldcraft_io::roots::Access::Read)?;
+        let step = opt::<String>(p, "step")?;
+        let units = match opt::<String>(p, "units")? {
+            Some(label) => Some(
+                fieldcraft_model::units::Preset::from_label(&label)
+                    .ok_or_else(|| EngineError::invalid("units", "choose a known consistent unit preset"))?,
+            ),
+            None => None,
+        };
+        let sol =
+            fieldcraft_warp3d::read_results_dir(&s.model, step.as_deref().unwrap_or(""), std::path::Path::new(&path), units).map_err(
+                |e| match e {
+                    fieldcraft_warp3d::Warp3dError::Model(m) => EngineError::Model(m),
+                    other => EngineError::Params(format!("cannot read WARP3D results: {other}")),
+                },
+            )?;
+        let step_name = sol.static_result.step.clone();
+        let mut summary = if sol.static_result.nonlinear.is_some() {
+            super::solve::nonlinear_summary(&sol.static_result, s.units())
+        } else {
+            super::solve::static_summary(&sol.static_result, s.units())
+        };
+        summary["format"] = json!("warp3d");
+        summary["path"] = json!(path);
+        if !sol.fracture.is_empty() {
+            summary["fracture"] = json!(&sol.fracture);
+        }
+        s.store_result(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Static(sol.static_result)));
+        s.store_fracture_results(step_name, sol.fracture, sol.step_numbers, sol.domains_truncated, sol.step1_is_elastic, None);
+        Ok(summary)
+    }
 }
 
 #[cfg(test)]
@@ -2383,6 +2393,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "warp3d")]
     #[test]
     fn results_read_imports_warp3d_flat_files_and_round_trips_mcrslt05() {
         let dir = scratch("warp3d-read");
@@ -2505,6 +2516,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "warp3d")]
     #[test]
     fn results_read_imports_warp3d_fracture_stdout_and_surfaces_in_probe() {
         let dir = scratch("warp3d-fracture-read");

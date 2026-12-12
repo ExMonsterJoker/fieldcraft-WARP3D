@@ -42,7 +42,60 @@ pub use relax::{Preview as RelaxPreview, preview as relax_preview, sphere as rel
 pub use solve::{FluidEstimate, fluid_estimate};
 mod external;
 mod fluid_forces;
+#[cfg(feature = "warp3d")]
+pub use fieldcraft_warp3d::{Warp3dBinarySource, Warp3dBinaryStatus, Warp3dQuickNote};
+#[cfg(feature = "warp3d")]
 pub use warp3d::{effective_structural_backend, warp3d_binary_status, warp3d_check_preview, warp3d_quick_note};
+#[cfg(not(feature = "warp3d"))]
+mod warp3d_stub {
+    use serde_json::Value;
+
+    use crate::Session;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Warp3dBinarySource {
+        PrefsOverride,
+        EnvFieldcraftBin,
+        EnvWarp3dHome,
+        Path,
+        NotFound,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Warp3dBinaryStatus {
+        pub source: Warp3dBinarySource,
+        pub path: Option<std::path::PathBuf>,
+        pub valid: bool,
+        pub error: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Warp3dQuickNote {
+        pub summary: String,
+        pub problem: Option<String>,
+    }
+
+    pub fn warp3d_binary_status(_s: &Session) -> Warp3dBinaryStatus {
+        Warp3dBinaryStatus {
+            source: Warp3dBinarySource::NotFound,
+            path: None,
+            valid: false,
+            error: Some("WARP3D support is disabled (built without the `warp3d` feature)".into()),
+        }
+    }
+
+    pub fn effective_structural_backend(_p: &Value) -> bool {
+        false
+    }
+
+    pub fn warp3d_quick_note(_s: &Session, _command: &str, _p: &Value) -> Option<Warp3dQuickNote> {
+        None
+    }
+}
+#[cfg(not(feature = "warp3d"))]
+pub use warp3d_stub::{
+    Warp3dBinarySource, Warp3dBinaryStatus, Warp3dQuickNote, effective_structural_backend, warp3d_binary_status, warp3d_quick_note,
+};
 mod fluid_measure;
 mod fluid_region;
 mod library;
@@ -78,6 +131,7 @@ pub mod update;
 pub(crate) mod view;
 pub(crate) mod views;
 mod virtual_faces;
+#[cfg(feature = "warp3d")]
 mod warp3d;
 pub mod xy;
 
@@ -284,6 +338,7 @@ pub static ALL: &[CommandSpec] = &[
     deck::READ,
     openfoam::WRITE,
     openfoam::read::READ,
+    #[cfg(feature = "warp3d")]
     warp3d::CHECK,
     solve::RUN,
     solve::STATIC,

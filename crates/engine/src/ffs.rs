@@ -1,16 +1,55 @@
-//! Read-only Fitness-for-Service (FFS) facade over SI WARP3D fracture data and model definitions.
+//! Layer 6 Fitness-for-Service (FFS) adapter translating FieldCraft `Model`, `StaticResult`,
+//! and `FractureData` into `ffs_part9` contracts, plus `FfsPanelContext` for UI panels.
 
-use fieldcraft_model::Model;
-pub use fieldcraft_warp3d::DiagnosticSeverity;
-use fieldcraft_warp3d::DomainIntegralResult;
-pub use fieldcraft_warp3d::InteractionStressState;
-pub use fieldcraft_warp3d::ffs::{
-    ElasticReference, EvaluatedStep, FAD_CURVE_POINTS, FadConfig, FadOption, FadPoint, FadSummary, FfsDiagnostic, FfsMaterialDefaults, FfsReport,
-    FfsRequest, KrSource, LimitingMode, LrInput, MAX_RING_EXCLUSION, Option2Curve, ReactionComponent, RingExclusion, SpreadStatus, StationProfile,
-    StationSelection, StepStationPoint, ToughnessInput, build_station_profiles, evaluate_fad_curve, extract_material_defaults, reserve_factor,
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use ffs_part9::{
+    DiagnosticSeverity, DrivingForceSeries, ElasticPairing, EvaluatedStep, FAD_CURVE_POINTS, FadConfig, FadOption, FadPoint, FadSummary,
+    FfsAssessmentInput, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, IncrementSample, KinematicsMode, KrSource, LimitingMode, LrInput,
+    MAX_DIAGNOSTICS, MAX_RING_EXCLUSION, MaterialInput, Option2Curve, ReactionComponent, RingExclusion, RingSample, SpreadStatus, StationProfile,
+    StationSample, StationSelection, StepStationPoint, StressState, StressStrainCurve, ToughnessInput, evaluate_fad_curve, reserve_factor,
+    validate_table_points,
 };
+use fieldcraft_model::{BoundaryCondition, Elastic, Material, Model, Plastic, Procedure, SectionKind, Step, Target};
+use fieldcraft_solver::StaticResult;
+pub use fracture_engine::{DomainIntegralResult, InteractionStressState, RingIntegral};
 
 use crate::Session;
+
+/// Request parameters for evaluating FFS profiles and optional FAD on a solved step.
+#[derive(Debug, Clone)]
+pub struct FfsRequest {
+    pub step: String,
+    pub ring_exclusion: RingExclusion,
+    pub active_frame: Option<usize>,
+    pub fad: Option<FadConfig>,
+    pub domain_id: Option<String>,
+    pub step1_is_elastic: Option<bool>,
+}
+
+/// Optional paired linear-elastic reference step for Option 3 Mode A (or elastic $J_e$ scaling).
+#[derive(Debug, Clone, Copy)]
+pub struct ElasticReference<'a> {
+    pub domains: &'a [DomainIntegralResult],
+    pub load_scale: f64,
+}
+
+/// Consolidated read-only UI context for the FFS / FAD panels.
+#[derive(Debug, Clone)]
+pub struct FfsPanelContext {
+    pub defaults: Option<FfsMaterialDefaults>,
+    pub bc_sets: Vec<String>,
+    pub elastic_steps: Vec<String>,
+}
+
+/// Single read-only context query for `ui-egui` FFS/FAD panels.
+pub fn context(session: &Session, step: &str) -> FfsPanelContext {
+    FfsPanelContext {
+        defaults: material_defaults(session, step),
+        bc_sets: reaction_bc_sets(session, step),
+        elastic_steps: elastic_reference_steps(session, step),
+    }
+}
 
 /// Extract crack-zone elastic/plastic defaults in SI for `step` in O(sections + |front_nodes|),
 /// without calling `model.resolve()`.
@@ -29,7 +68,38 @@ pub fn summarize_fracture_spread(
     domains: &[DomainIntegralResult],
     ring_exclusion: RingExclusion,
 ) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
-    build_station_profiles(model, domains, ring_exclusion, None)
+    build_station_profiles_with_override(model, domains, ring_exclusion, None)
+}
+
+pub(crate) fn build_station_profiles_with_override(
+    model: &Model,
+    domains: &[DomainIntegralResult],
+    ring_exclusion: RingExclusion,
+    elastic_override: Option<(f64, f64)>,
+) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
+    let (chosen, _, _) = select_crack_zone_material(model, domains);
+    let (young, poisson) = chosen
+        .and_then(|(_, mat)| match mat.elastic {
+            Some(Elastic::Isotropic { young, poisson }) => Some((Some(young), Some(poisson))),
+            _ => None,
+        })
+        .unwrap_or((None, None));
+    let material =
+        MaterialInput { young, poisson, sigma_ys: None, sigma_uts: None, has_plasticity: false, model_curve: None, material_names: Vec::new() };
+    let series = DrivingForceSeries {
+        step_name: String::new(),
+        is_nonlinear: false,
+        kinematics: KinematicsMode::SmallStrain,
+        increments: domains_to_increments(model, domains),
+        active_frame: None,
+        domains_truncated: false,
+        step1_is_elastic: None,
+        planned_steps: None,
+        completed_steps: None,
+        reaction_truncated: false,
+        reaction_bc_has_mpc: false,
+    };
+    ffs_part9::build_station_profiles(&series, &material, ring_exclusion, elastic_override)
 }
 
 /// Sorted, deduplicated boundary-condition set names on `step` for `LrInput::ReactionRatio`.
@@ -44,7 +114,7 @@ pub fn reaction_bc_sets(session: &Session, step: &str) -> Vec<String> {
     names
 }
 
-/// Sorted names of non-stale `Procedure::Static` steps with non-empty WARP3D fracture results,
+/// Sorted names of non-stale `Procedure::Static` steps with non-empty fracture results,
 /// excluding `exclude_step`, for Option 3 FAD elastic-step pairing.
 pub fn elastic_reference_steps(session: &Session, exclude_step: &str) -> Vec<String> {
     session
@@ -53,8 +123,498 @@ pub fn elastic_reference_steps(session: &Session, exclude_step: &str) -> Vec<Str
         .filter(|name| {
             *name != exclude_step
                 && session.result(name).is_some()
-                && session.model.step(name).is_some_and(|st| matches!(st.procedure, fieldcraft_model::Procedure::Static {}))
+                && session.model.step(name).is_some_and(|st| matches!(st.procedure, Procedure::Static {}))
         })
         .map(str::to_string)
         .collect()
+}
+
+/// Evaluate complete crack-front fracture profiles and optional API 579-1 Part 9 Option 1 /
+/// Option 2 / Option 3 FAD assessment on SI inputs, with an optional paired linear-elastic
+/// reference step (`elastic_ref`).
+pub fn evaluate_step_ffs_with_elastic(
+    model: &Model,
+    static_result: &StaticResult,
+    domains: &[DomainIntegralResult],
+    step_numbers: &[usize],
+    domains_truncated: bool,
+    req: &FfsRequest,
+    elastic_ref: Option<ElasticReference<'_>>,
+) -> Result<FfsReport, FfsError> {
+    let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(model, domains);
+    let material = build_material_input(chosen, material_names, any_solid_plastic, static_result);
+
+    let mut extra_diags = Vec::new();
+    let series = build_series(model, static_result, domains, step_numbers, domains_truncated, req, &mut extra_diags)?;
+    let elastic_pairing = elastic_ref.map(|eref| build_elastic_pairing(model, eref, &mut extra_diags)).transpose()?;
+
+    let input = FfsAssessmentInput {
+        series,
+        material,
+        ring_exclusion: req.ring_exclusion,
+        domain_id: req.domain_id.clone(),
+        fad: req.fad.clone(),
+        elastic_pairing,
+    };
+
+    let mut report = ffs_part9::evaluate(&input)?;
+    for diag in extra_diags {
+        if report.diagnostics.len() >= MAX_DIAGNOSTICS {
+            break;
+        }
+        report.diagnostics.push(diag);
+    }
+    Ok(report)
+}
+
+fn step_increment_count(step: &Step) -> usize {
+    match &step.procedure {
+        Procedure::Static {} => 1,
+        Procedure::NonlinearStatic(nl) => ((1.0 / nl.initial_increment).round() as usize).clamp(1, nl.max_increments.max(1) as usize),
+        _ => 1,
+    }
+}
+
+fn select_crack_zone_material<'a>(model: &'a Model, domains: &[DomainIntegralResult]) -> (Option<(&'a str, &'a Material)>, Vec<String>, bool) {
+    let front_nodes: BTreeSet<u32> = domains.iter().flat_map(|d| d.front_nodes.iter().copied()).collect();
+
+    let mut touching_mats: BTreeSet<String> = BTreeSet::new();
+    let mut all_solid_mats: BTreeSet<String> = BTreeSet::new();
+    let mut any_solid_plastic = false;
+
+    for sec in model.sections().values() {
+        if !matches!(sec.kind, SectionKind::Solid {}) {
+            continue;
+        }
+        if let Some(mat) = model.material(&sec.material) {
+            if mat.plastic.is_some() {
+                any_solid_plastic = true;
+            }
+            all_solid_mats.insert(sec.material.clone());
+            if !front_nodes.is_empty()
+                && let Some(rset) = model.resolve_set_partial(&sec.set)
+                && rset.elements.iter().any(|eid| model.element(*eid).is_some_and(|el| el.nodes.iter().any(|n| front_nodes.contains(n))))
+            {
+                touching_mats.insert(sec.material.clone());
+            }
+        }
+    }
+
+    let candidate_names: BTreeSet<String> = if !touching_mats.is_empty() { touching_mats } else { all_solid_mats };
+    let mut candidates: Vec<(&'a str, &'a Material)> =
+        candidate_names.iter().filter_map(|name| model.materials().get_key_value(name.as_str()).map(|(k, v)| (k.as_str(), v))).collect();
+
+    candidates.sort_by(|(name_a, mat_a), (name_b, mat_b)| {
+        let key = |mat: &Material| -> (bool, f64) {
+            match mat.plastic.as_ref().map(Plastic::initial_yield) {
+                Some(sy) if sy.is_finite() && sy > 0.0 => (false, sy),
+                _ => (true, f64::INFINITY),
+            }
+        };
+        let ka = key(mat_a);
+        let kb = key(mat_b);
+        ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1)).then_with(|| name_a.cmp(name_b))
+    });
+
+    let names: Vec<String> = candidate_names.into_iter().collect();
+    (candidates.first().copied(), names, any_solid_plastic)
+}
+
+fn extract_material_defaults(model: &Model, domains: &[DomainIntegralResult]) -> FfsMaterialDefaults {
+    let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(model, domains);
+    let Some((_, mat)) = chosen else {
+        return FfsMaterialDefaults {
+            young: None,
+            poisson: None,
+            sigma_ys: None,
+            has_plasticity: any_solid_plastic,
+            option2_supported: false,
+            material_names,
+        };
+    };
+
+    let (young, poisson) = match mat.elastic {
+        Some(Elastic::Isotropic { young, poisson }) => (Some(young), Some(poisson)),
+        _ => (None, None),
+    };
+    let sigma_ys = mat.plastic.as_ref().map(Plastic::initial_yield).filter(|v| v.is_finite() && *v > 0.0);
+    let has_plasticity = mat.plastic.is_some() || any_solid_plastic;
+    let option2_supported = young.is_some() && is_option2_plastic_supported(mat.plastic.as_ref());
+
+    FfsMaterialDefaults { young, poisson, sigma_ys, has_plasticity, option2_supported, material_names }
+}
+
+fn is_option2_plastic_supported(plastic: Option<&Plastic>) -> bool {
+    match plastic {
+        Some(Plastic::Bilinear { yield_stress, hardening_modulus, .. }) => {
+            yield_stress.is_finite() && *yield_stress > 0.0 && hardening_modulus.is_finite() && *hardening_modulus >= 0.0
+        }
+        Some(Plastic::Table { points }) => {
+            let pairs: Vec<(f64, f64)> = points.iter().map(|p| (p.strain, p.stress)).collect();
+            validate_table_points(&pairs).is_ok()
+        }
+        Some(Plastic::JohnsonCook { .. }) | None => false,
+    }
+}
+
+fn build_material_input(
+    chosen: Option<(&str, &Material)>,
+    material_names: Vec<String>,
+    any_solid_plastic: bool,
+    static_result: &StaticResult,
+) -> MaterialInput {
+    let (young, poisson, sigma_ys, mat_plastic) = match chosen {
+        Some((_, mat)) => {
+            let (e, nu) = match mat.elastic {
+                Some(Elastic::Isotropic { young, poisson }) => (Some(young), Some(poisson)),
+                _ => (None, None),
+            };
+            let sy = mat.plastic.as_ref().map(Plastic::initial_yield).filter(|v| v.is_finite() && *v > 0.0);
+            (e, nu, sy, mat.plastic.as_ref())
+        }
+        None => (None, None, None, None),
+    };
+    let model_curve = match (young, mat_plastic) {
+        (Some(e), Some(Plastic::Bilinear { yield_stress, hardening_modulus, .. })) => {
+            Some(StressStrainCurve::Bilinear { young: e, yield_stress: *yield_stress, tangent_modulus: *hardening_modulus })
+        }
+        (Some(e), Some(Plastic::Table { points })) => {
+            Some(StressStrainCurve::Table { young: e, points: points.iter().map(|p| (p.strain, p.stress)).collect() })
+        }
+        _ => None,
+    };
+    let has_plasticity = mat_plastic.is_some() || any_solid_plastic || static_result.elements.iter().any(|e| !e.plastic_strain.is_empty());
+
+    MaterialInput { young, poisson, sigma_ys, sigma_uts: None, has_plasticity, model_curve, material_names }
+}
+
+fn to_ffs_stress_state(s: InteractionStressState) -> StressState {
+    match s {
+        InteractionStressState::PlaneStrain => StressState::PlaneStrain,
+        InteractionStressState::PlaneStress => StressState::PlaneStress,
+    }
+}
+
+fn focus_node_for_domain(d: &DomainIntegralResult) -> Option<u32> {
+    if d.front_nodes.len() == 1 {
+        d.front_nodes.first().copied()
+    } else if d.front_nodes.len() >= 2 {
+        d.front_nodes.get(d.front_nodes.len() / 2).copied()
+    } else {
+        None
+    }
+}
+
+fn group_domains_by_step(model: &Model, domains: &[DomainIntegralResult]) -> BTreeMap<usize, Vec<StationSample>> {
+    let mut by_step_raw: BTreeMap<usize, Vec<&DomainIntegralResult>> = BTreeMap::new();
+    for d in domains {
+        by_step_raw.entry(d.step).or_default().push(d);
+    }
+    by_step_raw
+        .into_iter()
+        .map(|(step, step_domains)| {
+            let m = step_domains.len();
+            let focus_nodes: Vec<Option<u32>> = step_domains.iter().map(|d| focus_node_for_domain(d)).collect();
+            let coords: Vec<Option<[f64; 3]>> = focus_nodes.iter().map(|fn_id| fn_id.and_then(|id| model.node(id)).map(|n| n.xyz)).collect();
+            let all_coords = m > 0 && coords.iter().all(Option::is_some);
+            let mut cum_lengths = Vec::with_capacity(if all_coords { m } else { 0 });
+            if all_coords {
+                cum_lengths.push(0.0_f64);
+                for i in 1..m {
+                    let prev = cum_lengths.last().copied().unwrap_or(0.0);
+                    let dist = match (coords.get(i - 1).copied().flatten(), coords.get(i).copied().flatten()) {
+                        (Some(a), Some(b)) => ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt(),
+                        _ => 0.0,
+                    };
+                    cum_lengths.push(prev + dist);
+                }
+            }
+            let total_len = cum_lengths.last().copied().unwrap_or(0.0);
+            let stations = step_domains
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let focus_node = focus_nodes.get(i).copied().flatten();
+                    let s_length = if all_coords { cum_lengths.get(i).copied() } else { None };
+                    let fallback_s =
+                        || d.s_position.filter(|v| v.is_finite()).unwrap_or_else(|| if m <= 1 { 0.0 } else { (i as f64) / ((m - 1) as f64) });
+                    const MIN_ARC_LEN: f64 = 1.0e-12; // unit-factors: dimensionless arc-length threshold
+                    let s_norm = if all_coords && total_len > MIN_ARC_LEN {
+                        cum_lengths.get(i).map_or_else(fallback_s, |s| s / total_len)
+                    } else {
+                        fallback_s()
+                    };
+                    StationSample {
+                        domain_id: d.domain_id.clone(),
+                        front_nodes: d.front_nodes.clone(),
+                        focus_node,
+                        s_norm,
+                        s_length,
+                        rings: d
+                            .rings
+                            .iter()
+                            .map(|r| RingSample { ring: r.ring, j: r.j, k_i: r.k_i, k_ii: r.k_ii, k_iii: r.k_iii, t_11: r.t_11, t_33: r.t_33 })
+                            .collect(),
+                        interaction_stress_state: d.interaction_stress_state.map(to_ffs_stress_state),
+                    }
+                })
+                .collect();
+            (step, stations)
+        })
+        .collect()
+}
+
+fn domains_to_increments(model: &Model, domains: &[DomainIntegralResult]) -> Vec<IncrementSample> {
+    group_domains_by_step(model, domains)
+        .into_iter()
+        .map(|(step, stations)| IncrementSample {
+            increment: step,
+            frame_index: None,
+            converged_increment: step,
+            load_factor: 1.0,
+            stations,
+            reaction_scalar: None,
+        })
+        .collect()
+}
+
+fn check_bc_set_mpc(model: &Model, step_name: &str, bc_nodes: &BTreeSet<u32>) -> bool {
+    let bc_iter: Box<dyn Iterator<Item = &BoundaryCondition>> = match model.step(step_name) {
+        Some(step) => Box::new(step.boundary_conditions.iter().filter_map(|name| model.boundary_condition(name))),
+        None => Box::new(model.boundary_conditions().values()),
+    };
+    for bc in bc_iter {
+        if let BoundaryCondition::Symmetry { target: Target::Set(set_name), plane } = bc
+            && plane.axis().is_none()
+            && let Some(rset) = model.resolve_set_partial(set_name)
+            && rset.nodes.iter().any(|n| bc_nodes.contains(n))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn sum_reaction_scalar(vec: [f64; 3], component: ReactionComponent) -> f64 {
+    match component {
+        ReactionComponent::X => vec[0].abs(),
+        ReactionComponent::Y => vec[1].abs(),
+        ReactionComponent::Z => vec[2].abs(),
+        ReactionComponent::Magnitude => (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt(),
+    }
+}
+
+fn build_series(
+    model: &Model,
+    static_result: &StaticResult,
+    domains: &[DomainIntegralResult],
+    step_numbers: &[usize],
+    domains_truncated: bool,
+    req: &FfsRequest,
+    extra_diags: &mut Vec<FfsDiagnostic>,
+) -> Result<DrivingForceSeries, FfsError> {
+    let history = static_result.nonlinear.as_ref();
+    let is_nonlinear = history.is_some();
+    let kinematics =
+        if model.step(&static_result.step).is_some_and(|s| matches!(s.procedure, Procedure::NonlinearStatic(ref nl) if nl.nonlinear_geometry)) {
+            KinematicsMode::FiniteStrain
+        } else {
+            KinematicsMode::SmallStrain
+        };
+
+    let reaction_spec = match req.fad.as_ref().map(|f| &f.lr_input) {
+        Some(LrInput::ReactionRatio { bc_set, component, limit_load }) => {
+            if !limit_load.is_finite() || *limit_load <= 0.0 {
+                return Err(FfsError::param("fad/limit_load", "`limit_load` must be a positive finite number"));
+            }
+            let Some(rset) = model.resolve_set_partial(bc_set) else {
+                return Err(FfsError::param("fad/bc_set", format!("set `{bc_set}` does not exist")));
+            };
+            let node_index_set: BTreeSet<usize> = rset.nodes.iter().filter_map(|l| static_result.nodes.binary_search(l).ok()).collect();
+            if node_index_set.is_empty() {
+                return Err(FfsError::param("fad/bc_set", format!("set `{bc_set}` has no nodes in solved step `{}`", req.step)));
+            }
+            let bc_nodes: BTreeSet<u32> = rset.nodes.iter().copied().collect();
+            let has_mpc = check_bc_set_mpc(model, &static_result.step, &bc_nodes);
+            Some((*component, node_index_set, has_mpc))
+        }
+        _ => None,
+    };
+
+    let mut by_step = group_domains_by_step(model, domains);
+
+    let mut increments = Vec::new();
+    let mut unmatched_steps = Vec::new();
+    let mut reaction_truncated = false;
+
+    match history {
+        None => {
+            if req.active_frame.is_some() {
+                return Err(FfsError::param("frame", format!("step `{}` is a linear static step: it has one state and no frames", req.step)));
+            }
+            if by_step.len() > 1 {
+                extra_diags.push(FfsDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "ffs.step_frame_mismatch".into(),
+                    message: "linear static step contains multiple fracture domain steps; selecting step 1".into(),
+                });
+            }
+            let selected = if by_step.contains_key(&1) { Some(1) } else { by_step.keys().next().copied() };
+            if let Some(inc_num) = selected
+                && let Some(stations) = by_step.remove(&inc_num)
+            {
+                let reaction_scalar = reaction_spec.as_ref().and_then(|(comp, node_indices, _)| {
+                    if static_result.reaction.is_empty() {
+                        None
+                    } else {
+                        let sum = node_indices
+                            .iter()
+                            .filter_map(|&idx| static_result.reaction.get(idx))
+                            .fold([0.0; 3], |acc, r| [acc[0] + r[0], acc[1] + r[1], acc[2] + r[2]]);
+                        Some(sum_reaction_scalar(sum, *comp))
+                    }
+                });
+                increments.push(IncrementSample {
+                    increment: inc_num,
+                    frame_index: None,
+                    converged_increment: 1,
+                    load_factor: 1.0,
+                    stations,
+                    reaction_scalar,
+                });
+            }
+        }
+        Some(hist) => {
+            if let Some(frame_idx) = req.active_frame
+                && hist.frames.get(frame_idx).is_none()
+            {
+                return Err(FfsError::param(
+                    "frame",
+                    format!("step `{}` has frames 0 to {}; there is no frame {frame_idx}", req.step, hist.frames.len().saturating_sub(1)),
+                ));
+            }
+            let converged_incs: Vec<_> = hist.increments.iter().filter(|inc| inc.converged).collect();
+            for (dom_step, stations) in by_step {
+                let pos = if !step_numbers.is_empty() {
+                    step_numbers.iter().position(|&s| s == dom_step)
+                } else if hist.frames.len() >= 2 && converged_incs.len() + 1 == hist.frames.len() {
+                    dom_step.checked_sub(1).filter(|&p| p < converged_incs.len())
+                } else {
+                    None
+                };
+                if let Some(p) = pos {
+                    let frame_idx = p + 1;
+                    let conv_inc = converged_incs.get(p).copied();
+                    let load_factor =
+                        hist.frames.get(frame_idx).map(|f| f.load_factor).or_else(|| conv_inc.map(|inc| inc.load_factor)).unwrap_or(1.0);
+                    let converged_increment = conv_inc.map_or(p + 1, |inc| inc.number);
+                    let frame_index = (frame_idx < hist.frames.len()).then_some(frame_idx);
+                    let reaction_scalar = reaction_spec.as_ref().and_then(|(comp, node_indices, _)| {
+                        let Some(fi) = frame_index else {
+                            reaction_truncated = true;
+                            return None;
+                        };
+                        let Some(frame) = hist.frames.get(fi) else {
+                            reaction_truncated = true;
+                            return None;
+                        };
+                        if fi == 0 {
+                            return Some(0.0);
+                        }
+                        if frame.reaction.is_empty() {
+                            return None;
+                        }
+                        let sum = frame
+                            .reaction
+                            .iter()
+                            .filter(|(idx, _)| node_indices.contains(idx))
+                            .fold([0.0; 3], |acc, (_, r)| [acc[0] + r[0], acc[1] + r[1], acc[2] + r[2]]);
+                        Some(sum_reaction_scalar(sum, *comp))
+                    });
+                    increments.push(IncrementSample {
+                        increment: dom_step,
+                        frame_index,
+                        converged_increment,
+                        load_factor,
+                        stations,
+                        reaction_scalar,
+                    });
+                } else {
+                    unmatched_steps.push(dom_step);
+                }
+            }
+        }
+    }
+
+    if !unmatched_steps.is_empty() {
+        let sample: Vec<String> = unmatched_steps.iter().take(8).map(usize::to_string).collect();
+        let suffix = if unmatched_steps.len() > 8 { format!(" (+{} more)", unmatched_steps.len() - 8) } else { String::new() };
+        extra_diags.push(FfsDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: "ffs.unmatched_domain_step".into(),
+            message: format!("unmatched fracture domain step(s) skipped: {}{suffix}", sample.join(", ")),
+        });
+    }
+
+    let (planned_steps, completed_steps) = match (model.step(&static_result.step), history) {
+        (Some(step_def), Some(hist)) if matches!(step_def.procedure, Procedure::NonlinearStatic(_)) => {
+            (Some(step_increment_count(step_def)), Some(hist.increments.len()))
+        }
+        (Some(_), None) => (Some(1), Some(usize::from(!increments.is_empty()))),
+        _ => (None, history.map(|h| h.increments.len())),
+    };
+
+    Ok(DrivingForceSeries {
+        step_name: req.step.clone(),
+        is_nonlinear,
+        kinematics,
+        increments,
+        active_frame: req.active_frame,
+        domains_truncated,
+        step1_is_elastic: req.step1_is_elastic,
+        planned_steps,
+        completed_steps,
+        reaction_truncated,
+        reaction_bc_has_mpc: reaction_spec.is_some_and(|(_, _, has_mpc)| has_mpc),
+    })
+}
+
+fn build_elastic_pairing(model: &Model, eref: ElasticReference<'_>, extra_diags: &mut Vec<FfsDiagnostic>) -> Result<ElasticPairing, FfsError> {
+    if !eref.load_scale.is_finite() || eref.load_scale <= 0.0 {
+        return Err(FfsError::param("fad/elastic_load_scale", "`elastic_load_scale` must be a positive finite number"));
+    }
+    if eref.domains.is_empty() {
+        return Err(FfsError::param("fad/elastic_step", "paired elastic step contains no fracture domain results"));
+    }
+    let mut by_step = group_domains_by_step(model, eref.domains);
+    if by_step.len() > 1 {
+        extra_diags.push(FfsDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: "ffs.step_frame_mismatch".into(),
+            message: "paired linear static elastic step contains multiple fracture domain steps; selecting step 1".into(),
+        });
+    }
+    let selected = if by_step.contains_key(&1) { Some(1) } else { by_step.keys().next().copied() };
+    let stations = selected.and_then(|s| by_step.remove(&s)).unwrap_or_default();
+    let series = DrivingForceSeries {
+        step_name: String::new(),
+        is_nonlinear: false,
+        kinematics: KinematicsMode::SmallStrain,
+        increments: vec![IncrementSample {
+            increment: selected.unwrap_or(1),
+            frame_index: None,
+            converged_increment: 1,
+            load_factor: 1.0,
+            stations,
+            reaction_scalar: None,
+        }],
+        active_frame: None,
+        domains_truncated: false,
+        step1_is_elastic: None,
+        planned_steps: Some(1),
+        completed_steps: Some(1),
+        reaction_truncated: false,
+        reaction_bc_has_mpc: false,
+    };
+    Ok(ElasticPairing { series, load_scale: eref.load_scale })
 }

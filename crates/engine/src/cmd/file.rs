@@ -632,7 +632,7 @@ fn save_to(s: &mut Session, path: &str, keep: Keep) -> Result<Value> {
     let mut warnings: Vec<String> = Vec::new();
     if keep.results && s.has_unpersisted_fracture() {
         warnings.push(format!(
-            "WARP3D fracture results for step(s) {} are session-only and not saved in .fieldcraft files (export via results.export.csv with what: \"fracture\")",
+            "fracture results for step(s) {} are session-only and not saved in .fieldcraft files (export via results.export.csv with what: \"fracture\")",
             s.unpersisted_fracture_steps().join(", ")
         ));
     }
@@ -2277,7 +2277,7 @@ mod tests {
         ]))
         .unwrap();
 
-        let sample_domain = fieldcraft_warp3d::DomainIntegralResult {
+        let sample_domain = fracture_engine::DomainIntegralResult {
             domain_id: "cf_0001".into(),
             step: 1,
             front_nodes: vec![1],

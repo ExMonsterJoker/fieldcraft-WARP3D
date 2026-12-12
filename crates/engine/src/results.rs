@@ -25,7 +25,7 @@ use crate::{EngineError, Result, Session, StepResult};
 pub use fieldcraft_fv::result::StopReason;
 pub use fieldcraft_lbm::{ComponentCheck, FluidResult, Peak};
 pub use fieldcraft_solver::system::BALANCE_TOLERANCE;
-pub use fieldcraft_warp3d::{DomainIntegralResult, RingIntegral};
+pub use fracture_engine::{DomainIntegralResult, RingIntegral};
 
 /// The largest deformation scale factor.
 pub const MAX_DEFORMATION_SCALE: f64 = 1e12; // unit-factors: a cap on a scale factor

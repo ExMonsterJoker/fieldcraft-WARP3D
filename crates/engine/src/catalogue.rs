@@ -833,7 +833,10 @@ pub static CATALOGUE: &[Capability] = &[
     soon("interaction.fsi", "FSI Interface", Interactions, "Coupled", "M13", "The fluid–structure interface"),
     // ---- Solve ----
     ready("solve.run", "Solve", Solve, "Run", "Solve every step in order and show the results"),
+    #[cfg(feature = "warp3d")]
     ready_more("model.check", "Check Model", Solve, "Check", "Name every missing or bad definition before writing or solving", &["warp3d.check"]),
+    #[cfg(not(feature = "warp3d"))]
+    ready("model.check", "Check Model", Solve, "Check", "Name every missing or bad definition before writing or solving"),
     deck("deck.write.abaqus", "Abaqus Input", "abaqus", "Write an Abaqus input file (.inp)"),
     deck("deck.write.nastran", "Nastran Deck", "nastran", "Write Nastran bulk data (SOL 101, 103)"),
     deck("deck.write.lsdyna", "LS-DYNA Deck", "lsdyna", "Write an LS-DYNA keyword file"),
@@ -1333,6 +1336,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "warp3d")]
     #[test]
     fn features_page_is_current() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/features.md");

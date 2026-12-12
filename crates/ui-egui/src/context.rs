@@ -554,14 +554,14 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
                     browse_path,
                     allow_create: !editing,
                 };
-                let is_warp3d_obj = |cmd: &str, map: &serde_json::Map<String, Value>| -> bool {
+                let supports_crack_front = |cmd: &str, map: &serde_json::Map<String, Value>| -> bool {
                     match cmd {
                         "deck.write" => map.get("format").and_then(Value::as_str) == Some("warp3d"),
-                        "solve.static" | "solve.nonlinear" => fieldcraft_engine::effective_structural_backend(&Value::Object(map.clone())),
+                        "solve.static" | "solve.nonlinear" => true,
                         _ => false,
                     }
                 };
-                let was_warp3d = is_warp3d_obj(spec.id, &obj);
+                let had_crack_front = supports_crack_front(spec.id, &obj);
                 let out = crate::form::show(ui, t, &cx, fields, &mut obj);
                 invalid = out.invalid;
                 create = out.create;
@@ -570,8 +570,8 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
                     browse = true;
                 }
                 if out.changed {
-                    let is_warp3d = is_warp3d_obj(spec.id, &obj);
-                    if !was_warp3d && is_warp3d {
+                    let has_crack_front = supports_crack_front(spec.id, &obj);
+                    if !had_crack_front && has_crack_front {
                         let switched_target = (spec.id == "deck.write" && out.touched.iter().any(|k| k == "format"))
                             || (matches!(spec.id, "solve.static" | "solve.nonlinear") && out.touched.iter().any(|k| k == "backend"));
                         if switched_target
@@ -580,7 +580,7 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
                         {
                             obj.insert("crack_front".into(), cf.clone());
                         }
-                    } else if was_warp3d && !is_warp3d {
+                    } else if had_crack_front && !has_crack_front {
                         obj.remove("crack_front");
                     }
                     // A load's region stays when its type moves the set between target and `set`.
@@ -637,9 +637,8 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
         }
         let crack_front_notice = serde_json::from_str::<Value>(&d.text).ok().is_some_and(|cur| {
             let active_form = match spec.id {
-                "warp3d.check" => true,
+                "warp3d.check" | "solve.static" | "solve.nonlinear" => true,
                 "deck.write" => cur.get("format").and_then(Value::as_str) == Some("warp3d"),
-                "solve.static" | "solve.nonlinear" => fieldcraft_engine::effective_structural_backend(&cur),
                 _ => false,
             };
             active_form && cur.get("crack_front").and_then(Value::as_object).is_some_and(|o| !o.is_empty())

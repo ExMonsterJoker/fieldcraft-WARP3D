@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(not(feature = "warp3d"), allow(dead_code, unused_imports))]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +30,7 @@ impl Drop for TempDir {
     }
 }
 
+#[cfg(feature = "warp3d")]
 fn setup_plate_crack_session() -> Session {
     let mut s = Session::default();
     let mesh_res = s
@@ -117,6 +119,7 @@ fn setup_plate_crack_session() -> Session {
     s
 }
 
+#[cfg(feature = "warp3d")]
 #[test]
 fn crack_untied_and_tied_check_deck_reload_and_opt_out() {
     let dir = TempDir::new("crack_e2e");
@@ -239,6 +242,7 @@ fn crack_untied_and_tied_check_deck_reload_and_opt_out() {
     assert!(exported_nodes < total_nodes, "expected tied-tip compaction: exported {exported_nodes} < model {total_nodes}");
 }
 
+#[cfg(feature = "warp3d")]
 fn write_synthetic_warp3d_dir(
     dir: &std::path::Path,
     n_nodes: usize,
@@ -310,6 +314,7 @@ fn write_synthetic_warp3d_dir(
     std::fs::write(dir.join("warp3d.out"), out).unwrap();
 }
 
+#[cfg(feature = "warp3d")]
 #[test]
 fn crack_option3_fad_paired_elastic_and_csv_export() {
     let dir = TempDir::new("crack_opt3_e2e");

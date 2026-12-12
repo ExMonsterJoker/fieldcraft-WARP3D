@@ -3805,21 +3805,18 @@ pub const SOLVE_STATIC_GRID: &[Field] = &[
     MAX_FACTOR,
     THREADS,
 ];
-const SOLVER_BACKEND: Field = choice(
-    "backend",
-    "Backend",
-    &[("native", "FieldCraft (native)"), ("warp3d", "WARP3D (external)"), ("native_fracture", "FieldCraft (native fracture)")],
-)
-.help("Solver backend to execute the step: FieldCraft's native solver or external WARP3D.")
-.hint("native (or FIELDCRAFT_STRUCTURAL_BACKEND)");
+const SOLVER_BACKEND: Field = choice("backend", "Backend", &[("native", "FieldCraft (native)"), ("warp3d", "WARP3D (external)")])
+    .help("Solver backend to execute the step: FieldCraft's native solver or external WARP3D.")
+    .hint("native (or FIELDCRAFT_STRUCTURAL_BACKEND)");
 const DECK_PATH: Field =
     path("deck_path", "Deck file", true).help("Optional path where the generated WARP3D input deck is also saved (WARP3D backend only).");
-const CRACK_FRONT_FIELD: Field = group("crack_front", "Crack front (WARP3D)", CRACK_FRONT)
-    .help("Optional 3D fracture mechanics domain integral specification (WARP3D backend only).");
+const CRACK_FRONT_FIELD: Field =
+    group("crack_front", "Crack front", CRACK_FRONT).help("Optional 3D fracture mechanics domain integral specification.");
 const AUTO_CRACK_FRONT: Field = flag("auto_crack_front", "Auto-bind canonical crack_front")
-    .hint("true")
-    .help("Automatically bind canonical `crack_front` and `crack_ring_*` sets when `crack_front` is omitted (set false to opt out).");
+    .hint("false under native; true under warp3d")
+    .help("Automatically bind canonical `crack_front` and `crack_ring_*` sets when `crack_front` is omitted (defaults to false under `native`, true under `warp3d`).");
 
+#[cfg(feature = "warp3d")]
 pub const WARP3D_CHECK: &[Field] = &[
     reference("step", "Step", C::Step).help("The step to check; the only one when empty.").hint("the only one"),
     group("crack_front", "Crack front (WARP3D)", CRACK_FRONT).help("Optional 3D fracture mechanics domain integral set and parameters to validate."),
@@ -3828,6 +3825,7 @@ pub const WARP3D_CHECK: &[Field] = &[
         .help("Optional crack-face node or face set checked against active constraints outside the crack front."),
 ];
 
+pub const SOLVE_RUN: &[Field] = &[AUTO_CRACK_FRONT];
 pub const SOLVE_HEAT: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
 pub const SOLVE_STATIC: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS, SOLVER_BACKEND, DECK_PATH, CRACK_FRONT_FIELD, AUTO_CRACK_FRONT];
 pub const SOLVE_NONLINEAR: &[Field] = &[
@@ -4182,10 +4180,19 @@ pub const STREAMLINES: &[Field] = &[
     FLUID_FRAME,
 ];
 pub const EXPORT_CSV: &[Field] = &[
-    choice("what", "Export", &[("reactions", "Reaction sums"), ("probe", "Probed nodes or cells"), ("forces", "Fluid forces (finite volume)"), ("fracture", "Fracture integrals")])
-        .help("What to write.")
-        .req()
-        .def("\"reactions\""),
+    choice(
+        "what",
+        "Export",
+        &[
+            ("reactions", "Reaction sums"),
+            ("probe", "Probed nodes or cells"),
+            ("forces", "Fluid forces (finite volume)"),
+            ("fracture", "Fracture integrals"),
+        ],
+    )
+    .help("What to write.")
+    .req()
+    .def("\"reactions\""),
     path("path", "File", true).help("The CSV file to write.").req(),
     SOLVED,
     references("sets", "Sets", C::Set).help("Reactions: the sets to sum; the step's BC sets when empty.").hint("the step's BC sets"),
@@ -4289,7 +4296,7 @@ const FAD_CONFIG: &[Field] = &[
     greater_than("ramberg_n", "Ramberg-Osgood n", D::None, 1.0)
         .help("Ramberg-Osgood hardening exponent n (> 1), required when `option2_source` is `ramberg_osgood`."),
     reference("elastic_step", "Elastic reference step", C::SolvedStep)
-        .help("Optional solved linear-elastic `Static` step with WARP3D fracture results for Option 3 Mode A; leave empty for single-run Step-1 scaling (Mode B)."),
+        .help("Optional solved linear-elastic `Static` step with fracture results for Option 3 Mode A; leave empty for single-run Step-1 scaling (Mode B)."),
     greater_than("elastic_load_scale", "Elastic load scale s", D::None, 0.0)
         .help("Optional positive scalar ratio s = F_epfm(λ=1) / F_elastic(λ=1) overriding automatic BC/load proportionality verification under Option 3 Mode A."),
     choice(
@@ -4351,7 +4358,7 @@ const FAD_CONFIG: &[Field] = &[
 ];
 pub const RESULTS_FFS: &[Field] = &[
     reference("step", "Step", C::SolvedStep)
-        .help("Solved structural step with WARP3D fracture results; defaults to the shown step or sole current fracture step."),
+        .help("Solved structural step with fracture results; defaults to the shown step or sole current fracture step."),
     int("frame", "Frame", 0, 1_000_000_000).help("Nonlinear increment frame index (0 = unloaded); empty evaluates the final frame."),
     text("domain_id", "Station domain ID")
         .help("Optional crack-front domain ID for single-station load history; defaults to `fad/domain_id` or the peak-J station. Must match `fad/domain_id` if both are set."),
@@ -4617,7 +4624,8 @@ mod tests {
         "no relaxation field",
         "no saved view",
         "no render",
-        "no WARP3D fracture results",
+        "no fracture results",
+        "built without the `warp3d` feature",
     ];
 
     /// Fill top-level required names (a fresh one) and references (the first existing item).

@@ -72,6 +72,7 @@ fn element_kind_counts(model: &fieldcraft_model::Model) -> std::collections::BTr
     kinds
 }
 
+#[cfg(feature = "warp3d")]
 fn warp3d_read_to_engine(err: fieldcraft_warp3d::reader::ReadError) -> EngineError {
     use fieldcraft_warp3d::reader::ReadError;
     match err {
@@ -85,6 +86,7 @@ fn warp3d_read_to_engine(err: fieldcraft_warp3d::reader::ReadError) -> EngineErr
     }
 }
 
+#[cfg(feature = "warp3d")]
 #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
 pub(crate) fn wasm_include_refused(
     _target: &str,
@@ -94,12 +96,12 @@ pub(crate) fn wasm_include_refused(
     ))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "warp3d", not(target_arch = "wasm32")))]
 pub(crate) fn deck_dir_for(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "warp3d", not(target_arch = "wasm32")))]
 fn is_windows_reserved_device_name(segment: &str) -> bool {
     const DEVICES: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
@@ -109,7 +111,7 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
     DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "warp3d", not(target_arch = "wasm32")))]
 fn validate_relative_include_target(target: &str) -> std::result::Result<(std::path::PathBuf, String), fieldcraft_warp3d::reader::ReadError> {
     use fieldcraft_warp3d::reader::ReadError;
     use std::path::{Component, PathBuf};
@@ -149,7 +151,7 @@ fn validate_relative_include_target(target: &str) -> std::result::Result<(std::p
     Ok((rel, parts.join("/")))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "warp3d", not(target_arch = "wasm32")))]
 fn redact_include_io_err(err: fieldcraft_io::Error, display_name: &str, remaining_bytes: usize) -> fieldcraft_warp3d::reader::ReadError {
     use fieldcraft_warp3d::reader::ReadError;
     match err {
@@ -204,13 +206,26 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(reply);
     }
 
-    let bytes = super::file::read_file(&path, fieldcraft_warp3d::reader::MAX_INPUT_BYTES as u64)?;
+    #[cfg(not(feature = "warp3d"))]
+    {
+        let _ = explicit_units;
+        Err(EngineError::Params("WARP3D deck import is disabled (built without the `warp3d` feature)".into()))
+    }
+    #[cfg(feature = "warp3d")]
+    {
+        read_warp3d(s, &path, explicit_units)
+    }
+}
+
+#[cfg(feature = "warp3d")]
+fn read_warp3d(s: &mut Session, path: &str, explicit_units: Option<fieldcraft_model::units::Preset>) -> Result<Value> {
+    let bytes = super::file::read_file(path, fieldcraft_warp3d::reader::MAX_INPUT_BYTES as u64)?;
     let limits = fieldcraft_warp3d::reader::ReadLimits {
         nodes: s.limits.max_import_nodes,
         elements: s.limits.max_import_elements,
         members: s.limits.max_import_members,
     };
-    let root_name = Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+    let root_name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
 
     #[cfg(target_arch = "wasm32")]
     let imported = fieldcraft_warp3d::reader::read_with_includes(root_name, &bytes, explicit_units, s.units().preset(), limits, |req| {
@@ -220,7 +235,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
 
     #[cfg(not(target_arch = "wasm32"))]
     let imported = {
-        let deck_dir = deck_dir_for(Path::new(&path));
+        let deck_dir = deck_dir_for(Path::new(path));
         let deck_root = fieldcraft_io::roots::Roots::new(Some(deck_dir), None)
             .map_err(|_| EngineError::File(fieldcraft_io::Error::Refused("unable to confine WARP3D deck folder".into())))?;
         let mut include_loader = |req: fieldcraft_warp3d::reader::IncludeRequest<'_>| -> std::result::Result<
@@ -339,11 +354,7 @@ pub fn canonicalize_crack_front(val: &Value) -> Option<Value> {
     serde_json::to_value(&spec).ok()
 }
 
-pub(super) fn parse_crack_front(p: &Value) -> Result<Option<fieldcraft_warp3d::CrackFrontSpec>> {
-    parse_crack_front_with(p, false)
-}
-
-pub(super) fn parse_crack_front_with(p: &Value, allow_empty_set: bool) -> Result<Option<fieldcraft_warp3d::CrackFrontSpec>> {
+pub(super) fn parse_crack_front_with(p: &Value, allow_empty_set: bool) -> Result<Option<fracture_engine::CrackFrontSpec>> {
     let Some(raw) = p.get("crack_front") else {
         return Ok(None);
     };
@@ -436,8 +447,8 @@ pub(super) fn parse_crack_front_with(p: &Value, allow_empty_set: bool) -> Result
 
     let interaction_stress_state = match obj.get("interaction_stress_state") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s == "plane_strain" => Some(fieldcraft_warp3d::InteractionStressState::PlaneStrain),
-        Some(Value::String(s)) if s == "plane_stress" => Some(fieldcraft_warp3d::InteractionStressState::PlaneStress),
+        Some(Value::String(s)) if s == "plane_strain" => Some(fracture_engine::InteractionStressState::PlaneStrain),
+        Some(Value::String(s)) if s == "plane_stress" => Some(fracture_engine::InteractionStressState::PlaneStress),
         Some(_) => {
             return Err(EngineError::invalid("crack_front/interaction_stress_state", "must be `plane_strain` or `plane_stress`"));
         }
@@ -447,9 +458,9 @@ pub(super) fn parse_crack_front_with(p: &Value, allow_empty_set: bool) -> Result
     }
 
     let function_type = match obj.get("function_type") {
-        None | Some(Value::Null) => fieldcraft_warp3d::CrackFunctionType::Pointwise,
-        Some(Value::String(s)) if s == "pointwise" => fieldcraft_warp3d::CrackFunctionType::Pointwise,
-        Some(Value::String(s)) if s == "front_average" => fieldcraft_warp3d::CrackFunctionType::FrontAverage,
+        None | Some(Value::Null) => fracture_engine::CrackFunctionType::Pointwise,
+        Some(Value::String(s)) if s == "pointwise" => fracture_engine::CrackFunctionType::Pointwise,
+        Some(Value::String(s)) if s == "front_average" => fracture_engine::CrackFunctionType::FrontAverage,
         Some(_) => {
             return Err(EngineError::invalid("crack_front/function_type", "must be `pointwise` or `front_average`"));
         }
@@ -476,7 +487,7 @@ pub(super) fn parse_crack_front_with(p: &Value, allow_empty_set: bool) -> Result
         return Err(EngineError::invalid("crack_front/increment_interval", "cannot specify `increment_interval` together with `every_step: true`"));
     }
 
-    Ok(Some(fieldcraft_warp3d::CrackFrontSpec {
+    Ok(Some(fracture_engine::CrackFrontSpec {
         set,
         normal,
         symmetric,
@@ -490,26 +501,26 @@ pub(super) fn parse_crack_front_with(p: &Value, allow_empty_set: bool) -> Result
     }))
 }
 
-/// Resolve `crack_front`, synthesizing a canonical [`fieldcraft_warp3d::CrackFrontSpec`] from
-/// L0 sets (`crack_front`, `crack_ring_*`, `sym_crack_plane`) when `crack_front` is omitted,
-/// `is_warp3d` is true, and `auto_crack_front` is true (default).
+/// Resolve `crack_front`, synthesizing a canonical [`fracture_engine::CrackFrontSpec`] from
+/// L0 sets (`crack_front`, `crack_ring_*`, `sym_crack_plane`) when `crack_front` is omitted
+/// and `auto_crack_front` resolves to `true` (defaulting to `default_auto` when omitted).
 ///
 /// Returns `(spec, was_auto_bound)`.
 pub(super) fn resolve_auto_crack_front(
     s: &Session,
     p: &Value,
-    is_warp3d: bool,
+    default_auto: bool,
     allow_empty_set: bool,
-) -> Result<(Option<fieldcraft_warp3d::CrackFrontSpec>, bool)> {
+) -> Result<(Option<fracture_engine::CrackFrontSpec>, bool)> {
     let explicit = parse_crack_front_with(p, allow_empty_set)?;
     let auto_crack_front = match p.get("auto_crack_front") {
-        None | Some(Value::Null) => true,
+        None | Some(Value::Null) => default_auto,
         Some(v) => v.as_bool().ok_or_else(|| EngineError::invalid("auto_crack_front", "must be true or false"))?,
     };
     if explicit.is_some() {
         return Ok((explicit, false));
     }
-    if !is_warp3d || !auto_crack_front {
+    if !auto_crack_front {
         return Ok((None, false));
     }
     let Some(front_set) = s.model.set("crack_front") else {
@@ -551,7 +562,7 @@ pub(super) fn resolve_auto_crack_front(
     let symmetric = s.model.set("sym_crack_plane").is_some();
 
     Ok((
-        Some(fieldcraft_warp3d::CrackFrontSpec {
+        Some(fracture_engine::CrackFrontSpec {
             set: "crack_front".to_string(),
             normal: None,
             symmetric: Some(symmetric),
@@ -593,24 +604,32 @@ fn write(s: &mut Session, p: &Value) -> Result<Value> {
     let (crack_front, _) = resolve_auto_crack_front(s, p, deck_format.is_none(), false)?;
 
     let Some(format) = deck_format else {
-        let step_name = match steps.as_deref() {
-            None => None,
-            Some([one]) => Some(one.as_str()),
-            Some([]) => return Err(EngineError::invalid("steps", "pass a single step name or leave empty")),
-            Some(_) => return Err(EngineError::invalid("steps", "WARP3D writes one structural step per deck")),
-        };
-        let written = fieldcraft_warp3d::write_deck(&s.model, step_name, crack_front.as_ref(), units).map_err(|e| match e {
-            fieldcraft_warp3d::Warp3dError::Model(m) => EngineError::Model(m),
-            other => EngineError::Params(format!("not supported by WARP3D: {other}")),
-        })?;
-        fieldcraft_io::fs::write_output(Path::new(&path), written.text.as_bytes())?;
-        return Ok(json!({
-            "format": "warp3d",
-            "path": path,
-            "bytes": written.text.len(),
-            "units": units.label(),
-            "warnings": written.warnings
-        }));
+        #[cfg(not(feature = "warp3d"))]
+        {
+            let _ = (path, steps, units, crack_front);
+            return Err(EngineError::Params("WARP3D deck export is disabled (built without the `warp3d` feature)".into()));
+        }
+        #[cfg(feature = "warp3d")]
+        {
+            let step_name = match steps.as_deref() {
+                None => None,
+                Some([one]) => Some(one.as_str()),
+                Some([]) => return Err(EngineError::invalid("steps", "pass a single step name or leave empty")),
+                Some(_) => return Err(EngineError::invalid("steps", "WARP3D writes one structural step per deck")),
+            };
+            let written = fieldcraft_warp3d::write_deck(&s.model, step_name, crack_front.as_ref(), units).map_err(|e| match e {
+                fieldcraft_warp3d::Warp3dError::Model(m) => EngineError::Model(m),
+                other => EngineError::Params(format!("not supported by WARP3D: {other}")),
+            })?;
+            fieldcraft_io::fs::write_output(Path::new(&path), written.text.as_bytes())?;
+            return Ok(json!({
+                "format": "warp3d",
+                "path": path,
+                "bytes": written.text.len(),
+                "units": units.label(),
+                "warnings": written.warnings
+            }));
+        }
     };
 
     if crack_front.is_some() {
@@ -746,6 +765,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "warp3d")]
     #[test]
     fn writes_warp3d_decks() {
         let dir = std::env::temp_dir().join(format!("fieldcraft-deck-warp3d-{}", std::process::id()));
@@ -809,6 +829,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "warp3d")]
     #[test]
     fn crack_front_negative_and_hostile_params_are_refused() {
         let dir = std::env::temp_dir().join(format!("fieldcraft-deck-cf-neg-{}", std::process::id()));

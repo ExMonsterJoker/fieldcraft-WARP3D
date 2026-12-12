@@ -1333,14 +1333,21 @@ impl ModelApp {
                     && let Some(cf) = self.valid_crack_front_json()
                 {
                     let should_prefill = match spec.id {
-                        "warp3d.check" => true,
+                        "warp3d.check" | "solve.static" | "solve.nonlinear" => true,
                         "deck.write" => obj.get("format").and_then(Value::as_str) == Some("warp3d"),
-                        "solve.static" | "solve.nonlinear" => fieldcraft_engine::effective_structural_backend(&Value::Object(obj.clone())),
                         _ => false,
                     };
                     if should_prefill {
                         obj.insert("crack_front".into(), cf);
                     }
+                }
+                if matches!(spec.id, "solve.static" | "solve.nonlinear")
+                    && !fieldcraft_engine::effective_structural_backend(&Value::Object(obj.clone()))
+                    && obj.get("auto_crack_front").is_none_or(Value::is_null)
+                    && self.session.model.set("crack_front").is_some_and(|s| !s.nodes.is_empty())
+                    && fieldcraft_engine::native_fracture_eligible(&self.session, obj.get("step").and_then(Value::as_str))
+                {
+                    obj.insert("auto_crack_front".into(), json!(true));
                 }
             }
             self.forms_opened = self.forms_opened.wrapping_add(1);
@@ -1987,7 +1994,8 @@ impl ModelApp {
         let is_export_or_solve = match id {
             "deck.write" => params.get("format").and_then(Value::as_str) == Some("warp3d"),
             "solve.static" | "solve.nonlinear" => {
-                v.get("backend").and_then(Value::as_str) == Some("warp3d") || fieldcraft_engine::effective_structural_backend(params)
+                let _ = v;
+                true
             }
             "warp3d.check" => {
                 if let Some(raw) = params.get("crack_front").filter(|val| !val.is_null())

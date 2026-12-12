@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, pos2, vec2};
 use fieldcraft_engine::ffs::{
-    EvaluatedStep, FadOption, FadPoint, FadSummary, FfsMaterialDefaults, FfsReport, InteractionStressState, KrSource, LimitingMode,
-    ReactionComponent, SpreadStatus, StationProfile, StepStationPoint,
+    EvaluatedStep, FadOption, FadPoint, FadSummary, FfsMaterialDefaults, FfsReport, KrSource, LimitingMode, ReactionComponent, RingSample,
+    SpreadStatus, StationProfile, StepStationPoint, StressState,
 };
 use fieldcraft_engine::results::{DomainIntegralResult, Quantity};
 use fieldcraft_model::DisplaySystem;
@@ -453,6 +453,7 @@ impl FfsState {
                 FadOption::Option1 => "option1",
                 FadOption::Option2 => "option2",
                 FadOption::Option3 => "option3",
+                _ => "option1",
             }),
         );
         fad.insert("option2_source".into(), json!(self.option2_source.as_str()));
@@ -722,10 +723,10 @@ fn limiting_mode_label(mode: LimitingMode) -> &'static str {
     }
 }
 
-fn stress_state_label(s: InteractionStressState) -> &'static str {
+fn stress_state_label(s: StressState) -> &'static str {
     match s {
-        InteractionStressState::PlaneStrain => "Plane strain",
-        InteractionStressState::PlaneStress => "Plane stress",
+        StressState::PlaneStrain => "Plane strain",
+        StressState::PlaneStress => "Plane stress",
     }
 }
 
@@ -738,7 +739,7 @@ fn check_fracture_ready(app: &ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Toke
         let msg = if !has_current_result {
             format!("Fracture results for step `{}` are stale or cleared; solve or import results again.", plot.view.step)
         } else {
-            format!("Step `{}` has no WARP3D crack-front fracture results. Select a fracture step or solve with crack_front.", plot.view.step)
+            format!("Step `{}` has no crack-front fracture results. Select a fracture step or solve with crack_front.", plot.view.step)
         };
         ui.label(RichText::new(msg).small().color(t.text_dim));
         return false;
@@ -763,9 +764,10 @@ fn prepare_and_evaluate(
         state.selected_domain = None;
     }
 
-    let defaults = fieldcraft_engine::ffs::material_defaults(&app.session, &plot.view.step);
-    let bc_sets = fieldcraft_engine::ffs::reaction_bc_sets(&app.session, &plot.view.step);
-    let elastic_steps = fieldcraft_engine::ffs::elastic_reference_steps(&app.session, &plot.view.step);
+    let ffs_ctx = fieldcraft_engine::ffs::context(&app.session, &plot.view.step);
+    let defaults = ffs_ctx.defaults;
+    let bc_sets = ffs_ctx.bc_sets;
+    let elastic_steps = ffs_ctx.elastic_steps;
     if let Some(es) = state.elastic_step.as_deref()
         && !elastic_steps.iter().any(|s| s == es)
     {
@@ -844,21 +846,21 @@ fn draw_jump_banner(ui: &mut egui::Ui, report: &FfsReport, t: &Tokens, sync_fram
                 );
                 if let Some(n) = nearest
                     && let Some(fi) = n.frame_index
-                    && ui.small_button(format!("Jump to Inc {} (λ = {})", n.warp_step, number(n.load_factor))).clicked()
+                    && ui.small_button(format!("Jump to Inc {} (λ = {})", n.increment, number(n.load_factor))).clicked()
                 {
                     *sync_frame = Some(fi);
                 }
                 if let Some(p) = prev_eval
                     && nearest.is_none_or(|n| n.frame_index != p.frame_index)
                     && let Some(fi) = p.frame_index
-                    && ui.small_button(format!("◀ Inc {}", p.warp_step)).clicked()
+                    && ui.small_button(format!("◀ Inc {}", p.increment)).clicked()
                 {
                     *sync_frame = Some(fi);
                 }
                 if let Some(nx) = next_eval
                     && nearest.is_none_or(|n| n.frame_index != nx.frame_index)
                     && let Some(fi) = nx.frame_index
-                    && ui.small_button(format!("Inc {} ▶", nx.warp_step)).clicked()
+                    && ui.small_button(format!("Inc {} ▶", nx.increment)).clicked()
                 {
                     *sync_frame = Some(fi);
                 }
@@ -1430,7 +1432,7 @@ fn draw_ring_convergence_section(ui: &mut egui::Ui, state: &mut FfsState, report
         });
     });
 
-    let ring_pts: Vec<(usize, &fieldcraft_engine::results::RingIntegral, f64, bool)> =
+    let ring_pts: Vec<(usize, &RingSample, f64, bool)> =
         prof.rings.iter().enumerate().filter(|(_, r)| r.j.is_finite()).map(|(i, r)| (i, r, r.j, !prof.excluded_rings.contains(&r.ring))).collect();
 
     if ring_pts.is_empty() {
@@ -1497,8 +1499,7 @@ fn draw_ring_convergence_section(ui: &mut egui::Ui, state: &mut FfsState, report
         painter.line_segment([pos2(rect.left(), ym), pos2(rect.right(), ym)], Stroke::new(1.2, t.ok));
     }
 
-    let screen_pts: Vec<(&fieldcraft_engine::results::RingIntegral, bool, Pos2)> =
-        ring_pts.iter().map(|&(_, r, j, kept)| (r, kept, map(r.ring as f64, j))).collect();
+    let screen_pts: Vec<(&RingSample, bool, Pos2)> = ring_pts.iter().map(|&(_, r, j, kept)| (r, kept, map(r.ring as f64, j))).collect();
     if screen_pts.len() >= 2 {
         painter.add(egui::Shape::line(screen_pts.iter().map(|(_, _, p)| *p).collect(), Stroke::new(1.5, t.accent)));
     }
@@ -1648,7 +1649,7 @@ fn draw_load_history_section(ui: &mut egui::Ui, state: &FfsState, report: &FfsRe
     let is_active_pt = |pt: &StepStationPoint| -> bool {
         match report.active_frame {
             Some(f) => pt.frame_index == Some(f),
-            None => pt.warp_step == report.active_warp_step,
+            None => pt.increment == report.active_warp_step,
         }
     };
 
@@ -1664,7 +1665,7 @@ fn draw_load_history_section(ui: &mut egui::Ui, state: &FfsState, report: &FfsRe
 
     for &(pt, pos) in &screen_pts {
         let active = is_active_pt(pt);
-        let is_hovered = hovered_pt.is_some_and(|(hp, _, _)| hp.warp_step == pt.warp_step);
+        let is_hovered = hovered_pt.is_some_and(|(hp, _, _)| hp.increment == pt.increment);
         painter.circle(pos, if active { 5.0 } else { 3.5 }, t.accent, Stroke::new(1.0, t.overlay_text));
         if is_hovered {
             painter.circle_stroke(pos, 6.5, Stroke::new(1.5, t.pick_hover));
@@ -1676,7 +1677,7 @@ fn draw_load_history_section(ui: &mut egui::Ui, state: &FfsState, report: &FfsRe
 
     if let Some((pt, pos, _)) = hovered_pt {
         painter.line_segment([pos2(pos.x, rect.top()), pos2(pos.x, rect.bottom())], Stroke::new(1.0, t.border));
-        let mut tip = format!("Inc {} (λ = {})\nJ = {}", pt.warp_step, number(pt.load_factor), with_unit(number(pt.j_mean), Some(j_unit)));
+        let mut tip = format!("Inc {} (λ = {})\nJ = {}", pt.increment, number(pt.load_factor), with_unit(number(pt.j_mean), Some(j_unit)));
         if let Some(ki) = pt.k_i_mean {
             tip.push_str(&format!("\nK_I = {}", with_unit(number(ki), Some(k_unit.as_str()))));
         }
@@ -2028,7 +2029,7 @@ fn draw_fad_chart(
     let is_active_pt = |pt: &FadPoint| -> bool {
         match report.active_frame {
             Some(f) => pt.frame_index == Some(f),
-            None => pt.warp_step == report.active_warp_step,
+            None => pt.step_number == report.active_warp_step,
         }
     };
 
@@ -2187,7 +2188,7 @@ pub fn overlay(app: &mut ModelApp, painter: &egui::Painter, rect: Rect, t: &Toke
 
     let mut by_step: BTreeMap<usize, Vec<&StationProfile>> = BTreeMap::new();
     for p in &report.active_profiles {
-        by_step.entry(p.warp_step).or_default().push(p);
+        by_step.entry(p.increment).or_default().push(p);
     }
 
     for (_, stations) in by_step {
@@ -2766,7 +2767,7 @@ mod tests {
         let out_other = run_app_ui(&mut app, &ctx, 1280.0, 800.0, 2.0, Vec::new());
         let mut texts = Vec::new();
         collect_texts(&out_other.shapes, &mut texts);
-        assert!(texts.iter().any(|s| s.contains("has no WARP3D crack-front fracture results")), "{texts:?}");
+        assert!(texts.iter().any(|s| s.contains("has no crack-front fracture results")), "{texts:?}");
         assert_eq!(app.ffs.as_ref().and_then(|f| f.k_mat_si), Some(90.0e6));
 
         // results.clear resets ffs, show_ffs, and show_fad.

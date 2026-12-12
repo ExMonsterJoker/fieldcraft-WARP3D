@@ -1693,48 +1693,51 @@ mod tests {
         assert!(no_fracture["units"].get("stress_intensity").is_none());
 
         // Cross-crate parity check: L2 fieldcraft_warp3d::read_results_dir Preset -> SI vs L6 SI -> Preset across Preset::ALL.
-        let mut s = crate::Session::default();
-        s.run_script(&json!([
-            {"command": "model.units", "params": {"system": "m-kg-s-N-Pa"}},
-            {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0, 0, 0]}},
-            {"command": "mesh.node.add", "params": {"label": 2, "xyz": [1, 0, 0]}},
-            {"command": "mesh.node.add", "params": {"label": 3, "xyz": [1, 1, 0]}},
-            {"command": "mesh.node.add", "params": {"label": 4, "xyz": [0, 1, 0]}},
-            {"command": "mesh.node.add", "params": {"label": 5, "xyz": [0, 0, 1]}},
-            {"command": "mesh.node.add", "params": {"label": 6, "xyz": [1, 0, 1]}},
-            {"command": "mesh.node.add", "params": {"label": 7, "xyz": [1, 1, 1]}},
-            {"command": "mesh.node.add", "params": {"label": 8, "xyz": [0, 1, 1]}},
-            {"command": "mesh.element.add", "params": {"label": 1, "kind": "hex8", "nodes": [1, 2, 3, 4, 5, 6, 7, 8]}},
-            {"command": "model.set.create", "params": {"name": "all", "elements": [1]}},
-            {"command": "model.set.create", "params": {"name": "fix", "nodes": [1, 2, 3, 4]}},
-            {"command": "model.set.create", "params": {"name": "top", "nodes": [5, 6, 7, 8]}},
-            {"command": "model.material.create", "params": {"name": "Steel", "elastic": {"type": "isotropic", "young": 2.0e11, "poisson": 0.3}}},
-            {"command": "model.section.create", "params": {"name": "solid", "set": "all", "material": "Steel", "kind": {"type": "solid"}}},
-            {"command": "model.boundary_condition.create", "params": {"name": "clamp", "type": "fixed", "target": {"set": "fix"}}},
-            {"command": "model.load.create", "params": {"name": "pull", "type": "force", "target": {"set": "top"}, "vector": [0, 0, 100]}},
-            {"command": "model.step.create", "params": {"name": "Load", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["pull"]}}
-        ])).unwrap();
-        let parity_dir = std::env::temp_dir().join(format!("fieldcraft-units-k-parity-{}", std::process::id()));
-        std::fs::create_dir_all(&parity_dir).unwrap();
-        std::fs::write(parity_dir.join("wnd00001_text"), "0 0 0\n".repeat(8)).unwrap();
-        std::fs::write(parity_dir.join("wnr00001_text"), "0 0 0\n".repeat(8)).unwrap();
-        let row26 = vec!["0.0"; 26].join(" ");
-        std::fs::write(parity_dir.join("wns00001_text"), format!("{row26}\n").repeat(8)).unwrap();
-        std::fs::write(parity_dir.join("wes00001_text"), format!("{row26}\n")).unwrap();
-        std::fs::write(
-            parity_dir.join("job.out"),
-            "Domain: cf_0001 (step 1)\n  Area under q along front: 10.0\n  J_mean: 25.0 J_min: 24.0 J_max: 26.0\n  Ring J\n    1 24.0\n    2 26.0\nDomain: cf_0001 (interaction integral, step 1)\n  Ring K_I K_II K_III T_11 T_33\n    1 100.0 0.0 0.0 -5.0 -1.0\n    2 100.0 0.0 0.0 -5.0 -1.0\n",
-        )
-        .unwrap();
-        for preset in Preset::ALL {
-            let sol = fieldcraft_warp3d::read_results_dir(&s.model, "Load", &parity_dir, Some(preset)).unwrap();
-            let mut reply = json!({ "step": "Load", "fracture": sol.fracture });
-            let display = DisplaySystem::new(preset);
-            convert_reply("results.read", &mut reply, si(), &display).unwrap();
-            let round_tripped = reply["fracture"][0]["k_i_mean"].as_f64().unwrap();
-            assert!((round_tripped - 100.0).abs() <= 1e-9, "{preset:?}: expected 100.0, got {round_tripped}");
+        #[cfg(feature = "warp3d")]
+        {
+            let mut s = crate::Session::default();
+            s.run_script(&json!([
+                {"command": "model.units", "params": {"system": "m-kg-s-N-Pa"}},
+                {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0, 0, 0]}},
+                {"command": "mesh.node.add", "params": {"label": 2, "xyz": [1, 0, 0]}},
+                {"command": "mesh.node.add", "params": {"label": 3, "xyz": [1, 1, 0]}},
+                {"command": "mesh.node.add", "params": {"label": 4, "xyz": [0, 1, 0]}},
+                {"command": "mesh.node.add", "params": {"label": 5, "xyz": [0, 0, 1]}},
+                {"command": "mesh.node.add", "params": {"label": 6, "xyz": [1, 0, 1]}},
+                {"command": "mesh.node.add", "params": {"label": 7, "xyz": [1, 1, 1]}},
+                {"command": "mesh.node.add", "params": {"label": 8, "xyz": [0, 1, 1]}},
+                {"command": "mesh.element.add", "params": {"label": 1, "kind": "hex8", "nodes": [1, 2, 3, 4, 5, 6, 7, 8]}},
+                {"command": "model.set.create", "params": {"name": "all", "elements": [1]}},
+                {"command": "model.set.create", "params": {"name": "fix", "nodes": [1, 2, 3, 4]}},
+                {"command": "model.set.create", "params": {"name": "top", "nodes": [5, 6, 7, 8]}},
+                {"command": "model.material.create", "params": {"name": "Steel", "elastic": {"type": "isotropic", "young": 2.0e11, "poisson": 0.3}}},
+                {"command": "model.section.create", "params": {"name": "solid", "set": "all", "material": "Steel", "kind": {"type": "solid"}}},
+                {"command": "model.boundary_condition.create", "params": {"name": "clamp", "type": "fixed", "target": {"set": "fix"}}},
+                {"command": "model.load.create", "params": {"name": "pull", "type": "force", "target": {"set": "top"}, "vector": [0, 0, 100]}},
+                {"command": "model.step.create", "params": {"name": "Load", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["pull"]}}
+            ])).unwrap();
+            let parity_dir = std::env::temp_dir().join(format!("fieldcraft-units-k-parity-{}", std::process::id()));
+            std::fs::create_dir_all(&parity_dir).unwrap();
+            std::fs::write(parity_dir.join("wnd00001_text"), "0 0 0\n".repeat(8)).unwrap();
+            std::fs::write(parity_dir.join("wnr00001_text"), "0 0 0\n".repeat(8)).unwrap();
+            let row26 = vec!["0.0"; 26].join(" ");
+            std::fs::write(parity_dir.join("wns00001_text"), format!("{row26}\n").repeat(8)).unwrap();
+            std::fs::write(parity_dir.join("wes00001_text"), format!("{row26}\n")).unwrap();
+            std::fs::write(
+                parity_dir.join("job.out"),
+                "Domain: cf_0001 (step 1)\n  Area under q along front: 10.0\n  J_mean: 25.0 J_min: 24.0 J_max: 26.0\n  Ring J\n    1 24.0\n    2 26.0\nDomain: cf_0001 (interaction integral, step 1)\n  Ring K_I K_II K_III T_11 T_33\n    1 100.0 0.0 0.0 -5.0 -1.0\n    2 100.0 0.0 0.0 -5.0 -1.0\n",
+            )
+            .unwrap();
+            for preset in Preset::ALL {
+                let sol = fieldcraft_warp3d::read_results_dir(&s.model, "Load", &parity_dir, Some(preset)).unwrap();
+                let mut reply = json!({ "step": "Load", "fracture": sol.fracture });
+                let display = DisplaySystem::new(preset);
+                convert_reply("results.read", &mut reply, si(), &display).unwrap();
+                let round_tripped = reply["fracture"][0]["k_i_mean"].as_f64().unwrap();
+                assert!((round_tripped - 100.0).abs() <= 1e-9, "{preset:?}: expected 100.0, got {round_tripped}");
+            }
+            let _ = std::fs::remove_dir_all(&parity_dir);
         }
-        let _ = std::fs::remove_dir_all(&parity_dir);
     }
 
     #[test]

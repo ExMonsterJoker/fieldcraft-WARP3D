@@ -2242,10 +2242,10 @@ pub fn show(app: &mut ModelApp, ctx: &egui::Context) {
             let steps = app.session.unpersisted_fracture_steps().join(", ");
             let question = match next {
                 Replace::Update => format!(
-                    "WARP3D fracture results ({steps}) are session-only and not saved in .fieldcraft files. Export them before restarting to update?",
+                    "Fracture results ({steps}) are session-only and not saved in .fieldcraft files. Export them before restarting to update?",
                 ),
                 _ => format!(
-                    "WARP3D fracture results ({steps}) are session-only and not saved in .fieldcraft files. Export them before opening {}?",
+                    "Fracture results ({steps}) are session-only and not saved in .fieldcraft files. Export them before opening {}?",
                     next.name(),
                 ),
             };
@@ -4312,7 +4312,7 @@ elements
                 texts = collect_shapes_text(&out.shapes);
             }
         }
-        assert!(texts.iter().any(|s| s.contains("WARP3D fracture results (Pull)")), "{texts:?}");
+        assert!(texts.iter().any(|s| s.contains("Fracture results (Pull)")), "{texts:?}");
         assert!(texts.iter().any(|s| s == "Export Fracture CSV…"), "{texts:?}");
 
         let csv_path = dir.join("frac_export.csv").to_string_lossy().into_owned();

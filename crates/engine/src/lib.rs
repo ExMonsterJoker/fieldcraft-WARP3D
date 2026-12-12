@@ -23,6 +23,7 @@ pub mod flow;
 pub mod fv;
 pub mod logfile;
 pub mod machine;
+pub mod native_fracture;
 
 pub use cmd::analytic_surfaces;
 pub use cmd::deck::{ALLOWED_CRACK_FRONT_KEYS, canonicalize_crack_front};
@@ -31,14 +32,21 @@ pub use cmd::file::OpenFileKind;
 pub use cmd::replace::{MESHERS, Replacement, replacement, thousands};
 pub use cmd::spacemouse_driver::use_installed_driver_folder;
 pub use cmd::update::enable_checks as enable_update_checks;
+#[cfg(feature = "warp3d")]
+pub use cmd::warp3d_check_preview;
 pub use cmd::{DeckFormatInfo, deck_format_info};
-pub use cmd::{crack_preview_note, effective_structural_backend, warp3d_binary_status, warp3d_check_preview, warp3d_quick_note};
+pub use cmd::{
+    Warp3dBinarySource, Warp3dBinaryStatus, Warp3dQuickNote, crack_preview_note, effective_structural_backend, warp3d_binary_status,
+    warp3d_quick_note,
+};
+pub use ffs_part9::DiagnosticSeverity;
 /// Write an output (a picture, an export) where a user named, never over a model or design.
 pub use fieldcraft_io::fs::write_output;
 pub use fieldcraft_io::{Item as ViewItem, ItemKind};
-pub use fieldcraft_warp3d::{
-    CheckScope, DiagnosticSeverity, Warp3dBinarySource, Warp3dBinaryStatus, Warp3dCheckReport, Warp3dDiagnostic, Warp3dQuickNote,
-};
+#[cfg(feature = "warp3d")]
+pub use fieldcraft_warp3d::{CheckScope, Warp3dCheckReport, Warp3dDiagnostic};
+pub use fracture_engine::{CrackFrontSpec, CrackFunctionType, DomainIntegralResult, InteractionStressState, RingIntegral};
+pub use native_fracture::native_fracture_eligible;
 pub mod history;
 pub mod linearise;
 pub mod path;
@@ -369,10 +377,10 @@ pub(crate) struct FractureInputKey {
     pub crack_set: Option<(String, Option<fieldcraft_model::Set>)>,
 }
 
-/// Session-only WARP3D 3D domain-integral fracture payload (in SI) and provenance metadata.
+/// Session-only 3D domain-integral fracture payload (in SI) and provenance metadata.
 #[derive(Debug, Clone)]
-pub(crate) struct Warp3dFractureData {
-    pub domains: Vec<fieldcraft_warp3d::DomainIntegralResult>,
+pub(crate) struct FractureData {
+    pub domains: Vec<fracture_engine::DomainIntegralResult>,
     pub step_numbers: Vec<usize>,
     pub domains_truncated: bool,
     pub step1_is_elastic: Option<bool>,
@@ -382,7 +390,7 @@ pub(crate) struct Warp3dFractureData {
 /// and [`Session::store_solved_step`] without exposing internal storage representation.
 #[derive(Debug, Clone)]
 pub struct SolvedFracture {
-    pub(crate) data: Warp3dFractureData,
+    pub(crate) data: FractureData,
     pub(crate) crack_set: Option<String>,
 }
 
@@ -436,9 +444,9 @@ pub struct Session {
     /// The latest result of each solved step, by step name, with the revision it was solved at;
     /// [`Session::result`] hands out only those that describe the current state.
     results: BTreeMap<String, (u64, Arc<StepResult>)>,
-    /// WARP3D 3D fracture domain-integral results by step name, tagged with the revision they
+    /// 3D fracture domain-integral results by step name, tagged with the revision they
     /// were solved or imported at (stored in SI). Not persisted in `.fieldcraft` files.
-    pub(crate) fracture_results: BTreeMap<String, (u64, Warp3dFractureData)>,
+    pub(crate) fracture_results: BTreeMap<String, (u64, FractureData)>,
     /// Invalidation fingerprints for [`Session::fracture_results`] (`definition_hash` plus
     /// optional crack-front `Set` snapshot).
     pub(crate) fracture_inputs: BTreeMap<String, FractureInputKey>,
@@ -946,25 +954,25 @@ impl Session {
         self.results_stored
     }
 
-    /// Stored WARP3D domain-integral fracture data for `step` (in SI) at the current revision.
-    pub(crate) fn fracture_data(&self, step: &str) -> Option<&Warp3dFractureData> {
+    /// Stored domain-integral fracture data for `step` (in SI) at the current revision.
+    pub(crate) fn fracture_data(&self, step: &str) -> Option<&FractureData> {
         self.fracture_results.get(step).filter(|(revision, _)| *revision == self.revision).map(|(_, data)| data)
     }
 
-    /// Stored WARP3D domain-integral fracture results for `step` (in SI), if solved or imported
+    /// Stored domain-integral fracture results for `step` (in SI), if solved or imported
     /// at the current session revision. Returns `None` after model edits or if the step was
     /// re-solved without fracture output.
-    pub fn fracture_results(&self, step: &str) -> Option<&[fieldcraft_warp3d::DomainIntegralResult]> {
+    pub fn fracture_results(&self, step: &str) -> Option<&[fracture_engine::DomainIntegralResult]> {
         self.fracture_data(step).map(|data| data.domains.as_slice())
     }
 
-    /// True when any step has non-empty WARP3D fracture results at the current session revision
+    /// True when any step has non-empty fracture results at the current session revision
     /// (session-only data that `.fieldcraft` files do not save).
     pub fn has_unpersisted_fracture(&self) -> bool {
         self.fracture_results.values().any(|(rev, data)| *rev == self.revision && !data.domains.is_empty())
     }
 
-    /// Sorted step names that currently hold unpersisted WARP3D fracture results at `self.revision`.
+    /// Sorted step names that currently hold unpersisted fracture results at `self.revision`.
     pub fn unpersisted_fracture_steps(&self) -> Vec<&str> {
         self.fracture_results
             .iter()
@@ -973,12 +981,12 @@ impl Session {
             .collect()
     }
 
-    /// Keep WARP3D fracture domain-integral results (in SI) and multi-step provenance for `step`
+    /// Keep fracture domain-integral results (in SI) and multi-step provenance for `step`
     /// at the current revision. An empty vector clears any prior fracture results and input key.
     pub(crate) fn store_fracture_results(
         &mut self,
         step: String,
-        fracture: Vec<fieldcraft_warp3d::DomainIntegralResult>,
+        fracture: Vec<fracture_engine::DomainIntegralResult>,
         step_numbers: Vec<usize>,
         domains_truncated: bool,
         step1_is_elastic: Option<bool>,
@@ -995,7 +1003,7 @@ impl Session {
             let crack_set = crack_set_name.map(|name| (name.to_string(), self.model.set(name).cloned()));
             self.fracture_inputs.insert(step.clone(), FractureInputKey { definition, crack_set });
             self.fracture_results
-                .insert(step, (self.revision, Warp3dFractureData { domains: fracture, step_numbers, domains_truncated, step1_is_elastic }));
+                .insert(step, (self.revision, FractureData { domains: fracture, step_numbers, domains_truncated, step1_is_elastic }));
             self.results_stored = self.results_stored.wrapping_add(1);
         }
     }

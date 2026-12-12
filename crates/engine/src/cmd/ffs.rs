@@ -4,15 +4,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use crate::ffs::{
+    DiagnosticSeverity, ElasticReference, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource, LimitingMode, LrInput,
+    MAX_DIAGNOSTICS, Option2Curve, ReactionComponent, RingExclusion, SpreadStatus, StationProfile, StationSelection, StressState, ToughnessInput,
+    build_station_profiles_with_override, evaluate_step_ffs_with_elastic,
+};
 use fieldcraft_io::roots::Access;
 use fieldcraft_model::units::Quantity;
 use fieldcraft_model::{BoundaryCondition, Load, Model, Procedure, Step, Target};
-use fieldcraft_warp3d::DiagnosticSeverity;
-use fieldcraft_warp3d::ffs::{
-    ElasticReference, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource, LimitingMode, LrInput, MAX_DIAGNOSTICS,
-    Option2Curve, ReactionComponent, RingExclusion, SpreadStatus, StationProfile, StationSelection, ToughnessInput, build_station_profiles,
-    evaluate_step_ffs_with_elastic,
-};
 use serde_json::{Map, Value, json};
 
 use super::results::{Cell, Table, titled};
@@ -22,7 +21,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const FFS: CommandSpec = CommandSpec {
     id: "results.ffs",
     label: "Fitness-for-Service (FAD)",
-    params: r#"{"step": "Load", "frame": null, "domain_id": "cf_0001", "exclude_inner_rings": "auto", "fad": {"option": "option1", "option2_source": "model_material", "ramberg_alpha": 1.0, "ramberg_n": 5.0, "elastic_step": null, "elastic_load_scale": null, "lr_mode": "reference_stress", "sigma_ref_full": 150.0, "l_r_full": 0.5, "bc_set": "clamp", "reaction_component": "magnitude", "limit_load": 100000.0, "toughness_mode": "k_mat", "k_mat": 100.0, "j_ic": 45.0, "j_ic_plane_strain": true, "kr_source": "auto", "station_mode": "governing", "domain_id": "cf_0001", "sigma_ys": 400.0, "sigma_uts": 550.0, "l_r_max": 1.18, "young": 210000.0, "poisson": 0.3}, "path": "ffs_report.csv"} — evaluate ring-filtered WARP3D crack-front fracture profiles (J, K_J, K_I, K_II, K_III, T-stress, ring spread, active-step rings), single-station `step_history`, `evaluated_steps`, `step1_is_elastic`, and optional API 579-1 / ASME FFS-1 Option 1, Option 2, or Option 3 Failure Assessment Diagram trajectory and active-frame station verdicts in display units. Optional `path` writes an RFC 4180 CSV report (`trajectory` rows across increments followed by `station` rows at the active frame) in display units. Replies with the FfsReport (plus `path`, `rows`, `columns` when CSV is written)."#,
+    params: r#"{"step": "Load", "frame": null, "domain_id": "cf_0001", "exclude_inner_rings": "auto", "fad": {"option": "option1", "option2_source": "model_material", "ramberg_alpha": 1.0, "ramberg_n": 5.0, "elastic_step": null, "elastic_load_scale": null, "lr_mode": "reference_stress", "sigma_ref_full": 150.0, "l_r_full": 0.5, "bc_set": "clamp", "reaction_component": "magnitude", "limit_load": 100000.0, "toughness_mode": "k_mat", "k_mat": 100.0, "j_ic": 45.0, "j_ic_plane_strain": true, "kr_source": "auto", "station_mode": "governing", "domain_id": "cf_0001", "sigma_ys": 400.0, "sigma_uts": 550.0, "l_r_max": 1.18, "young": 210000.0, "poisson": 0.3}, "path": "ffs_report.csv"} — evaluate ring-filtered crack-front fracture profiles (J, K_J, K_I, K_II, K_III, T-stress, ring spread, active-step rings), single-station `step_history`, `evaluated_steps`, `step1_is_elastic`, and optional API 579-1 / ASME FFS-1 Option 1, Option 2, or Option 3 Failure Assessment Diagram trajectory and active-frame station verdicts in display units. Optional `path` writes an RFC 4180 CSV report (`trajectory` rows across increments followed by `station` rows at the active frame) in display units. Replies with the FfsReport (plus `path`, `rows`, `columns` when CSV is written)."#,
     form: Some(super::forms::RESULTS_FFS),
     kind: CommandKind::Session,
     requires: &[crate::requirement::Requirement::Result],
@@ -138,7 +137,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
     let sr = match s.result(&step_name).map(|r| r.kind()) {
         Some(crate::results::Kind::Static(sr)) => sr,
         Some(_) => {
-            return Err(EngineError::Params(format!("step `{step_name}` is not a static step with WARP3D fracture results")));
+            return Err(EngineError::Params(format!("step `{step_name}` is not a static step with fracture results")));
         }
         None => {
             if s.fracture_results.contains_key(&step_name) {
@@ -147,7 +146,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
                 )));
             }
             return Err(EngineError::Params(format!(
-                "no WARP3D fracture results are stored for step `{step_name}`; solve or import a WARP3D model with a crack_front first"
+                "no fracture results are stored for step `{step_name}`; solve or import a model with a crack_front first"
             )));
         }
     };
@@ -158,12 +157,12 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             )));
         }
         return Err(EngineError::Params(format!(
-            "no WARP3D fracture results are stored for step `{step_name}`; solve or import a WARP3D model with a crack_front first"
+            "no fracture results are stored for step `{step_name}`; solve or import a model with a crack_front first"
         )));
     };
     if fdata.domains.is_empty() {
         return Err(EngineError::Params(format!(
-            "no WARP3D fracture results are stored for step `{step_name}`; solve or import a WARP3D model with a crack_front first"
+            "no fracture results are stored for step `{step_name}`; solve or import a model with a crack_front first"
         )));
     }
 
@@ -194,16 +193,10 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
                         format!("the fracture result of elastic step `{elastic_name}` is stale; solve it again"),
                     ));
                 }
-                return Err(EngineError::invalid(
-                    "fad/elastic_step",
-                    format!("no WARP3D fracture results are stored for elastic step `{elastic_name}`"),
-                ));
+                return Err(EngineError::invalid("fad/elastic_step", format!("no fracture results are stored for elastic step `{elastic_name}`")));
             }
             let Some(elastic_fdata) = s.fracture_data(elastic_name) else {
-                return Err(EngineError::invalid(
-                    "fad/elastic_step",
-                    format!("no WARP3D fracture results are stored for elastic step `{elastic_name}`"),
-                ));
+                return Err(EngineError::invalid("fad/elastic_step", format!("no fracture results are stored for elastic step `{elastic_name}`")));
             };
             let load_scale = verify_elastic_step_load_scale(&s.model, epfm_step_def, elastic_step_def, fad_cfg.elastic_load_scale)?;
             if fad_cfg.elastic_load_scale.is_some() {
@@ -252,7 +245,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             let nu = f.poisson.or(report.defaults.poisson)?;
             (e.is_finite() && e > 0.0 && nu.is_finite() && nu > -1.0 && nu < 0.5).then_some((e, nu))
         });
-        let (all_profiles, _, _, _) = build_station_profiles(&s.model, &fdata.domains, req.ring_exclusion, elastic_override);
+        let (all_profiles, _, _, _) = build_station_profiles_with_override(&s.model, &fdata.domains, req.ring_exclusion, elastic_override);
         let table = ffs_csv_table(&report, &all_profiles, &display)?;
         fieldcraft_io::fs::write_output(std::path::Path::new(&checked), table.csv().as_bytes())?;
         out["path"] = json!(checked);
@@ -275,11 +268,11 @@ fn resolve_fracture_step(s: &Session, requested: Option<&str>) -> Result<String>
         }
         if s.latest_result(name).is_some() {
             return Err(EngineError::Params(format!(
-                "no WARP3D fracture results are stored for step `{name}`; solve or import a WARP3D model with a crack_front first"
+                "no fracture results are stored for step `{name}`; solve or import a model with a crack_front first"
             )));
         }
         return Err(EngineError::Params(format!(
-            "no WARP3D fracture results are stored for unknown step `{name}`; solve or import a WARP3D model with a crack_front first"
+            "no fracture results are stored for unknown step `{name}`; solve or import a model with a crack_front first"
         )));
     }
     if let Some(v) = &s.results_view
@@ -293,12 +286,12 @@ fn resolve_fracture_step(s: &Session, requested: Option<&str>) -> Result<String>
         [only] => Ok((*only).to_string()),
         [] => {
             if !s.fracture_results.is_empty() {
-                Err(EngineError::Params("WARP3D fracture results are stale (the model changed since they were solved); solve again".into()))
+                Err(EngineError::Params("fracture results are stale (the model changed since they were solved); solve again".into()))
             } else {
-                Err(EngineError::Params("no WARP3D fracture results are stored; solve or import a WARP3D model with a crack_front first".into()))
+                Err(EngineError::Params("no fracture results are stored; solve or import a model with a crack_front first".into()))
             }
         }
-        _ => Err(EngineError::Params("multiple steps have WARP3D fracture results; specify `step`".into())),
+        _ => Err(EngineError::Params("multiple steps have fracture results; specify `step`".into())),
     }
 }
 
@@ -793,6 +786,9 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
         "limiting_mode".to_string(),
         "epfm_k_j_ratio".to_string(),
         "epfm_j_ratio".to_string(),
+        "k_r_elastic".to_string(),
+        "k_r_epfm".to_string(),
+        "f_opt3".to_string(),
         "interaction_stress_state".to_string(),
         titled("k_ii_mean", Some(&k_unit)),
         titled("k_iii_mean", Some(&k_unit)),
@@ -856,8 +852,8 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
         let stress_state = prof.and_then(|pr| pr.interaction_stress_state).map_or(Cell::Empty, |st| {
             Cell::Text(
                 match st {
-                    fieldcraft_warp3d::InteractionStressState::PlaneStrain => "plane_strain",
-                    fieldcraft_warp3d::InteractionStressState::PlaneStress => "plane_stress",
+                    StressState::PlaneStrain => "plane_strain",
+                    StressState::PlaneStress => "plane_stress",
                 }
                 .to_string(),
             )
@@ -866,7 +862,7 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
         let k_iii_mean = prof.map_or(Cell::Empty, |pr| opt_k(pr.k_iii_mean));
         let t_33_mean = prof.map_or(Ok(Cell::Empty), |pr| opt_express(Quantity::Pressure, pr.t_33_mean))?;
 
-        let (l_r, k_r, k_r_allow, k_eff, rf, margin, acceptable, limiting_mode, epfm_kj, epfm_j) = if let Some(fp) = pt {
+        let (l_r, k_r, k_r_allow, k_eff, rf, margin, acceptable, limiting_mode, epfm_kj, epfm_j, k_r_el, k_r_ep, f_opt3) = if let Some(fp) = pt {
             (
                 req_num(fp.l_r),
                 req_num(fp.k_r),
@@ -878,9 +874,26 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
                 Cell::Text(limiting_mode_str(fp.limiting_mode).to_string()),
                 opt_num(fp.epfm_k_j_ratio),
                 opt_num(fp.epfm_j_ratio),
+                opt_num(fp.k_r_elastic),
+                opt_num(fp.k_r_epfm),
+                opt_num(fp.f_opt3),
             )
         } else {
-            (Cell::Empty, Cell::Empty, Cell::Empty, Cell::Empty, Cell::Empty, Cell::Empty, Cell::Empty, Cell::Empty, Cell::Empty, Cell::Empty)
+            (
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+            )
         };
 
         rows.push(vec![
@@ -915,6 +928,9 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
             limiting_mode,
             epfm_kj,
             epfm_j,
+            k_r_el,
+            k_r_ep,
+            f_opt3,
             stress_state,
             k_ii_mean,
             k_iii_mean,
@@ -925,7 +941,7 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
 
     let mut profile_by_key: BTreeMap<(usize, &str), &StationProfile> = BTreeMap::new();
     for p in all_profiles {
-        profile_by_key.insert((p.warp_step, p.domain_id.as_str()), p);
+        profile_by_key.insert((p.increment, p.domain_id.as_str()), p);
     }
 
     let trajectory_len = report.fad.as_ref().map_or(0, |f| f.trajectory.len());
@@ -933,8 +949,8 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
 
     if let Some(fad) = &report.fad {
         for pt in &fad.trajectory {
-            let prof = profile_by_key.get(&(pt.warp_step, pt.domain_id.as_str())).copied();
-            push_row(&mut rows, "trajectory", pt.increment, pt.warp_step, pt.load_factor, &pt.domain_id, prof, Some(pt))?;
+            let prof = profile_by_key.get(&(pt.step_number, pt.domain_id.as_str())).copied();
+            push_row(&mut rows, "trajectory", pt.increment, pt.step_number, pt.load_factor, &pt.domain_id, prof, Some(pt))?;
         }
         let station_pts: BTreeMap<&str, &FadPoint> = fad.active_stations.iter().map(|pt| (pt.domain_id.as_str(), pt)).collect();
         for prof in &report.active_profiles {
@@ -942,12 +958,12 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
             let inc =
                 pt.map_or_else(|| if report.is_nonlinear { report.active_frame.unwrap_or(report.active_warp_step) } else { 1 }, |p| p.increment);
             let lf = pt.map_or(report.active_load_factor, |p| p.load_factor);
-            push_row(&mut rows, "station", inc, prof.warp_step, lf, &prof.domain_id, Some(prof), pt)?;
+            push_row(&mut rows, "station", inc, prof.increment, lf, &prof.domain_id, Some(prof), pt)?;
         }
     } else {
         let default_inc = if report.is_nonlinear { report.active_frame.unwrap_or(report.active_warp_step) } else { 1 };
         for prof in &report.active_profiles {
-            push_row(&mut rows, "station", default_inc, prof.warp_step, report.active_load_factor, &prof.domain_id, Some(prof), None)?;
+            push_row(&mut rows, "station", default_inc, prof.increment, report.active_load_factor, &prof.domain_id, Some(prof), None)?;
         }
     }
 
@@ -956,9 +972,9 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
 
 #[cfg(test)]
 mod tests {
+    use crate::ffs::{DomainIntegralResult, RingIntegral};
     use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
     use fieldcraft_solver::{StaticResult, nonlinear};
-    use fieldcraft_warp3d::{DomainIntegralResult, RingIntegral};
     use serde_json::json;
 
     use crate::ffs::{RingExclusion, material_defaults, reaction_bc_sets, summarize_fracture_spread};
@@ -1067,7 +1083,7 @@ mod tests {
             k_iii_mean: Some(k_base * 0.05),
             t_11_mean: Some(-12.0e6),
             t_33_mean: Some(-4.0e6),
-            interaction_stress_state: Some(fieldcraft_warp3d::InteractionStressState::PlaneStrain),
+            interaction_stress_state: Some(fracture_engine::InteractionStressState::PlaneStrain),
         };
 
         let step_numbers = if nonlinear_steps {
@@ -1391,15 +1407,15 @@ mod tests {
 
         // crack_front.every_step parsing.
         let p_true = json!({"crack_front": {"set": "front", "every_step": true}});
-        let parsed_true = crate::cmd::deck::parse_crack_front(&p_true).unwrap().unwrap();
+        let parsed_true = crate::cmd::deck::parse_crack_front_with(&p_true, false).unwrap().unwrap();
         assert_eq!(parsed_true.every_step, Some(true));
 
         let p_omitted = json!({"crack_front": {"set": "front"}});
-        let parsed_omitted = crate::cmd::deck::parse_crack_front(&p_omitted).unwrap().unwrap();
+        let parsed_omitted = crate::cmd::deck::parse_crack_front_with(&p_omitted, false).unwrap().unwrap();
         assert_eq!(parsed_omitted.every_step, None);
 
         let p_bad = json!({"crack_front": {"set": "front", "every_step": "yes"}});
-        let err = crate::cmd::deck::parse_crack_front(&p_bad).unwrap_err();
+        let err = crate::cmd::deck::parse_crack_front_with(&p_bad, false).unwrap_err();
         assert!(matches!(err, EngineError::Param(ref pr) if pr.path == "crack_front/every_step"), "{err:?}");
     }
 
