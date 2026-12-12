@@ -1708,6 +1708,17 @@ pub fn solve_nonlinear_chain(model: &Model, step: Option<&str>, limits: &Limits,
     chain_results(model, step, limits, predecessor, true, NonlinearOptions::default())
 }
 
+/// As [`solve_nonlinear_chain`], with solver-side [`NonlinearOptions`].
+pub fn solve_nonlinear_chain_with(
+    model: &Model,
+    step: Option<&str>,
+    limits: &Limits,
+    predecessor: Option<&StaticResult>,
+    options: NonlinearOptions<'_>,
+) -> Result<Vec<StaticResult>> {
+    chain_results(model, step, limits, predecessor, true, options)
+}
+
 /// The chain's results: every link's with `keep_all`, else only the last (an earlier link is
 /// dropped once its successor is solved, so a long chain holds two results, not all of them).
 fn chain_results(

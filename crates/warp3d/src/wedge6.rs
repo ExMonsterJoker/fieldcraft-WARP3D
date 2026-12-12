@@ -8,42 +8,10 @@
 
 use std::collections::BTreeSet;
 
+pub(crate) use fracture_engine::touching_axial_edges;
+
 /// Non-collapsed WARP3D `l3disop` quadrilateral faces corresponding to Wedge6 faces `3..=5`.
 pub(crate) const QUAD_WARP_FACES: [u8; 3] = [3, 5, 6];
-
-/// Axial edges `(bottom, top)` of a `Wedge6` element in FieldCraft node order.
-pub(crate) const AXIAL_EDGES: [(usize, usize); 3] = [(0, 3), (1, 4), (2, 5)];
-
-/// Triangular end-cap edges of a `Wedge6` element in FieldCraft node order.
-pub(crate) const CAP_EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)];
-
-/// Identify which of the three `Wedge6` axial edges `(0, 3)`, `(1, 4)`, `(2, 5)` have both
-/// endpoints in `front_nodes`.
-pub(crate) fn touching_axial_edges(nodes: &[u32], front_nodes: &BTreeSet<u32>) -> [bool; 3] {
-    if nodes.len() < 6 || front_nodes.is_empty() {
-        return [false; 3];
-    }
-    let mut touched = [false; 3];
-    for (idx, &(i, j)) in AXIAL_EDGES.iter().enumerate() {
-        if let (Some(&ni), Some(&nj)) = (nodes.get(i), nodes.get(j))
-            && ni != nj
-            && front_nodes.contains(&ni)
-            && front_nodes.contains(&nj)
-            && let Some(slot) = touched.get_mut(idx)
-        {
-            *slot = true;
-        }
-    }
-    touched
-}
-
-/// Return `true` if both endpoints of any triangular end-cap edge belong to `front_nodes`.
-pub(crate) fn touches_cap_edge(nodes: &[u32], front_nodes: &BTreeSet<u32>) -> bool {
-    if nodes.len() < 6 || front_nodes.is_empty() {
-        return false;
-    }
-    CAP_EDGES.iter().any(|&(i, j)| nodes.get(i).is_some_and(|ni| front_nodes.contains(ni)) && nodes.get(j).is_some_and(|nj| front_nodes.contains(nj)))
-}
 
 /// Determine the left cyclic prism rotation `rot in 0..=2` that places a single crack-front
 /// axial edge onto the collapsed `(c, f)` edge of `[a, b, c, c, d, e, f, f]`.
@@ -144,7 +112,7 @@ mod tests {
         // Multiple axial edges -> default rot 0.
         assert_eq!(wedge6_collapse_rotation(&wedge, &BTreeSet::from([10, 40, 20, 50])), 0);
 
-        for (edge_idx, &(i, j)) in AXIAL_EDGES.iter().enumerate() {
+        for (edge_idx, &(i, j)) in [(0usize, 3usize), (1, 4), (2, 5)].iter().enumerate() {
             let front = BTreeSet::from([wedge[i], wedge[j]]);
             let rot = wedge6_collapse_rotation(&wedge, &front);
             let expected_rot = ((edge_idx + 1) % 3) as u8;
@@ -164,6 +132,6 @@ mod tests {
         assert!(wedge6_warp3d_face(6, 0).is_none());
         assert!(wedge6_warp3d_face(3, 3).is_none());
         assert_eq!(touching_axial_edges(&wedge[..5], &BTreeSet::from([1, 4])), [false; 3]);
-        assert!(!touches_cap_edge(&wedge[..5], &BTreeSet::from([1, 2])));
+        assert!(!fracture_engine::touches_cap_edge(&wedge[..5], &BTreeSet::from([1, 2])));
     }
 }

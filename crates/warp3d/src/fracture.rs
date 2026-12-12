@@ -1,28 +1,14 @@
 //! 3D fracture mechanics: WARP3D deck line wrapping, topological crack-front chaining,
 //! symmetry/normal resolution, and domain / interaction-integral command generation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use fieldcraft_model::{BoundaryCondition, ElementKind, Model, Resolved, Step, Target};
+use fieldcraft_model::{Model, Resolved, Step};
+pub use fracture_engine::OrderedFront;
 
 use crate::{CrackFrontSpec, CrackFunctionType, InteractionStressState, LabelMap, MAX_RINGS_PER_DOMAIN, Result, Warp3dError};
 
 pub use crate::syntax::push_wrapped;
-
-/// Ordered crack front extracted from hex-element edge connectivity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrderedFront {
-    /// Ordered FieldCraft corner node labels along the crack front.
-    pub corners: Vec<u32>,
-    /// Ordered FieldCraft midside node labels for `Hex20` segments (empty for `Hex8`).
-    /// For an open front of `M` edges (`corners.len() == M + 1`), `midsides.len() == M`.
-    /// For a closed loop of `M` edges (`corners.len() == M`), `midsides.len() == M`.
-    pub midsides: Vec<u32>,
-    /// Whether the crack front forms a closed loop.
-    pub is_closed: bool,
-    /// Whether the crack-front elements are quadratic (`Hex20`) vs linear (`Hex8`).
-    pub is_quadratic: bool,
-}
 
 /// One WARP3D `domain` block derived from an [`OrderedFront`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,164 +25,8 @@ pub struct DomainStation {
 /// Order the nodes of `front_set` along shared `Hex8`, `Wedge6`, or `Hex20` element edges into
 /// a continuous open chain or closed loop. Refuses tetrahedral (`Tet4`/`Tet10`) meshes, mixed
 /// linear/quadratic fronts, wedge cap/multi-axial front contacts, and branched or disconnected fronts.
-///
-/// For nonlinear EPFM meshes using untied coincident collapsed `Hex20` (`q3disop`) wedges
-/// (WARP3D 18.5.0 Manual §3.1.8 & §4.4.5, Fig. 4.8c), `front_set` should contain **only one
-/// coincident node per front station** (specifically the uncracked-ligament ray node carrying the
-/// crack-plane symmetry constraint). That keeps the topological chain single-valued here while
-/// WARP3D's `front nodes ... quadratic verify` automatically locates all coincident tip nodes.
 pub fn order_crack_front(model: &Model, set_name: &str, front_set: &[u32]) -> Result<OrderedFront> {
-    if model.elements().values().any(|e| matches!(e.kind, ElementKind::Tet4 | ElementKind::Tet10)) {
-        return Err(Warp3dError::Unsupported(
-            "WARP3D does not support J-integral or interaction-integral domains on tetrahedral (tet4/tet10) meshes; mesh with hex8, wedge6, or hex20"
-                .into(),
-        ));
-    }
-
-    let in_front: BTreeSet<u32> = front_set.iter().copied().collect();
-    if in_front.len() < 2 {
-        return Err(Warp3dError::Unsupported(format!("crack front set `{set_name}` must contain at least 2 nodes along hex or wedge edges")));
-    }
-
-    let mut has_linear = false;
-    let mut has_hex20 = false;
-    // Key: (min(corner_a, corner_b), max(corner_a, corner_b)), value: optional Hex20 midside node.
-    let mut segments: BTreeMap<(u32, u32), Option<u32>> = BTreeMap::new();
-
-    for (elem_id, elem) in model.elements() {
-        let touches_front = elem.nodes.iter().any(|n| in_front.contains(n));
-        if !touches_front {
-            continue;
-        }
-        match elem.kind {
-            ElementKind::Hex8 => has_linear = true,
-            ElementKind::Wedge6 => {
-                has_linear = true;
-                let axial_count = crate::wedge6::touching_axial_edges(&elem.nodes, &in_front).into_iter().filter(|&t| t).count();
-                if axial_count > 1 {
-                    return Err(Warp3dError::Unsupported(format!(
-                        "crack front wedge6 element {elem_id} touches more than one axial edge on `{set_name}`"
-                    )));
-                }
-                if crate::wedge6::touches_cap_edge(&elem.nodes, &in_front) {
-                    return Err(Warp3dError::Unsupported(format!(
-                        "crack front wedge6 element {elem_id} has a triangular cap edge on `{set_name}`; crack front must follow axial wedge edges"
-                    )));
-                }
-            }
-            ElementKind::Hex20 => has_hex20 = true,
-            other => {
-                return Err(Warp3dError::Unsupported(format!(
-                    "crack front element {elem_id} has unsupported kind `{}` (only Hex8, Wedge6, and Hex20 are supported for WARP3D domain integrals)",
-                    other.name()
-                )));
-            }
-        }
-
-        for edge in elem.kind.edges() {
-            let Some(&n0) = edge.first().and_then(|&idx| elem.nodes.get(idx)) else {
-                continue;
-            };
-            let Some(&n1) = edge.get(1).and_then(|&idx| elem.nodes.get(idx)) else {
-                continue;
-            };
-            if n0 == n1 || !in_front.contains(&n0) || !in_front.contains(&n1) {
-                continue;
-            }
-            let mid = edge.get(2).and_then(|&idx| elem.nodes.get(idx)).copied();
-            if elem.kind == ElementKind::Hex20 {
-                // Only accept the segment when its midside node (if present in the mesh) belongs
-                // to the front set, or allow corner-only sets if all midsides are omitted consistently.
-                if let Some(m) = mid {
-                    let key = (n0.min(n1), n0.max(n1));
-                    if in_front.contains(&m) {
-                        segments.insert(key, Some(m));
-                    } else {
-                        segments.entry(key).or_insert(Some(m));
-                    }
-                }
-            } else {
-                segments.entry((n0.min(n1), n0.max(n1))).or_insert(None);
-            }
-        }
-    }
-
-    if has_linear && has_hex20 {
-        return Err(Warp3dError::Unsupported(format!(
-            "crack front set `{set_name}` mixes linear (Hex8/Wedge6) and quadratic (Hex20) elements along the front"
-        )));
-    }
-    if segments.is_empty() {
-        return Err(Warp3dError::Unsupported(format!("crack front set `{set_name}` does not follow connected Hex8/Wedge6/Hex20 element edges")));
-    }
-
-    let mut adj: BTreeMap<u32, Vec<(u32, Option<u32>)>> = BTreeMap::new();
-    for (&(a, b), &mid) in &segments {
-        adj.entry(a).or_default().push((b, mid));
-        adj.entry(b).or_default().push((a, mid));
-    }
-    for neighbors in adj.values_mut() {
-        neighbors.sort_by_key(|&(n, _)| n);
-    }
-
-    let mut endpoints = Vec::new();
-    for (&node, neighbors) in &adj {
-        if neighbors.len() > 2 {
-            return Err(Warp3dError::Unsupported(format!("crack front set `{set_name}` is branched at node {node}")));
-        }
-        if neighbors.len() == 1 {
-            endpoints.push(node);
-        }
-    }
-
-    let is_closed = if endpoints.is_empty() {
-        true
-    } else if endpoints.len() == 2 {
-        false
-    } else {
-        return Err(Warp3dError::Unsupported(format!("crack front set `{set_name}` is disconnected or has multiple open segments")));
-    };
-
-    let start = if is_closed { adj.keys().next().copied() } else { endpoints.iter().min().copied() }
-        .ok_or_else(|| Warp3dError::Unsupported(format!("crack front set `{set_name}` is empty")))?;
-
-    let mut corners = Vec::with_capacity(adj.len());
-    let mut midsides = Vec::new();
-    let mut visited_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
-    let mut visited_nodes: BTreeSet<u32> = BTreeSet::new();
-
-    let mut curr = start;
-    loop {
-        corners.push(curr);
-        visited_nodes.insert(curr);
-        let next_step = adj.get(&curr).and_then(|neighbors| {
-            neighbors.iter().copied().find(|&(nbr, _)| {
-                let key = (curr.min(nbr), curr.max(nbr));
-                !visited_edges.contains(&key)
-            })
-        });
-        let Some((next, mid)) = next_step else {
-            break;
-        };
-        let edge_key = (curr.min(next), curr.max(next));
-        visited_edges.insert(edge_key);
-        if let Some(m) = mid {
-            midsides.push(m);
-            visited_nodes.insert(m);
-        }
-        if is_closed && next == start {
-            break;
-        }
-        curr = next;
-    }
-
-    // Verify all edges were traversed and every node specified in `in_front` belongs to the
-    // single connected crack-front curve.
-    if visited_edges.len() != segments.len() || !in_front.iter().all(|n| visited_nodes.contains(n)) {
-        return Err(Warp3dError::Unsupported(format!("crack front set `{set_name}` is disconnected or contains isolated nodes")));
-    }
-
-    Ok(OrderedFront { corners, midsides, is_closed, is_quadratic: has_hex20 })
+    fracture_engine::order_crack_front(model, set_name, front_set, true).map_err(|e| Warp3dError::Unsupported(e.to_string()))
 }
 
 /// Resolve the unit crack-plane normal vector (`x2`) and half-symmetry flag (`symmetric`).
@@ -207,39 +37,7 @@ pub fn resolve_crack_normal_and_symmetry(
     spec: &CrackFrontSpec,
     front_nodes: &[u32],
 ) -> Result<([f64; 3], bool)> {
-    if let Some(raw) = spec.normal {
-        if !raw.iter().all(|c| c.is_finite()) {
-            return Err(Warp3dError::Unsupported("crack plane `normal` must contain finite numbers".into()));
-        }
-        let scale = raw.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
-        if !scale.is_finite() || scale <= 1.0e-15 {
-            return Err(Warp3dError::Unsupported("crack plane `normal` must be non-zero".into()));
-        }
-        let scaled = raw.map(|c| c / scale);
-        let norm = (scaled[0] * scaled[0] + scaled[1] * scaled[1] + scaled[2] * scaled[2]).sqrt();
-        if !norm.is_finite() || norm <= 1.0e-15 {
-            return Err(Warp3dError::Unsupported("crack plane `normal` must be non-zero".into()));
-        }
-        let unit = scaled.map(|c| c / norm);
-        return Ok((unit, spec.symmetric.unwrap_or(false)));
-    }
-
-    for bc_name in &step.boundary_conditions {
-        let Some(BoundaryCondition::Symmetry { target: Target::Set(bc_set), plane }) = model.boundary_condition(bc_name) else {
-            continue;
-        };
-        let Some(rset) = resolved.sets.get(bc_set) else {
-            continue;
-        };
-        let set_nodes: BTreeSet<u32> = rset.nodes.iter().copied().collect();
-        if front_nodes.iter().all(|n| set_nodes.contains(n))
-            && let Some(unit) = plane.unit_normal()
-        {
-            return Ok((unit, spec.symmetric.unwrap_or(true)));
-        }
-    }
-
-    Err(Warp3dError::Unsupported("specify crack plane `normal` [nx, ny, nz] or apply a symmetry boundary condition on the crack plane".into()))
+    fracture_engine::resolve_crack_normal_and_symmetry(model, resolved, step, spec, front_nodes).map_err(|e| Warp3dError::Unsupported(e.to_string()))
 }
 
 /// Build the per-station WARP3D domain definitions from an [`OrderedFront`].

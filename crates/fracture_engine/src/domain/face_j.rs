@@ -214,9 +214,7 @@ mod tests {
         node_xi[..8].copy_from_slice(&HEX_CORNERS);
         for edge in edges {
             let [a, b, mid] = **edge else { continue };
-            for k in 0..3 {
-                node_xi[mid][k] = 0.5 * (node_xi[a][k] + node_xi[b][k]);
-            }
+            node_xi[mid] = [0.5 * (node_xi[a][0] + node_xi[b][0]), 0.5 * (node_xi[a][1] + node_xi[b][1]), 0.5 * (node_xi[a][2] + node_xi[b][2])];
         }
         const FACE_2D: [(f64, f64); 8] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
         for (fi, local_face) in faces.iter().enumerate() {

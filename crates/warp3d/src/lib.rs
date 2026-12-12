@@ -16,9 +16,7 @@
 
 pub mod check;
 pub mod deck;
-pub mod ffs;
 pub mod fracture;
-pub mod native_runner;
 pub mod reader;
 pub mod results;
 pub mod runner;
@@ -30,20 +28,17 @@ use std::collections::BTreeMap;
 use fieldcraft_model::units::Preset;
 use fieldcraft_model::{ElementKind, Model, Resolved};
 use fieldcraft_solver::StaticResult;
-use serde::{Deserialize, Serialize};
+pub(crate) use fracture_engine::MAX_RINGS_PER_DOMAIN;
+pub use fracture_engine::{
+    CrackFrontSpec, CrackFunctionType, DEFAULT_ELASTIC_DOMAIN_RINGS, DEFAULT_EPFM_DOMAIN_RINGS, DomainIntegralResult, InteractionStressState,
+    RingIntegral,
+};
 use thiserror::Error;
 
 pub use check::{
     CheckScope, DiagnosticSeverity, Warp3dCheckReport, Warp3dDiagnostic, Warp3dQuickNote, quick_note, validate_model, validate_resolved,
 };
 pub use deck::write_deck;
-pub use ffs::{
-    ElasticReference, EvaluatedStep, FAD_CURVE_POINTS, FadConfig, FadOption, FadPoint, FadSummary, FfsDiagnostic, FfsError, FfsMaterialDefaults,
-    FfsReport, FfsRequest, KrSource, LimitingMode, LrInput, MAX_RING_EXCLUSION, Option2Curve, Option2Evaluator, ReactionComponent, RingExclusion,
-    SpreadStatus, StationProfile, StationSelection, StepStationPoint, ToughnessInput, build_station_profiles, evaluate_fad_curve, evaluate_step_ffs,
-    evaluate_step_ffs_detailed, evaluate_step_ffs_with_elastic, extract_material_defaults, reserve_factor,
-};
-pub use native_runner::run_native_fracture;
 pub use results::{parse_domain_integrals, read_results_dir};
 pub use runner::{Warp3dBinarySource, Warp3dBinaryStatus, find_warp3d_binary, resolve_warp3d_binary, run_warp3d, run_warp3d_with_override};
 
@@ -279,129 +274,6 @@ pub fn compute_tied_tip_collapse(model: &Model, resolved: &Resolved) -> BTreeMap
         }
     }
     collapse
-}
-
-/// Maximum rings allowed per WARP3D crack-front domain (`1..=64`).
-pub(crate) const MAX_RINGS_PER_DOMAIN: usize = 64;
-
-/// Auxiliary stress state for WARP3D interaction-integral (`II8`) evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InteractionStressState {
-    #[default]
-    PlaneStrain,
-    PlaneStress,
-}
-
-/// q-function distribution type for WARP3D `domain` evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CrackFunctionType {
-    /// Pointwise evaluation along the crack front (WARP3D function types a/b/c per node).
-    #[default]
-    Pointwise,
-    /// Single average evaluation over the entire front (WARP3D function type d).
-    FrontAverage,
-}
-
-pub const DEFAULT_ELASTIC_DOMAIN_RINGS: (usize, usize) = (1, 4);
-pub const DEFAULT_EPFM_DOMAIN_RINGS: (usize, usize) = (1, 10);
-
-/// Optional 3D fracture-mechanics domain integral specification.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CrackFrontSpec {
-    /// Name of the FieldCraft node `Set` lying along the 3D crack front.
-    pub set: String,
-    /// Unit normal to the crack plane (WARP3D x2 direction); inferred from a symmetry BC if None.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub normal: Option<[f64; 3]>,
-    /// Whether only half the crack geometry is modeled across a symmetry plane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symmetric: Option<bool>,
-    /// Outer element ring to integrate (`1..=64`, default `4` for linear static, `10` for EPFM when mesh depth allows).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rings: Option<usize>,
-    /// Starting element ring to integrate (`1..=rings`, default `1`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ring_start: Option<usize>,
-    /// Also run `compute domain interaction integrals` for K_I, K_II, K_III, T11, T33.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interaction_integral: Option<bool>,
-    /// Auxiliary stress state for interaction integrals (`plane_strain` default | `plane_stress`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interaction_stress_state: Option<InteractionStressState>,
-    /// Pointwise (a/b/c per station) vs whole-front average (type d).
-    #[serde(default)]
-    pub function_type: CrackFunctionType,
-    /// Backward-compatible flag to evaluate domain integrals after every nonlinear increment (`Some(true)`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub every_step: Option<bool>,
-    /// Evaluate domain integrals every `k` nonlinear increments, always anchoring Increment 1 and the final increment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub increment_interval: Option<usize>,
-}
-
-impl CrackFrontSpec {
-    /// Configure explicit `(ring_start, rings)` domain-integral ring bounds.
-    pub fn with_domain_rings(mut self, ring_start: usize, rings: usize) -> Self {
-        self.ring_start = Some(ring_start);
-        self.rings = Some(rings);
-        self
-    }
-
-    /// Configured `(ring_start, rings)` pair, falling back to `DEFAULT_EPFM_DOMAIN_RINGS` for
-    /// nonlinear steps or `DEFAULT_ELASTIC_DOMAIN_RINGS` for linear steps when unset.
-    pub fn domain_rings(&self, is_nonlinear: bool) -> (usize, usize) {
-        let default = if is_nonlinear { DEFAULT_EPFM_DOMAIN_RINGS } else { DEFAULT_ELASTIC_DOMAIN_RINGS };
-        (self.ring_start.unwrap_or(default.0), self.rings.unwrap_or(default.1))
-    }
-}
-
-/// Values extracted for one ring of a WARP3D domain integral evaluation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RingIntegral {
-    pub ring: usize,
-    pub j: f64,
-    pub k_i: Option<f64>,
-    pub k_ii: Option<f64>,
-    pub k_iii: Option<f64>,
-    pub t_11: Option<f64>,
-    pub t_33: Option<f64>,
-}
-
-/// Parsed J-integral and interaction-integral result for one WARP3D domain (one crack-front
-/// station or whole front) in SI units after conversion.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DomainIntegralResult {
-    pub domain_id: String,
-    pub step: usize,
-    /// FieldCraft node label(s) on the crack front associated with this domain.
-    pub front_nodes: Vec<u32>,
-    /// Normalized position s in [0, 1] along the front (if applicable).
-    pub s_position: Option<f64>,
-    /// Crack plane normal unit vector (x2).
-    pub normal: [f64; 3],
-    /// Crack front tangent unit vector (x3).
-    pub tangent: [f64; 3],
-    /// Crack advance unit vector (x1 = normal x tangent).
-    pub advance: [f64; 3],
-    pub area_aq: f64,
-    pub rings: Vec<RingIntegral>,
-    pub j_mean: f64,
-    pub j_min: f64,
-    pub j_max: f64,
-    /// Dimensionless path-independence spread: `(j_max - j_min).abs() / j_mean.abs().max(MIN_J_DENOM)`.
-    pub ring_spread: f64,
-    pub j_total: Option<f64>,
-    pub k_j_plane_strain: Option<f64>,
-    pub k_j_plane_stress: Option<f64>,
-    pub k_i_mean: Option<f64>,
-    pub k_ii_mean: Option<f64>,
-    pub k_iii_mean: Option<f64>,
-    pub t_11_mean: Option<f64>,
-    pub t_33_mean: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interaction_stress_state: Option<InteractionStressState>,
 }
 
 /// Result of translating a FieldCraft model step into a WARP3D `.inp` deck.

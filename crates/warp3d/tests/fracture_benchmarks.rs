@@ -22,6 +22,11 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use common::{E_API579A, N_API579A, NU_API579A, SIGMA_YS_API579A, api579a_steel_material, bench_threads, crack_mesh_to_model, sneddon_penny_ki};
+use ffs_part9::{
+    DrivingForceSeries, ElasticPairing, FadConfig, FadOption, FfsAssessmentInput, FfsError, FfsReport, IncrementSample, KinematicsMode, KrSource,
+    LrInput, MaterialInput, Option2Curve, Option2Evaluator, RingExclusion, RingSample, SpreadStatus, StationProfile, StationSample, StationSelection,
+    StressState, StressStrainCurve, ToughnessInput, evaluate_fad_curve, reserve_factor,
+};
 use fieldcraft_mesh::crack::{CrackParams, CrackTemplate, MidsidePosition, TipConnectivity, WallSide, generate_crack_mesh};
 use fieldcraft_model::units::Preset;
 use fieldcraft_model::{
@@ -29,11 +34,183 @@ use fieldcraft_model::{
     SectionKind, Set, Step, Symmetry, Target,
 };
 use fieldcraft_warp3d::{
-    CheckScope, CrackFrontSpec, CrackFunctionType, ElasticReference, FadConfig, FadOption, FfsRequest, InteractionStressState, KrSource, LrInput,
-    Option2Curve, Option2Evaluator, RingExclusion, StationSelection, ToughnessInput, Warp3dError, Warp3dSolution, build_station_profiles,
-    evaluate_fad_curve, evaluate_step_ffs_detailed, evaluate_step_ffs_with_elastic, reserve_factor, run_warp3d, run_warp3d_with_override,
-    validate_model, write_deck,
+    CheckScope, CrackFrontSpec, CrackFunctionType, DomainIntegralResult, InteractionStressState, Warp3dError, Warp3dSolution, run_warp3d,
+    run_warp3d_with_override, validate_model, write_deck,
 };
+
+#[derive(Clone)]
+struct FfsRequest {
+    step: String,
+    ring_exclusion: RingExclusion,
+    active_frame: Option<usize>,
+    domain_id: Option<String>,
+    step1_is_elastic: Option<bool>,
+    fad: Option<FadConfig>,
+}
+
+struct ElasticReference<'a> {
+    domains: &'a [DomainIntegralResult],
+    load_scale: f64,
+}
+
+fn to_series(
+    model: &Model,
+    step_name: &str,
+    domains: &[DomainIntegralResult],
+    static_res: Option<&fieldcraft_solver::StaticResult>,
+    step_numbers: &[usize],
+    domains_truncated: bool,
+    step1_is_elastic: Option<bool>,
+) -> DrivingForceSeries {
+    let mut by_step: std::collections::BTreeMap<usize, Vec<StationSample>> = std::collections::BTreeMap::new();
+    for d in domains {
+        let focus_node = if d.front_nodes.len() == 1 {
+            d.front_nodes.first().copied()
+        } else if d.front_nodes.len() >= 2 {
+            d.front_nodes.get(d.front_nodes.len() / 2).copied()
+        } else {
+            None
+        };
+        by_step.entry(d.step).or_default().push(StationSample {
+            domain_id: d.domain_id.clone(),
+            front_nodes: d.front_nodes.clone(),
+            focus_node,
+            s_norm: d.s_position.unwrap_or(0.0),
+            s_length: None,
+            rings: d
+                .rings
+                .iter()
+                .map(|r| RingSample { ring: r.ring, j: r.j, k_i: r.k_i, k_ii: r.k_ii, k_iii: r.k_iii, t_11: r.t_11, t_33: r.t_33 })
+                .collect(),
+            interaction_stress_state: d.interaction_stress_state.map(|s| match s {
+                InteractionStressState::PlaneStrain => StressState::PlaneStrain,
+                InteractionStressState::PlaneStress => StressState::PlaneStress,
+            }),
+        });
+    }
+    let history = static_res.and_then(|sr| sr.nonlinear.as_ref());
+    let mut increments = Vec::new();
+    if let Some(hist) = history {
+        for (frame_idx, (inc, &ws)) in hist.increments.iter().zip(step_numbers.iter()).enumerate() {
+            if let Some(stations) = by_step.remove(&ws) {
+                increments.push(IncrementSample {
+                    increment: ws,
+                    frame_index: Some(frame_idx),
+                    converged_increment: frame_idx + 1,
+                    load_factor: inc.load_factor,
+                    stations,
+                    reaction_scalar: None,
+                });
+            }
+        }
+    } else {
+        for (ws, stations) in by_step {
+            increments.push(IncrementSample {
+                increment: ws,
+                frame_index: None,
+                converged_increment: ws,
+                load_factor: 1.0,
+                stations,
+                reaction_scalar: None,
+            });
+        }
+    }
+    let is_nonlinear = history.is_some();
+    let kinematics = model
+        .step(step_name)
+        .map(|s| match &s.procedure {
+            Procedure::NonlinearStatic(nl) if nl.nonlinear_geometry => KinematicsMode::FiniteStrain,
+            _ => KinematicsMode::SmallStrain,
+        })
+        .unwrap_or(KinematicsMode::SmallStrain);
+    DrivingForceSeries {
+        step_name: step_name.to_string(),
+        is_nonlinear,
+        kinematics,
+        increments,
+        active_frame: None,
+        domains_truncated,
+        step1_is_elastic,
+        planned_steps: None,
+        completed_steps: history.map(|h| h.increments.len()),
+        reaction_truncated: false,
+        reaction_bc_has_mpc: false,
+    }
+}
+
+fn to_material_input(model: &Model) -> MaterialInput {
+    let mat = model.materials().values().next();
+    let (young, poisson) = mat
+        .and_then(|m| match m.elastic {
+            Some(fieldcraft_model::Elastic::Isotropic { young, poisson }) => Some((Some(young), Some(poisson))),
+            _ => None,
+        })
+        .unwrap_or((None, None));
+    let sigma_ys = mat.and_then(|m| m.plastic.as_ref()).map(Plastic::initial_yield);
+    let model_curve = match (young, mat.and_then(|m| m.plastic.as_ref())) {
+        (Some(e), Some(Plastic::Bilinear { yield_stress, hardening_modulus, .. })) => {
+            Some(StressStrainCurve::Bilinear { young: e, yield_stress: *yield_stress, tangent_modulus: *hardening_modulus })
+        }
+        (Some(e), Some(Plastic::Table { points })) => {
+            Some(StressStrainCurve::Table { young: e, points: points.iter().map(|p| (p.strain, p.stress)).collect() })
+        }
+        _ => None,
+    };
+    MaterialInput {
+        young,
+        poisson,
+        sigma_ys,
+        sigma_uts: None,
+        has_plasticity: mat.is_some_and(|m| m.plastic.is_some()),
+        model_curve,
+        material_names: model.materials().keys().cloned().collect(),
+    }
+}
+
+fn build_station_profiles(
+    model: &Model,
+    domains: &[DomainIntegralResult],
+    ring_exclusion: RingExclusion,
+    elastic_override: Option<(f64, f64)>,
+) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<ffs_part9::FfsDiagnostic>) {
+    let series = to_series(model, "", domains, None, &[], false, None);
+    let mat = to_material_input(model);
+    ffs_part9::build_station_profiles(&series, &mat, ring_exclusion, elastic_override)
+}
+
+fn evaluate_step_ffs_detailed(
+    model: &Model,
+    static_res: &fieldcraft_solver::StaticResult,
+    domains: &[DomainIntegralResult],
+    step_numbers: &[usize],
+    domains_truncated: bool,
+    req: &FfsRequest,
+) -> Result<FfsReport, FfsError> {
+    evaluate_step_ffs_with_elastic(model, static_res, domains, step_numbers, domains_truncated, req, None)
+}
+
+fn evaluate_step_ffs_with_elastic(
+    model: &Model,
+    static_res: &fieldcraft_solver::StaticResult,
+    domains: &[DomainIntegralResult],
+    step_numbers: &[usize],
+    domains_truncated: bool,
+    req: &FfsRequest,
+    elastic_ref: Option<ElasticReference<'_>>,
+) -> Result<FfsReport, FfsError> {
+    let mut series = to_series(model, &req.step, domains, Some(static_res), step_numbers, domains_truncated, req.step1_is_elastic);
+    series.active_frame = req.active_frame;
+    let elastic_pairing =
+        elastic_ref.map(|er| ElasticPairing { series: to_series(model, "", er.domains, None, &[], false, None), load_scale: er.load_scale });
+    ffs_part9::evaluate(&FfsAssessmentInput {
+        series,
+        material: to_material_input(model),
+        ring_exclusion: req.ring_exclusion,
+        domain_id: req.domain_id.clone(),
+        fad: req.fad.clone(),
+        elastic_pairing,
+    })
+}
 
 const E_STEEL: f64 = 2.0e11;
 const NU_STEEL: f64 = 0.3;
@@ -403,7 +580,16 @@ fn build_sneddon_penny_crack(use_traction: bool) -> Model {
     model.add_set("crack_front", Set { nodes: front, ..Set::default() }).unwrap();
     model.add_set("crack_faces", Set { faces: crack_faces, ..Set::default() }).unwrap();
     model
-        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() })
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "Steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Default::default(),
+                reference_point: None,
+            },
+        )
         .unwrap();
     model.add_boundary_condition("bc_z", BoundaryCondition::Symmetry { target: Target::Set("sym_z".into()), plane: Symmetry::Z }).unwrap();
     model.add_boundary_condition("bc_x", BoundaryCondition::Symmetry { target: Target::Set("sym_x".into()), plane: Symmetry::X }).unwrap();
@@ -520,7 +706,16 @@ fn build_cct_plate(constrain_z_top: bool, half_thickness: f64, plastic: Option<P
     model.add_set("crack_front", Set { nodes: front, ..Set::default() }).unwrap();
     model.add_set("top_faces", Set { faces: top_faces, ..Set::default() }).unwrap();
     model
-        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() })
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "Steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Default::default(),
+                reference_point: None,
+            },
+        )
         .unwrap();
 
     model.add_boundary_condition("bc_x", BoundaryCondition::Symmetry { target: Target::Set("sym_x".into()), plane: Symmetry::X }).unwrap();
@@ -758,7 +953,16 @@ fn build_semi_elliptical_surface_crack() -> (Model, Vec<f64>) {
     model.add_set("crack_front", Set { nodes: front, ..Set::default() }).unwrap();
     model.add_set("top_faces", Set { faces: top_faces, ..Set::default() }).unwrap();
     model
-        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() })
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "Steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Default::default(),
+                reference_point: None,
+            },
+        )
         .unwrap();
 
     model.add_boundary_condition("bc_x", BoundaryCondition::Symmetry { target: Target::Set("sym_x".into()), plane: Symmetry::X }).unwrap();
@@ -1192,7 +1396,7 @@ fn live_thin_plate_plane_stress_vs_plane_strain() {
         );
     }
     for (idx, p) in prof_s.iter().enumerate() {
-        assert_eq!(p.interaction_stress_state, Some(InteractionStressState::PlaneStress));
+        assert_eq!(p.interaction_stress_state, Some(StressState::PlaneStress));
         let ki = p.k_i_mean.unwrap();
         let kj = p.k_j_plane_stress.unwrap();
         let t11 = p.t_11_mean.unwrap();
@@ -1231,7 +1435,7 @@ fn live_thin_plate_plane_stress_vs_plane_strain() {
         );
     }
     for p in &prof_n {
-        assert_eq!(p.interaction_stress_state, Some(InteractionStressState::PlaneStrain));
+        assert_eq!(p.interaction_stress_state, Some(StressState::PlaneStrain));
         let ki = p.k_i_mean.unwrap();
         let kj = p.k_j_plane_strain.unwrap();
         let t11 = p.t_11_mean.unwrap();
@@ -1733,12 +1937,12 @@ fn log_warp_run(tag: &str, sol: &fieldcraft_warp3d::Warp3dSolution) {
     }
 }
 
-fn log_station_rings(tag: &str, model: &Model, p: &fieldcraft_warp3d::StationProfile) {
+fn log_station_rings(tag: &str, model: &Model, p: &StationProfile) {
     let rings: Vec<String> = p.rings.iter().map(|r| format!("r{}={:.4e}", r.ring, r.j)).collect();
     let xyz = p.focus_node.and_then(|nid| model.node(nid)).map(|n| n.xyz);
     println!(
         "[{tag}] step={} dom={} s_norm={:.3} xyz={xyz:?} j_mean={:.4e} K_J={:.3} K_I={:?} spread={:.2}% excl={:?} [{}]",
-        p.warp_step,
+        p.increment,
         p.domain_id,
         p.s_norm,
         p.j_mean,
@@ -1762,7 +1966,7 @@ fn log_epfm_steps(tag: &str, model: &Model, sol_ep: &fieldcraft_warp3d::Warp3dSo
     }
 }
 
-fn log_fad_diagnostics(tag: &str, rep: &fieldcraft_warp3d::FfsReport, e_prime: f64, k_mat: f64) {
+fn log_fad_diagnostics(tag: &str, rep: &FfsReport, e_prime: f64, k_mat: f64) {
     let diags: Vec<String> = rep.diagnostics.iter().map(|d| format!("{}: {}", d.code, d.message)).collect();
     println!("[{tag}] diagnostics={diags:?}");
     if let Some(fad) = &rep.fad {
@@ -1776,7 +1980,7 @@ fn log_fad_diagnostics(tag: &str, rep: &fieldcraft_warp3d::FfsReport, e_prime: f
         if let Some(v) = &fad.active_verdict {
             println!(
                 "[{tag}] active_verdict: step={} dom={} lf={:.4} L_r={:.4} K_r={:.4} K_r_allow={:.4} ok={} mode={:?}",
-                v.warp_step, v.domain_id, v.load_factor, v.l_r, v.k_r, v.k_r_allow, v.acceptable, v.limiting_mode,
+                v.step_number, v.domain_id, v.load_factor, v.l_r, v.k_r, v.k_r_allow, v.acceptable, v.limiting_mode,
             );
         }
         let n = fad.trajectory.len();
@@ -1788,7 +1992,7 @@ fn log_fad_diagnostics(tag: &str, rep: &fieldcraft_warp3d::FfsReport, e_prime: f
             let kj = (e_prime * hist.j_mean).sqrt();
             println!(
                 "[{tag}]   pt[{i}] step={} lf={:.4} L_r={:.4} K_r={:.4} K_r_allow={:.4} K_J/K_mat={:.4} J_ep={:.4e}",
-                pt.warp_step,
+                pt.step_number,
                 pt.load_factor,
                 pt.l_r,
                 pt.k_r,
@@ -1910,8 +2114,8 @@ fn live_api579a_flat_plate_surface_crack_option3_fad() {
             assert!(
                 ((pt.k_r / pt.k_r_allow) - (kj / k_mat)).abs() <= 1e-9,
                 "step={} (hist={}) dom={} lf={} l_r={} k_r={} k_r_allow={} ratio={} kj/k_mat={} env_len={}",
-                pt.warp_step,
-                hist.warp_step,
+                pt.step_number,
+                hist.increment,
                 pt.domain_id,
                 pt.load_factor,
                 pt.l_r,
@@ -2057,10 +2261,10 @@ fn live_api579a_pipe_axial_external_pressurized_option3_fad() {
 
     // Operating-pressure (~0.53 sigma_YS, step ~33 of 65) ring spread <= 2%.
     let op_pt = &rep.step_history[32];
-    let op_domains: Vec<_> = sol_ep.fracture.iter().filter(|d| d.step == op_pt.warp_step).cloned().collect();
+    let op_domains: Vec<_> = sol_ep.fracture.iter().filter(|d| d.step == op_pt.increment).cloned().collect();
     let (op_profs, _, _, _) = build_station_profiles(&model, &op_domains, RingExclusion::Auto, None);
     let op_deep = op_profs.last().unwrap();
-    println!("External Pipe Operating (~0.53 sigma_YS): step={}, spread={:.3}%", op_pt.warp_step, op_deep.ring_spread * 100.0);
+    println!("External Pipe Operating (~0.53 sigma_YS): step={}, spread={:.3}%", op_pt.increment, op_deep.ring_spread * 100.0);
     assert!(op_deep.ring_spread <= 0.02, "Operating ring spread {} > 2%", op_deep.ring_spread);
 
     let sig_ratios: Vec<f64> = fad.trajectory.iter().map(|pt| 1.05 * pt.load_factor).collect();

@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+ffs_part9 = { workspace = true }
 fieldcraft-model.workspace = true
 fieldcraft-solver.workspace = true
 fracture_engine = { path = "../fracture_engine" }

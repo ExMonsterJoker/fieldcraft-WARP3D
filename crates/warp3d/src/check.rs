@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fieldcraft_model::{
     BoundaryCondition, Elastic, ElementKind, Hardening, Load, Model, Plastic, Procedure, Resolved, ResolvedSet, SectionKind, Severity, Step, Target,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::deck::{select_step as select_export_step, step_increment_count, warp3d_face_for_elem};
 use crate::fracture::{build_domain_stations, evaluated_increments, order_crack_front, resolve_crack_normal_and_symmetry};
@@ -28,15 +28,7 @@ const DISPLACEMENT_CONFLICT_TOL: f64 = 1.0e-15;
 /// Linear-independence threshold for unit constraint normals on crack-front nodes (Gram-Schmidt).
 const CONSTRAINT_RANK_TOL: f64 = 1.0e-10;
 
-/// Diagnostic severity for [`Warp3dDiagnostic`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiagnosticSeverity {
-    /// Blocks WARP3D export and execution.
-    Error,
-    /// Non-blocking condition users should review.
-    Warning,
-}
+pub use ffs_part9::DiagnosticSeverity;
 
 /// One structured diagnostic produced by WARP3D pre-flight validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
