@@ -1787,6 +1787,7 @@ fn read_results_dir_inner(
         temperature: None,
         nonlinear: is_nonlinear.then_some(history),
         contacts: Vec::new(),
+        thermal_state: None,
     };
 
     let mut fracture = parsed_domain.domains;

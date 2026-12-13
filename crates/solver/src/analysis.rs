@@ -82,6 +82,15 @@ pub struct PointResult {
     pub reaction: [f64; 6],
 }
 
+/// Transient thermal state captured during a linear static solve for post-solve fracture snapshots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticThermalState {
+    /// Nodal temperature field (per mesh node index, in kelvin), if any `Load::Temperature` or coupled heat field was active.
+    pub field: Option<Vec<Option<f64>>>,
+    /// Nodal initial temperatures from `InitialField::Temperature` (per mesh node index, in kelvin).
+    pub initial_temperature: Vec<Option<f64>>,
+}
+
 /// The result of a static step.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StaticResult {
@@ -127,6 +136,9 @@ pub struct StaticResult {
     pub nonlinear: Option<crate::nonlinear::History>,
     /// Each contact's state at the end of a nonlinear static step, by name.
     pub contacts: Vec<crate::contact::ContactResult>,
+    /// Transient thermal field and initial temperatures from the static solve (not saved).
+    #[serde(skip)]
+    pub thermal_state: Option<Box<StaticThermalState>>,
 }
 
 /// One natural mode.
@@ -812,6 +824,11 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
             ));
         }
     }
+    let thermal_state = if field.is_some() || initial.temperature.iter().any(Option::is_some) {
+        Some(Box::new(StaticThermalState { field, initial_temperature: initial.temperature }))
+    } else {
+        None
+    };
     Ok(StaticResult {
         step: step.name.clone(),
         nodes: mesh.labels.clone(),
@@ -833,6 +850,7 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
         temperature,
         nonlinear: None,
         contacts: Vec::new(),
+        thermal_state,
     })
 }
 

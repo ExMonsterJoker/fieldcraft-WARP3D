@@ -138,6 +138,7 @@ fn tier0_eng_to_eng_plastic_and_cmod_extractor() {
             contacts: Vec::new(),
             temperature: None,
             nonlinear: None,
+            thermal_state: None,
         },
         fracture: Vec::new(),
         step_numbers: vec![1],

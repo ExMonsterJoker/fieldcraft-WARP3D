@@ -1671,9 +1671,9 @@ impl fieldcraft_fem::snapshot::GaussPointSnapshot for SolverSnapshot<'_> {
                             .unwrap_or([0.0; 3])
                     })
                     .collect();
-                let thermal = self.problem.field.as_deref().and_then(|f| el.thermal_strain(f, &[])).map(|mut t| {
-                    t.delta.iter_mut().for_each(|d| *d *= self.lambda);
-                    t
+                let thermal = self.problem.temperature(i, self.lambda).and_then(|t| {
+                    let delta: Vec<f64> = t.nodal.iter().map(|temp| temp - t.reference).collect();
+                    delta.iter().any(|&d| d != 0.0).then_some(ThermalStrain { alpha: t.alpha, delta })
                 });
                 kernel.linear_snapshot(&el.d, &per_node, reference, thermal.as_ref(), self.problem.initial_stress(i), self.problem.eigenstrain(i))
             }
@@ -2541,6 +2541,7 @@ fn finish(
         temperature: None,
         nonlinear: Some(history),
         contacts,
+        thermal_state: None,
     })
 }
 
@@ -3194,5 +3195,93 @@ mod tests {
             let u_restored = run.problem.expand_state(&c1.state, 0.02);
             assert_eq!(u_restored, run.reference);
         });
+    }
+
+    #[test]
+    fn small_strain_snapshot_carries_prev_temps_in_chained_step() {
+        use fieldcraft_model::{
+            BoundaryCondition, Directional, Distribution, Elastic, ElementKind, Formulation, Load, Material, Model, NonlinearStatic, Procedure,
+            Section, SectionKind, Set, Step, Target, Thermal,
+        };
+
+        let mut model = Model::default();
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        for (idx, p) in coords.iter().enumerate() {
+            model.set_node((idx + 1) as u32, *p).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("x0", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        model.add_set("y0", Set { nodes: vec![1, 2, 5, 6], ..Set::default() }).unwrap();
+        model.add_set("z0", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model.add_set("all_nodes", Set { nodes: (1..=8).collect(), ..Set::default() }).unwrap();
+        model.add_set("all_elems", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("top", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
+
+        model
+            .add_material(
+                "Mat",
+                Material {
+                    elastic: Some(Elastic::Isotropic { young: 1000.0, poisson: 0.3 }),
+                    thermal: Some(Thermal { expansion: Some(Directional::Isotropic(1.0e-3)), reference_temperature: 20.0, ..Thermal::default() }),
+                    ..Material::default()
+                },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "Solid",
+                Section {
+                    set: "all_elems".into(),
+                    material: "Mat".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        for (name, dir) in [("x0", 0), ("y0", 1), ("z0", 2)] {
+            let mut values = [None; 6];
+            values[dir] = Some(0.0);
+            model.add_boundary_condition(name, BoundaryCondition::Displacement { target: Target::Set(name.into()), values }).unwrap();
+        }
+        model.add_load("heat", Load::Temperature { target: Target::Set("all_nodes".into()), value: 120.0 }).unwrap();
+        model
+            .add_load("press", Load::Force { target: Target::Set("top".into()), vector: [0.0, 0.0, 10.0], distribution: Distribution::Total })
+            .unwrap();
+
+        let nl = NonlinearStatic { initial_increment: 0.5, max_increment: 0.5, nonlinear_geometry: false, ..NonlinearStatic::default() };
+        let mut s1 = Step::new("Preheat", Procedure::NonlinearStatic(nl.clone()));
+        for bc in ["x0", "y0", "z0"] {
+            s1.boundary_conditions.insert(bc.into());
+        }
+        s1.loads.insert("heat".into());
+        model.add_step(s1, None).unwrap();
+
+        // Chained step keeps the preheated temperature (120 °C) and adds mechanical load.
+        let mut s2 = Step::new("Pressurize", Procedure::NonlinearStatic(NonlinearStatic { continues_from: Some("Preheat".into()), ..nl }));
+        for bc in ["x0", "y0", "z0"] {
+            s2.boundary_conditions.insert(bc.into());
+        }
+        s2.loads.insert("heat".into());
+        s2.loads.insert("press".into());
+        model.add_step(s2, None).unwrap();
+
+        let mut observed_eps_thermal = Vec::new();
+        let mut obs = |snap: &dyn fieldcraft_fem::snapshot::GaussPointSnapshot| {
+            let gps = snap.element_gauss_points(1).map_err(|e| Error::Invalid(e.to_string()))?;
+            observed_eps_thermal.push(gps[0].eps_thermal);
+            Ok(())
+        };
+        solve_nonlinear_with(&model, Some("Pressurize"), &Limits::default(), NonlinearOptions { observer: Some(&mut obs), ..Default::default() })
+            .unwrap();
+
+        assert_eq!(observed_eps_thermal.len(), 2, "expected 2 increments at lambda=0.5 and 1.0");
+        let expected = 1.0e-3 * (120.0 - 20.0);
+        for eps in &observed_eps_thermal {
+            assert!((eps[0] - expected).abs() < 1e-12, "expected eps_thermal[0]={expected}, got {}", eps[0]);
+            assert!((eps[1] - expected).abs() < 1e-12, "expected eps_thermal[1]={expected}, got {}", eps[1]);
+            assert!((eps[2] - expected).abs() < 1e-12, "expected eps_thermal[2]={expected}, got {}", eps[2]);
+        }
     }
 }
