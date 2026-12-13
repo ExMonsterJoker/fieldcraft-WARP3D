@@ -8,10 +8,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fieldcraft_fem::element::{Formulation, Solid};
+use fieldcraft_fem::element::{Formulation, Solid, ThermalStrain};
 use fieldcraft_fem::material::{Elasticity, elasticity};
 use fieldcraft_fem::snapshot::{GaussPointData, GaussPointSnapshot};
-use fieldcraft_model::{BoundaryCondition, ElementKind, InitialField, Load, Model, Procedure, Resolved, SectionKind, Step, Target};
+use fieldcraft_model::{
+    BoundaryCondition, Directional, ElementKind, InitialField, Load, Model, Plastic, Procedure, Resolved, SectionKind, Step, Target,
+};
 use fieldcraft_solver::{Limits, NonlinearOptions, StaticResult, solve_nonlinear_chain_with, solve_static};
 use fracture_engine::{
     AdvanceHint, CrackFrontSpec, CrackFunctionType, DEFAULT_ELASTIC_DOMAIN_RINGS, DEFAULT_EPFM_DOMAIN_RINGS, DomainConfig, DomainIntegralResult,
@@ -39,27 +41,19 @@ pub struct NativeFractureSolution {
 }
 
 /// Single source of truth for whether `session` (and optional `step`) is eligible for
-/// native pure-Rust fracture evaluation (only `Hex8`/`Hex20` elements, no thermal
-/// fields/loads/BCs, and no active `imperfection` in the `continues_from` chain).
+/// native pure-Rust fracture evaluation (only `Hex8`/`Hex20` elements, and every target step
+/// passes `classify_native_fracture_step`).
 pub fn native_fracture_eligible(session: &Session, step: Option<&str>) -> bool {
     let model = &session.model;
     if model.elements().values().any(|e| !matches!(e.kind, ElementKind::Hex8 | ElementKind::Hex20)) {
         return false;
     }
-    if model.initial_fields().values().any(|f| matches!(f, InitialField::Temperature { .. })) {
-        return false;
-    }
-    let step_eligible = |st: &Step| -> bool {
-        matches!(st.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_))
-            && !step_has_thermal(model, st)
-            && !(matches!(st.procedure, Procedure::NonlinearStatic(_)) && chain_has_imperfection(model, &st.name))
-    };
     match step {
-        Some(name) => model.step(name).is_some_and(step_eligible),
+        Some(name) => model.step(name).is_some_and(|st| classify_native_fracture_step(model, st).is_ok()),
         None => {
             let mut candidates =
                 model.steps().iter().filter(|st| matches!(st.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_))).peekable();
-            if candidates.peek().is_none() { model.steps().is_empty() } else { candidates.all(step_eligible) }
+            if candidates.peek().is_none() { model.steps().is_empty() } else { candidates.all(|st| classify_native_fracture_step(model, st).is_ok()) }
         }
     }
 }
@@ -75,6 +69,42 @@ fn thermal_unsupported_message(kind: &str) -> String {
     }
 }
 
+fn classify_native_fracture_step(model: &Model, step: &Step) -> std::result::Result<(), String> {
+    if !matches!(step.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_)) {
+        return Err(format!("native fracture only supports Static and NonlinearStatic steps, got `{}` ({})", step.name, step.procedure.name()));
+    }
+    if step_has_non_structural_thermal(model, step) {
+        return Err(thermal_unsupported_message("heat-transfer loads or temperature boundary conditions"));
+    }
+    let has_init_temp = model.initial_fields().values().any(|f| matches!(f, InitialField::Temperature { .. }));
+    if let Procedure::NonlinearStatic(nl) = &step.procedure {
+        if chain_has_imperfection(model, &step.name) {
+            return Err("native fracture does not support `imperfection` in a `NonlinearStatic` step or its `continues_from` chain".into());
+        }
+        if has_init_temp {
+            return Err(thermal_unsupported_message("InitialField::Temperature in NonlinearStatic"));
+        }
+        if nl.nonlinear_geometry && chain_has_thermal(model, &step.name) {
+            return Err(thermal_unsupported_message("FiniteStrain with thermal loads"));
+        }
+    }
+    let thermal_active = has_init_temp || chain_has_thermal(model, &step.name);
+    let is_nl = matches!(step.procedure, Procedure::NonlinearStatic(_));
+    for section in model.sections().values() {
+        if !matches!(section.kind, SectionKind::Solid {}) {
+            continue;
+        }
+        let Some(mat) = model.material(&section.material) else { continue };
+        if thermal_active && mat.thermal.as_ref().and_then(|t| t.expansion.as_ref()).is_some_and(|e| matches!(e, Directional::Orthotropic(_))) {
+            return Err(thermal_unsupported_message("orthotropic thermal expansion"));
+        }
+        if is_nl && matches!(mat.plastic, Some(Plastic::JohnsonCook { .. })) {
+            return Err(thermal_unsupported_message("Johnson-Cook temperature-dependent plasticity"));
+        }
+    }
+    Ok(())
+}
+
 /// Solve `step` using FieldCraft's native static/nonlinear solver and `fracture_engine` domain integrals.
 pub fn run_native_fracture(
     model: &Model,
@@ -83,18 +113,9 @@ pub fn run_native_fracture(
     predecessor: Option<&StaticResult>,
     limits: &Limits,
 ) -> Result<NativeFractureSolution> {
-    if model.initial_fields().values().any(|f| matches!(f, InitialField::Temperature { .. })) {
-        return Err(EngineError::Params(thermal_unsupported_message("InitialField::Temperature")));
-    }
     let orig_step = model.step(step).ok_or_else(|| EngineError::Params(format!("step `{step}` does not exist")))?;
-
-    if step_has_thermal(model, orig_step) {
-        return Err(EngineError::Params(thermal_unsupported_message("thermal loads or boundary conditions")));
-    }
-    if matches!(orig_step.procedure, Procedure::NonlinearStatic(_)) && chain_has_imperfection(model, step) {
-        return Err(EngineError::Params(
-            "native fracture does not support `imperfection` in a `NonlinearStatic` step or its `continues_from` chain".into(),
-        ));
+    if let Err(msg) = classify_native_fracture_step(model, orig_step) {
+        return Err(EngineError::Params(msg));
     }
     let resolved = model.resolve()?;
 
@@ -289,12 +310,21 @@ fn run_nonlinear_fracture(
     })
 }
 
+struct HaloElementProps {
+    formulation: Formulation,
+    d: Elasticity,
+    expansion: Option<([f64; 3], f64)>,
+}
+
 struct StaticSnapshot<'a> {
     model: &'a Model,
     increment: usize,
     load_factor: f64,
     disp_by_node: BTreeMap<u32, [f64; 3]>,
-    elem_props: &'a BTreeMap<u32, (Formulation, Elasticity)>,
+    has_thermal_field: bool,
+    temp_by_node: BTreeMap<u32, f64>,
+    init_temp_by_node: BTreeMap<u32, f64>,
+    elem_props: &'a BTreeMap<u32, HaloElementProps>,
     nodal_initial_stress: &'a BTreeMap<u32, [f64; 6]>,
 }
 
@@ -304,14 +334,26 @@ impl<'a> StaticSnapshot<'a> {
         increment: usize,
         load_factor: f64,
         static_result: Option<&StaticResult>,
-        elem_props: &'a BTreeMap<u32, (Formulation, Elasticity)>,
+        elem_props: &'a BTreeMap<u32, HaloElementProps>,
         nodal_initial_stress: &'a BTreeMap<u32, [f64; 6]>,
     ) -> Self {
         let disp_by_node = match static_result {
             Some(sr) => sr.nodes.iter().copied().zip(sr.displacement.iter().copied()).collect(),
             None => BTreeMap::new(),
         };
-        Self { model, increment, load_factor, disp_by_node, elem_props, nodal_initial_stress }
+        let mut has_thermal_field = false;
+        let mut temp_by_node = BTreeMap::new();
+        let mut init_temp_by_node = BTreeMap::new();
+        if let Some(sr) = static_result
+            && let Some(ts) = sr.thermal_state.as_ref()
+        {
+            if let Some(field) = ts.field.as_ref() {
+                has_thermal_field = true;
+                temp_by_node = sr.nodes.iter().copied().zip(field.iter().copied()).filter_map(|(n, t)| t.map(|v| (n, v))).collect();
+            }
+            init_temp_by_node = sr.nodes.iter().copied().zip(ts.initial_temperature.iter().copied()).filter_map(|(n, t)| t.map(|v| (n, v))).collect();
+        }
+        Self { model, increment, load_factor, disp_by_node, has_thermal_field, temp_by_node, init_temp_by_node, elem_props, nodal_initial_stress }
     }
 }
 
@@ -326,7 +368,7 @@ impl GaussPointSnapshot for StaticSnapshot<'_> {
 
     fn element_gauss_points(&self, elem_label: u32) -> fieldcraft_fem::Result<Vec<GaussPointData>> {
         let elem = self.model.element(elem_label).ok_or_else(|| fieldcraft_fem::Error::Invalid(format!("element {elem_label} is missing")))?;
-        let (formulation, d) = self
+        let props = self
             .elem_props
             .get(&elem_label)
             .ok_or_else(|| fieldcraft_fem::Error::Invalid(format!("section/material missing for element {elem_label}")))?;
@@ -340,13 +382,29 @@ impl GaussPointSnapshot for StaticSnapshot<'_> {
             u.push(disp);
         }
 
-        let solid = Solid::new(elem.kind, &xyz, *formulation)?;
+        let thermal = if self.increment == 0 || !self.has_thermal_field {
+            None
+        } else if let Some((alpha, reference)) = props.expansion {
+            let delta: Vec<f64> = elem
+                .nodes
+                .iter()
+                .map(|nid| {
+                    let start = self.init_temp_by_node.get(nid).copied().unwrap_or(reference);
+                    self.temp_by_node.get(nid).copied().map_or(0.0, |t| t - start)
+                })
+                .collect();
+            delta.iter().any(|&d| d != 0.0).then_some(ThermalStrain { alpha, delta })
+        } else {
+            None
+        };
+
+        let solid = Solid::new(elem.kind, &xyz, props.formulation)?;
         if self.nodal_initial_stress.is_empty() {
-            solid.linear_snapshot(d, &u, None, None, None)
+            solid.linear_snapshot(&props.d, &u, thermal.as_ref(), None, None)
         } else {
             let nodal_sigma0: Vec<[f64; 6]> = elem.nodes.iter().map(|nid| self.nodal_initial_stress.get(nid).copied().unwrap_or([0.0; 6])).collect();
             let pts_sigma0 = solid.nodal_initial_to_points(&nodal_sigma0)?;
-            solid.linear_snapshot(d, &u, None, Some(&pts_sigma0), None)
+            solid.linear_snapshot(&props.d, &u, thermal.as_ref(), Some(&pts_sigma0), None)
         }
     }
 
@@ -355,7 +413,7 @@ impl GaussPointSnapshot for StaticSnapshot<'_> {
     }
 }
 
-fn collect_halo_element_props(model: &Model, resolved: &Resolved, halo: &[u32]) -> Result<BTreeMap<u32, (Formulation, Elasticity)>> {
+fn collect_halo_element_props(model: &Model, resolved: &Resolved, halo: &[u32]) -> Result<BTreeMap<u32, HaloElementProps>> {
     let halo_set: BTreeSet<u32> = halo.iter().copied().collect();
     let mut props = BTreeMap::new();
     for section in model.sections().values() {
@@ -369,13 +427,14 @@ fn collect_halo_element_props(model: &Model, resolved: &Resolved, halo: &[u32]) 
         let elastic =
             mat.elastic.as_ref().ok_or_else(|| EngineError::Params(format!("material `{}` has no elastic properties", section.material)))?;
         let d = elasticity(elastic).map_err(|e| EngineError::Params(format!("material `{}`: {e}", section.material)))?;
+        let expansion = mat.thermal.and_then(|t| t.expansion.map(|a| (a.axes(), t.reference_temperature)));
         for &eid in &rset.elements {
             if !halo_set.contains(&eid) {
                 continue;
             }
             let elem = model.element(eid).ok_or_else(|| EngineError::Params(format!("element {eid} is missing")))?;
             let form = Formulation::from_section(elem.kind, &section.formulation).map_err(|e| EngineError::Params(format!("element {eid}: {e}")))?;
-            props.insert(eid, (form, d));
+            props.insert(eid, HaloElementProps { formulation: form, d, expansion });
         }
     }
     Ok(props)
@@ -491,7 +550,7 @@ fn prepare_domain(
         kinematics,
         plane_constraint,
         residual,
-        include_j_therm: false,
+        include_j_therm: true,
         ..DomainConfig::default()
     };
 
@@ -849,12 +908,16 @@ fn signed_sqrt_je(j: f64, e_eff: f64) -> f64 {
     if j == 0.0 || !j.is_finite() || !e_eff.is_finite() || e_eff <= 0.0 { 0.0 } else { j.signum() * (j.abs() * e_eff).sqrt() }
 }
 
-fn step_has_thermal(model: &Model, step: &Step) -> bool {
-    step.loads.iter().any(|name| model.load(name).is_some_and(|l| matches!(l, Load::Temperature { .. }) || l.is_thermal()))
+fn step_has_non_structural_thermal(model: &Model, step: &Step) -> bool {
+    step.loads.iter().any(|name| model.load(name).is_some_and(Load::is_thermal))
         || step.boundary_conditions.iter().any(|name| model.boundary_condition(name).is_some_and(BoundaryCondition::is_thermal))
 }
 
-fn chain_has_imperfection(model: &Model, start_step: &str) -> bool {
+fn step_has_thermal_load(model: &Model, step: &Step) -> bool {
+    step.loads.iter().any(|name| model.load(name).is_some_and(|l| matches!(l, Load::Temperature { .. })))
+}
+
+fn any_in_chain(model: &Model, start_step: &str, mut pred: impl FnMut(&Step) -> bool) -> bool {
     let mut cursor = Some(start_step);
     let max_hops = model.steps().len();
     for _ in 0..=max_hops {
@@ -864,15 +927,23 @@ fn chain_has_imperfection(model: &Model, start_step: &str) -> bool {
         let Some(step) = model.step(name) else {
             return false;
         };
+        if pred(step) {
+            return true;
+        }
         let Procedure::NonlinearStatic(nl) = &step.procedure else {
             return false;
         };
-        if nl.imperfection.is_some() {
-            return true;
-        }
         cursor = nl.continues_from.as_deref();
     }
     false
+}
+
+fn chain_has_thermal(model: &Model, start_step: &str) -> bool {
+    any_in_chain(model, start_step, |s| step_has_thermal_load(model, s) || step_has_non_structural_thermal(model, s))
+}
+
+fn chain_has_imperfection(model: &Model, start_step: &str) -> bool {
+    any_in_chain(model, start_step, |s| matches!(&s.procedure, Procedure::NonlinearStatic(nl) if nl.imperfection.is_some()))
 }
 
 fn detect_front_normal_symmetry(model: &Model, resolved: &Resolved, step: &Step, corners: &[u32], is_closed: bool, normal: [f64; 3]) -> bool {
@@ -996,31 +1067,58 @@ mod tests {
             model.add_step(s_mech.clone(), None).unwrap();
             model.step("Mech").unwrap()
         };
-        assert!(!step_has_thermal(&model, s_mech_ref));
+        assert!(!step_has_thermal_load(&model, s_mech_ref));
+        assert!(!step_has_non_structural_thermal(&model, s_mech_ref));
 
         s_mech.loads.insert("t_load".into());
-        assert!(step_has_thermal(&model, &s_mech));
+        assert!(step_has_thermal_load(&model, &s_mech));
+        assert!(!step_has_non_structural_thermal(&model, &s_mech));
 
         let mut s_flux = Step::new("Flux", Procedure::Static {});
         s_flux.loads.insert("flux".into());
-        assert!(step_has_thermal(&model, &s_flux));
+        assert!(step_has_non_structural_thermal(&model, &s_flux));
 
         let mut s_bc = Step::new("Tbc", Procedure::Static {});
         s_bc.boundary_conditions.insert("t_bc".into());
-        assert!(step_has_thermal(&model, &s_bc));
+        assert!(step_has_non_structural_thermal(&model, &s_bc));
     }
 
     #[test]
     fn rejects_initial_temperature_and_thermal_step_and_imperfection_chain() {
+        // Gate 2: NonlinearStatic + InitialField::Temperature is rejected; Static + InitialField::Temperature is allowed.
         let mut model = Model::default();
         model.set_node(1, [0.0, 0.0, 0.0]).unwrap();
         model.set_initial_field("t0", InitialField::Temperature { values: BTreeMap::from([(1, 20.0)]), source: String::new() }).unwrap();
-        let err = run_native_fracture(&model, "Load", None, None, &Limits::default()).unwrap_err();
+        model.add_step(Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic::default())), None).unwrap();
+        model.add_step(Step::new("Static", Procedure::Static {}), None).unwrap();
+        assert!(classify_native_fracture_step(&model, model.step("Static").unwrap()).is_ok());
+        let err = run_native_fracture(&model, "NL", None, None, &Limits::default()).unwrap_err();
         assert!(matches!(err, EngineError::Params(_)));
 
+        // Gate 1: FiniteStrain + thermal in continues_from chain is rejected.
         let mut model2 = Model::default();
         model2.set_node(1, [0.0, 0.0, 0.0]).unwrap();
         model2.add_set("all", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model2.add_load("t_load", Load::Temperature { target: Target::Set("all".into()), value: 100.0 }).unwrap();
+        let mut pre = Step::new("Preheat", Procedure::NonlinearStatic(NonlinearStatic::default()));
+        pre.loads.insert("t_load".into());
+        model2.add_step(pre, None).unwrap();
+        model2
+            .add_step(
+                Step::new(
+                    "FiniteStep",
+                    Procedure::NonlinearStatic(NonlinearStatic {
+                        nonlinear_geometry: true,
+                        continues_from: Some("Preheat".into()),
+                        ..NonlinearStatic::default()
+                    }),
+                ),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(run_native_fracture(&model2, "FiniteStep", None, None, &Limits::default()), Err(EngineError::Params(_))));
+
+        // Imperfection in continues_from chain is rejected.
         model2.add_step(Step::new("Buckle", Procedure::Buckle { modes: 1, shift: None }), None).unwrap();
         model2
             .add_step(
@@ -1129,17 +1227,25 @@ mod tests {
         session.model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         session.model.add_set("all", Set { nodes: vec![1], ..Set::default() }).unwrap();
         session.model.add_load("t_load", Load::Temperature { target: Target::Set("all".into()), value: 50.0 }).unwrap();
+        session.model.add_load("flux", Load::SurfaceFlux { set: "all".into(), flux: 10.0 }).unwrap();
 
         session.model.add_step(Step::new("Mech", Procedure::Static {}), None).unwrap();
         assert!(native_fracture_eligible(&session, None));
 
-        // Multi-step model with `step: None`: an ineligible step makes `None` ineligible, while naming `"Mech"` stays eligible.
+        // Static + Load::Temperature is now eligible for small-strain thermal fracture.
         let mut therm_step = Step::new("Therm", Procedure::Static {});
         therm_step.loads.insert("t_load".into());
         session.model.add_step(therm_step, None).unwrap();
+        assert!(native_fracture_eligible(&session, None));
+        assert!(native_fracture_eligible(&session, Some("Therm")));
+
+        // Multi-step model with `step: None`: a non-structural heat-transfer step makes `None` ineligible, while naming `"Mech"` stays eligible.
+        let mut flux_step = Step::new("Flux", Procedure::Static {});
+        flux_step.loads.insert("flux".into());
+        session.model.add_step(flux_step, None).unwrap();
         assert!(!native_fracture_eligible(&session, None));
         assert!(native_fracture_eligible(&session, Some("Mech")));
-        assert!(!native_fracture_eligible(&session, Some("Therm")));
+        assert!(!native_fracture_eligible(&session, Some("Flux")));
 
         // Replace Hex8 with Wedge6 -> ineligible regardless of step.
         session.model.remove_element(1).unwrap();
@@ -1284,5 +1390,182 @@ mod tests {
             "expected finite_strain inapplicable warning, got {:?}",
             sol.warnings
         );
+    }
+
+    #[test]
+    fn nakamura_parks_uniform_thermal_expansion_zero_identity() {
+        use fieldcraft_model::{Elastic, Material, Section, Thermal};
+
+        // Six-Hex20 cracked block with stress-free 3-2-1 rigid-body BCs and uniform delta_T = 100 K.
+        // Nakamura & Parks (1992): unrestrained uniform thermal expansion produces zero stress,
+        // so both J and I_therm must vanish to machine precision.
+        let mut session = Session::default();
+        let coords = [
+            (1, [0.5, -0.5, 0.0]),
+            (2, [1.0, -0.5, 0.0]),
+            (3, [1.0, 0.0, 0.0]),
+            (4, [0.5, 0.0, 0.0]),
+            (5, [0.5, -0.5, 1.0]),
+            (6, [1.0, -0.5, 1.0]),
+            (7, [1.0, 0.0, 1.0]),
+            (8, [0.5, 0.0, 1.0]),
+            (9, [1.0, 0.5, 0.0]),
+            (10, [0.5, 0.5, 0.0]),
+            (11, [1.0, 0.5, 1.0]),
+            (12, [0.5, 0.5, 1.0]),
+            (13, [0.0, -0.5, 0.0]),
+            (14, [0.0, 0.0, 0.0]),
+            (15, [0.0, -0.5, 1.0]),
+            (16, [0.0, 0.0, 1.0]),
+            (17, [0.0, 0.0, 0.0]),
+            (18, [0.0, 0.5, 0.0]),
+            (19, [0.0, 0.0, 1.0]),
+            (20, [0.0, 0.5, 1.0]),
+            (21, [1.5, -0.5, 0.0]),
+            (22, [1.5, 0.0, 0.0]),
+            (23, [1.5, 0.5, 0.0]),
+            (24, [1.5, -0.5, 1.0]),
+            (25, [1.5, 0.0, 1.0]),
+            (26, [1.5, 0.5, 1.0]),
+        ];
+        for (id, xyz) in coords {
+            session.model.set_node(id, xyz).unwrap();
+        }
+        let hex8_conn = [
+            vec![13, 1, 4, 14, 15, 5, 8, 16],
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            vec![17, 4, 10, 18, 19, 8, 12, 20],
+            vec![4, 3, 9, 10, 8, 7, 11, 12],
+            vec![2, 21, 22, 3, 6, 24, 25, 7],
+            vec![3, 22, 23, 9, 7, 25, 26, 11],
+        ];
+        // Promote Hex8 connectivity to Hex20 (12 edge midnodes per element, shared by corner pair).
+        const EDGES: [(usize, usize); 12] = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)];
+        let mut next_id = 27_u32;
+        let mut edge_mid: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut mid_of_front = None;
+        for (idx, c8) in hex8_conn.iter().enumerate() {
+            let mut c20 = c8.clone();
+            for (ea, eb) in EDGES {
+                let (a, b) = (c8[ea], c8[eb]);
+                let key = (a.min(b), a.max(b));
+                let mid = *edge_mid.entry(key).or_insert_with(|| {
+                    let pa = session.model.node(a).unwrap().xyz;
+                    let pb = session.model.node(b).unwrap().xyz;
+                    let id = next_id;
+                    next_id += 1;
+                    session.model.set_node(id, [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])]).unwrap();
+                    id
+                });
+                if key == (4, 8) {
+                    mid_of_front = Some(mid);
+                }
+                c20.push(mid);
+            }
+            session.model.set_element((idx + 1) as u32, ElementKind::Hex20, c20).unwrap();
+        }
+        let all_nodes: Vec<u32> = (1..next_id).collect();
+        session.model.add_set("all", Set { elements: vec![1, 2, 3, 4, 5, 6], ..Set::default() }).unwrap();
+        session.model.add_set("all_nodes", Set { nodes: all_nodes.clone(), ..Set::default() }).unwrap();
+        session.model.add_set("front", Set { nodes: vec![4, mid_of_front.unwrap(), 8], ..Set::default() }).unwrap();
+        session.model.add_set("n1", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        session.model.add_set("n2", Set { nodes: vec![2], ..Set::default() }).unwrap();
+        session.model.add_set("n10", Set { nodes: vec![10], ..Set::default() }).unwrap();
+
+        session
+            .model
+            .add_material(
+                "Steel",
+                Material {
+                    elastic: Some(Elastic::Isotropic { young: 1000.0, poisson: 0.3 }),
+                    thermal: Some(Thermal { expansion: Some(Directional::Isotropic(1.2e-5)), reference_temperature: 293.15, ..Thermal::default() }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        session
+            .model
+            .add_section(
+                "solid",
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+
+        // 3-2-1 rigid-body constraints (stress-free thermal expansion).
+        session
+            .model
+            .add_boundary_condition(
+                "bc1",
+                BoundaryCondition::Displacement { target: Target::Set("n1".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc2",
+                BoundaryCondition::Displacement { target: Target::Set("n2".into()), values: [None, Some(0.0), Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc10",
+                BoundaryCondition::Displacement { target: Target::Set("n10".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        session.model.add_load("heat", Load::Temperature { target: Target::Set("all_nodes".into()), value: 393.15 }).unwrap();
+
+        let mut s_static = Step::new("StaticTherm", Procedure::Static {});
+        for bc in ["bc1", "bc2", "bc10"] {
+            s_static.boundary_conditions.insert(bc.into());
+        }
+        s_static.loads.insert("heat".into());
+        session.model.add_step(s_static, None).unwrap();
+
+        let mut s_nl = Step::new(
+            "NLTherm",
+            Procedure::NonlinearStatic(NonlinearStatic {
+                nonlinear_geometry: false,
+                initial_increment: 1.0,
+                max_increments: 1,
+                ..Default::default()
+            }),
+        );
+        for bc in ["bc1", "bc2", "bc10"] {
+            s_nl.boundary_conditions.insert(bc.into());
+        }
+        s_nl.loads.insert("heat".into());
+        session.model.add_step(s_nl, None).unwrap();
+
+        let crack = CrackFrontSpec {
+            set: "front".into(),
+            normal: Some([0.0, 1.0, 0.0]),
+            symmetric: None,
+            rings: Some(2),
+            ring_start: None,
+            interaction_integral: Some(true),
+            interaction_stress_state: None,
+            function_type: CrackFunctionType::Pointwise,
+            every_step: None,
+            increment_interval: None,
+        };
+
+        let sol_static = run_native_fracture(&session.model, "StaticTherm", Some(&crack), None, &Limits::default()).unwrap();
+        let sol_nl = run_native_fracture(&session.model, "NLTherm", Some(&crack), None, &Limits::default()).unwrap();
+        assert!(!sol_static.fracture.is_empty(), "StaticTherm: expected fracture results");
+        assert_eq!(sol_static.fracture.len(), sol_nl.fracture.len(), "StaticTherm and NLTherm domain count mismatch");
+        for (ds, dn) in sol_static.fracture.iter().zip(&sol_nl.fracture) {
+            assert!(ds.j_mean.abs() < 1.0e-12, "StaticTherm: expected |J| < 1e-12 J/m^2, got {}", ds.j_mean);
+            assert!(dn.j_mean.abs() < 1.0e-12, "NLTherm: expected |J| < 1e-12 J/m^2, got {}", dn.j_mean);
+            let ki_s = ds.k_i_mean.expect("StaticTherm: expected interaction integral K_I");
+            let ki_n = dn.k_i_mean.expect("NLTherm: expected interaction integral K_I");
+            assert!((ki_s - ki_n).abs() < 1.0e-12, "StaticTherm vs NLTherm K_I mismatch: {ki_s} vs {ki_n}");
+        }
     }
 }

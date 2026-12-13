@@ -741,3 +741,43 @@ fn check_fluid(f: &FluidResult) -> std::result::Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fieldcraft_model::{InitialField, Load, NonlinearStatic, Procedure, Set, Step, Target};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn definition_hash_tracks_static_initial_temperature_and_temperature_loads() {
+        let mut model = Model::default();
+        model.set_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.add_set("all", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model.set_initial_field("t0", InitialField::Temperature { values: BTreeMap::from([(1, 20.0)]), source: String::new() }).unwrap();
+        model.add_load("heat", Load::Temperature { target: Target::Set("all".into()), value: 100.0 }).unwrap();
+
+        let mut s_static = Step::new("Static", Procedure::Static {});
+        s_static.loads.insert("heat".into());
+        model.add_step(s_static, None).unwrap();
+
+        let mut s_nl = Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic::default()));
+        s_nl.loads.insert("heat".into());
+        model.add_step(s_nl, None).unwrap();
+
+        let geom = Geometry::default();
+        let h_static_0 = definition_hash(&model, "Static", &geom).unwrap();
+        let h_nl_0 = definition_hash(&model, "NL", &geom).unwrap();
+
+        // Changing InitialField::Temperature changes Static's definition_hash.
+        model.set_initial_field("t0", InitialField::Temperature { values: BTreeMap::from([(1, 35.0)]), source: String::new() }).unwrap();
+        let h_static_init = definition_hash(&model, "Static", &geom).unwrap();
+        assert_ne!(h_static_0, h_static_init, "Static definition_hash must change when InitialField::Temperature changes");
+
+        // Changing Load::Temperature changes both Static and NonlinearStatic definition_hash.
+        model.replace_load("heat", Load::Temperature { target: Target::Set("all".into()), value: 150.0 }).unwrap();
+        let h_static_load = definition_hash(&model, "Static", &geom).unwrap();
+        let h_nl_load = definition_hash(&model, "NL", &geom).unwrap();
+        assert_ne!(h_static_init, h_static_load, "Static definition_hash must change when Load::Temperature changes");
+        assert_ne!(h_nl_0, h_nl_load, "NonlinearStatic definition_hash must change when Load::Temperature changes");
+    }
+}

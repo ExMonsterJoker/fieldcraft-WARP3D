@@ -663,6 +663,7 @@ mod tests {
             shells: Vec::new(),
             beams: Vec::new(),
             contacts: Vec::new(),
+            thermal_state: None,
             applied_total: [0.0; 3],
             reaction_total: [0.0; 3],
             reference_points: Vec::new(),

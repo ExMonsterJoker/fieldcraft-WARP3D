@@ -1029,6 +1029,7 @@ mod tests {
             temperature: None,
             nonlinear: None,
             contacts: vec![],
+            thermal_state: None,
             table_ranges: vec![],
         };
 
@@ -1451,6 +1452,7 @@ mod tests {
             temperature: None,
             nonlinear: None,
             contacts: vec![],
+            thermal_state: None,
             table_ranges: vec![],
         };
         let make_e_dom = |domain_id: &str, node: u32, j_val: f64| DomainIntegralResult {
@@ -1651,6 +1653,7 @@ mod tests {
             temperature: None,
             nonlinear: None,
             contacts: vec![],
+            thermal_state: None,
             table_ranges: vec![],
         };
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr2)));
@@ -1707,6 +1710,7 @@ mod tests {
             temperature: None,
             nonlinear: None,
             contacts: vec![],
+            thermal_state: None,
             table_ranges: vec![],
         };
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr3)));

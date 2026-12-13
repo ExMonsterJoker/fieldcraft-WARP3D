@@ -476,6 +476,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         temperature: None,
         nonlinear: None,
         contacts: Vec::new(),
+        thermal_state: None,
     };
     let faces: Vec<GridFace> = solved
         .faces
