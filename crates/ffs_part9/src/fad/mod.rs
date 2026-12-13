@@ -945,13 +945,14 @@ pub(crate) fn evaluate_fad(
             let mut step_points = Vec::with_capacity(step_profiles.len());
             for prof in step_profiles {
                 let (used_src, raw_k) = match kr_source_effective {
-                    KrSource::Auto | KrSource::ElasticKi => {
+                    KrSource::Auto => {
                         if let Some(ki) = prof.k_i_mean {
                             (KrSource::ElasticKi, Some(ki))
                         } else {
                             (KrSource::KjPlaneStrain, prof.k_j_plane_strain)
                         }
                     }
+                    KrSource::ElasticKi => (KrSource::ElasticKi, prof.k_i_mean),
                     KrSource::ElasticJe => {
                         let k_e = paired_elastic_je.as_ref().and_then(|(j_ref_by_domain, load_scale)| {
                             j_ref_by_domain.get(&prof.domain_id).map(|&j_ref| {
@@ -981,7 +982,18 @@ pub(crate) fn evaluate_fad(
                     }
                 });
 
-                let k_r = k_eff.map_or(0.0, |k| k / k_mat);
+                let Some(k_eff_val) = k_eff else {
+                    let hint = if series.kinematics == KinematicsMode::FiniteStrain && matches!(used_src, KrSource::ElasticKi) {
+                        " (for FiniteStrain with inapplicable interaction integral, use KrSource::KjPlaneStrain)"
+                    } else {
+                        ""
+                    };
+                    return Err(FfsError::param(
+                        "fad/kr_source",
+                        format!("missing or non-finite K_eff for {used_src:?} at step {} domain `{}`{hint}", ms.increment, prof.domain_id),
+                    ));
+                };
+                let k_r = k_eff_val / k_mat;
                 let k_r_allow = kr_allow_fn(l_r);
                 let (reserve_factor, safety_margin, acceptable, limiting_mode, intersection) =
                     reserve_factor(l_r, k_r, effective_lr_max, kr_allow_fn);
@@ -1119,4 +1131,126 @@ pub(crate) fn evaluate_fad(
         active_stations,
         active_verdict,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{SpreadStatus, StationProfile};
+    use crate::{DrivingForceSeries, IncrementSample, RingExclusion, RingSample, StationSample, ToughnessInput};
+
+    fn base_fad_input(
+        kr_source: KrSource,
+        kinematics: KinematicsMode,
+        k_i: Option<f64>,
+        j_val: f64,
+    ) -> (DrivingForceSeries, MaterialInput, FadConfig, Vec<StationProfile>) {
+        let station = StationSample {
+            domain_id: "cf_0001".to_string(),
+            front_nodes: vec![1, 2],
+            focus_node: None,
+            s_norm: 0.0,
+            s_length: None,
+            rings: vec![RingSample { ring: 1, j: j_val, k_i, k_ii: None, k_iii: None, t_11: None, t_33: None }],
+            interaction_stress_state: None,
+        };
+        let series = DrivingForceSeries {
+            step_name: "Step1".to_string(),
+            is_nonlinear: kinematics == KinematicsMode::FiniteStrain,
+            kinematics,
+            increments: vec![IncrementSample {
+                increment: 1,
+                frame_index: None,
+                converged_increment: 1,
+                load_factor: 1.0,
+                stations: vec![station],
+                reaction_scalar: None,
+            }],
+            active_frame: None,
+            domains_truncated: false,
+            step1_is_elastic: Some(true),
+            planned_steps: Some(1),
+            completed_steps: Some(1),
+            reaction_truncated: false,
+            reaction_bc_has_mpc: false,
+        };
+        let material = MaterialInput {
+            young: Some(210.0e9),
+            poisson: Some(0.3),
+            sigma_ys: Some(400.0e6),
+            sigma_uts: Some(550.0e6),
+            has_plasticity: false,
+            model_curve: None,
+            material_names: vec!["Steel".to_string()],
+        };
+        let fad = FadConfig {
+            option: FadOption::Option1,
+            option2_curve: Option2Curve::default(),
+            elastic_step: None,
+            elastic_load_scale: None,
+            lr_input: LrInput::DirectLoadRatio { l_r_full: 0.5 },
+            toughness: ToughnessInput::KMat { value: 50.0e6 },
+            kr_source,
+            station_selection: StationSelection::Governing,
+            sigma_ys: Some(400.0e6),
+            sigma_uts: Some(550.0e6),
+            l_r_max: None,
+            young: None,
+            poisson: None,
+        };
+        let profile = StationProfile {
+            domain_id: "cf_0001".to_string(),
+            increment: 1,
+            frame_index: None,
+            front_nodes: vec![1, 2],
+            focus_node: None,
+            s_length: None,
+            s_norm: 0.0,
+            total_rings: 1,
+            kept_rings: 1,
+            excluded_rings: Vec::new(),
+            j_mean: j_val,
+            j_min: j_val,
+            j_max: j_val,
+            ring_spread: 0.0,
+            spread_status: SpreadStatus::Good,
+            k_i_mean: k_i,
+            k_ii_mean: None,
+            k_iii_mean: None,
+            k_j_plane_strain: if j_val.is_finite() { Some((210.0e9 / (1.0 - 0.09) * j_val.max(0.0)).sqrt()) } else { None },
+            k_j_plane_stress: if j_val.is_finite() { Some((210.0e9 * j_val.max(0.0)).sqrt()) } else { None },
+            t_11_mean: None,
+            t_33_mean: None,
+            interaction_stress_state: None,
+            rings: Vec::new(),
+        };
+        (series, material, fad, vec![profile])
+    }
+
+    #[test]
+    fn missing_k_eff_returns_param_error_instead_of_zero_kr() {
+        let (mut series, material, fad, mut profiles) = base_fad_input(KrSource::ElasticKi, KinematicsMode::FiniteStrain, Some(1.0e6), 1000.0);
+        // Second station has k_i_mean = None (e.g. Inapplicable), bypassing the all-None pre-check.
+        let mut p2 = profiles[0].clone();
+        p2.domain_id = "cf_0002".to_string();
+        p2.k_i_mean = None;
+        profiles.push(p2);
+        let mut s2 = series.increments[0].stations[0].clone();
+        s2.domain_id = "cf_0002".to_string();
+        s2.rings[0].k_i = None;
+        series.increments[0].stations.push(s2);
+
+        let mut diags = Vec::new();
+        let err = evaluate_fad(&fad, &series, &material, RingExclusion::default(), Some((210.0e9, 0.3)), None, &profiles, 1, None, 1.0, &mut diags)
+            .unwrap_err();
+        assert_eq!(err.path, Some("fad/kr_source"));
+        assert!(err.to_string().contains("KjPlaneStrain"), "unexpected error: {err}");
+
+        let (series2, material2, fad2, profiles2) = base_fad_input(KrSource::KjPlaneStrain, KinematicsMode::SmallStrain, None, f64::NAN);
+        let mut diags2 = Vec::new();
+        let err2 =
+            evaluate_fad(&fad2, &series2, &material2, RingExclusion::default(), Some((210.0e9, 0.3)), None, &profiles2, 1, None, 1.0, &mut diags2)
+                .unwrap_err();
+        assert_eq!(err2.path, Some("fad/kr_source"));
+    }
 }

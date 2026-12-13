@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use fem::snapshot::GaussPointSnapshot;
 use serde::{Deserialize, Serialize};
 
+use crate::error::{FractureError, Result};
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
-use crate::{FractureError, Result};
 
 /// Immutable snapshot of background plastic work `w_plastic_0` captured at step `n_is`
 /// over `Ring 1..=N+1` elements only.

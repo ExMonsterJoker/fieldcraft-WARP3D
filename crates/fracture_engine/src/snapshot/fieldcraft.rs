@@ -8,7 +8,7 @@ use model::{
     steps::MAX_STEP_ITEMS,
 };
 
-use crate::snapshot::context::{CrackFaceLoad, ElementEntry, FaceTractionField, FractureContext, LoadSchedule, TractionSpec};
+use crate::snapshot::context::{CrackFaceLoad, ElementEntry, FaceLoadKinematics, FaceTractionField, FractureContext, LoadSchedule, TractionSpec};
 use crate::{FractureError, Result};
 
 /// Opaque token returned by [`apply_consistent_face_tractions`] so solver loads and
@@ -232,6 +232,10 @@ impl FieldCraftContext {
             elements.insert(elem_label, ElementEntry { kind: elem.kind, nodes: elem.nodes.clone(), rule, young, poisson });
         }
 
+        let pressure_kinematics = match &step.procedure {
+            Procedure::NonlinearStatic(nl) if nl.nonlinear_geometry => FaceLoadKinematics::DeformedFollower,
+            _ => FaceLoadKinematics::ReferenceDead,
+        };
         let mut crack_faces = Vec::new();
         for &load_name in native_crack_face_load_names {
             if !step.loads.contains(load_name) {
@@ -251,6 +255,7 @@ impl FieldCraftContext {
                             face_idx,
                             traction: TractionSpec::UniformPressure(*magnitude),
                             schedule: schedule.clone(),
+                            kinematics: pressure_kinematics,
                         });
                     }
                 }
@@ -265,6 +270,7 @@ impl FieldCraftContext {
                             face_idx,
                             traction: TractionSpec::UniformTraction(*vector),
                             schedule: schedule.clone(),
+                            kinematics: FaceLoadKinematics::ReferenceDead,
                         });
                     }
                 }
@@ -303,6 +309,7 @@ impl FieldCraftContext {
                     face_idx,
                     traction: TractionSpec::Field(token.field.clone()),
                     schedule: schedule.clone(),
+                    kinematics: FaceLoadKinematics::ReferenceDead,
                 });
             }
         }

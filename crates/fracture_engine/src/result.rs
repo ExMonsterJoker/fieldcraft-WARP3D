@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::MechanicalOnlyDiagnostic;
+use crate::error::MechanicalOnlyDiagnostic;
 use crate::frame::triad::LocalTriad;
 
 /// Schema version for [`FractureStepResult`].
@@ -43,7 +43,7 @@ pub struct RingJTerms {
     pub symmetry_factor: f64,
 }
 
-/// Per-ring interaction-integral breakdown at one crack-front station (Stage 2).
+/// Per-ring interaction-integral breakdown at one crack-front station (Stage 2/3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InteractionRingTerms {
     pub ring: usize,
@@ -52,6 +52,14 @@ pub struct InteractionRingTerms {
     pub k_iii: f64,
     pub t_11: f64,
     pub t_33: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i_mech: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i_therm: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i_init: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i_face: Option<[f64; 4]>,
 }
 
 /// Summary interaction-integral results at one crack-front station (Stage 2).

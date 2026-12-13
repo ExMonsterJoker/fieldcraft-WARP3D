@@ -10,7 +10,8 @@ pub use extrap::{
     eval_element_scalar_dx1, eval_element_voigt6_dx1, extrapolate_scalar_halo, extrapolate_small_strain_halo, extrapolate_voigt6_halo,
     hex8_extrap_matrix, hex20_ls_extrap_matrix,
 };
-pub use face_j::{evaluate_small_strain_j_face_bar, face_to_hex_xi};
+#[allow(deprecated)]
+pub use face_j::{evaluate_j_face_bar, evaluate_small_strain_j_face_bar, face_to_hex_xi};
 pub use j_integral::{
     J7J8Inputs, SmallStrainVolumeJBar, evaluate_finite_strain_j_mech_bar, evaluate_small_strain_j_mech_bar, evaluate_small_strain_j_volume_bar,
 };

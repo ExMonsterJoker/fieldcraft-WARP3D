@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Result;
+use crate::error::{FractureError, Result};
 use crate::frame::front::{CrackFront, FrontOrder};
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
 
@@ -246,15 +246,13 @@ fn solve_5x5_pivoted(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> 
         if diag.abs() <= 1e-20 {
             return None;
         }
-        let (head, tail) = a.split_at_mut(k + 1);
-        let pivot_row_vals = &head[k];
-        let bk = b[k];
-        for (row, bi) in tail.iter_mut().zip(&mut b[(k + 1)..]) {
-            let factor = row[k] / diag;
-            for (aij, &akj) in row[(k + 1)..].iter_mut().zip(&pivot_row_vals[(k + 1)..]) {
-                *aij -= factor * akj;
+        for i in (k + 1)..5 {
+            let factor = a[i][k] / diag;
+            let (ak_row, ai_row) = a.split_at_mut(i);
+            for (ai_j, ak_j) in ai_row[0][(k + 1)..5].iter_mut().zip(&ak_row[k][(k + 1)..5]) {
+                *ai_j -= factor * ak_j;
             }
-            *bi -= factor * bk;
+            b[i] -= factor * b[k];
         }
     }
 
@@ -289,8 +287,8 @@ pub fn compute_e33(ctx: &FractureContext, cache: &DomainSubsetCache, front: &Cra
                 let n1 = front.front_nodes[idx[1]];
                 let p0 = ctx.node_coords(n0)?;
                 let p1 = ctx.node_coords(n1)?;
-                let u0 = cache.displacement(n0).unwrap_or([0.0; 3]);
-                let u1 = cache.displacement(n1).unwrap_or([0.0; 3]);
+                let u0 = front_node_displacement(cache, n0)?;
+                let u1 = front_node_displacement(cache, n1)?;
                 let q0 = fem::frame::add(p0, u0);
                 let q1 = fem::frame::add(p1, u1);
                 len_undisp += fem::frame::norm(fem::frame::sub(p1, p0));
@@ -307,9 +305,9 @@ pub fn compute_e33(ctx: &FractureContext, cache: &DomainSubsetCache, front: &Cra
                 let p0 = ctx.node_coords(n0)?;
                 let p1 = ctx.node_coords(n1)?;
                 let p2 = ctx.node_coords(n2)?;
-                let q0 = fem::frame::add(p0, cache.displacement(n0).unwrap_or([0.0; 3]));
-                let q1 = fem::frame::add(p1, cache.displacement(n1).unwrap_or([0.0; 3]));
-                let q2 = fem::frame::add(p2, cache.displacement(n2).unwrap_or([0.0; 3]));
+                let q0 = fem::frame::add(p0, front_node_displacement(cache, n0)?);
+                let q1 = fem::frame::add(p1, front_node_displacement(cache, n1)?);
+                let q2 = fem::frame::add(p2, front_node_displacement(cache, n2)?);
 
                 for &(xi, w) in g4 {
                     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
@@ -326,6 +324,10 @@ pub fn compute_e33(ctx: &FractureContext, cache: &DomainSubsetCache, front: &Cra
         return Ok(0.0);
     }
     Ok((len_disp - len_undisp) / len_undisp)
+}
+
+fn front_node_displacement(cache: &DomainSubsetCache, node: u32) -> Result<[f64; 3]> {
+    cache.displacement(node).ok_or_else(|| FractureError::InvalidInput(format!("cache missing displacement for front node {node}")))
 }
 
 #[cfg(test)]

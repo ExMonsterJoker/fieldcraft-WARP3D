@@ -53,8 +53,8 @@ pub fn element_q_values(
         _ => n_nodes,
     };
 
-    for (qi, &nid) in q.iter_mut().zip(entry.nodes.iter()).take(corner_count) {
-        if ring_plan.peak_nodes.contains(&nid) {
+    for (qi, &node) in q.iter_mut().zip(entry.nodes.iter()).take(corner_count) {
+        if ring_plan.peak_nodes.contains(&node) {
             *qi = 1.0;
         }
     }
@@ -154,7 +154,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn quarter_point_edge_fraction_invariant_to_curved_offset() -> crate::Result<()> {
+    fn quarter_point_edge_fraction_invariant_to_curved_offset() -> crate::error::Result<()> {
         let mut ctx = FractureContext::default();
         // Hex20 displaced by X_1 = -50.0 (simulating curved-front offset from station origin).
         let dx = -50.0_f64;
