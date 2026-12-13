@@ -16,8 +16,8 @@ use fieldcraft_solver::{Limits, NonlinearOptions, StaticResult, solve_nonlinear_
 use fracture_engine::{
     AdvanceHint, CrackFrontSpec, CrackFunctionType, DEFAULT_ELASTIC_DOMAIN_RINGS, DEFAULT_EPFM_DOMAIN_RINGS, DomainConfig, DomainIntegralResult,
     FieldCraftContext, FractureError, FractureStepResult, FrontOrder, FrontQOrder, InteractionOutcome, InteractionStressState, KinematicsMode,
-    MAX_RINGS_PER_DOMAIN, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, RingIntegral, StepMetadata, SymmetryPlane,
-    order_crack_front, resolve_crack_normal_and_symmetry,
+    MAX_RINGS_PER_DOMAIN, MechanicalOnlyReason, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, RingIntegral,
+    StepMetadata, SymmetryPlane, order_crack_front, resolve_crack_normal_and_symmetry,
 };
 
 use crate::{EngineError, Result, Session};
@@ -127,7 +127,7 @@ fn run_static_fracture(
     let static_result = solve_static(model, Some(&step.name), limits)?;
     let mut fracture: Vec<DomainIntegralResult> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let mut warned_inapplicable = false;
+    let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
 
     if let (Some(spec), Some(prep)) = (crack, prepared.as_mut()) {
         let halo = prep.domain.halo_elements();
@@ -193,7 +193,7 @@ fn run_nonlinear_fracture(
     let mut fracture: Vec<DomainIntegralResult> = Vec::new();
     let mut step1_is_elastic: Option<bool> = None;
     let mut warnings: Vec<String> = Vec::new();
-    let mut warned_inapplicable = false;
+    let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
     let mut observer_err: Option<EngineError> = None;
 
     let mut observer = |snap: &dyn GaussPointSnapshot| -> fieldcraft_solver::Result<()> {
@@ -735,7 +735,7 @@ fn map_step_result(
     stress_state: Option<InteractionStressState>,
     out: &mut Vec<DomainIntegralResult>,
     warnings: &mut Vec<String>,
-    warned_inapplicable: &mut bool,
+    warned_inapplicable: &mut BTreeSet<MechanicalOnlyReason>,
 ) {
     let total_len = prep.domain.front().total_length;
     let e_pstrain = prep.young / (1.0 - prep.poisson * prep.poisson);
@@ -774,14 +774,36 @@ fn map_step_result(
         let ring_spread = st.ring_spread_pct.map(|pct| pct / 100.0).unwrap_or_else(|| (j_max - j_min).abs() / st.j_mean.abs().max(MIN_J_DENOM));
 
         let (k_i_mean, k_ii_mean, k_iii_mean, t_11_mean, t_33_mean, int_state) = match &st.interaction {
-            InteractionOutcome::Computed(ir) => (Some(ir.k_i), Some(ir.k_ii), Some(ir.k_iii), Some(ir.t_11), Some(ir.t_33), stress_state),
+            InteractionOutcome::Computed(ir) => {
+                if let Some(rel_err) = ir.energy_consistency_rel_err {
+                    log::info!(
+                        "native_fracture step={} station={} energy_consistency_rel_err={rel_err:.3e}",
+                        step_res.increment,
+                        st.station_index + 1,
+                    );
+                }
+                for ring in &ir.rings {
+                    log::debug!(
+                        "native_fracture step={} station={} ring={} i_mech={:?} i_therm={:?} i_init={:?} i_face={:?}",
+                        step_res.increment,
+                        st.station_index + 1,
+                        ring.ring,
+                        ring.i_mech,
+                        ring.i_therm,
+                        ring.i_init,
+                        ring.i_face,
+                    );
+                }
+                (Some(ir.k_i), Some(ir.k_ii), Some(ir.k_iii), Some(ir.t_11), Some(ir.t_33), stress_state)
+            }
             InteractionOutcome::Inapplicable(diag) => {
-                if !*warned_inapplicable {
-                    *warned_inapplicable = true;
-                    warnings.push(format!(
-                        "interaction integral skipped at step {}: non-mechanical fields active (max_peeq={:.3e})",
-                        step_res.increment, diag.max_plastic_strain
-                    ));
+                for reason in diag.blocking_reasons() {
+                    if warned_inapplicable.insert(reason) {
+                        warnings.push(format!(
+                            "interaction integral skipped at step {}: {reason} (max_peeq={:.3e})",
+                            step_res.increment, diag.max_plastic_strain
+                        ));
+                    }
                 }
                 (None, None, None, None, None, None)
             }
@@ -892,7 +914,15 @@ fn resolve_symmetry_plane(crack_plane_sym: bool, front_normal_sym: bool) -> Symm
 }
 
 fn fracture_to_engine(err: FractureError) -> EngineError {
-    EngineError::Params(format!("native fracture: {err}"))
+    match err {
+        FractureError::ModelError(err) => EngineError::Model(err),
+        FractureError::SnapshotError(err) => EngineError::Internal { command: "native_fracture".into(), message: format!("snapshot error: {err}") },
+        FractureError::RulePointCountMismatch { elem_label, expected, actual } => EngineError::Internal {
+            command: "native_fracture".into(),
+            message: format!("Gauss-point count mismatch on element {elem_label}: expected {expected}, got {actual}"),
+        },
+        other => EngineError::Params(format!("native fracture: {other}")),
+    }
 }
 
 #[cfg(test)]
@@ -1116,5 +1146,143 @@ mod tests {
         session.model.set_element(1, ElementKind::Wedge6, vec![1, 2, 3, 5, 6, 7]).unwrap();
         assert!(!native_fracture_eligible(&session, Some("Mech")));
         assert!(!native_fracture_eligible(&session, None));
+    }
+
+    #[test]
+    fn fracture_to_engine_partitions_model_internal_and_params_errors() {
+        let cancelled = fracture_to_engine(FractureError::ModelError(fieldcraft_model::Error::Cancelled));
+        assert!(matches!(cancelled, EngineError::Model(fieldcraft_model::Error::Cancelled)));
+        assert!(cancelled.is_cancelled());
+
+        let snap_err = fracture_to_engine(FractureError::SnapshotError(fieldcraft_fem::Error::Singular("singular".into())));
+        assert!(matches!(snap_err, EngineError::Internal { ref command, .. } if command == "native_fracture"));
+
+        let rule_err = fracture_to_engine(FractureError::RulePointCountMismatch { elem_label: 7, expected: 8, actual: 27 });
+        assert!(matches!(rule_err, EngineError::Internal { ref command, .. } if command == "native_fracture"));
+
+        let param_err = fracture_to_engine(FractureError::InvalidInput("bad front".into()));
+        assert!(matches!(param_err, EngineError::Params(_)));
+    }
+
+    #[test]
+    fn finite_strain_follower_pressure_marks_interaction_inapplicable() {
+        use fieldcraft_model::ElementFace;
+
+        // Six-Hex8 block split along y = 0 for x < 0.5 (crack front along x = 0.5, 3 rings in x).
+        let mut session = Session::default();
+        let coords = [
+            (1, [0.5, -0.5, 0.0]),
+            (2, [1.0, -0.5, 0.0]),
+            (3, [1.0, 0.0, 0.0]),
+            (4, [0.5, 0.0, 0.0]),
+            (5, [0.5, -0.5, 1.0]),
+            (6, [1.0, -0.5, 1.0]),
+            (7, [1.0, 0.0, 1.0]),
+            (8, [0.5, 0.0, 1.0]),
+            (9, [1.0, 0.5, 0.0]),
+            (10, [0.5, 0.5, 0.0]),
+            (11, [1.0, 0.5, 1.0]),
+            (12, [0.5, 0.5, 1.0]),
+            (13, [0.0, -0.5, 0.0]),
+            (14, [0.0, 0.0, 0.0]),
+            (15, [0.0, -0.5, 1.0]),
+            (16, [0.0, 0.0, 1.0]),
+            (17, [0.0, 0.0, 0.0]),
+            (18, [0.0, 0.5, 0.0]),
+            (19, [0.0, 0.0, 1.0]),
+            (20, [0.0, 0.5, 1.0]),
+            // Far-right layer (x = 1.5) for Ring 3 halo
+            (21, [1.5, -0.5, 0.0]),
+            (22, [1.5, 0.0, 0.0]),
+            (23, [1.5, 0.5, 0.0]),
+            (24, [1.5, -0.5, 1.0]),
+            (25, [1.5, 0.0, 1.0]),
+            (26, [1.5, 0.5, 1.0]),
+        ];
+        for (id, xyz) in coords {
+            session.model.set_node(id, xyz).unwrap();
+        }
+        session.model.set_element(1, ElementKind::Hex8, vec![13, 1, 4, 14, 15, 5, 8, 16]).unwrap();
+        session.model.set_element(2, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        session.model.set_element(3, ElementKind::Hex8, vec![17, 4, 10, 18, 19, 8, 12, 20]).unwrap();
+        session.model.set_element(4, ElementKind::Hex8, vec![4, 3, 9, 10, 8, 7, 11, 12]).unwrap();
+        session.model.set_element(5, ElementKind::Hex8, vec![2, 21, 22, 3, 6, 24, 25, 7]).unwrap();
+        session.model.set_element(6, ElementKind::Hex8, vec![3, 22, 23, 9, 7, 25, 26, 11]).unwrap();
+
+        let mut crack_faces = Vec::new();
+        for eid in [1_u32, 3_u32] {
+            let elem = session.model.element(eid).unwrap();
+            for (fi, f) in ElementKind::Hex8.faces().iter().enumerate() {
+                let on_crack_plane = f.iter().all(|&li| session.model.node(elem.nodes[li]).unwrap().xyz[1].abs() < 1e-12);
+                if on_crack_plane {
+                    crack_faces.push(ElementFace { element: eid, face: (fi + 1) as u8 });
+                }
+            }
+        }
+        assert_eq!(crack_faces.len(), 2);
+
+        session.model.add_set("all", Set { elements: vec![1, 2, 3, 4, 5, 6], ..Set::default() }).unwrap();
+        session.model.add_set("front", Set { nodes: vec![4, 8], ..Set::default() }).unwrap();
+        session.model.add_set("fix_right", Set { nodes: vec![21, 22, 23, 24, 25, 26], ..Set::default() }).unwrap();
+        session.model.add_set("crack_faces", Set { faces: crack_faces, ..Set::default() }).unwrap();
+
+        session
+            .model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 2.0e11, poisson: 0.3 }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        session
+            .model
+            .add_section(
+                "solid",
+                fieldcraft_model::Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+
+        session.model.add_boundary_condition("fix_r", BoundaryCondition::Fixed { target: Target::Set("fix_right".into()) }).unwrap();
+        session.model.add_load("cf_p", Load::Pressure { set: "crack_faces".into(), magnitude: 1.0e7 }).unwrap();
+
+        let mut step = Step::new(
+            "NL",
+            Procedure::NonlinearStatic(NonlinearStatic { nonlinear_geometry: true, initial_increment: 1.0, max_increments: 1, ..Default::default() }),
+        );
+        step.boundary_conditions.insert("fix_r".into());
+        step.loads.insert("cf_p".into());
+        session.model.add_step(step, None).unwrap();
+
+        let crack = CrackFrontSpec {
+            set: "front".into(),
+            normal: Some([0.0, 1.0, 0.0]),
+            symmetric: None,
+            rings: Some(2),
+            ring_start: None,
+            interaction_integral: Some(true),
+            interaction_stress_state: None,
+            function_type: CrackFunctionType::Pointwise,
+            every_step: None,
+            increment_interval: None,
+        };
+        let sol = run_native_fracture(&session.model, "NL", Some(&crack), None, &Limits::default()).unwrap();
+        assert!(!sol.fracture.is_empty());
+        for d in &sol.fracture {
+            assert!(d.j_mean.is_finite() && d.j_mean > 0.0, "expected positive J under follower pressure, got {}", d.j_mean);
+            assert_eq!(d.k_i_mean, None, "FiniteStrain interaction integral must be Inapplicable");
+        }
+        assert!(
+            sol.warnings.iter().any(|w| w.contains("interaction integral skipped") && w.contains("finite_strain")),
+            "expected finite_strain inapplicable warning, got {:?}",
+            sol.warnings
+        );
     }
 }

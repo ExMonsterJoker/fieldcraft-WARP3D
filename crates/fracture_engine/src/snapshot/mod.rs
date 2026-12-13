@@ -8,6 +8,8 @@ pub mod fieldcraft;
 
 pub use analytical::AnalyticalSnapshot;
 pub use baseline::InitialStateBaseline;
-pub use context::{CrackFaceLoad, DomainSubsetCache, ElementEntry, FaceTractionField, FractureContext, LoadSchedule, TractionSpec};
+pub use context::{
+    CrackFaceLoad, DomainSubsetCache, ElementEntry, FaceLoadKinematics, FaceTractionField, FractureContext, LoadSchedule, TractionSpec,
+};
 pub(crate) use fieldcraft::quad_face_shape;
 pub use fieldcraft::{CrackFaceTractionSet, FieldCraftContext, apply_consistent_face_tractions};

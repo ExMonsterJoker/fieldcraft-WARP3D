@@ -6,9 +6,9 @@ use fem::frame::{Axes, cross, dot, sub, to_local, unit};
 use fem::rotation::{Mat3, mul, rotate, rotate_strain, tensor, transpose};
 use serde::{Deserialize, Serialize};
 
+use crate::error::{FractureError, Result};
 use crate::frame::front::{CrackFront, FrontOrder};
 use crate::snapshot::context::FractureContext;
-use crate::{FractureError, Result};
 
 /// Hint disambiguating the crack-advance direction `+X_1` in the crack plane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

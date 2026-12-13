@@ -6,7 +6,7 @@ use fem::shape::{hex8, hex20};
 use fem::snapshot::{GaussPointData, GaussPointSnapshot};
 use model::ElementKind;
 
-use crate::Result;
+use crate::error::Result;
 use crate::snapshot::context::FractureContext;
 
 /// In-memory [`GaussPointSnapshot`] implementation for analytical code verification (`BM-01a`).
@@ -62,7 +62,7 @@ impl AnalyticalSnapshot {
                     ElementKind::Hex8 => hex8(pt.xi),
                     ElementKind::Hex20 => hex20(pt.xi),
                     other => {
-                        return Err(crate::FractureError::InvalidInput(format!(
+                        return Err(crate::error::FractureError::InvalidInput(format!(
                             "unsupported element kind {other:?} in AnalyticalSnapshot::from_fields"
                         )));
                     }

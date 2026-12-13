@@ -7,5 +7,5 @@ pub mod polar;
 
 pub use aux_fields::{ALL_AUX_MODES, AuxFieldPoint, AuxMode, eval_aux_field};
 pub use face_i::{evaluate_interaction_face_bar, reorder_face_nodes_l603};
-pub use m_integral::evaluate_interaction_bar;
+pub use m_integral::{InteractionBarTerms, evaluate_interaction_bar};
 pub use polar::{PolarPoint, polar_coords};

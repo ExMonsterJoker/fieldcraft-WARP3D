@@ -9,9 +9,9 @@ use fem::shape::{hex8, hex20};
 use fem::snapshot::{GaussPointData, GaussPointSnapshot};
 use fracture_engine::domain::{eval_element_scalar_dx1, eval_element_voigt6_dx1, extrapolate_scalar_halo, extrapolate_voigt6_halo};
 use fracture_engine::{
-    AdvanceHint, AnalyticalSnapshot, CrackFaceLoad, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, ElementEntry, FractureContext, FractureError,
-    FrontOrder, InteractionOutcome, KinematicsMode, LoadSchedule, LocalTriad, PlaneConstraint, PreparedDomain, QProfile, ResidualFormulation,
-    StepMetadata, SymmetryPlane, TractionSpec,
+    AdvanceHint, AnalyticalSnapshot, CrackFaceLoad, CurvatureMode, DEFAULT_BOX_TOL_RELAT, DomainConfig, ElementEntry, FaceLoadKinematics,
+    FractureContext, FractureError, FrontOrder, InteractionOutcome, KinematicsMode, LoadSchedule, LocalTriad, PlaneConstraint, PreparedDomain,
+    QProfile, ResidualFormulation, StepMetadata, SymmetryPlane, TractionSpec,
 };
 use model::ElementKind;
 
@@ -850,6 +850,7 @@ fn bm01a_face_traction_j_face_i_face_and_guards() {
                     face_idx: fi,
                     traction: TractionSpec::UniformPressure(10.0),
                     schedule: LoadSchedule::GlobalLoadFactor,
+                    kinematics: FaceLoadKinematics::ReferenceDead,
                 });
             }
         }
@@ -900,13 +901,13 @@ fn bm01a_face_traction_j_face_i_face_and_guards() {
         Err(FractureError::UnsupportedTangentialTractionInTStress { .. })
     ));
 
-    // CombinedFaceTractionAndThermal guard
+    // Combined small-strain crack-face traction and thermal strain is supported (6a6844b).
     let mut snap_th = snap;
     let first_cf_el = fix.ctx.crack_faces[0].elem_label;
     let mut pts = snap_th.element_gauss_points(first_cf_el).unwrap();
     pts[0].eps_thermal[0] = 1.0e-5;
     snap_th.insert_element(first_cf_el, pts);
-    assert!(matches!(dom.evaluate_j(&snap_th, StepMetadata { step_index: 0 }), Err(FractureError::CombinedFaceTractionAndThermal { .. })));
+    assert!(dom.evaluate_j(&snap_th, StepMetadata { step_index: 0 }).is_ok());
 }
 
 #[test]

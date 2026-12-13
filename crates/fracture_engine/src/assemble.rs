@@ -1,9 +1,14 @@
 //! Ring summation, symmetry scaling, `A_q` normalization, and mode decomposition (`dicmj.f`).
 
+use std::collections::BTreeMap;
+
 use crate::domain::SmallStrainVolumeJBar;
-use crate::frame::front::SymmetryPlane;
+use crate::error::Result;
+use crate::frame::front::{CrackFront, FrontOrder, SymmetryPlane};
 use crate::frame::triad::LocalTriad;
+use crate::interaction::InteractionBarTerms;
 use crate::result::{InteractionOutcome, InteractionRingTerms, InteractionStationResult, PlaneConstraint, RingJTerms, StationResult};
+use crate::snapshot::context::FractureContext;
 
 /// Symmetry multiplier applied to domain `J` (`dicmj.f` / `DOC-01`).
 ///
@@ -85,11 +90,93 @@ pub fn assemble_station_j(
     }
 }
 
+/// Compute front-averaged eigenstrain `(eps_star_11, eps_star_33)` in `triad`
+/// along `active_segments` (matching `compute_e33`'s quadrature rule).
+pub fn compute_front_eigenstrain(
+    ctx: &FractureContext,
+    front: &CrackFront,
+    active_segments: &[usize],
+    triad: &LocalTriad,
+    nodal_eps_thermal: Option<&BTreeMap<u32, [f64; 6]>>,
+    nodal_eps_initial: Option<&BTreeMap<u32, [f64; 6]>>,
+) -> Result<(f64, f64)> {
+    if active_segments.is_empty() || (nodal_eps_thermal.is_none() && nodal_eps_initial.is_none()) {
+        return Ok((0.0, 0.0));
+    }
+
+    let node_eps_star = |n: u32| -> [f64; 6] {
+        let th = nodal_eps_thermal.and_then(|m| m.get(&n)).copied().unwrap_or([0.0; 6]);
+        let init = nodal_eps_initial.and_then(|m| m.get(&n)).copied().unwrap_or([0.0; 6]);
+        [0, 1, 2, 3, 4, 5].map(|c| th[c] + init[c])
+    };
+
+    let mut total_len = 0.0_f64;
+    let mut weighted_voigt = [0.0_f64; 6];
+
+    match front.front_order {
+        FrontOrder::Linear => {
+            for &seg in active_segments {
+                let idx = front.segment_node_indices(seg);
+                let n0 = front.front_nodes[idx[0]];
+                let n1 = front.front_nodes[idx[1]];
+                let p0 = ctx.node_coords(n0)?;
+                let p1 = ctx.node_coords(n1)?;
+                let seg_len = fem::frame::norm(fem::frame::sub(p1, p0));
+                let e0 = node_eps_star(n0);
+                let e1 = node_eps_star(n1);
+                total_len += seg_len;
+                for c in 0..6 {
+                    weighted_voigt[c] += seg_len * 0.5 * (e0[c] + e1[c]);
+                }
+            }
+        }
+        FrontOrder::Quadratic => {
+            let g4 = fem::quadrature::gauss_legendre(4);
+            for &seg in active_segments {
+                let idx = front.segment_node_indices(seg);
+                let n0 = front.front_nodes[idx[0]];
+                let n1 = front.front_nodes[idx[1]];
+                let n2 = front.front_nodes[idx[2]];
+                let p0 = ctx.node_coords(n0)?;
+                let p1 = ctx.node_coords(n1)?;
+                let p2 = ctx.node_coords(n2)?;
+                let e0 = node_eps_star(n0);
+                let e1 = node_eps_star(n1);
+                let e2 = node_eps_star(n2);
+
+                for &(xi, w) in g4 {
+                    let sf = [0.5 * xi * (xi - 1.0), 1.0 - xi * xi, 0.5 * xi * (xi + 1.0)];
+                    let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
+                    let dp = [0, 1, 2].map(|c| dsf[0] * p0[c] + dsf[1] * p1[c] + dsf[2] * p2[c]);
+                    let ds = fem::frame::norm(dp) * w;
+                    total_len += ds;
+                    for c in 0..6 {
+                        weighted_voigt[c] += ds * (sf[0] * e0[c] + sf[1] * e1[c] + sf[2] * e2[c]);
+                    }
+                }
+            }
+        }
+    }
+
+    if total_len <= 1e-30 {
+        return Ok((0.0, 0.0));
+    }
+
+    for v in &mut weighted_voigt {
+        *v /= total_len;
+    }
+    weighted_voigt[3] *= 0.5;
+    weighted_voigt[4] *= 0.5;
+    weighted_voigt[5] *= 0.5;
+    let loc = triad.mat3_to_local(&fem::rotation::tensor(&weighted_voigt));
+    Ok((loc[0][0], loc[2][2]))
+}
+
 /// Assemble an [`InteractionStationResult`] from per-ring unnormalized `i_bars`.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_station_interaction(
     ring_numbers: &[usize],
-    i_bars: &[[f64; 4]],
+    i_bars: &[InteractionBarTerms],
     a_qs: &[f64],
     sym_factor: f64,
     symmetry: SymmetryPlane,
@@ -97,6 +184,7 @@ pub fn assemble_station_interaction(
     poisson: f64,
     plane_constraint: PlaneConstraint,
     e33: f64,
+    front_eigenstrain: (f64, f64),
     summary_ring_range: (usize, usize),
     j_mean_opt: Option<f64>,
 ) -> InteractionStationResult {
@@ -112,17 +200,25 @@ pub fn assemble_station_interaction(
     let mut sum_t33 = 0.0_f64;
     let mut count = 0_usize;
 
-    for ((&ring, i_bar), &a_q) in ring_numbers.iter().zip(i_bars).zip(a_qs) {
-        let i_norm = [0, 1, 2, 3].map(|m| sym_factor * i_bar[m] / a_q);
+    for ((&ring, bar), &a_q) in ring_numbers.iter().zip(i_bars).zip(a_qs) {
+        let scale = |arr: [f64; 4]| [0, 1, 2, 3].map(|m| sym_factor * arr[m] / a_q);
+        let i_mech_norm = scale(bar.i_mech_bar);
+        let i_therm_norm = scale(bar.i_therm_bar);
+        let i_init_norm = scale(bar.i_init_bar);
+        let i_face_norm = scale(bar.i_face_bar);
+        let i_norm = [0, 1, 2, 3].map(|m| i_mech_norm[m] + i_therm_norm[m] + i_init_norm[m] + i_face_norm[m]);
+
         let k_i = 0.5 * e_eff * i_norm[0];
         let (k_ii, k_iii) = if is_crack_plane_sym { (0.0, 0.0) } else { (0.5 * e_eff * i_norm[1], mu * i_norm[2]) };
+        let eps_11_el = i_norm[3] - front_eigenstrain.0;
+        let eps_33_el = e33 - front_eigenstrain.1;
         let (t_11, t_33) = match plane_constraint {
             PlaneConstraint::PlaneStrain => {
-                let t11 = (young / (1.0 - poisson * poisson)) * (i_norm[3] + poisson * e33);
-                let t33 = young * e33 + poisson * t11;
+                let t11 = (young / (1.0 - poisson * poisson)) * (eps_11_el + poisson * eps_33_el);
+                let t33 = young * eps_33_el + poisson * t11;
                 (t11, t33)
             }
-            PlaneConstraint::PlaneStress => (young * i_norm[3], 0.0),
+            PlaneConstraint::PlaneStress => (young * eps_11_el, 0.0),
         };
 
         if ring >= summary_ring_range.0 && ring <= summary_ring_range.1 {
@@ -134,7 +230,19 @@ pub fn assemble_station_interaction(
             count += 1;
         }
 
-        rings.push(InteractionRingTerms { ring, k_i, k_ii, k_iii, t_11, t_33 });
+        let has_extra_sources = bar.i_therm_bar != [0.0; 4] || bar.i_init_bar != [0.0; 4] || bar.i_face_bar != [0.0; 4];
+        rings.push(InteractionRingTerms {
+            ring,
+            k_i,
+            k_ii,
+            k_iii,
+            t_11,
+            t_33,
+            i_mech: has_extra_sources.then_some(i_mech_norm),
+            i_therm: has_extra_sources.then_some(i_therm_norm),
+            i_init: has_extra_sources.then_some(i_init_norm),
+            i_face: has_extra_sources.then_some(i_face_norm),
+        });
     }
 
     let denom = if count == 0 { 1.0 } else { count as f64 };

@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{FractureError, Result};
 use crate::snapshot::context::FractureContext;
-use crate::{FractureError, Result};
 
 /// Default relative box tolerance for coincident crack-tip node clustering (`indom.f:1193`).
 pub const DEFAULT_BOX_TOL_RELAT: f64 = 3.0e-4;
@@ -54,77 +54,12 @@ impl CrackFront {
         symmetry: SymmetryPlane,
         box_tol_relat: f64,
     ) -> Result<Self> {
-        if closed_loop && front_nodes.len() > 1 && front_nodes.first() == front_nodes.last() {
-            front_nodes.pop();
-        }
-
-        if matches!(symmetry, SymmetryPlane::FrontNormalX3 | SymmetryPlane::QuarterX2X3) && closed_loop {
-            return Err(FractureError::DegenerateFront(
-                "closed-loop crack front cannot be combined with FrontNormalX3 or QuarterX2X3 symmetry".to_string(),
-            ));
-        }
-
-        let n = front_nodes.len();
-        match (front_order, closed_loop) {
-            (FrontOrder::Linear, false) if n < 2 => {
-                return Err(FractureError::DegenerateFront(format!("open linear crack front requires at least 2 nodes, got {n}")));
-            }
-            (FrontOrder::Linear, true) if n < 3 => {
-                return Err(FractureError::DegenerateFront(format!("closed linear crack front requires at least 3 nodes, got {n}")));
-            }
-            (FrontOrder::Quadratic, false) if n < 3 || n.is_multiple_of(2) => {
-                return Err(FractureError::DegenerateFront(format!("open quadratic crack front requires an odd node count >= 3, got {n}")));
-            }
-            (FrontOrder::Quadratic, true) if n < 4 || !n.is_multiple_of(2) => {
-                return Err(FractureError::DegenerateFront(format!("closed quadratic crack front requires an even node count >= 4, got {n}")));
-            }
-            _ => {}
-        }
-
-        let mut coords = Vec::with_capacity(n);
-        for &node in &front_nodes {
-            coords.push(ctx.node_coords(node)?);
-        }
-
-        for i in 0..n {
-            let next = (i + 1) % n;
-            if !closed_loop && next == 0 {
-                continue;
-            }
-            let d = dist3(coords[i], coords[next]);
-            if d <= 1e-12 {
-                return Err(FractureError::DegenerateFront(format!(
-                    "consecutive crack-front nodes {} and {} are coincident (dist={d:.3e})",
-                    front_nodes[i], front_nodes[next]
-                )));
-            }
-        }
-
-        // Coincident tip clustering (distup.f:113-201).
-        let ref_dist = dist3(coords[0], coords[1]);
-        let tol_rel = if box_tol_relat > 0.0 { box_tol_relat } else { DEFAULT_BOX_TOL_RELAT };
-        let box_tol = tol_rel * ref_dist;
-
-        let mut coincident_nodes = Vec::with_capacity(n);
-        let mut all_front_nodes = BTreeSet::new();
-        for (idx, &fnode) in front_nodes.iter().enumerate() {
-            let [x0, y0, z0] = coords[idx];
-            let mut cluster = vec![fnode];
-            for (&snode, &[x, y, z]) in &ctx.nodes {
-                if snode == fnode {
-                    continue;
-                }
-                if (x - x0).abs() <= box_tol && (y - y0).abs() <= box_tol && (z - z0).abs() <= box_tol {
-                    cluster.push(snode);
-                }
-            }
-            cluster.sort_unstable();
-            cluster.dedup();
-            for &s in &cluster {
-                all_front_nodes.insert(s);
-            }
-            coincident_nodes.push(cluster);
-        }
+        normalize_closed_loop_front(&mut front_nodes, closed_loop);
+        validate_closed_loop_symmetry(symmetry, closed_loop)?;
+        let _n = validate_front_node_count(&front_nodes, closed_loop, front_order)?;
+        let coords = collect_front_coords(ctx, &front_nodes)?;
+        validate_no_coincident_consecutive(&front_nodes, &coords, closed_loop)?;
+        let (coincident_nodes, all_front_nodes) = cluster_coincident_tips(ctx, &front_nodes, &coords, box_tol_relat);
 
         let mut front = Self { front_nodes, closed_loop, front_order, coincident_nodes, all_front_nodes, arc_lengths: Vec::new(), total_length: 0.0 };
 
@@ -132,22 +67,7 @@ impl CrackFront {
         front.arc_lengths = arc_lengths;
         front.total_length = total_length;
 
-        if matches!(symmetry, SymmetryPlane::CrackPlaneX2 | SymmetryPlane::QuarterX2X3) {
-            let n_norm =
-                fem::frame::unit(crack_plane_normal).ok_or_else(|| FractureError::InvalidInput("crack_plane_normal must be non-zero".to_string()))?;
-            let ref_pt = coords[0];
-            let plane_tol = 1e-4 * total_length.max(1.0);
-            for (idx, &pt) in coords.iter().enumerate() {
-                let d = [pt[0] - ref_pt[0], pt[1] - ref_pt[1], pt[2] - ref_pt[2]];
-                let off_plane = fem::frame::dot(d, n_norm).abs();
-                if off_plane > plane_tol {
-                    return Err(FractureError::DegenerateFront(format!(
-                        "front node {} lies {off_plane:.3e} off the crack symmetry plane (tol={plane_tol:.3e})",
-                        front.front_nodes[idx]
-                    )));
-                }
-            }
-        }
+        validate_crack_plane_symmetry(symmetry, crack_plane_normal, &coords, &front.front_nodes, total_length)?;
 
         Ok(front)
     }
@@ -237,18 +157,12 @@ fn compute_arc_lengths(ctx: &FractureContext, front: &CrackFront) -> Result<(Vec
                 let p1 = ctx.node_coords(front.front_nodes[idx[1]])?;
                 let p2 = ctx.node_coords(front.front_nodes[idx[2]])?;
                 let mut seg_len = 0.0_f64;
-                let mut half_len = 0.0_f64;
                 for &(xi, w) in g3 {
                     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
                     let dx = [0, 1, 2].map(|c| dsf[0] * p0[c] + dsf[1] * p1[c] + dsf[2] * p2[c]);
                     let dl = fem::frame::norm(dx);
                     seg_len += dl * w;
-                    if xi <= 0.0 {
-                        // Approximate midpoint arc length on [-1, 0]
-                        half_len += dl * w * 0.5;
-                    }
                 }
-                let _ = half_len;
                 s[idx[1]] = total + 0.5 * seg_len;
                 total += seg_len;
                 if idx[2] != 0 {
@@ -259,6 +173,124 @@ fn compute_arc_lengths(ctx: &FractureContext, front: &CrackFront) -> Result<(Vec
     }
 
     Ok((s, total))
+}
+
+fn normalize_closed_loop_front(front_nodes: &mut Vec<u32>, closed_loop: bool) {
+    if closed_loop && front_nodes.len() > 1 && front_nodes.first() == front_nodes.last() {
+        front_nodes.pop();
+    }
+}
+
+fn validate_closed_loop_symmetry(symmetry: SymmetryPlane, closed_loop: bool) -> Result<()> {
+    if matches!(symmetry, SymmetryPlane::FrontNormalX3 | SymmetryPlane::QuarterX2X3) && closed_loop {
+        return Err(FractureError::DegenerateFront(
+            "closed-loop crack front cannot be combined with FrontNormalX3 or QuarterX2X3 symmetry".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_front_node_count(front_nodes: &[u32], closed_loop: bool, front_order: FrontOrder) -> Result<usize> {
+    let n = front_nodes.len();
+    match (front_order, closed_loop) {
+        (FrontOrder::Linear, false) if n < 2 => {
+            return Err(FractureError::DegenerateFront(format!("open linear crack front requires at least 2 nodes, got {n}")));
+        }
+        (FrontOrder::Linear, true) if n < 3 => {
+            return Err(FractureError::DegenerateFront(format!("closed linear crack front requires at least 3 nodes, got {n}")));
+        }
+        (FrontOrder::Quadratic, false) if n < 3 || n.is_multiple_of(2) => {
+            return Err(FractureError::DegenerateFront(format!("open quadratic crack front requires an odd node count >= 3, got {n}")));
+        }
+        (FrontOrder::Quadratic, true) if n < 4 || !n.is_multiple_of(2) => {
+            return Err(FractureError::DegenerateFront(format!("closed quadratic crack front requires an even node count >= 4, got {n}")));
+        }
+        _ => {}
+    }
+    Ok(n)
+}
+
+fn collect_front_coords(ctx: &FractureContext, front_nodes: &[u32]) -> Result<Vec<[f64; 3]>> {
+    let mut coords = Vec::with_capacity(front_nodes.len());
+    for &node in front_nodes {
+        coords.push(ctx.node_coords(node)?);
+    }
+    Ok(coords)
+}
+
+fn validate_no_coincident_consecutive(front_nodes: &[u32], coords: &[[f64; 3]], closed_loop: bool) -> Result<()> {
+    let n = front_nodes.len();
+    for i in 0..n {
+        let next = (i + 1) % n;
+        if !closed_loop && next == 0 {
+            continue;
+        }
+        let d = dist3(coords[i], coords[next]);
+        if d <= 1e-12 {
+            return Err(FractureError::DegenerateFront(format!(
+                "consecutive crack-front nodes {} and {} are coincident (dist={d:.3e})",
+                front_nodes[i], front_nodes[next]
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn cluster_coincident_tips(ctx: &FractureContext, front_nodes: &[u32], coords: &[[f64; 3]], box_tol_relat: f64) -> (Vec<Vec<u32>>, BTreeSet<u32>) {
+    // Coincident tip clustering (distup.f:113-201).
+    let n = front_nodes.len();
+    let ref_dist = dist3(coords[0], coords[1]);
+    let tol_rel = if box_tol_relat > 0.0 { box_tol_relat } else { DEFAULT_BOX_TOL_RELAT };
+    let box_tol = tol_rel * ref_dist;
+
+    let mut coincident_nodes = Vec::with_capacity(n);
+    let mut all_front_nodes = BTreeSet::new();
+    for (idx, &fnode) in front_nodes.iter().enumerate() {
+        let [x0, y0, z0] = coords[idx];
+        let mut cluster = vec![fnode];
+        for (&snode, &[x, y, z]) in &ctx.nodes {
+            if snode == fnode {
+                continue;
+            }
+            if (x - x0).abs() <= box_tol && (y - y0).abs() <= box_tol && (z - z0).abs() <= box_tol {
+                cluster.push(snode);
+            }
+        }
+        cluster.sort_unstable();
+        cluster.dedup();
+        for &s in &cluster {
+            all_front_nodes.insert(s);
+        }
+        coincident_nodes.push(cluster);
+    }
+    (coincident_nodes, all_front_nodes)
+}
+
+fn validate_crack_plane_symmetry(
+    symmetry: SymmetryPlane,
+    crack_plane_normal: [f64; 3],
+    coords: &[[f64; 3]],
+    front_nodes: &[u32],
+    total_length: f64,
+) -> Result<()> {
+    if !matches!(symmetry, SymmetryPlane::CrackPlaneX2 | SymmetryPlane::QuarterX2X3) {
+        return Ok(());
+    }
+    let n_norm =
+        fem::frame::unit(crack_plane_normal).ok_or_else(|| FractureError::InvalidInput("crack_plane_normal must be non-zero".to_string()))?;
+    let ref_pt = coords[0];
+    let plane_tol = 1e-4 * total_length.max(1.0);
+    for (idx, &pt) in coords.iter().enumerate() {
+        let d = [pt[0] - ref_pt[0], pt[1] - ref_pt[1], pt[2] - ref_pt[2]];
+        let off_plane = fem::frame::dot(d, n_norm).abs();
+        if off_plane > plane_tol {
+            return Err(FractureError::DegenerateFront(format!(
+                "front node {} lies {off_plane:.3e} off the crack symmetry plane (tol={plane_tol:.3e})",
+                front_nodes[idx]
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

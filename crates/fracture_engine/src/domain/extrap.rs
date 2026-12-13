@@ -8,9 +8,9 @@ use fem::quadrature::Rule;
 use fem::shape::{hex8, hex20};
 use model::ElementKind;
 
+use crate::error::{FractureError, Result};
 use crate::frame::triad::LocalTriad;
 use crate::snapshot::context::{DomainSubsetCache, FractureContext};
-use crate::{FractureError, Result};
 
 static HEX8_EXTRAP: OnceLock<[[f64; 8]; 8]> = OnceLock::new();
 static HEX20_LS_EXTRAP: OnceLock<[[f64; 27]; 20]> = OnceLock::new();
@@ -153,8 +153,8 @@ pub fn extrapolate_voigt6_halo(
         }
         for (&node_label, val) in entry.nodes.iter().zip(nodal) {
             let slot = accum.entry(node_label).or_insert(([0.0; 6], 0));
-            for (s, v) in slot.0.iter_mut().zip(val) {
-                *s += v;
+            for (dst, src) in slot.0.iter_mut().zip(val.iter()) {
+                *dst += *src;
             }
             slot.1 += 1;
         }
@@ -359,8 +359,8 @@ pub fn extrapolate_small_strain_halo(ctx: &FractureContext, cache: &DomainSubset
         }
         for (&node_label, val) in entry.nodes.iter().zip(nodal) {
             let slot = accum.entry(node_label).or_insert(([0.0; 6], 0));
-            for (s, v) in slot.0.iter_mut().zip(val) {
-                *s += v;
+            for (dst, src) in slot.0.iter_mut().zip(val.iter()) {
+                *dst += *src;
             }
             slot.1 += 1;
         }

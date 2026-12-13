@@ -1,8 +1,8 @@
 //! 1D virtual crack-front advance area `A_q = ∫ q(s) ds` (`difrar.f`).
 
+use crate::error::{FractureError, Result};
 use crate::frame::front::{CrackFront, FrontOrder};
 use crate::snapshot::context::FractureContext;
-use crate::{FractureError, Result};
 
 /// Integrate the virtual crack-front advance area `A_q = ∫ q(s) ds` along `front`.
 pub fn compute_front_q_area(ctx: &FractureContext, front: &CrackFront, front_q_values: &[f64]) -> Result<f64> {

@@ -7,15 +7,15 @@ use fem::quadrature::gauss_legendre;
 
 use crate::domain::q_field::{FrontQOrder, element_q_values};
 use crate::domain::rings::RingPlan;
+use crate::error::{FractureError, Result};
 use crate::frame::curvature::CurvatureFit;
 use crate::frame::front::CrackFront;
 use crate::frame::triad::LocalTriad;
 use crate::interaction::aux_fields::{ALL_AUX_MODES, eval_aux_field};
-use crate::interaction::polar::polar_coords;
+use crate::interaction::polar::{PolarPoint, polar_coords};
 use crate::result::PlaneConstraint;
-use crate::snapshot::context::{DomainSubsetCache, FractureContext};
+use crate::snapshot::context::{CrackFaceLoad, DomainSubsetCache, ElementEntry, FractureContext};
 use crate::snapshot::quad_face_shape;
-use crate::{FractureError, Result};
 
 /// Reorder face local node indices (`L603` / `di_reorder_nodes`) so the edge closest
 /// to the crack front lies on `eta = -1` (corners `0-1`), preserving face orientation.
@@ -98,19 +98,12 @@ pub fn evaluate_interaction_face_bar(
         };
         let entry =
             ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("ring plan references missing element {elem_label}")))?;
-
-        let n_nodes = entry.nodes.len();
-        let mut xyz_glob = Vec::with_capacity(n_nodes);
-        let mut xyz_local = Vec::with_capacity(n_nodes);
-        for &n in &entry.nodes {
-            let p_g = ctx.node_coords(n)?;
-            xyz_glob.push(p_g);
-            xyz_local.push(triad.point_to_local(p_g));
-        }
+        let (xyz_glob, xyz_local) = collect_face_element_coords(ctx, triad, entry)?;
 
         let is_ring1 = ring1_elements.contains(&elem_label);
         let q_elem = element_q_values(entry, &xyz_local, ring_plan, front, is_ring1, front_q_order);
 
+        let n_nodes = entry.nodes.len();
         let ave_x2 = xyz_local.iter().map(|p| p[1]).sum::<f64>() / (n_nodes as f64);
         let on_top_face = ave_x2 >= 0.0;
 
@@ -136,87 +129,22 @@ pub fn evaluate_interaction_face_bar(
             let is_front_face =
                 is_ring1 && front.all_front_nodes.contains(&entry.nodes[reordered[0]]) && front.all_front_nodes.contains(&entry.nodes[reordered[1]]);
 
-            let qp_face = if is_front_face && reordered.len() == 8 {
-                let d03 = norm(sub(xyz_local[reordered[3]], xyz_local[reordered[0]]));
-                let d07 = norm(sub(xyz_local[reordered[7]], xyz_local[reordered[0]]));
-                let d12 = norm(sub(xyz_local[reordered[2]], xyz_local[reordered[1]]));
-                let d15 = norm(sub(xyz_local[reordered[5]], xyz_local[reordered[1]]));
-                (d03 > 1e-15 && d07 / d03 < 0.4) || (d12 > 1e-15 && d15 / d12 < 0.4)
-            } else {
-                false
-            };
-
+            let qp_face = is_front_face && is_quarter_point_face(&xyz_local, &reordered);
             let apply_duffy = is_front_face && !qp_face;
             let face_xyz_g: Vec<[f64; 3]> = reordered.iter().map(|&li| xyz_glob[li]).collect();
             let face_xyz_l: Vec<[f64; 3]> = reordered.iter().map(|&li| xyz_local[li]).collect();
 
             for &(eta_g, w_eta) in g4 {
-                let (eta, duffy_jac) = if apply_duffy {
-                    let eta_shifted = (eta_g + 1.0) / sqrt_2;
-                    (eta_shifted * eta_shifted - 1.0, eta_shifted * sqrt_2)
-                } else {
-                    (eta_g, 1.0)
-                };
+                let (eta, duffy_jac) = duffy_eta(eta_g, apply_duffy, sqrt_2);
 
                 for &(xi, w_xi) in g4 {
-                    let (n_f, dxi_f, deta_f) = quad_face_shape(reordered.len(), xi, eta)?;
-
-                    let mut xyz_g = [0.0_f64; 3];
-                    let mut xyz_l = [0.0_f64; 3];
-                    let mut t_xi_g = [0.0_f64; 3];
-                    let mut t_eta_g = [0.0_f64; 3];
-                    let mut gp_q = 0.0_f64;
-                    for (i, ((&pg, &pl), (&ni, (&dxi_i, &deta_i)))) in
-                        face_xyz_g.iter().zip(&face_xyz_l).zip(n_f.iter().zip(dxi_f.iter().zip(&deta_f))).enumerate()
-                    {
-                        gp_q += ni * q_face[i];
-                        for k in 0..3 {
-                            xyz_g[k] += ni * pg[k];
-                            xyz_l[k] += ni * pl[k];
-                            t_xi_g[k] += dxi_i * pg[k];
-                            t_eta_g[k] += deta_i * pg[k];
-                        }
-                    }
-
-                    let cross_g = cross(t_xi_g, t_eta_g);
-                    let area_jac = norm(cross_g);
-                    if !area_jac.is_finite() || area_jac <= 0.0 {
-                        return Err(FractureError::InvalidInput(format!(
-                            "degenerate crack-face Jacobian on element {elem_label} face {}",
-                            cf.face_idx
-                        )));
-                    }
-                    let n_hat_g = cross_g.map(|c| c / area_jac);
-                    let n_hat_l = triad.vector_to_local(n_hat_g);
-                    if n_hat_l[1].abs() < 1.0e-6 || (ave_x2.abs() > 1.0e-12 && ave_x2 * n_hat_l[1] >= 0.0) {
-                        return Err(FractureError::InvalidInput(format!(
-                            "inverted or non-crack-plane outward normal {:?} on element {elem_label} face {}",
-                            n_hat_l, cf.face_idx
-                        )));
-                    }
-
-                    let t_g = cf.traction.evaluate_traction(xyz_g, n_hat_g).map(|c| c * scale);
-                    let t_l = triad.vector_to_local(t_g);
-                    let polar = polar_coords(xyz_l, curvature, front_local_segments)?;
-                    let (s_phi, c_phi) = polar.phi.sin_cos();
-                    let t_tilde = [c_phi * t_l[0] + s_phi * t_l[2], t_l[1], -s_phi * t_l[0] + c_phi * t_l[2]];
-                    let t_norm = norm(t_tilde);
-                    if gp_q.abs() > 1e-15 && t_tilde[0].abs() > 1.0e-12 * t_norm.max(1.0) {
-                        return Err(FractureError::UnsupportedTangentialTractionInTStress {
-                            elem_label: cf.elem_label,
-                            face_idx: cf.face_idx,
-                            tangential_norm: t_tilde[0].abs(),
-                        });
-                    }
-
+                    let gp = face_gp_interpolation_i(&face_xyz_g, &face_xyz_l, reordered.len(), xi, eta, &q_face)?;
+                    let (n_hat_g, area_jac) = face_outward_normal_i(triad, gp.t_xi_g, gp.t_eta_g, elem_label, cf.face_idx, ave_x2)?;
+                    let (t_tilde, polar) = traction_tilde(cf, triad, gp.xyz_g, gp.xyz_l, n_hat_g, scale, curvature, front_local_segments)?;
+                    validate_tangential_traction(cf, t_tilde, gp.gp_q)?;
                     let theta = if on_top_face { polar.theta.abs() } else { -polar.theta.abs() };
                     let d_area = area_jac * w_xi * w_eta * duffy_jac;
-
-                    for mode in ALL_AUX_MODES {
-                        let aux = eval_aux_field(mode, polar.r, theta, young, poisson, plane_constraint);
-                        let t_dot_du = t_tilde[0] * aux.du_dx1[0] + t_tilde[1] * aux.du_dx1[1] + t_tilde[2] * aux.du_dx1[2];
-                        i_face_bar[mode as usize] += -t_dot_du * gp_q * d_area;
-                    }
+                    accumulate_face_i_modes(&mut i_face_bar, t_tilde, polar.r, theta, young, poisson, plane_constraint, gp.gp_q, d_area);
                 }
             }
         }
@@ -225,12 +153,144 @@ pub fn evaluate_interaction_face_bar(
     Ok(i_face_bar)
 }
 
+fn collect_face_element_coords(ctx: &FractureContext, triad: &LocalTriad, entry: &ElementEntry) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>)> {
+    let n_nodes = entry.nodes.len();
+    let mut xyz_glob = Vec::with_capacity(n_nodes);
+    let mut xyz_local = Vec::with_capacity(n_nodes);
+    for &n in &entry.nodes {
+        let p_g = ctx.node_coords(n)?;
+        xyz_glob.push(p_g);
+        xyz_local.push(triad.point_to_local(p_g));
+    }
+    Ok((xyz_glob, xyz_local))
+}
+
+fn is_quarter_point_face(xyz_local: &[[f64; 3]], reordered: &[usize]) -> bool {
+    if reordered.len() != 8 {
+        return false;
+    }
+    let d03 = norm(sub(xyz_local[reordered[3]], xyz_local[reordered[0]]));
+    let d07 = norm(sub(xyz_local[reordered[7]], xyz_local[reordered[0]]));
+    let d12 = norm(sub(xyz_local[reordered[2]], xyz_local[reordered[1]]));
+    let d15 = norm(sub(xyz_local[reordered[5]], xyz_local[reordered[1]]));
+    (d03 > 1e-15 && d07 / d03 < 0.4) || (d12 > 1e-15 && d15 / d12 < 0.4)
+}
+
+fn duffy_eta(eta_g: f64, apply_duffy: bool, sqrt_2: f64) -> (f64, f64) {
+    if apply_duffy {
+        let eta_shifted = (eta_g + 1.0) / sqrt_2;
+        (eta_shifted * eta_shifted - 1.0, eta_shifted * sqrt_2)
+    } else {
+        (eta_g, 1.0)
+    }
+}
+
+struct FaceIGp {
+    xyz_g: [f64; 3],
+    xyz_l: [f64; 3],
+    t_xi_g: [f64; 3],
+    t_eta_g: [f64; 3],
+    gp_q: f64,
+}
+
+fn face_gp_interpolation_i(face_xyz_g: &[[f64; 3]], face_xyz_l: &[[f64; 3]], face_n: usize, xi: f64, eta: f64, q_face: &[f64]) -> Result<FaceIGp> {
+    let (n_f, dxi_f, deta_f) = quad_face_shape(face_n, xi, eta)?;
+    let mut xyz_g = [0.0_f64; 3];
+    let mut xyz_l = [0.0_f64; 3];
+    let mut t_xi_g = [0.0_f64; 3];
+    let mut t_eta_g = [0.0_f64; 3];
+    let mut gp_q = 0.0_f64;
+    for (i, ((&pg, &pl), (&ni, (&dxi_i, &deta_i)))) in face_xyz_g.iter().zip(face_xyz_l).zip(n_f.iter().zip(dxi_f.iter().zip(&deta_f))).enumerate() {
+        gp_q += ni * q_face[i];
+        for k in 0..3 {
+            xyz_g[k] += ni * pg[k];
+            xyz_l[k] += ni * pl[k];
+            t_xi_g[k] += dxi_i * pg[k];
+            t_eta_g[k] += deta_i * pg[k];
+        }
+    }
+    Ok(FaceIGp { xyz_g, xyz_l, t_xi_g, t_eta_g, gp_q })
+}
+
+fn face_outward_normal_i(
+    triad: &LocalTriad,
+    t_xi_g: [f64; 3],
+    t_eta_g: [f64; 3],
+    elem_label: u32,
+    face_idx: usize,
+    ave_x2: f64,
+) -> Result<([f64; 3], f64)> {
+    let cross_g = cross(t_xi_g, t_eta_g);
+    let area_jac = norm(cross_g);
+    if !area_jac.is_finite() || area_jac <= 0.0 {
+        return Err(FractureError::InvalidInput(format!("degenerate crack-face Jacobian on element {elem_label} face {face_idx}")));
+    }
+    let n_hat_g = cross_g.map(|c| c / area_jac);
+    let n_hat_l = triad.vector_to_local(n_hat_g);
+    if n_hat_l[1].abs() < 1.0e-6 || (ave_x2.abs() > 1.0e-12 && ave_x2 * n_hat_l[1] >= 0.0) {
+        return Err(FractureError::InvalidInput(format!(
+            "inverted or non-crack-plane outward normal {n_hat_l:?} on element {elem_label} face {face_idx}"
+        )));
+    }
+    Ok((n_hat_g, area_jac))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traction_tilde(
+    cf: &CrackFaceLoad,
+    triad: &LocalTriad,
+    xyz_g: [f64; 3],
+    xyz_l: [f64; 3],
+    n_hat_g: [f64; 3],
+    scale: f64,
+    curvature: &CurvatureFit,
+    front_local_segments: &[([f64; 3], [f64; 3])],
+) -> Result<([f64; 3], PolarPoint)> {
+    let t_g = cf.traction.evaluate_traction(xyz_g, n_hat_g).map(|c| c * scale);
+    let t_l = triad.vector_to_local(t_g);
+    let polar = polar_coords(xyz_l, curvature, front_local_segments)?;
+    let (s_phi, c_phi) = polar.phi.sin_cos();
+    let t_tilde = [c_phi * t_l[0] + s_phi * t_l[2], t_l[1], -s_phi * t_l[0] + c_phi * t_l[2]];
+    Ok((t_tilde, polar))
+}
+
+fn validate_tangential_traction(cf: &CrackFaceLoad, t_tilde: [f64; 3], gp_q: f64) -> Result<()> {
+    let t_norm = norm(t_tilde);
+    if gp_q.abs() > 1e-15 && t_tilde[0].abs() > 1.0e-12 * t_norm.max(1.0) {
+        return Err(FractureError::UnsupportedTangentialTractionInTStress {
+            elem_label: cf.elem_label,
+            face_idx: cf.face_idx,
+            tangential_norm: t_tilde[0].abs(),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_face_i_modes(
+    i_face_bar: &mut [f64; 4],
+    t_tilde: [f64; 3],
+    r: f64,
+    theta: f64,
+    young: f64,
+    poisson: f64,
+    plane_constraint: PlaneConstraint,
+    gp_q: f64,
+    d_area: f64,
+) {
+    for mode in ALL_AUX_MODES {
+        let aux = eval_aux_field(mode, r, theta, young, poisson, plane_constraint);
+        let t_dot_du = t_tilde[0] * aux.du_dx1[0] + t_tilde[1] * aux.du_dx1[1] + t_tilde[2] * aux.du_dx1[2];
+        i_face_bar[mode as usize] += -t_dot_du * gp_q * d_area;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::frame::front::{DEFAULT_BOX_TOL_RELAT, FrontOrder, SymmetryPlane};
     use crate::snapshot::analytical::AnalyticalSnapshot;
-    use crate::snapshot::context::{CrackFaceLoad, ElementEntry, LoadSchedule, TractionSpec};
+    use crate::snapshot::context::{CrackFaceLoad, ElementEntry, FaceLoadKinematics, LoadSchedule, TractionSpec};
     use fem::quadrature::Rule;
     use fem::snapshot::GaussPointData;
     use model::ElementKind;
@@ -281,6 +341,7 @@ mod tests {
             face_idx: 2,
             traction: TractionSpec::UniformPressure(p0),
             schedule: LoadSchedule::GlobalLoadFactor,
+            kinematics: FaceLoadKinematics::ReferenceDead,
         });
         let snap = AnalyticalSnapshot::from_fields(
             &ctx,
