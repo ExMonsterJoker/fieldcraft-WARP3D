@@ -1392,13 +1392,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn nakamura_parks_uniform_thermal_expansion_zero_identity() {
+    fn build_six_hex20_cracked_block(young: f64) -> Session {
         use fieldcraft_model::{Elastic, Material, Section, Thermal};
 
-        // Six-Hex20 cracked block with stress-free 3-2-1 rigid-body BCs and uniform delta_T = 100 K.
-        // Nakamura & Parks (1992): unrestrained uniform thermal expansion produces zero stress,
-        // so both J and I_therm must vanish to machine precision.
         let mut session = Session::default();
         let coords = [
             (1, [0.5, -0.5, 0.0]),
@@ -1466,7 +1462,7 @@ mod tests {
         }
         let all_nodes: Vec<u32> = (1..next_id).collect();
         session.model.add_set("all", Set { elements: vec![1, 2, 3, 4, 5, 6], ..Set::default() }).unwrap();
-        session.model.add_set("all_nodes", Set { nodes: all_nodes.clone(), ..Set::default() }).unwrap();
+        session.model.add_set("all_nodes", Set { nodes: all_nodes, ..Set::default() }).unwrap();
         session.model.add_set("front", Set { nodes: vec![4, mid_of_front.unwrap(), 8], ..Set::default() }).unwrap();
         session.model.add_set("n1", Set { nodes: vec![1], ..Set::default() }).unwrap();
         session.model.add_set("n2", Set { nodes: vec![2], ..Set::default() }).unwrap();
@@ -1477,7 +1473,7 @@ mod tests {
             .add_material(
                 "Steel",
                 Material {
-                    elastic: Some(Elastic::Isotropic { young: 1000.0, poisson: 0.3 }),
+                    elastic: Some(Elastic::Isotropic { young, poisson: 0.3 }),
                     thermal: Some(Thermal { expansion: Some(Directional::Isotropic(1.2e-5)), reference_temperature: 293.15, ..Thermal::default() }),
                     ..Default::default()
                 },
@@ -1496,6 +1492,15 @@ mod tests {
                 },
             )
             .unwrap();
+        session
+    }
+
+    #[test]
+    fn nakamura_parks_uniform_thermal_expansion_zero_identity() {
+        // Six-Hex20 cracked block with stress-free 3-2-1 rigid-body BCs and uniform delta_T = 100 K.
+        // Nakamura & Parks (1992): unrestrained uniform thermal expansion produces zero stress,
+        // so both J and I_therm must vanish to machine precision.
+        let mut session = build_six_hex20_cracked_block(1000.0);
 
         // 3-2-1 rigid-body constraints (stress-free thermal expansion).
         session
@@ -1567,5 +1572,197 @@ mod tests {
             let ki_n = dn.k_i_mean.expect("NLTherm: expected interaction integral K_I");
             assert!((ki_s - ki_n).abs() < 1.0e-12, "StaticTherm vs NLTherm K_I mismatch: {ki_s} vs {ki_n}");
         }
+    }
+
+    #[test]
+    fn evaluate_all_combined_thermal_and_face_pressure_reports_nonzero_components() {
+        let mut session = build_six_hex20_cracked_block(200.0e9);
+
+        // Collect clamped boundary sets: u_y = 0 on y = +-0.5, u_z = 0 on all nodes, u_x = 0 on x = 1.5.
+        let mut y_clamped = Vec::new();
+        let mut x_clamped = Vec::new();
+        let mut x_buckets: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
+        for (&nid, node) in session.model.nodes() {
+            if (node.xyz[1].abs() - 0.5).abs() < 1.0e-12 {
+                y_clamped.push(nid);
+            }
+            if (node.xyz[0] - 1.5).abs() < 1.0e-12 {
+                x_clamped.push(nid);
+            }
+            x_buckets.entry((node.xyz[0] * 1.0e12).round() as i64).or_default().push(nid);
+        }
+        session.model.add_set("y_clamped", Set { nodes: y_clamped, ..Set::default() }).unwrap();
+        session.model.add_set("x_clamped", Set { nodes: x_clamped, ..Set::default() }).unwrap();
+        session
+            .model
+            .add_set(
+                "crack_face",
+                Set {
+                    faces: vec![fieldcraft_model::ElementFace { element: 1, face: 5 }, fieldcraft_model::ElementFace { element: 3, face: 3 }],
+                    ..Set::default()
+                },
+            )
+            .unwrap();
+
+        session
+            .model
+            .add_boundary_condition(
+                "bc_y",
+                BoundaryCondition::Displacement { target: Target::Set("y_clamped".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_z",
+                BoundaryCondition::Displacement { target: Target::Set("all_nodes".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_x",
+                BoundaryCondition::Displacement { target: Target::Set("x_clamped".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+
+        session.model.add_load("face_p", Load::Pressure { set: "crack_face".into(), magnitude: 100.0e6 }).unwrap();
+
+        let mut step = Step::new("Combined", Procedure::Static {});
+        for bc in ["bc_y", "bc_z", "bc_x"] {
+            step.boundary_conditions.insert(bc.into());
+        }
+        step.loads.insert("face_p".into());
+        for (idx, (x_key, nodes)) in x_buckets.into_iter().enumerate() {
+            let x = x_key as f64 * 1.0e-12;
+            let temp = 293.15 - 100.0 * (1.0 - 2.0 * x / 1.5);
+            let set_name = format!("t_col_{idx}");
+            let load_name = format!("t_load_{idx}");
+            session.model.add_set(&set_name, Set { nodes, ..Set::default() }).unwrap();
+            session.model.add_load(&load_name, Load::Temperature { target: Target::Set(set_name), value: temp }).unwrap();
+            step.loads.insert(load_name);
+        }
+        session.model.add_step(step, None).unwrap();
+
+        let crack = CrackFrontSpec {
+            set: "front".into(),
+            normal: Some([0.0, 1.0, 0.0]),
+            symmetric: None,
+            rings: Some(2),
+            ring_start: None,
+            interaction_integral: Some(true),
+            interaction_stress_state: None,
+            function_type: CrackFunctionType::Pointwise,
+            every_step: None,
+            increment_interval: None,
+        };
+
+        let resolved = session.model.resolve().unwrap();
+        let step_ref = session.model.step("Combined").unwrap();
+        let static_result = solve_static(&session.model, Some("Combined"), &Limits::default()).unwrap();
+        let prep = prepare_domain(&session.model, &resolved, step_ref, &crack, KinematicsMode::SmallStrain, false).unwrap();
+        let elem_props = collect_halo_element_props(&session.model, &resolved, prep.domain.halo_elements()).unwrap();
+        let empty_init = BTreeMap::new();
+        let snap = StaticSnapshot::new(&session.model, 1, 1.0, Some(&static_result), &elem_props, &empty_init);
+        let step_res = prep.domain.evaluate_all(&snap, StepMetadata { step_index: 0 }).unwrap();
+
+        assert!(!step_res.stations.is_empty(), "expected evaluated crack front stations");
+        let l2 = |arr: [f64; 4]| arr.iter().map(|v| v * v).sum::<f64>().sqrt();
+        for st in &step_res.stations {
+            let InteractionOutcome::Computed(ir) = &st.interaction else {
+                panic!("expected computed interaction integral");
+            };
+            let rel_err = ir.energy_consistency_rel_err.expect("energy_consistency_rel_err");
+            assert!(rel_err < 0.25, "energy_consistency_rel_err too high: {rel_err}");
+            let ring2 = ir.rings.iter().find(|r| r.ring == 2).expect("ring 2 interaction terms");
+            let n_mech = l2(ring2.i_mech.expect("i_mech"));
+            let n_therm = l2(ring2.i_therm.expect("i_therm"));
+            let n_face = l2(ring2.i_face.expect("i_face"));
+            assert!(n_mech > 1.0e-6, "expected nonzero i_mech, got {n_mech}");
+            assert!(n_therm > 1.0e-6, "expected nonzero i_therm, got {n_therm}");
+            assert!(n_face > 1.0e-6, "expected nonzero i_face, got {n_face}");
+        }
+    }
+
+    #[test]
+    fn detect_crack_face_loads_accepts_pipe_axial_crack_face_and_ignores_bore_wall() {
+        const IN_TO_M: f64 = 0.0254;
+        let mut session = Session::default();
+        session.execute("model.units", &serde_json::json!({ "system": "m-kg-s-N-Pa" })).unwrap();
+        let mesh_info = session
+            .execute(
+                "mesh.crack",
+                &serde_json::json!({
+                    "template": "pipe_axial",
+                    "wall_side": "id",
+                    "a": 0.20 * IN_TO_M,
+                    "c": 1.60 * IN_TO_M,
+                    "t": 1.0 * IN_TO_M,
+                    "r_i": 60.0 * IN_TO_M,
+                    "length": 20.0 * IN_TO_M,
+                    "tip_connectivity": "untied",
+                    "midside_position": "midpoint",
+                    "n_rings": 5,
+                    "n_sectors": 6,
+                    "n_phi": 10,
+                    "phi_clustering": 1.0
+                }),
+            )
+            .unwrap();
+        let n_elems = mesh_info["elements"].as_u64().unwrap() as u32;
+        session.model.add_set("all_elems", Set { elements: (1..=n_elems).collect(), ..Set::default() }).unwrap();
+        session
+            .model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        session
+            .model
+            .add_section(
+                "solid",
+                fieldcraft_model::Section {
+                    set: "all_elems".into(),
+                    material: "Steel".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+
+        session.model.add_load("bore_wall", Load::Pressure { set: "bore_wall".into(), magnitude: 1.0e6 }).unwrap();
+        session.model.add_load("crack_face", Load::Pressure { set: "crack_face".into(), magnitude: 1.0e6 }).unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.insert("crack_sym_plane".into());
+        step.boundary_conditions.insert("crack_sym_midplane".into());
+        step.boundary_conditions.insert("crack_fix_rigid".into());
+        step.loads.insert("bore_wall".into());
+        step.loads.insert("crack_face".into());
+        session.model.add_step(step, None).unwrap();
+
+        let resolved = session.model.resolve().unwrap();
+        let step_ref = session.model.step("Load").unwrap();
+        let front_set = resolved.sets.get("crack_front").expect("crack_front set");
+        let ordered = order_crack_front(&session.model, "crack_front", &front_set.nodes, false).unwrap();
+        let spec = CrackFrontSpec {
+            set: "crack_front".into(),
+            normal: None,
+            symmetric: None,
+            rings: Some(5),
+            ring_start: None,
+            interaction_integral: None,
+            interaction_stress_state: None,
+            function_type: CrackFunctionType::Pointwise,
+            every_step: None,
+            increment_interval: None,
+        };
+        let (normal, _) = resolve_crack_normal_and_symmetry(&session.model, &resolved, step_ref, &spec, &ordered.corners).unwrap();
+        let detected = detect_crack_face_loads(&session.model, &resolved, step_ref, &ordered.corners, normal);
+        assert_eq!(detected, vec!["crack_face".to_string()]);
     }
 }

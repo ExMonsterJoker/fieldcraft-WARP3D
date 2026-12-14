@@ -637,3 +637,62 @@ fn api579_option3_equivalence_mode_a_mode_b_guards_and_envelope() {
     assert_eq!(dedup_curve.len(), 3);
     assert!((dedup_curve[1][1] - 0.7).abs() < 1e-12);
 }
+
+#[test]
+fn finite_strain_auto_kr_source_rejects_and_kj_plane_strain_succeeds() {
+    let station = StationSample {
+        domain_id: "cf_0001".to_string(),
+        front_nodes: vec![1, 2, 3],
+        focus_node: None,
+        s_norm: 0.0,
+        s_length: None,
+        rings: vec![RingSample { ring: 2, j: 1.5e4, k_i: None, k_ii: None, k_iii: None, t_11: None, t_33: None }],
+        interaction_stress_state: None,
+    };
+    let mut series = single_step_series("FiniteStrainLoad", vec![station]);
+    series.is_nonlinear = true;
+    series.kinematics = KinematicsMode::FiniteStrain;
+
+    let mut fad = FadConfig {
+        option: FadOption::Option1,
+        option2_curve: Option2Curve::ModelMaterial,
+        elastic_step: None,
+        elastic_load_scale: None,
+        lr_input: LrInput::DirectLoadRatio { l_r_full: 0.5 },
+        toughness: ToughnessInput::KMat { value: 100.0e6 },
+        kr_source: KrSource::Auto,
+        station_selection: StationSelection::Governing,
+        sigma_ys: None,
+        sigma_uts: None,
+        l_r_max: None,
+        young: None,
+        poisson: None,
+    };
+    let material = default_material(None);
+
+    let err = evaluate(&FfsAssessmentInput {
+        series: series.clone(),
+        material: material.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err.path, Some("fad/kr_source"));
+    assert!(err.message.contains("KjPlaneStrain"), "unexpected error message: {}", err.message);
+
+    fad.kr_source = KrSource::KjPlaneStrain;
+    let report = evaluate(&FfsAssessmentInput {
+        series,
+        material,
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    let verdict = report.fad.as_ref().expect("fad").active_verdict.as_ref().expect("active_verdict");
+    assert!(verdict.k_r.is_finite() && verdict.k_r > 0.0, "expected finite positive k_r, got {}", verdict.k_r);
+    assert_eq!(verdict.kr_source_used, KrSource::KjPlaneStrain);
+}
