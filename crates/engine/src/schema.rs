@@ -450,6 +450,8 @@ pub enum Dim {
     Eigenvalue,
     /// Always degrees.
     Degree,
+    /// Always Joules (e.g. Charpy V-Notch impact and upper-shelf energies).
+    Joule,
     /// A spring's stiffness: torsional (per radian) when the spring's `direction` is a rotation.
     SpringStiffness,
     /// A dashpot's coefficient, torsional likewise.
@@ -531,6 +533,7 @@ impl Dim {
             Dim::Hertz => Q::Frequency,
             Dim::Eigenvalue => Q::Eigenvalue,
             Dim::Degree => Q::Angle,
+            Dim::Joule => Q::Energy,
             Dim::Of(q) => q,
         })
     }
@@ -540,6 +543,7 @@ impl Dim {
     pub fn fixed(self) -> Option<&'static str> {
         match self {
             Dim::Degree => Some("deg"),
+            Dim::Joule => Some("J"),
             _ => None,
         }
     }
@@ -1728,6 +1732,8 @@ mod tests {
         assert_eq!(Dim::Temperature.unit(&mm).as_deref(), Some("°C"));
         assert_eq!(Dim::Length.unit(&inch).as_deref(), Some("in"));
         assert_eq!(Dim::Degree.unit(&mm).as_deref(), Some("deg"));
+        assert_eq!(Dim::Joule.unit(&mm).as_deref(), Some("J"));
+        assert_eq!(Dim::Joule.unit(&inch).as_deref(), Some("J"));
         assert_eq!(Dim::None.unit(&si), None);
         // The dependent dimensions follow the value beside them.
         let torsional = json!({"direction": {"dof": 5}});

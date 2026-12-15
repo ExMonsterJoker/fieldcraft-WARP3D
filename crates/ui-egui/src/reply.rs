@@ -124,6 +124,20 @@ pub fn summary_in(command: &str, v: &Value, units: Option<&DisplaySystem>) -> St
                 }
             }
         }
+        "results.ffs.mat" => {
+            if let Some(path) = v.get("path").and_then(Value::as_str) {
+                let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
+                format!("wrote {} to {}", plural(rows, "row"), crate::files::file_name(path))
+            } else {
+                let step = v.get("step").and_then(Value::as_str).unwrap_or("step");
+                let pts = count("points") as u64;
+                let mat = v
+                    .get("mat")
+                    .and_then(Value::as_f64)
+                    .map_or_else(|| "none".to_string(), |t| with_unit(number(t), unit(Quantity::Temperature, units).as_deref()));
+                format!("{step}: MAT {mat} ({})", plural(pts, "point"))
+            }
+        }
         _ => scalars(v),
     };
     if line.is_empty() { "done".into() } else { one_line(&line) }
@@ -234,6 +248,15 @@ pub fn done(command: &str, label: &str, params: &Value, v: &Value) -> String {
                 let step_name = v.get("step").and_then(Value::as_str).unwrap_or(step);
                 let stations = v.get("active_profiles").and_then(Value::as_array).map_or(0, Vec::len);
                 Some(format!("Evaluated FFS for {step_name} ({})", plural(stations as u64, "station")))
+            }
+        }
+        "results.ffs.mat" => {
+            if let Some(path) = v.get("path").and_then(Value::as_str) {
+                Some(format!("Wrote MAT/MPT report {}", crate::files::file_name(path)))
+            } else {
+                let step_name = v.get("step").and_then(Value::as_str).unwrap_or(step);
+                let pts = v.get("points").and_then(Value::as_array).map_or(0, Vec::len);
+                Some(format!("Evaluated MAT/MPT sweep for {step_name} ({})", plural(pts as u64, "point")))
             }
         }
         "file.sample" => {

@@ -1591,6 +1591,7 @@ pub(crate) struct FrontDiagFlags {
     pub ignored_t11_sr: bool,
     pub outside_e1921_window: bool,
     pub below_73k: bool,
+    pub phi0_lr_sr_fallback: bool,
     pub annex9i_governing_t11_profile_idx: Option<usize>,
     pub annex9i_governing_t11_val: f64,
 }
@@ -1602,6 +1603,7 @@ impl FrontDiagFlags {
         self.ignored_t11_sr |= other.ignored_t11_sr;
         self.outside_e1921_window |= other.outside_e1921_window;
         self.below_73k |= other.below_73k;
+        self.phi0_lr_sr_fallback |= other.phi0_lr_sr_fallback;
         if self.annex9i_governing_t11_profile_idx.is_none() && other.annex9i_governing_t11_profile_idx.is_some() {
             self.annex9i_governing_t11_profile_idx = other.annex9i_governing_t11_profile_idx;
             self.annex9i_governing_t11_val = other.annex9i_governing_t11_val;
@@ -1644,7 +1646,7 @@ pub(crate) struct FrontEvalContext<'a> {
     pub kinematics: KinematicsMode,
 }
 
-fn raw_k_for_station(st: &PreparedStation, st_idx: usize, ctx: &FrontEvalContext<'_>) -> (KrSource, Option<f64>) {
+pub(crate) fn raw_k_for_station(st: &PreparedStation, st_idx: usize, ctx: &FrontEvalContext<'_>) -> (KrSource, Option<f64>) {
     match ctx.kr_source_effective {
         KrSource::Auto => {
             if let Some(ki) = st.k_i_mean {
@@ -1723,6 +1725,9 @@ fn evaluate_station_or_front_point(
         let l_r_eff_1 = psf_p * ctx.l_r_raw;
         let l_r_sr_1 = psf_sr * l_r_sr_base;
         let phi_1 = if k_i_sr_eff > 0.0 {
+            if sec.flaw_size_m.is_none() {
+                flags.phi0_lr_sr_fallback = true;
+            }
             sec_9_4_3_phi(l_r_eff_1, l_r_sr_1, psf_p * k_i_p, psf_sr * k_i_sr_eff, ctx.sigma_ys, sec.flaw_size_m, sec.plane_strain)
         } else {
             1.0

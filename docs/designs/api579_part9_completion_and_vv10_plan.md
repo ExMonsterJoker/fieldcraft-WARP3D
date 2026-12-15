@@ -45,8 +45,9 @@
 
 Grouping work by crate boundary ensures `ToughnessInput`, `FadConfig`, `FfsAssessmentInput`, `FfsReport`, `cmd/ffs.rs`, `ui-egui/src/ffs_panel.rs`, and `native_fracture.rs` are each modified once per architectural layer.
 
-### Wave A — Unified `crates/ffs_part9` Engine (9F + 9H + 9I + 9J + $\Phi$ + Mixed-Mode + Methods A & D)
-**Target crates:** `crates/ffs_part9` (zero workspace deps, `libm`, `wasm32`-clean), `crates/engine/src/cmd/ffs.rs`, `crates/ui-egui/src/ffs_panel.rs`.
+### Wave A — Unified `crates/ffs_part9` Engine (9F + 9H + 9I + 9J + $\Phi$ + Mixed-Mode + Method A) — **Landed (PR A1 + PR A2)**
+> **Status:** Wave A landed per [wave-a-ffs-part9-design.md](./wave-a-ffs-part9-design.md). Multi-point CVN `tanh` regression, Level 3 Method D (`JRCurve` + `tearing_steps`), and `StationProfile` split fields (`k_i_primary`/`k_i_secondary`) are deferred to PR A1b / Wave B–C.
+**Target crates:** `crates/ffs_part9` (zero workspace deps, `libm`, `wasm32`-clean), `crates/engine/src/cmd/ffs.rs`, `crates/engine/src/cmd/ffs_mat.rs`, `crates/ui-egui/src/ffs_panel.rs`.
 
 1. **Finalize `ToughnessInput` (`crates/ffs_part9/src/toughness.rs`):**
    - Retain `KMat` and `JIc`.

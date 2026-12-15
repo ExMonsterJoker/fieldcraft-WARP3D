@@ -5,9 +5,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::ffs::{
-    DiagnosticSeverity, ElasticReference, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource, LimitingMode, LrInput,
-    MAX_DIAGNOSTICS, Option2Curve, ReactionComponent, RingExclusion, SpreadStatus, StationProfile, StationSelection, StressState, ToughnessInput,
-    build_station_profiles_with_override, evaluate_step_ffs_with_elastic,
+    ConstraintConfig, DiagnosticSeverity, ElasticReference, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource,
+    LimitingMode, LrInput, MAX_DIAGNOSTICS, MethodAPsf, Option2Curve, ReactionComponent, RingExclusion, SecondaryMode, SecondaryOverride,
+    SecondaryScaling, SpreadStatus, StationProfile, StationSelection, StressState, ToughnessInput, Ucs66Curve, UpperShelfCap,
+    evaluate_step_ffs_with_profiles,
 };
 use fieldcraft_io::roots::Access;
 use fieldcraft_model::units::Quantity;
@@ -58,6 +59,23 @@ const ALLOWED_FAD_KEYS: &[&str] = &[
     "l_r_max",
     "young",
     "poisson",
+    "ucs_curve",
+    "low_sulfur",
+    "assessment_temp",
+    "cvn",
+    "test_temp",
+    "cvn_sigma_ys",
+    "specimen_width",
+    "t_28j",
+    "cv_us",
+    "t_0",
+    "toughness_prob",
+    "b_eff",
+    "mixed_mode",
+    "upper_shelf_cap",
+    "constraint",
+    "method_a_psf",
+    "secondary_override",
 ];
 
 fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
@@ -169,7 +187,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
     let req = FfsRequest { step: step_name.clone(), ring_exclusion, active_frame, fad, domain_id, step1_is_elastic: fdata.step1_is_elastic };
 
     let mut manual_override_scale: Option<f64> = None;
-    let mut report = if let Some(fad_cfg) = req.fad.as_ref() {
+    let (mut report, all_profiles) = if let Some(fad_cfg) = req.fad.as_ref() {
         if let Some(elastic_name) = fad_cfg.elastic_step.as_deref() {
             if elastic_name == step_name {
                 return Err(EngineError::invalid("fad/elastic_step", "`elastic_step` cannot be the same as `step`"));
@@ -202,7 +220,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             if fad_cfg.elastic_load_scale.is_some() {
                 manual_override_scale = Some(load_scale);
             }
-            evaluate_step_ffs_with_elastic(
+            evaluate_step_ffs_with_profiles(
                 &s.model,
                 sr,
                 &fdata.domains,
@@ -215,10 +233,10 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             if fad_cfg.elastic_load_scale.is_some() {
                 return Err(EngineError::invalid("fad/elastic_load_scale", "`elastic_load_scale` requires `fad/elastic_step`"));
             }
-            evaluate_step_ffs_with_elastic(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req, None)
+            evaluate_step_ffs_with_profiles(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req, None)
         }
     } else {
-        evaluate_step_ffs_with_elastic(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req, None)
+        evaluate_step_ffs_with_profiles(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req, None)
     }
     .map_err(|e| match e.path {
         Some(path) => EngineError::invalid(path, e.message),
@@ -240,12 +258,6 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(raw_path) = csv_path {
         let checked = s.checked_path(&raw_path, Access::Write)?;
         let display = s.units().clone();
-        let elastic_override = req.fad.as_ref().and_then(|f| {
-            let e = f.young.or(report.defaults.young)?;
-            let nu = f.poisson.or(report.defaults.poisson)?;
-            (e.is_finite() && e > 0.0 && nu.is_finite() && nu > -1.0 && nu < 0.5).then_some((e, nu))
-        });
-        let (all_profiles, _, _, _) = build_station_profiles_with_override(&s.model, &fdata.domains, req.ring_exclusion, elastic_override);
         let table = ffs_csv_table(&report, &all_profiles, &display)?;
         fieldcraft_io::fs::write_output(std::path::Path::new(&checked), table.csv().as_bytes())?;
         out["path"] = json!(checked);
@@ -256,7 +268,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-fn resolve_fracture_step(s: &Session, requested: Option<&str>) -> Result<String> {
+pub(super) fn resolve_fracture_step(s: &Session, requested: Option<&str>) -> Result<String> {
     if let Some(name) = requested {
         if s.fracture_data(name).is_some_and(|d| !d.domains.is_empty()) {
             return Ok(name.to_string());
@@ -295,7 +307,7 @@ fn resolve_fracture_step(s: &Session, requested: Option<&str>) -> Result<String>
     }
 }
 
-fn parse_ring_exclusion(v: Option<&Value>) -> Result<RingExclusion> {
+pub(super) fn parse_ring_exclusion(v: Option<&Value>) -> Result<RingExclusion> {
     match v {
         None | Some(Value::Null) => Ok(RingExclusion::Auto),
         Some(Value::String(s)) => match s.as_str() {
@@ -311,7 +323,7 @@ fn parse_ring_exclusion(v: Option<&Value>) -> Result<RingExclusion> {
     }
 }
 
-fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str, path: &str) -> Result<Option<&'a str>> {
+pub(super) fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str, path: &str) -> Result<Option<&'a str>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -319,35 +331,43 @@ fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str, path: &str) -> Result<Opt
     }
 }
 
-fn req_f64(obj: &Map<String, Value>, key: &str, path: &str) -> Result<f64> {
+pub(super) fn req_f64(obj: &Map<String, Value>, key: &str, path: &str) -> Result<f64> {
     match obj.get(key) {
         None | Some(Value::Null) => Err(EngineError::param(path, ProblemKind::Required)),
         Some(v) => v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| EngineError::param(path, ProblemKind::NotANumber)),
     }
 }
 
-fn opt_f64(obj: &Map<String, Value>, key: &str, path: &str) -> Result<Option<f64>> {
+pub(super) fn opt_f64(obj: &Map<String, Value>, key: &str, path: &str) -> Result<Option<f64>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_f64().filter(|x| x.is_finite()).map(Some).ok_or_else(|| EngineError::param(path, ProblemKind::NotANumber)),
     }
 }
 
-fn check_gt(val: f64, lo: f64, path: &str) -> Result<f64> {
+pub(super) fn check_gt(val: f64, lo: f64, path: &str) -> Result<f64> {
     if val <= lo {
         return Err(EngineError::param(path, ProblemKind::NotAbove(lo)));
     }
     Ok(val)
 }
 
-fn check_ge(val: f64, lo: f64, path: &str) -> Result<f64> {
+pub(super) fn check_ge(val: f64, lo: f64, path: &str) -> Result<f64> {
     if val < lo {
         return Err(EngineError::param(path, ProblemKind::Below(lo)));
     }
     Ok(val)
 }
 
-fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
+fn opt_bool(obj: &Map<String, Value>, key: &str, path: &str, default: bool) -> Result<bool> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(EngineError::param(path, ProblemKind::NotABool)),
+    }
+}
+
+pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
     let Some(val) = v else {
         return Ok(None);
     };
@@ -434,6 +454,16 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         _ => return Err(EngineError::param("fad/lr_mode", ProblemKind::NotAChoice)),
     };
 
+    let opt_prob = || -> Result<Option<f64>> {
+        match opt_f64(fobj, "toughness_prob", "fad/toughness_prob")? {
+            None => Ok(None),
+            Some(p) if p <= 0.0 => Err(EngineError::param("fad/toughness_prob", ProblemKind::NotAbove(0.0))),
+            Some(p) if p >= 1.0 => Err(EngineError::invalid("fad/toughness_prob", "failure probability must be strictly between 0.0 and 1.0")),
+            Some(p) => Ok(Some(p)),
+        }
+    };
+    let opt_b_eff = || -> Result<Option<f64>> { opt_f64(fobj, "b_eff", "fad/b_eff")?.map(|v| check_gt(v, 0.0, "fad/b_eff")).transpose() };
+
     let toughness_mode_str = opt_str(fobj, "toughness_mode", "fad/toughness_mode")?.unwrap_or("k_mat");
     let toughness = match toughness_mode_str {
         "k_mat" => {
@@ -442,12 +472,48 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         }
         "j_ic" => {
             let value = check_gt(req_f64(fobj, "j_ic", "fad/j_ic")?, 0.0, "fad/j_ic")?;
-            let plane_strain = match fobj.get("j_ic_plane_strain") {
-                None | Some(Value::Null) => true,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => return Err(EngineError::param("fad/j_ic_plane_strain", ProblemKind::NotABool)),
-            };
+            let plane_strain = opt_bool(fobj, "j_ic_plane_strain", "fad/j_ic_plane_strain", true)?;
             ToughnessInput::JIc { value, plane_strain }
+        }
+        "asme_exemption" => {
+            let curve = match opt_str(fobj, "ucs_curve", "fad/ucs_curve")?.unwrap_or("b") {
+                "a" => Ucs66Curve::A,
+                "b" => Ucs66Curve::B,
+                "c" => Ucs66Curve::C,
+                "d" => Ucs66Curve::D,
+                _ => return Err(EngineError::param("fad/ucs_curve", ProblemKind::NotAChoice)),
+            };
+            let low_sulfur = opt_bool(fobj, "low_sulfur", "fad/low_sulfur", false)?;
+            let assessment_temp_k = check_gt(req_f64(fobj, "assessment_temp", "fad/assessment_temp")?, 0.0, "fad/assessment_temp")?;
+            ToughnessInput::AsmeExemption { curve, low_sulfur, assessment_temp_k, prob: opt_prob()?, b_eff_m: opt_b_eff()? }
+        }
+        "cvn_option_b" => {
+            let cvn_j = check_gt(req_f64(fobj, "cvn", "fad/cvn")?, 0.0, "fad/cvn")?;
+            let test_temp_k = check_gt(req_f64(fobj, "test_temp", "fad/test_temp")?, 0.0, "fad/test_temp")?;
+            let sigma_ys_pa = opt_f64(fobj, "cvn_sigma_ys", "fad/cvn_sigma_ys")?.map(|v| check_gt(v, 0.0, "fad/cvn_sigma_ys")).transpose()?;
+            let specimen_width_m =
+                opt_f64(fobj, "specimen_width", "fad/specimen_width")?.map(|v| check_gt(v, 0.0, "fad/specimen_width")).transpose()?;
+            let assessment_temp_k = check_gt(req_f64(fobj, "assessment_temp", "fad/assessment_temp")?, 0.0, "fad/assessment_temp")?;
+            ToughnessInput::CvnOptionB {
+                cvn_j,
+                test_temp_k,
+                sigma_ys_pa,
+                specimen_width_m,
+                assessment_temp_k,
+                prob: opt_prob()?,
+                b_eff_m: opt_b_eff()?,
+            }
+        }
+        "cvn_option_c" => {
+            let t_28j_k = check_gt(req_f64(fobj, "t_28j", "fad/t_28j")?, 0.0, "fad/t_28j")?;
+            let cv_us_j = opt_f64(fobj, "cv_us", "fad/cv_us")?.map(|v| check_gt(v, 0.0, "fad/cv_us")).transpose()?;
+            let assessment_temp_k = check_gt(req_f64(fobj, "assessment_temp", "fad/assessment_temp")?, 0.0, "fad/assessment_temp")?;
+            ToughnessInput::CvnOptionC { t_28j_k, cv_us_j, assessment_temp_k, prob: opt_prob()?, b_eff_m: opt_b_eff()? }
+        }
+        "master_curve" => {
+            let t0_k = check_gt(req_f64(fobj, "t_0", "fad/t_0")?, 0.0, "fad/t_0")?;
+            let assessment_temp_k = check_gt(req_f64(fobj, "assessment_temp", "fad/assessment_temp")?, 0.0, "fad/assessment_temp")?;
+            ToughnessInput::MasterCurve { t0_k, assessment_temp_k, prob: opt_prob()?, b_eff_m: opt_b_eff()? }
         }
         _ => return Err(EngineError::param("fad/toughness_mode", ProblemKind::NotAChoice)),
     };
@@ -473,6 +539,7 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
             };
             StationSelection::DomainId { domain_id }
         }
+        Some("annex9i") => StationSelection::Annex9I,
         Some(_) => return Err(EngineError::param("fad/station_mode", ProblemKind::NotAChoice)),
     };
 
@@ -487,6 +554,86 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         Some(nu) => Some(nu),
     };
 
+    let mixed_mode = opt_bool(fobj, "mixed_mode", "fad/mixed_mode", false)?;
+
+    let upper_shelf_cap = match fobj.get("upper_shelf_cap") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(uobj)) => {
+            let kind = opt_str(uobj, "type", "fad/upper_shelf_cap/type")?
+                .ok_or_else(|| EngineError::param("fad/upper_shelf_cap/type", ProblemKind::Required))?;
+            Some(match kind {
+                "fixed" => {
+                    let k_max_pa_sqrt_m = check_gt(req_f64(uobj, "k_max", "fad/upper_shelf_cap/k_max")?, 0.0, "fad/upper_shelf_cap/k_max")?;
+                    UpperShelfCap::Fixed { k_max_pa_sqrt_m }
+                }
+                "wallin_j1mm" => {
+                    let use_energy_j =
+                        check_gt(req_f64(uobj, "use_energy", "fad/upper_shelf_cap/use_energy")?, 0.0, "fad/upper_shelf_cap/use_energy")?;
+                    let lower_bound_5pct = opt_bool(uobj, "lower_bound_5pct", "fad/upper_shelf_cap/lower_bound_5pct", true)?;
+                    UpperShelfCap::WallinJ1mm { use_energy_j, lower_bound_5pct }
+                }
+                _ => return Err(EngineError::param("fad/upper_shelf_cap/type", ProblemKind::NotAChoice)),
+            })
+        }
+        Some(_) => return Err(EngineError::param("fad/upper_shelf_cap", ProblemKind::NotAnObject)),
+    };
+
+    let constraint = match fobj.get("constraint") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(cobj)) => {
+            let kind =
+                opt_str(cobj, "type", "fad/constraint/type")?.ok_or_else(|| EngineError::param("fad/constraint/type", ProblemKind::Required))?;
+            Some(match kind {
+                "api579_annex9h" => {
+                    let delta_t0_min_k = opt_f64(cobj, "delta_t0_min", "fad/constraint/delta_t0_min")?;
+                    ConstraintConfig::Api579Annex9H { delta_t0_min_k }
+                }
+                _ => return Err(EngineError::param("fad/constraint/type", ProblemKind::NotAChoice)),
+            })
+        }
+        Some(_) => return Err(EngineError::param("fad/constraint", ProblemKind::NotAnObject)),
+    };
+
+    let method_a_psf = match fobj.get("method_a_psf") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(mobj)) => {
+            let psf_p =
+                opt_f64(mobj, "psf_p", "fad/method_a_psf/psf_p")?.map(|v| check_ge(v, 1.0, "fad/method_a_psf/psf_p")).transpose()?.unwrap_or(1.0);
+            let psf_sr =
+                opt_f64(mobj, "psf_sr", "fad/method_a_psf/psf_sr")?.map(|v| check_ge(v, 1.0, "fad/method_a_psf/psf_sr")).transpose()?.unwrap_or(1.0);
+            let psf_k =
+                opt_f64(mobj, "psf_k", "fad/method_a_psf/psf_k")?.map(|v| check_ge(v, 1.0, "fad/method_a_psf/psf_k")).transpose()?.unwrap_or(1.0);
+            Some(MethodAPsf { psf_p, psf_sr, psf_k })
+        }
+        Some(_) => return Err(EngineError::param("fad/method_a_psf", ProblemKind::NotAnObject)),
+    };
+
+    let secondary_override = match fobj.get("secondary_override") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(sobj)) => {
+            let mode = match opt_str(sobj, "mode", "fad/secondary_override/mode")?.unwrap_or("additive") {
+                "additive" => SecondaryMode::Additive,
+                "partitioned" => SecondaryMode::Partitioned,
+                _ => return Err(EngineError::param("fad/secondary_override/mode", ProblemKind::NotAChoice)),
+            };
+            let scaling = match opt_str(sobj, "scaling", "fad/secondary_override/scaling")?.unwrap_or("constant") {
+                "constant" => SecondaryScaling::Constant,
+                "proportional_to_load_factor" => SecondaryScaling::ProportionalToLoadFactor,
+                _ => return Err(EngineError::param("fad/secondary_override/scaling", ProblemKind::NotAChoice)),
+            };
+            let k_i_sr = req_f64(sobj, "k_i_sr", "fad/secondary_override/k_i_sr")?;
+            let sigma_ref_sr =
+                check_ge(req_f64(sobj, "sigma_ref_sr", "fad/secondary_override/sigma_ref_sr")?, 0.0, "fad/secondary_override/sigma_ref_sr")?;
+            let t_11_sr = opt_f64(sobj, "t_11_sr", "fad/secondary_override/t_11_sr")?;
+            let flaw_size_m = opt_f64(sobj, "flaw_size", "fad/secondary_override/flaw_size")?
+                .map(|v| check_gt(v, 0.0, "fad/secondary_override/flaw_size"))
+                .transpose()?;
+            let plane_strain = opt_bool(sobj, "plane_strain", "fad/secondary_override/plane_strain", true)?;
+            Some(SecondaryOverride { mode, scaling, k_i_sr, sigma_ref_sr, t_11_sr, flaw_size_m, plane_strain })
+        }
+        Some(_) => return Err(EngineError::param("fad/secondary_override", ProblemKind::NotAnObject)),
+    };
+
     let mut fad = FadConfig::new(lr_input, toughness);
     fad.option = option;
     fad.option2_curve = option2_curve;
@@ -499,6 +646,11 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
     fad.l_r_max = l_r_max;
     fad.young = young;
     fad.poisson = poisson;
+    fad.mixed_mode = mixed_mode;
+    fad.upper_shelf_cap = upper_shelf_cap;
+    fad.constraint = constraint;
+    fad.method_a_psf = method_a_psf;
+    fad.secondary_override = secondary_override;
     Ok(Some(fad))
 }
 
@@ -737,7 +889,7 @@ fn spread_status_str(s: SpreadStatus) -> &'static str {
     }
 }
 
-fn limiting_mode_str(m: LimitingMode) -> &'static str {
+pub(super) fn limiting_mode_str(m: LimitingMode) -> &'static str {
     match m {
         LimitingMode::Unloaded => "unloaded",
         LimitingMode::Fracture => "fracture",
@@ -750,7 +902,12 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
     let len_unit = display.symbol(Quantity::Length);
     let j_unit = display.symbol(Quantity::ForcePerLength);
     let p_unit = display.symbol(Quantity::Pressure);
+    let dt_unit = display.symbol(Quantity::TemperatureDifference);
     let (k_scale, k_unit) = crate::units::stress_sqrt_length_scale(crate::units::si(), display);
+    let k_mat_uncapped_cell = report.fad.as_ref().and_then(|f| f.k_mat_uncapped).map_or(Cell::Empty, |v| {
+        let scaled = v * k_scale;
+        if scaled.is_finite() { Cell::Number(scaled) } else { Cell::Empty }
+    });
 
     let header = vec![
         "record_type".to_string(),
@@ -791,6 +948,11 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
         titled("k_ii_mean", Some(&k_unit)),
         titled("k_iii_mean", Some(&k_unit)),
         titled("t_33_mean", Some(p_unit)),
+        titled("k_mat_uncapped", Some(&k_unit)),
+        titled("delta_t0", Some(dt_unit)),
+        "phi_factor".to_string(),
+        "k_r_primary".to_string(),
+        "k_r_secondary".to_string(),
     ];
 
     let express = |q: Quantity, v: f64| -> Result<Cell> {
@@ -860,7 +1022,25 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
         let k_iii_mean = prof.map_or(Cell::Empty, |pr| opt_k(pr.k_iii_mean));
         let t_33_mean = prof.map_or(Ok(Cell::Empty), |pr| opt_express(Quantity::Pressure, pr.t_33_mean))?;
 
-        let (l_r, k_r, k_r_allow, k_eff, rf, margin, acceptable, limiting_mode, epfm_kj, epfm_j, k_r_el, k_r_ep, f_opt3) = if let Some(fp) = pt {
+        let (
+            l_r,
+            k_r,
+            k_r_allow,
+            k_eff,
+            rf,
+            margin,
+            acceptable,
+            limiting_mode,
+            epfm_kj,
+            epfm_j,
+            k_r_el,
+            k_r_ep,
+            f_opt3,
+            delta_t0,
+            phi_factor,
+            k_r_primary,
+            k_r_secondary,
+        ) = if let Some(fp) = pt {
             (
                 req_num(fp.l_r),
                 req_num(fp.k_r),
@@ -875,9 +1055,17 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
                 opt_num(fp.k_r_elastic),
                 opt_num(fp.k_r_epfm),
                 opt_num(fp.f_opt3),
+                opt_express(Quantity::TemperatureDifference, fp.delta_t0_k)?,
+                opt_num(fp.phi_factor),
+                opt_num(fp.k_r_primary),
+                opt_num(fp.k_r_secondary),
             )
         } else {
             (
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
                 Cell::Empty,
                 Cell::Empty,
                 Cell::Empty,
@@ -933,6 +1121,11 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
             k_ii_mean,
             k_iii_mean,
             t_33_mean,
+            k_mat_uncapped_cell.clone(),
+            delta_t0,
+            phi_factor,
+            k_r_primary,
+            k_r_secondary,
         ]);
         Ok(())
     };
@@ -969,7 +1162,7 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::ffs::{DomainIntegralResult, RingIntegral};
     use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
     use fieldcraft_solver::{StaticResult, nonlinear};
@@ -980,7 +1173,7 @@ mod tests {
     use crate::units::stress_sqrt_length_scale;
     use crate::{EngineError, Session, StepResult};
 
-    fn seeded_fracture_session(nonlinear_steps: bool) -> Session {
+    pub(in crate::cmd) fn seeded_fracture_session(nonlinear_steps: bool) -> Session {
         let mut s = Session::default();
         s.run_script(&json!([
             {"command": "model.units", "params": {"system": "m-kg-s-N-Pa"}},
@@ -1367,8 +1560,11 @@ mod tests {
             assert!(header.contains(&format!("k_i_mean [{k_unit}]")), "{header}");
             assert!(header.contains(&format!("k_eff [{k_unit}]")), "{header}");
             assert!(header.contains(&format!("t_11_mean [{}]", display.symbol(Quantity::Pressure))), "{header}");
-            let expected_tail =
-                format!(",interaction_stress_state,k_ii_mean [{k_unit}],k_iii_mean [{k_unit}],t_33_mean [{}]", display.symbol(Quantity::Pressure));
+            let dt_unit = display.symbol(Quantity::TemperatureDifference);
+            let expected_tail = format!(
+                ",interaction_stress_state,k_ii_mean [{k_unit}],k_iii_mean [{k_unit}],t_33_mean [{}],k_mat_uncapped [{k_unit}],delta_t0 [{dt_unit}],phi_factor,k_r_primary,k_r_secondary",
+                display.symbol(Quantity::Pressure)
+            );
             assert!(header.ends_with(&expected_tail), "{header}");
             let data_rows: Vec<&str> = lines.collect();
             assert_eq!(data_rows.len(), 4);

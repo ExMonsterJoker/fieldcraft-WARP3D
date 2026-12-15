@@ -14,6 +14,7 @@ pub(crate) mod edit;
 mod em_results;
 mod extrude;
 mod ffs;
+mod ffs_mat;
 pub(crate) mod file;
 pub(crate) mod forms;
 mod geometry;
@@ -379,6 +380,7 @@ pub static ALL: &[CommandSpec] = &[
     external::VIEW,
     results::READ,
     ffs::FFS,
+    ffs_mat::FFS_MAT,
     render::SAVE,
     render::DELETE,
     render::EXPORT,

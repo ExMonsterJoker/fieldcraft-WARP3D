@@ -54,7 +54,7 @@ confirmation.
   the model, the solvers, and SI-frame analytic mesh templates (`mesh.crack`), millimetres for the geometry commands and the other meshers. A value of the
   wrong dimension or an unknown unit is refused, naming the field. Numbers inside a JSON-valued
   field (a polygon, a block grid, a mesh plan object) are described by the field's `numbers` and
-  converted alike. Only `Dim::Degree` fields have a fixed unit.
+  converted alike. Only `Dim::Degree` (degrees) and `Dim::Joule` (Joules, e.g. Charpy V-Notch impact and upper-shelf energies) fields have a fixed unit.
 - **The geometry frame**: the geometry commands and the meshers work in millimetres, the unit
   SolidCraft designs are in and the meshers' absolute floors were tuned for; the frame is internal.
   Their parameters, their replies (`units::REPLIES`, with a `units` map) and their messages

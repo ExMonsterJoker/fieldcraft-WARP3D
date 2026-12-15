@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, pos2, vec2};
 use fieldcraft_engine::ffs::{
-    EvaluatedStep, FadOption, FadPoint, FadSummary, FfsMaterialDefaults, FfsReport, KrSource, LimitingMode, ReactionComponent, RingSample,
-    SpreadStatus, StationProfile, StepStationPoint, StressState,
+    EvaluatedStep, FadOption, FadPoint, FadSummary, FfsMaterialDefaults, FfsReport, KrSource, LimitingMode, MatPointStatus, MatReport,
+    ReactionComponent, RingSample, SecondaryMode, SecondaryScaling, SpreadStatus, StationProfile, StepStationPoint, StressState, Ucs66Curve,
 };
 use fieldcraft_engine::results::{DomainIntegralResult, Quantity};
 use fieldcraft_model::DisplaySystem;
@@ -221,17 +221,45 @@ impl LrModeChoice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FadPanelTab {
+    #[default]
+    Fad,
+    MatMpt,
+}
+
+impl FadPanelTab {
+    const ALL: [Self; 2] = [Self::Fad, Self::MatMpt];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fad => "FAD",
+            Self::MatMpt => "MAT / MPT",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ToughnessModeChoice {
     #[default]
     KMat,
     JIc,
+    AsmeExemption,
+    CvnOptionB,
+    CvnOptionC,
+    MasterCurve,
 }
 
 impl ToughnessModeChoice {
+    const ALL: [Self; 6] = [Self::KMat, Self::JIc, Self::AsmeExemption, Self::CvnOptionB, Self::CvnOptionC, Self::MasterCurve];
+
     fn as_str(self) -> &'static str {
         match self {
             Self::KMat => "k_mat",
             Self::JIc => "j_ic",
+            Self::AsmeExemption => "asme_exemption",
+            Self::CvnOptionB => "cvn_option_b",
+            Self::CvnOptionC => "cvn_option_c",
+            Self::MasterCurve => "master_curve",
         }
     }
 
@@ -239,6 +267,10 @@ impl ToughnessModeChoice {
         match self {
             Self::KMat => "K_mat",
             Self::JIc => "J_Ic",
+            Self::AsmeExemption => "ASME UCS-66",
+            Self::CvnOptionB => "CVN Option B",
+            Self::CvnOptionC => "CVN Option C",
+            Self::MasterCurve => "Master Curve",
         }
     }
 }
@@ -248,6 +280,7 @@ pub enum StationModeChoice {
     #[default]
     Governing,
     SelectedStation,
+    Annex9I,
 }
 
 impl StationModeChoice {
@@ -255,12 +288,57 @@ impl StationModeChoice {
         match self {
             Self::Governing => "Governing (worst station)",
             Self::SelectedStation => "Selected station",
+            Self::Annex9I => "Annex 9I (front-averaged K_I)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UpperShelfCapChoice {
+    #[default]
+    None,
+    Fixed,
+    WallinJ1mm,
+}
+
+impl UpperShelfCapChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "Default (220 MPa√m on 9F)",
+            Self::Fixed => "Fixed K_max",
+            Self::WallinJ1mm => "Wallin J_1mm (Option A)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConstraintChoice {
+    #[default]
+    None,
+    Api579Annex9H,
+}
+
+impl ConstraintChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Api579Annex9H => "API 579 Annex 9H (T-stress)",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FfsCacheKey {
+    step: String,
+    revision: u64,
+    results_stored: u64,
+    active_frame: Option<usize>,
+    units_label: String,
+    params_fingerprint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MatCacheKey {
     step: String,
     revision: u64,
     results_stored: u64,
@@ -285,6 +363,29 @@ struct FfsTextBuffers {
     l_r_max: String,
     young: String,
     poisson: String,
+    assessment_temp: String,
+    cvn: String,
+    test_temp: String,
+    cvn_sigma_ys: String,
+    specimen_width: String,
+    t_28j: String,
+    cv_us: String,
+    t_0: String,
+    toughness_prob: String,
+    b_eff: String,
+    k_max: String,
+    wallin_use_energy: String,
+    delta_t0_min: String,
+    psf_p: String,
+    psf_sr: String,
+    psf_k: String,
+    k_i_sr: String,
+    sigma_ref_sr: String,
+    t_11_sr: String,
+    flaw_size: String,
+    mat_t_min: String,
+    mat_t_max: String,
+    mat_ref_pressure: String,
 }
 
 /// Session-only state for the FFS crack-front profile & API 579 FAD panel.
@@ -324,10 +425,51 @@ pub struct FfsState {
     pub young_si: Option<f64>,
     pub poisson: Option<f64>,
 
+    pub ucs_curve: Ucs66Curve,
+    pub low_sulfur: bool,
+    pub assessment_temp_si: Option<f64>,
+    pub cvn_j: Option<f64>,
+    pub test_temp_si: Option<f64>,
+    pub cvn_sigma_ys_si: Option<f64>,
+    pub specimen_width_si: Option<f64>,
+    pub t_28j_si: Option<f64>,
+    pub cv_us_j: Option<f64>,
+    pub t_0_si: Option<f64>,
+    pub toughness_prob: Option<f64>,
+    pub b_eff_si: Option<f64>,
+    pub mixed_mode: bool,
+    pub upper_shelf_cap: UpperShelfCapChoice,
+    pub k_max_si: Option<f64>,
+    pub wallin_use_energy_j: Option<f64>,
+    pub wallin_lower_bound_5pct: bool,
+    pub constraint: ConstraintChoice,
+    pub delta_t0_min_si: Option<f64>,
+    pub method_a_enabled: bool,
+    pub psf_p: Option<f64>,
+    pub psf_sr: Option<f64>,
+    pub psf_k: Option<f64>,
+    pub secondary_enabled: bool,
+    pub sec_mode: SecondaryMode,
+    pub sec_scaling: SecondaryScaling,
+    pub k_i_sr_si: Option<f64>,
+    pub sigma_ref_sr_si: Option<f64>,
+    pub t_11_sr_si: Option<f64>,
+    pub flaw_size_si: Option<f64>,
+    pub sec_plane_strain: bool,
+
+    pub fad_tab: FadPanelTab,
+    pub mat_t_min_si: Option<f64>,
+    pub mat_t_max_si: Option<f64>,
+    pub mat_n_points: usize,
+    pub mat_ref_pressure_si: Option<f64>,
+
     buffers: FfsTextBuffers,
     cache_key: Option<FfsCacheKey>,
     pub cached_report: Option<FfsReport>,
     pub last_error: Option<String>,
+    mat_cache_key: Option<MatCacheKey>,
+    pub cached_mat_report: Option<MatReport>,
+    pub mat_last_error: Option<String>,
 }
 
 impl Default for FfsState {
@@ -364,10 +506,49 @@ impl Default for FfsState {
             l_r_max: None,
             young_si: None,
             poisson: None,
+            ucs_curve: Ucs66Curve::B,
+            low_sulfur: false,
+            assessment_temp_si: Some(293.15),
+            cvn_j: None,
+            test_temp_si: Some(273.15), // unit-factors: default UI seed temperature (0 °C in K)
+            cvn_sigma_ys_si: None,
+            specimen_width_si: None,
+            t_28j_si: None,
+            cv_us_j: None,
+            t_0_si: None,
+            toughness_prob: None,
+            b_eff_si: None,
+            mixed_mode: false,
+            upper_shelf_cap: UpperShelfCapChoice::None,
+            k_max_si: Some(220.0e6),
+            wallin_use_energy_j: None,
+            wallin_lower_bound_5pct: true,
+            constraint: ConstraintChoice::None,
+            delta_t0_min_si: None,
+            method_a_enabled: false,
+            psf_p: Some(1.0),
+            psf_sr: Some(1.0),
+            psf_k: Some(1.0),
+            secondary_enabled: false,
+            sec_mode: SecondaryMode::Additive,
+            sec_scaling: SecondaryScaling::Constant,
+            k_i_sr_si: None,
+            sigma_ref_sr_si: None,
+            t_11_sr_si: None,
+            flaw_size_si: None,
+            sec_plane_strain: true,
+            fad_tab: FadPanelTab::Fad,
+            mat_t_min_si: Some(173.15),
+            mat_t_max_si: Some(373.15),
+            mat_n_points: 25,
+            mat_ref_pressure_si: None,
             buffers: FfsTextBuffers::default(),
             cache_key: None,
             cached_report: None,
             last_error: None,
+            mat_cache_key: None,
+            cached_mat_report: None,
+            mat_last_error: None,
         }
     }
 }
@@ -378,9 +559,15 @@ impl FfsState {
         self.cached_report.as_ref().filter(|r| r.step == step)
     }
 
-    /// Invalidate the cached `results.ffs` evaluation so the next frame re-evaluates.
+    /// Return the cached MAT/MPT report if it matches `step`.
+    pub fn mat_report_for(&self, step: &str) -> Option<&MatReport> {
+        self.cached_mat_report.as_ref().filter(|r| r.step == step)
+    }
+
+    /// Invalidate the cached `results.ffs` and `results.ffs.mat` evaluations so the next frame re-evaluates.
     pub fn invalidate(&mut self) {
         self.cache_key = None;
+        self.mat_cache_key = None;
     }
 
     /// Summary JSON exposed through `ui.inspect["ffs"]`.
@@ -424,6 +611,29 @@ impl FfsState {
         self.buffers.l_r_max = fmt_opt(self.l_r_max);
         self.buffers.young = fmt_qty(Quantity::Pressure, self.young_si);
         self.buffers.poisson = fmt_opt(self.poisson);
+        self.buffers.assessment_temp = fmt_qty(Quantity::Temperature, self.assessment_temp_si);
+        self.buffers.cvn = fmt_opt(self.cvn_j);
+        self.buffers.test_temp = fmt_qty(Quantity::Temperature, self.test_temp_si);
+        self.buffers.cvn_sigma_ys = fmt_qty(Quantity::Pressure, self.cvn_sigma_ys_si);
+        self.buffers.specimen_width = fmt_qty(Quantity::Length, self.specimen_width_si);
+        self.buffers.t_28j = fmt_qty(Quantity::Temperature, self.t_28j_si);
+        self.buffers.cv_us = fmt_opt(self.cv_us_j);
+        self.buffers.t_0 = fmt_qty(Quantity::Temperature, self.t_0_si);
+        self.buffers.toughness_prob = fmt_opt(self.toughness_prob);
+        self.buffers.b_eff = fmt_qty(Quantity::Length, self.b_eff_si);
+        self.buffers.k_max = fmt_k(self.k_max_si);
+        self.buffers.wallin_use_energy = fmt_opt(self.wallin_use_energy_j);
+        self.buffers.delta_t0_min = fmt_qty(Quantity::TemperatureDifference, self.delta_t0_min_si);
+        self.buffers.psf_p = fmt_opt(self.psf_p);
+        self.buffers.psf_sr = fmt_opt(self.psf_sr);
+        self.buffers.psf_k = fmt_opt(self.psf_k);
+        self.buffers.k_i_sr = fmt_k(self.k_i_sr_si);
+        self.buffers.sigma_ref_sr = fmt_qty(Quantity::Pressure, self.sigma_ref_sr_si);
+        self.buffers.t_11_sr = fmt_qty(Quantity::Pressure, self.t_11_sr_si);
+        self.buffers.flaw_size = fmt_qty(Quantity::Length, self.flaw_size_si);
+        self.buffers.mat_t_min = fmt_qty(Quantity::Temperature, self.mat_t_min_si);
+        self.buffers.mat_t_max = fmt_qty(Quantity::Temperature, self.mat_t_max_si);
+        self.buffers.mat_ref_pressure = fmt_qty(Quantity::Pressure, self.mat_ref_pressure_si);
     }
 
     /// Build `results.ffs` JSON parameters in `units`. Returns `(params, fad_incomplete)`.
@@ -517,6 +727,87 @@ impl FfsState {
                 }
                 None => incomplete = true,
             },
+            ToughnessModeChoice::AsmeExemption => {
+                fad.insert(
+                    "ucs_curve".into(),
+                    json!(match self.ucs_curve {
+                        Ucs66Curve::A => "a",
+                        Ucs66Curve::B => "b",
+                        Ucs66Curve::C => "c",
+                        Ucs66Curve::D => "d",
+                    }),
+                );
+                fad.insert("low_sulfur".into(), json!(self.low_sulfur));
+                match express_opt(Quantity::Temperature, self.assessment_temp_si) {
+                    Some(v) => {
+                        fad.insert("assessment_temp".into(), json!(v));
+                    }
+                    None => incomplete = true,
+                }
+            }
+            ToughnessModeChoice::CvnOptionB => {
+                match self.cvn_j.filter(|x| x.is_finite()) {
+                    Some(v) => {
+                        fad.insert("cvn".into(), json!(v));
+                    }
+                    None => incomplete = true,
+                }
+                match express_opt(Quantity::Temperature, self.test_temp_si) {
+                    Some(v) => {
+                        fad.insert("test_temp".into(), json!(v));
+                    }
+                    None => incomplete = true,
+                }
+                match express_opt(Quantity::Temperature, self.assessment_temp_si) {
+                    Some(v) => {
+                        fad.insert("assessment_temp".into(), json!(v));
+                    }
+                    None => incomplete = true,
+                }
+                if let Some(v) = express_opt(Quantity::Pressure, self.cvn_sigma_ys_si) {
+                    fad.insert("cvn_sigma_ys".into(), json!(v));
+                }
+                if let Some(v) = express_opt(Quantity::Length, self.specimen_width_si) {
+                    fad.insert("specimen_width".into(), json!(v));
+                }
+            }
+            ToughnessModeChoice::CvnOptionC => {
+                match express_opt(Quantity::Temperature, self.t_28j_si) {
+                    Some(v) => {
+                        fad.insert("t_28j".into(), json!(v));
+                    }
+                    None => incomplete = true,
+                }
+                match express_opt(Quantity::Temperature, self.assessment_temp_si) {
+                    Some(v) => {
+                        fad.insert("assessment_temp".into(), json!(v));
+                    }
+                    None => incomplete = true,
+                }
+                if let Some(v) = self.cv_us_j.filter(|x| x.is_finite()) {
+                    fad.insert("cv_us".into(), json!(v));
+                }
+            }
+            ToughnessModeChoice::MasterCurve => {
+                match express_opt(Quantity::Temperature, self.t_0_si) {
+                    Some(v) => {
+                        fad.insert("t_0".into(), json!(v));
+                    }
+                    None => incomplete = true,
+                }
+                match express_opt(Quantity::Temperature, self.assessment_temp_si) {
+                    Some(v) => {
+                        fad.insert("assessment_temp".into(), json!(v));
+                    }
+                    None => incomplete = true,
+                }
+            }
+        }
+        if let Some(p) = self.toughness_prob.filter(|x| x.is_finite()) {
+            fad.insert("toughness_prob".into(), json!(p));
+        }
+        if let Some(b) = express_opt(Quantity::Length, self.b_eff_si) {
+            fad.insert("b_eff".into(), json!(b));
         }
 
         let kr_src_effective = if self.fad_option == FadOption::Option3 {
@@ -538,6 +829,89 @@ impl FfsState {
                 } else {
                     fad.insert("station_mode".into(), json!("governing"));
                 }
+            }
+            StationModeChoice::Annex9I => {
+                fad.insert("station_mode".into(), json!("annex9i"));
+            }
+        }
+        if self.mixed_mode {
+            fad.insert("mixed_mode".into(), json!(true));
+        }
+        match self.upper_shelf_cap {
+            UpperShelfCapChoice::None => {}
+            UpperShelfCapChoice::Fixed => {
+                if let Some(v) = self.k_max_si.map(|x| x * k_scale).filter(|x| x.is_finite()) {
+                    fad.insert("upper_shelf_cap".into(), json!({"type": "fixed", "k_max": v}));
+                } else {
+                    incomplete = true;
+                }
+            }
+            UpperShelfCapChoice::WallinJ1mm => {
+                if let Some(u) = self.wallin_use_energy_j.filter(|x| x.is_finite()) {
+                    fad.insert(
+                        "upper_shelf_cap".into(),
+                        json!({"type": "wallin_j1mm", "use_energy": u, "lower_bound_5pct": self.wallin_lower_bound_5pct}),
+                    );
+                } else {
+                    incomplete = true;
+                }
+            }
+        }
+        match self.constraint {
+            ConstraintChoice::None => {}
+            ConstraintChoice::Api579Annex9H => {
+                let mut c = Map::new();
+                c.insert("type".into(), json!("api579_annex9h"));
+                if let Some(dt) = express_opt(Quantity::TemperatureDifference, self.delta_t0_min_si) {
+                    c.insert("delta_t0_min".into(), json!(dt));
+                }
+                fad.insert("constraint".into(), Value::Object(c));
+            }
+        }
+        if self.method_a_enabled {
+            let mut m = Map::new();
+            if let Some(v) = self.psf_p.filter(|x| x.is_finite()) {
+                m.insert("psf_p".into(), json!(v));
+            }
+            if let Some(v) = self.psf_sr.filter(|x| x.is_finite()) {
+                m.insert("psf_sr".into(), json!(v));
+            }
+            if let Some(v) = self.psf_k.filter(|x| x.is_finite()) {
+                m.insert("psf_k".into(), json!(v));
+            }
+            fad.insert("method_a_psf".into(), Value::Object(m));
+        }
+        if self.secondary_enabled {
+            let k_sr = self.k_i_sr_si.map(|x| x * k_scale).filter(|x| x.is_finite());
+            let s_sr = express_opt(Quantity::Pressure, self.sigma_ref_sr_si);
+            if let (Some(k_sr), Some(s_sr)) = (k_sr, s_sr) {
+                let mut sec = Map::new();
+                sec.insert(
+                    "mode".into(),
+                    json!(match self.sec_mode {
+                        SecondaryMode::Additive => "additive",
+                        SecondaryMode::Partitioned => "partitioned",
+                    }),
+                );
+                sec.insert(
+                    "scaling".into(),
+                    json!(match self.sec_scaling {
+                        SecondaryScaling::Constant => "constant",
+                        SecondaryScaling::ProportionalToLoadFactor => "proportional_to_load_factor",
+                    }),
+                );
+                sec.insert("k_i_sr".into(), json!(k_sr));
+                sec.insert("sigma_ref_sr".into(), json!(s_sr));
+                if let Some(t11) = express_opt(Quantity::Pressure, self.t_11_sr_si) {
+                    sec.insert("t_11_sr".into(), json!(t11));
+                }
+                if let Some(a) = express_opt(Quantity::Length, self.flaw_size_si) {
+                    sec.insert("flaw_size".into(), json!(a));
+                }
+                sec.insert("plane_strain".into(), json!(self.sec_plane_strain));
+                fad.insert("secondary_override".into(), Value::Object(sec));
+            } else {
+                incomplete = true;
             }
         }
 
@@ -566,6 +940,34 @@ impl FfsState {
             root.insert("domain_id".into(), json!(dom));
         }
         (Value::Object(root), incomplete)
+    }
+
+    /// Build `results.ffs.mat` JSON parameters in `units`. Returns `(params, mat_incomplete)`.
+    pub fn build_mat_params(&self, step: &str, active_frame: Option<usize>, units: &DisplaySystem) -> (Value, bool) {
+        let (mut base, fad_incomplete) = self.build_params(step, active_frame, units, true);
+        let express_opt = |q: Quantity, si: Option<f64>| -> Option<f64> { si.and_then(|v| units.express(q, v).ok()).filter(|v| v.is_finite()) };
+        let mut sweep = Map::new();
+        let mut mat_incomplete = fad_incomplete || base.get("fad").is_none();
+        match express_opt(Quantity::Temperature, self.mat_t_min_si) {
+            Some(v) => {
+                sweep.insert("t_min".into(), json!(v));
+            }
+            None => mat_incomplete = true,
+        }
+        match express_opt(Quantity::Temperature, self.mat_t_max_si) {
+            Some(v) => {
+                sweep.insert("t_max".into(), json!(v));
+            }
+            None => mat_incomplete = true,
+        }
+        sweep.insert("n_points".into(), json!(self.mat_n_points.clamp(2, 100)));
+        if let Some(p_ref) = express_opt(Quantity::Pressure, self.mat_ref_pressure_si) {
+            sweep.insert("ref_pressure".into(), json!(p_ref));
+        }
+        if let Value::Object(ref mut obj) = base {
+            obj.insert("mat_sweep".into(), Value::Object(sweep));
+        }
+        (base, mat_incomplete)
     }
 }
 
@@ -821,6 +1223,48 @@ fn prepare_and_evaluate(
     (defaults, bc_sets, elastic_steps, session_export_params, fad_incomplete)
 }
 
+fn prepare_and_evaluate_mat(app: &mut ModelApp, plot: &Plot, state: &mut FfsState) -> (Value, bool) {
+    state.sync_buffers(&plot.units);
+    let is_nonlinear =
+        app.session.model.step(&plot.view.step).is_some_and(|s| matches!(s.procedure, fieldcraft_model::Procedure::NonlinearStatic { .. }));
+    let active_frame = if is_nonlinear { None } else { plot.frame().map(|(k, ..)| k) };
+    let (params, mat_incomplete) = state.build_mat_params(&plot.view.step, active_frame, &plot.units);
+    let desired_key = MatCacheKey {
+        step: plot.view.step.clone(),
+        revision: app.session.revision(),
+        results_stored: app.session.results_stored(),
+        active_frame,
+        units_label: plot.units.label(),
+        params_fingerprint: params.to_string(),
+    };
+    if state.mat_cache_key.as_ref() != Some(&desired_key) {
+        // Store attempted key immediately so invalid inputs never loop at 60 FPS.
+        state.mat_cache_key = Some(desired_key);
+        if !mat_incomplete {
+            match app.run("results.ffs.mat", params.clone()) {
+                Ok(val) => match serde_json::from_value::<MatReport>(val) {
+                    Ok(report) => {
+                        state.cached_mat_report = Some(report);
+                        state.mat_last_error = None;
+                    }
+                    Err(e) => {
+                        state.cached_mat_report = None;
+                        state.mat_last_error = Some(format!("Failed to decode MAT/MPT report: {e}"));
+                    }
+                },
+                Err(err) => {
+                    state.cached_mat_report = None;
+                    state.mat_last_error = Some(err);
+                }
+            }
+        } else {
+            state.mat_last_error = None;
+        }
+    }
+    let session_export_params = app.session.params_with_units("results.ffs.mat", &params);
+    (session_export_params, mat_incomplete)
+}
+
 fn draw_jump_banner(ui: &mut egui::Ui, report: &FfsReport, t: &Tokens, sync_frame: &mut Option<usize>) {
     let eval_frames: Vec<&EvaluatedStep> = report.evaluated_steps.iter().filter(|e| e.frame_index.is_some()).collect();
     if !report.active_profiles.is_empty() || eval_frames.is_empty() {
@@ -895,6 +1339,7 @@ fn apply_post_actions(
     plot: &Plot,
     clicked_station: Option<StationProfile>,
     sync_frame: Option<usize>,
+    export_cmd: &str,
     export_params: Option<Value>,
 ) {
     if let Some(prof) = clicked_station {
@@ -904,7 +1349,7 @@ fn apply_post_actions(
         let _ = app.run("results.frame", json!({"step": plot.view.step, "frame": frame}));
     }
     if let Some(export) = export_params {
-        app.export_csv_with("results.ffs", export);
+        app.export_csv_with(export_cmd, export);
     }
 }
 
@@ -1012,7 +1457,7 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             app.ui.show_fad = open;
             app.sync_ffs_panel_visibility();
         }
-        apply_post_actions(app, &plot, clicked_station, sync_frame, export_params);
+        apply_post_actions(app, &plot, clicked_station, sync_frame, "results.ffs", export_params);
     });
 }
 
@@ -1025,15 +1470,23 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
         }
 
         let mut state = app.ffs.take().unwrap_or_default();
-        let (defaults, bc_sets, elastic_steps, session_export_params, fad_incomplete) = prepare_and_evaluate(app, &plot, &mut state, true);
+        let (defaults, bc_sets, elastic_steps, ffs_export_params, fad_incomplete) = prepare_and_evaluate(app, &plot, &mut state, true);
+        let (mat_export_params, mat_incomplete) =
+            if state.fad_tab == FadPanelTab::MatMpt { prepare_and_evaluate_mat(app, &plot, &mut state) } else { (Value::Null, false) };
 
         let mut export_params: Option<Value> = None;
         let mut clicked_station: Option<StationProfile> = None;
         let mut sync_frame: Option<usize> = None;
         let report_snapshot = state.report_for(&plot.view.step).cloned();
+        let mat_snapshot = state.mat_report_for(&plot.view.step).cloned();
+        let active_tab = state.fad_tab;
 
         ui.push_id("fc_fad_contents", |ui| {
             ui.horizontal_wrapped(|ui| {
+                for tab in FadPanelTab::ALL {
+                    ui.selectable_value(&mut state.fad_tab, tab, tab.label());
+                }
+                ui.separator();
                 ui.label(RichText::new(format!("Step {}", plot.view.step)).small().color(t.text_dim));
                 if let Some(rep) = report_snapshot.as_ref()
                     && let Some(st) = rep.active_profiles.iter().find_map(|p| p.interaction_stress_state)
@@ -1041,57 +1494,110 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     ui.label(RichText::new(stress_state_label(st)).small().color(t.text_dim));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Export CSV…").on_hover_text("Write crack-front profiles and FAD trajectory to RFC 4180 CSV (results.ffs)").clicked()
-                    {
-                        export_params = Some(session_export_params.clone());
+                    let tip = match active_tab {
+                        FadPanelTab::Fad => "Write crack-front profiles and FAD trajectory to RFC 4180 CSV (results.ffs)",
+                        FadPanelTab::MatMpt => "Write Annex 9J MAT/MPT sweep to RFC 4180 CSV (results.ffs.mat)",
+                    };
+                    if ui.button("Export CSV…").on_hover_text(tip).clicked() {
+                        export_params = Some(match active_tab {
+                            FadPanelTab::Fad => ffs_export_params.clone(),
+                            FadPanelTab::MatMpt => mat_export_params.clone(),
+                        });
                     }
                 });
             });
 
             ui.add_space(4.0);
 
-            if let Some(report) = report_snapshot.as_ref() {
-                draw_jump_banner(ui, report, t, &mut sync_frame);
-
+            if active_tab == FadPanelTab::MatMpt {
                 let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
-                let chart_height = if wide {
-                    let avail = ui.available_height();
-                    if avail.is_finite() { (avail - 64.0).clamp(FAD_HEIGHT, FAD_MAX_HEIGHT) } else { FAD_HEIGHT }
-                } else {
-                    FAD_HEIGHT
-                };
-
                 if wide {
                     ui.columns(2, |cols| {
                         if let Some((left, right)) = cols.split_first_mut() {
+                            draw_mat_inputs(left, &mut state, &plot.units, t);
                             draw_fad_inputs(left, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                             if let Some(right) = right.first_mut() {
-                                draw_fad_chart_pane(
-                                    right,
-                                    &mut state,
-                                    report,
-                                    &plot.units,
-                                    fad_incomplete,
-                                    chart_height,
-                                    t,
-                                    &mut clicked_station,
-                                    &mut sync_frame,
-                                );
+                                draw_mat_chart_pane(right, mat_snapshot.as_ref(), &plot.units, mat_incomplete, t);
                             }
                         }
                     });
                 } else {
+                    draw_mat_inputs(ui, &mut state, &plot.units, t);
                     draw_fad_inputs(ui, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                     ui.separator();
-                    draw_fad_chart_pane(ui, &mut state, report, &plot.units, fad_incomplete, chart_height, t, &mut clicked_station, &mut sync_frame);
+                    draw_mat_chart_pane(ui, mat_snapshot.as_ref(), &plot.units, mat_incomplete, t);
                 }
-            }
+                if let Some(mrep) = mat_snapshot.as_ref() {
+                    for d in &mrep.diagnostics {
+                        let (prefix, color) = match d.severity {
+                            fieldcraft_engine::ffs::DiagnosticSeverity::Error => ("✖ ", t.error),
+                            fieldcraft_engine::ffs::DiagnosticSeverity::Warning => ("⚠ ", t.warm),
+                            fieldcraft_engine::ffs::DiagnosticSeverity::Info => ("ℹ ", t.text_dim),
+                        };
+                        ui.add(egui::Label::new(RichText::new(format!("{prefix}{}", d.message)).small().color(color)).wrap());
+                    }
+                }
+                if let Some(err) = state.mat_last_error.as_deref() {
+                    ui.add(egui::Label::new(RichText::new(err).small().color(t.error)).wrap());
+                }
+            } else {
+                if let Some(report) = report_snapshot.as_ref() {
+                    draw_jump_banner(ui, report, t, &mut sync_frame);
 
-            draw_diagnostics(ui, report_snapshot.as_ref(), state.last_error.as_deref(), t);
+                    let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
+                    let chart_height = if wide {
+                        let avail = ui.available_height();
+                        if avail.is_finite() { (avail - 64.0).clamp(FAD_HEIGHT, FAD_MAX_HEIGHT) } else { FAD_HEIGHT }
+                    } else {
+                        FAD_HEIGHT
+                    };
+
+                    if wide {
+                        ui.columns(2, |cols| {
+                            if let Some((left, right)) = cols.split_first_mut() {
+                                draw_fad_inputs(left, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
+                                if let Some(right) = right.first_mut() {
+                                    draw_fad_chart_pane(
+                                        right,
+                                        &mut state,
+                                        report,
+                                        &plot.units,
+                                        fad_incomplete,
+                                        chart_height,
+                                        t,
+                                        &mut clicked_station,
+                                        &mut sync_frame,
+                                    );
+                                }
+                            }
+                        });
+                    } else {
+                        draw_fad_inputs(ui, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
+                        ui.separator();
+                        draw_fad_chart_pane(
+                            ui,
+                            &mut state,
+                            report,
+                            &plot.units,
+                            fad_incomplete,
+                            chart_height,
+                            t,
+                            &mut clicked_station,
+                            &mut sync_frame,
+                        );
+                    }
+                }
+
+                draw_diagnostics(ui, report_snapshot.as_ref(), state.last_error.as_deref(), t);
+            }
         });
 
+        let export_cmd = match active_tab {
+            FadPanelTab::Fad => "results.ffs",
+            FadPanelTab::MatMpt => "results.ffs.mat",
+        };
         app.ffs = Some(state);
-        apply_post_actions(app, &plot, clicked_station, sync_frame, export_params);
+        apply_post_actions(app, &plot, clicked_station, sync_frame, export_cmd, export_params);
     });
 }
 
@@ -1741,6 +2247,9 @@ fn draw_fad_inputs(
     let p_unit = units.symbol(Quantity::Pressure);
     let f_unit = units.symbol(Quantity::Force);
     let j_unit = units.symbol(Quantity::ForcePerLength);
+    let temp_unit = units.symbol(Quantity::Temperature);
+    let dt_unit = units.symbol(Quantity::TemperatureDifference);
+    let len_unit = units.symbol(Quantity::Length);
 
     ui.label(RichText::new("API 579-1 Option 1 / 2 / 3 FAD").strong());
 
@@ -1835,22 +2344,88 @@ fn draw_fad_inputs(
         }
 
         ui.label(RichText::new("Toughness").small().color(t.text_dim));
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("fc_ffs_tough_mode").selected_text(state.toughness_mode.label()).width(72.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.toughness_mode, ToughnessModeChoice::KMat, ToughnessModeChoice::KMat.label());
-                ui.selectable_value(&mut state.toughness_mode, ToughnessModeChoice::JIc, ToughnessModeChoice::JIc.label());
-            });
-            match state.toughness_mode {
-                ToughnessModeChoice::KMat => {
-                    k_input(ui, k_scale, &k_unit, &mut state.buffers.k_mat, &mut state.k_mat_si, 100.0);
-                }
-                ToughnessModeChoice::JIc => {
-                    qty_input(ui, Quantity::ForcePerLength, units, j_unit, &mut state.buffers.j_ic, &mut state.j_ic_si, 90.0);
-                    ui.checkbox(&mut state.j_ic_plane_strain, "Plane strain");
-                }
+        egui::ComboBox::from_id_salt("fc_ffs_tough_mode").selected_text(state.toughness_mode.label()).width(156.0).show_ui(ui, |ui| {
+            for mode in ToughnessModeChoice::ALL {
+                ui.selectable_value(&mut state.toughness_mode, mode, mode.label());
             }
         });
         ui.end_row();
+
+        match state.toughness_mode {
+            ToughnessModeChoice::KMat => {
+                ui.label(RichText::new(format!("K_mat [{k_unit}]")).small().color(t.text_dim));
+                k_input(ui, k_scale, &k_unit, &mut state.buffers.k_mat, &mut state.k_mat_si, 120.0);
+                ui.end_row();
+            }
+            ToughnessModeChoice::JIc => {
+                ui.label(RichText::new(format!("J_Ic [{j_unit}]")).small().color(t.text_dim));
+                ui.horizontal(|ui| {
+                    qty_input(ui, Quantity::ForcePerLength, units, j_unit, &mut state.buffers.j_ic, &mut state.j_ic_si, 90.0);
+                    ui.checkbox(&mut state.j_ic_plane_strain, "Plane strain");
+                });
+                ui.end_row();
+            }
+            ToughnessModeChoice::AsmeExemption => {
+                ui.label(RichText::new("UCS-66 curve").small().color(t.text_dim));
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("fc_ffs_ucs_curve").selected_text(format!("{:?}", state.ucs_curve)).width(64.0).show_ui(ui, |ui| {
+                        for c in [Ucs66Curve::A, Ucs66Curve::B, Ucs66Curve::C, Ucs66Curve::D] {
+                            ui.selectable_value(&mut state.ucs_curve, c, format!("Curve {c:?}"));
+                        }
+                    });
+                    ui.checkbox(&mut state.low_sulfur, "Low S (≤0.01%)");
+                });
+                ui.end_row();
+
+                ui.label(RichText::new(format!("T_assess [{temp_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.assessment_temp, &mut state.assessment_temp_si, 120.0);
+                ui.end_row();
+            }
+            ToughnessModeChoice::CvnOptionB => {
+                ui.label(RichText::new("CVN [J]").small().color(t.text_dim));
+                plain_num_input(ui, "J", &mut state.buffers.cvn, &mut state.cvn_j, 120.0);
+                ui.end_row();
+
+                ui.label(RichText::new(format!("T_test [{temp_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.test_temp, &mut state.test_temp_si, 120.0);
+                ui.end_row();
+
+                ui.label(RichText::new(format!("T_assess [{temp_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.assessment_temp, &mut state.assessment_temp_si, 120.0);
+                ui.end_row();
+
+                let len_unit = units.symbol(Quantity::Length);
+                ui.label(RichText::new(format!("B_s [{len_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Length, units, "10 mm", &mut state.buffers.specimen_width, &mut state.specimen_width_si, 120.0);
+                ui.end_row();
+
+                ui.label(RichText::new(format!("σ_ys,CVN [{p_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Pressure, units, "optional", &mut state.buffers.cvn_sigma_ys, &mut state.cvn_sigma_ys_si, 120.0);
+                ui.end_row();
+            }
+            ToughnessModeChoice::CvnOptionC => {
+                ui.label(RichText::new(format!("T_28J [{temp_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.t_28j, &mut state.t_28j_si, 120.0);
+                ui.end_row();
+
+                ui.label(RichText::new("C_V-US [J]").small().color(t.text_dim));
+                plain_num_input(ui, "optional J", &mut state.buffers.cv_us, &mut state.cv_us_j, 120.0);
+                ui.end_row();
+
+                ui.label(RichText::new(format!("T_assess [{temp_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.assessment_temp, &mut state.assessment_temp_si, 120.0);
+                ui.end_row();
+            }
+            ToughnessModeChoice::MasterCurve => {
+                ui.label(RichText::new(format!("T_0 [{temp_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.t_0, &mut state.t_0_si, 120.0);
+                ui.end_row();
+
+                ui.label(RichText::new(format!("T_assess [{temp_unit}]")).small().color(t.text_dim));
+                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.assessment_temp, &mut state.assessment_temp_si, 120.0);
+                ui.end_row();
+            }
+        }
     });
 
     egui::CollapsingHeader::new(RichText::new("Advanced FAD options").small().color(t.text_dim)).id_salt("fc_ffs_adv_fad").default_open(false).show(
@@ -1886,6 +2461,64 @@ fn draw_fad_inputs(
                 egui::ComboBox::from_id_salt("fc_ffs_st_mode").selected_text(state.station_mode.label()).width(168.0).show_ui(ui, |ui| {
                     ui.selectable_value(&mut state.station_mode, StationModeChoice::Governing, StationModeChoice::Governing.label());
                     ui.selectable_value(&mut state.station_mode, StationModeChoice::SelectedStation, StationModeChoice::SelectedStation.label());
+                    ui.selectable_value(&mut state.station_mode, StationModeChoice::Annex9I, StationModeChoice::Annex9I.label());
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("Mixed-mode").small().color(t.text_dim));
+                ui.checkbox(&mut state.mixed_mode, "Coplanar K_eff (K_II, K_III)");
+                ui.end_row();
+
+                ui.label(RichText::new("Upper-shelf cap").small().color(t.text_dim));
+                egui::ComboBox::from_id_salt("fc_ffs_usc").selected_text(state.upper_shelf_cap.label()).width(168.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.upper_shelf_cap, UpperShelfCapChoice::None, UpperShelfCapChoice::None.label());
+                    ui.selectable_value(&mut state.upper_shelf_cap, UpperShelfCapChoice::Fixed, UpperShelfCapChoice::Fixed.label());
+                    ui.selectable_value(&mut state.upper_shelf_cap, UpperShelfCapChoice::WallinJ1mm, UpperShelfCapChoice::WallinJ1mm.label());
+                });
+                ui.end_row();
+
+                match state.upper_shelf_cap {
+                    UpperShelfCapChoice::None => {}
+                    UpperShelfCapChoice::Fixed => {
+                        ui.label(RichText::new(format!("K_max [{k_unit}]")).small().color(t.text_dim));
+                        k_input(ui, k_scale, &k_unit, &mut state.buffers.k_max, &mut state.k_max_si, 110.0);
+                        ui.end_row();
+                    }
+                    UpperShelfCapChoice::WallinJ1mm => {
+                        ui.label(RichText::new("C_V-US [J]").small().color(t.text_dim));
+                        ui.horizontal(|ui| {
+                            plain_num_input(ui, "J", &mut state.buffers.wallin_use_energy, &mut state.wallin_use_energy_j, 80.0);
+                            ui.checkbox(&mut state.wallin_lower_bound_5pct, "5% LB");
+                        });
+                        ui.end_row();
+                    }
+                }
+
+                ui.label(RichText::new("Constraint").small().color(t.text_dim));
+                egui::ComboBox::from_id_salt("fc_ffs_constraint").selected_text(state.constraint.label()).width(168.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.constraint, ConstraintChoice::None, ConstraintChoice::None.label());
+                    ui.selectable_value(&mut state.constraint, ConstraintChoice::Api579Annex9H, ConstraintChoice::Api579Annex9H.label());
+                });
+                ui.end_row();
+
+                if state.constraint == ConstraintChoice::Api579Annex9H {
+                    ui.label(RichText::new(format!("ΔT_0,min [{dt_unit}]")).small().color(t.text_dim));
+                    qty_input(
+                        ui,
+                        Quantity::TemperatureDifference,
+                        units,
+                        "optional ≤ 0",
+                        &mut state.buffers.delta_t0_min,
+                        &mut state.delta_t0_min_si,
+                        110.0,
+                    );
+                    ui.end_row();
+                }
+
+                ui.label(RichText::new(format!("B_eff [{len_unit}] / P_f")).small().color(t.text_dim));
+                ui.horizontal(|ui| {
+                    qty_input(ui, Quantity::Length, units, "25 mm", &mut state.buffers.b_eff, &mut state.b_eff_si, 64.0);
+                    plain_num_input(ui, "0.05", &mut state.buffers.toughness_prob, &mut state.toughness_prob, 52.0);
                 });
                 ui.end_row();
 
@@ -1915,9 +2548,156 @@ fn draw_fad_inputs(
                 ui.label(RichText::new("ν").small().color(t.text_dim));
                 plain_num_input(ui, &nu_hint, &mut state.buffers.poisson, &mut state.poisson, 110.0);
                 ui.end_row();
+
+                ui.label(RichText::new("Method A PSFs").small().color(t.text_dim));
+                ui.checkbox(&mut state.method_a_enabled, "Enable PSF_p / PSF_sr / PSF_K");
+                ui.end_row();
+                if state.method_a_enabled {
+                    ui.label(RichText::new("PSF p / sr / K").small().color(t.text_dim));
+                    ui.horizontal(|ui| {
+                        plain_num_input(ui, "1.0", &mut state.buffers.psf_p, &mut state.psf_p, 42.0);
+                        plain_num_input(ui, "1.0", &mut state.buffers.psf_sr, &mut state.psf_sr, 42.0);
+                        plain_num_input(ui, "1.0", &mut state.buffers.psf_k, &mut state.psf_k, 42.0);
+                    });
+                    ui.end_row();
+                }
+
+                ui.label(RichText::new("Secondary override").small().color(t.text_dim));
+                ui.checkbox(&mut state.secondary_enabled, "Manual K_I^SR / σ_ref^SR (Φ)");
+                ui.end_row();
+                if state.secondary_enabled {
+                    ui.label(RichText::new("Mode / Scaling").small().color(t.text_dim));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("fc_ffs_sec_mode")
+                            .selected_text(match state.sec_mode {
+                                SecondaryMode::Additive => "Additive",
+                                SecondaryMode::Partitioned => "Partitioned",
+                            })
+                            .width(86.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut state.sec_mode, SecondaryMode::Additive, "Additive");
+                                ui.selectable_value(&mut state.sec_mode, SecondaryMode::Partitioned, "Partitioned");
+                            });
+                        egui::ComboBox::from_id_salt("fc_ffs_sec_scale")
+                            .selected_text(match state.sec_scaling {
+                                SecondaryScaling::Constant => "Constant",
+                                SecondaryScaling::ProportionalToLoadFactor => "Prop. λ",
+                            })
+                            .width(78.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut state.sec_scaling, SecondaryScaling::Constant, "Constant");
+                                ui.selectable_value(&mut state.sec_scaling, SecondaryScaling::ProportionalToLoadFactor, "Prop. λ");
+                            });
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new(format!("K_I^SR [{k_unit}]")).small().color(t.text_dim));
+                    k_input(ui, k_scale, &k_unit, &mut state.buffers.k_i_sr, &mut state.k_i_sr_si, 110.0);
+                    ui.end_row();
+
+                    ui.label(RichText::new(format!("σ_ref^SR [{p_unit}]")).small().color(t.text_dim));
+                    qty_input(ui, Quantity::Pressure, units, "≥ 0", &mut state.buffers.sigma_ref_sr, &mut state.sigma_ref_sr_si, 110.0);
+                    ui.end_row();
+
+                    ui.label(RichText::new(format!("T_11^SR [{p_unit}]")).small().color(t.text_dim));
+                    qty_input(ui, Quantity::Pressure, units, "optional", &mut state.buffers.t_11_sr, &mut state.t_11_sr_si, 110.0);
+                    ui.end_row();
+
+                    ui.label(RichText::new(format!("Flaw size a [{len_unit}]")).small().color(t.text_dim));
+                    ui.horizontal(|ui| {
+                        qty_input(ui, Quantity::Length, units, "optional", &mut state.buffers.flaw_size, &mut state.flaw_size_si, 74.0);
+                        ui.checkbox(&mut state.sec_plane_strain, "PE");
+                    });
+                    ui.end_row();
+                }
             });
         },
     );
+}
+
+fn draw_mat_inputs(ui: &mut egui::Ui, state: &mut FfsState, units: &DisplaySystem, t: &Tokens) {
+    let temp_unit = units.symbol(Quantity::Temperature);
+    let p_unit = units.symbol(Quantity::Pressure);
+    ui.label(RichText::new("API 579-1 Annex 9J MAT / MPT Sweep").strong());
+    egui::Grid::new("fc_ffs_mat_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+        ui.label(RichText::new(format!("T_min [{temp_unit}]")).small().color(t.text_dim));
+        qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.mat_t_min, &mut state.mat_t_min_si, 110.0);
+        ui.end_row();
+
+        ui.label(RichText::new(format!("T_max [{temp_unit}]")).small().color(t.text_dim));
+        qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.mat_t_max, &mut state.mat_t_max_si, 110.0);
+        ui.end_row();
+
+        ui.label(RichText::new("Sweep points").small().color(t.text_dim));
+        let mut n = state.mat_n_points.clamp(2, 100);
+        if ui.add(egui::DragValue::new(&mut n).range(2..=100)).changed() {
+            state.mat_n_points = n;
+        }
+        ui.end_row();
+
+        ui.label(RichText::new(format!("P_ref [{p_unit}]")).small().color(t.text_dim));
+        qty_input(ui, Quantity::Pressure, units, "optional", &mut state.buffers.mat_ref_pressure, &mut state.mat_ref_pressure_si, 110.0);
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+}
+
+fn draw_mat_chart_pane(ui: &mut egui::Ui, report: Option<&MatReport>, units: &DisplaySystem, mat_incomplete: bool, t: &Tokens) {
+    if mat_incomplete {
+        ui.label(RichText::new("Enter temperature range, load ratio, and Annex 9F toughness to run MAT/MPT sweep").small().color(t.text_dim));
+        return;
+    }
+    let Some(report) = report else {
+        ui.label(RichText::new("Waiting for MAT/MPT evaluation…").small().color(t.text_dim));
+        return;
+    };
+
+    let temp_unit = units.symbol(Quantity::Temperature);
+    let p_unit = units.symbol(Quantity::Pressure);
+    let (_, k_unit) = k_scale_and_unit(units);
+
+    let step_label = match report.active_frame {
+        Some(f) => format!("Step {} (Frame {f})", report.step),
+        None => format!("Step {} (Inc {})", report.step, report.active_warp_step),
+    };
+    let mat_text = report.mat_k.map_or_else(|| "Not reached in sweep".to_string(), |v| with_unit(number(v), Some(temp_unit)));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(step_label).small().color(t.text_dim));
+        ui.separator();
+        ui.label(RichText::new(format!("MAT: {mat_text}")).strong().color(if report.mat_k.is_some() { t.accent } else { t.warm }));
+    });
+    ui.add_space(4.0);
+
+    let has_p_allow = report.points.iter().any(|p| p.p_allow_pa.is_some());
+    egui::ScrollArea::vertical().id_salt("fc_ffs_mat_scroll").show(ui, |ui| {
+        egui::Grid::new("fc_ffs_mat_table").striped(true).num_columns(if has_p_allow { 5 } else { 4 }).spacing(vec2(10.0, 2.0)).show(ui, |ui| {
+            ui.label(RichText::new(format!("T [{temp_unit}]")).small().strong());
+            ui.label(RichText::new(format!("K_mat [{k_unit}]")).small().strong());
+            ui.label(RichText::new("λ_max").small().strong());
+            if has_p_allow {
+                ui.label(RichText::new(format!("P_allow [{p_unit}]")).small().strong());
+            }
+            ui.label(RichText::new("Status").small().strong());
+            ui.end_row();
+
+            for pt in &report.points {
+                ui.label(RichText::new(number(pt.temp_k)).small());
+                ui.label(RichText::new(number(pt.k_mat_pa_sqrt_m)).small());
+                ui.label(RichText::new(pt.max_load_factor.map_or_else(|| "—".to_string(), number)).small());
+                if has_p_allow {
+                    ui.label(RichText::new(pt.p_allow_pa.map_or_else(|| "—".to_string(), number)).small());
+                }
+                let (st_txt, st_col) = match pt.status {
+                    MatPointStatus::Converged => ("Converged", t.text),
+                    MatPointStatus::LimitLoadGoverned => ("Limit load", t.accent),
+                    MatPointStatus::SecondaryFractureAtZeroLoad => ("Sec. fracture (λ=0)", t.error),
+                    MatPointStatus::DidNotConverge => ("Did not converge", t.warm),
+                };
+                ui.label(RichText::new(st_txt).small().color(st_col));
+                ui.end_row();
+            }
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3221,5 +4001,31 @@ mod tests {
         assert!(ffs.last_error.is_none(), "{:?}", ffs.last_error);
         let rep = ffs.report_for("Pull").unwrap();
         assert_eq!(rep.fad.as_ref().unwrap().option, FadOption::Option3);
+    }
+
+    #[test]
+    fn mat_mpt_tab_build_mat_params_and_subzero_temp_cache_key() {
+        let units = DisplaySystem::new(fieldcraft_model::units::Preset::MmTonneS);
+        let mut st = FfsState {
+            fad_enabled: true,
+            fad_tab: FadPanelTab::MatMpt,
+            toughness_mode: ToughnessModeChoice::MasterCurve,
+            t_0_si: Some(223.15),
+            assessment_temp_si: Some(273.15),
+            sigma_ref_full_si: Some(200.0e6),
+            mat_t_min_si: Some(173.15),
+            mat_t_max_si: Some(293.15),
+            mat_n_points: 13,
+            mat_ref_pressure_si: Some(10.0e6),
+            ..Default::default()
+        };
+        st.sync_buffers(&units);
+        let (params, incomplete) = st.build_mat_params("Load", None, &units);
+        assert!(!incomplete);
+        assert_eq!(params["fad"]["toughness_mode"], "master_curve");
+        assert!((params["fad"]["t_0"].as_f64().unwrap() - (-50.0)).abs() < 1e-9);
+        assert!((params["mat_sweep"]["t_min"].as_f64().unwrap() - (-100.0)).abs() < 1e-9);
+        assert_eq!(params["mat_sweep"]["n_points"], 13);
+        assert!((params["mat_sweep"]["ref_pressure"].as_f64().unwrap() - 10.0).abs() < 1e-9);
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod fad;
 pub mod input;
+pub mod mat;
 pub mod profile;
 pub mod report;
 pub mod toughness;
@@ -18,6 +19,7 @@ pub use input::{
     DrivingForceSeries, ElasticPairing, FfsAssessmentInput, IncrementSample, KinematicsMode, MAX_RING_EXCLUSION, MaterialInput, RingExclusion,
     RingSample, StationSample, StressState, StressStrainCurve,
 };
+pub use mat::{MatConfig, MatPoint, MatPointStatus, MatReport, evaluate_mat};
 pub use profile::{EvaluatedStep, SpreadStatus, StationProfile, StepStationPoint, build_station_profiles};
 pub use report::{
     DiagnosticSeverity, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, MAX_DIAGNOSTICS, MAX_SAMPLE_IDS, finalize_diagnostics,
@@ -50,6 +52,12 @@ fn is_option2_curve_supported(material: &MaterialInput) -> bool {
 /// Evaluate complete crack-front fracture profiles and optional API 579-1 Part 9 Option 1 /
 /// Option 2 / Option 3 FAD assessment on SI inputs.
 pub fn evaluate(input: &FfsAssessmentInput) -> Result<FfsReport, FfsError> {
+    evaluate_with_profiles(input).map(|(report, _)| report)
+}
+
+/// Evaluate complete crack-front fracture profiles and FAD assessment, returning both the
+/// `FfsReport` and the full `all_profiles` slice across all increments for CSV export reuse.
+pub fn evaluate_with_profiles(input: &FfsAssessmentInput) -> Result<(FfsReport, Vec<StationProfile>), FfsError> {
     if let RingExclusion::Count { count } = input.ring_exclusion
         && count > MAX_RING_EXCLUSION
     {
@@ -217,23 +225,26 @@ pub fn evaluate(input: &FfsAssessmentInput) -> Result<FfsReport, FfsError> {
 
     finalize_diagnostics(&mut diags);
 
-    Ok(FfsReport {
-        step: input.series.step_name.clone(),
-        active_warp_step,
-        active_frame,
-        active_load_factor,
-        is_nonlinear: input.series.is_nonlinear,
-        defaults,
-        active_profiles,
-        max_ring_spread,
-        worst_spread_status,
-        fad: fad_summary,
-        diagnostics: diags,
-        step_history,
-        evaluated_steps,
-        step_history_domain_id,
-        step1_is_elastic: input.series.step1_is_elastic,
-        planned_steps: input.series.planned_steps,
-        completed_steps: input.series.completed_steps,
-    })
+    Ok((
+        FfsReport {
+            step: input.series.step_name.clone(),
+            active_warp_step,
+            active_frame,
+            active_load_factor,
+            is_nonlinear: input.series.is_nonlinear,
+            defaults,
+            active_profiles,
+            max_ring_spread,
+            worst_spread_status,
+            fad: fad_summary,
+            diagnostics: diags,
+            step_history,
+            evaluated_steps,
+            step_history_domain_id,
+            step1_is_elastic: input.series.step1_is_elastic,
+            planned_steps: input.series.planned_steps,
+            completed_steps: input.series.completed_steps,
+        },
+        all_profiles,
+    ))
 }

@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use ffs_part9::{
-    DiagnosticSeverity, DrivingForceSeries, ElasticPairing, EvaluatedStep, FAD_CURVE_POINTS, FadConfig, FadOption, FadPoint, FadSummary,
-    FfsAssessmentInput, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, IncrementSample, KinematicsMode, KrSource, LimitingMode, LrInput,
-    MAX_DIAGNOSTICS, MAX_RING_EXCLUSION, MaterialInput, Option2Curve, ReactionComponent, RingExclusion, RingSample, SpreadStatus, StationProfile,
-    StationSample, StationSelection, StepStationPoint, StressState, StressStrainCurve, ToughnessInput, evaluate_fad_curve, reserve_factor,
-    validate_table_points,
+    ConstraintConfig, DiagnosticSeverity, DrivingForceSeries, ElasticPairing, EvaluatedStep, FAD_CURVE_POINTS, FadConfig, FadOption, FadPoint,
+    FadSummary, FfsAssessmentInput, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, IncrementSample, KinematicsMode, KrSource, LimitingMode,
+    LrInput, MAX_DIAGNOSTICS, MAX_RING_EXCLUSION, MatConfig, MatPoint, MatPointStatus, MatReport, MaterialInput, MethodAPsf, Option2Curve,
+    ReactionComponent, RingExclusion, RingSample, SecondaryMode, SecondaryOverride, SecondaryScaling, SpreadStatus, StationProfile, StationSample,
+    StationSelection, StepStationPoint, StressState, StressStrainCurve, ToughnessInput, Ucs66Curve, UpperShelfCap, evaluate_fad_curve, evaluate_mat,
+    reserve_factor, validate_table_points,
 };
 use fieldcraft_model::{BoundaryCondition, Elastic, Material, Model, Plastic, Procedure, SectionKind, Step, Target};
 use fieldcraft_solver::StaticResult;
@@ -129,6 +130,20 @@ pub fn elastic_reference_steps(session: &Session, exclude_step: &str) -> Vec<Str
         .collect()
 }
 
+/// Request parameters for evaluating an Annex 9J MAT/MPT temperature-pressure sweep.
+#[derive(Debug, Clone)]
+pub struct MatRequest {
+    pub step: String,
+    pub ring_exclusion: RingExclusion,
+    pub active_frame: Option<usize>,
+    pub domain_id: Option<String>,
+    pub t_min_k: f64,
+    pub t_max_k: f64,
+    pub n_points: usize,
+    pub ref_pressure_pa: Option<f64>,
+    pub fad: FadConfig,
+}
+
 /// Evaluate complete crack-front fracture profiles and optional API 579-1 Part 9 Option 1 /
 /// Option 2 / Option 3 FAD assessment on SI inputs, with an optional paired linear-elastic
 /// reference step (`elastic_ref`).
@@ -141,6 +156,20 @@ pub fn evaluate_step_ffs_with_elastic(
     req: &FfsRequest,
     elastic_ref: Option<ElasticReference<'_>>,
 ) -> Result<FfsReport, FfsError> {
+    evaluate_step_ffs_with_profiles(model, static_result, domains, step_numbers, domains_truncated, req, elastic_ref).map(|(report, _)| report)
+}
+
+/// Evaluate FFS report and return all station profiles across increments so CSV export avoids
+/// recomputing `build_station_profiles_with_override()`.
+pub fn evaluate_step_ffs_with_profiles(
+    model: &Model,
+    static_result: &StaticResult,
+    domains: &[DomainIntegralResult],
+    step_numbers: &[usize],
+    domains_truncated: bool,
+    req: &FfsRequest,
+    elastic_ref: Option<ElasticReference<'_>>,
+) -> Result<(FfsReport, Vec<StationProfile>), FfsError> {
     let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(model, domains);
     let material = build_material_input(chosen, material_names, any_solid_plastic, static_result);
 
@@ -157,7 +186,78 @@ pub fn evaluate_step_ffs_with_elastic(
         elastic_pairing,
     };
 
-    let mut report = ffs_part9::evaluate(&input)?;
+    let (mut report, all_profiles) = ffs_part9::evaluate_with_profiles(&input)?;
+    report.diagnostics.extend(extra_diags);
+    ffs_part9::finalize_diagnostics(&mut report.diagnostics);
+    Ok((report, all_profiles))
+}
+
+/// Evaluate an API 579-1 (2021) Annex 9J MAT/MPT sweep on a linear `Static` step or a verified
+/// elastic Step-1 frame of a `NonlinearStatic` step.
+pub fn evaluate_step_mat(session: &Session, req: &MatRequest) -> Result<MatReport, FfsError> {
+    let step_def = session.model.step(&req.step).ok_or_else(|| FfsError::param("step", format!("step `{}` does not exist in model", req.step)))?;
+    let static_result = match session.result(&req.step).map(|r| r.kind()) {
+        Some(crate::results::Kind::Static(sr)) => sr,
+        _ => return Err(FfsError::other(format!("step `{}` is not a static step with fracture results", req.step))),
+    };
+    let fdata = session
+        .fracture_data(&req.step)
+        .filter(|d| !d.domains.is_empty())
+        .ok_or_else(|| FfsError::other(format!("no fracture results are stored for step `{}`", req.step)))?;
+
+    let effective_frame = match &step_def.procedure {
+        Procedure::Static {} => req.active_frame,
+        Procedure::NonlinearStatic(_) => {
+            if fdata.step1_is_elastic != Some(true) {
+                return Err(FfsError::param(
+                    "step",
+                    format!(
+                        "step `{}` is nonlinear and Step 1 is not verified linear-elastic; Annex 9J MAT/MPT requires a linear `Static` step or elastic Step-1",
+                        req.step
+                    ),
+                ));
+            }
+            if let Some(frame) = req.active_frame
+                && frame != 1
+            {
+                return Err(FfsError::param(
+                    "frame",
+                    format!("nonlinear step `{}` MAT/MPT sweep is restricted to elastic Frame 1 (got frame {frame})", req.step),
+                ));
+            }
+            Some(1)
+        }
+        _ => return Err(FfsError::param("step", format!("step `{}` is not a static step", req.step))),
+    };
+
+    let ffs_req = FfsRequest {
+        step: req.step.clone(),
+        ring_exclusion: req.ring_exclusion,
+        active_frame: effective_frame,
+        fad: Some(req.fad.clone()),
+        domain_id: req.domain_id.clone(),
+        step1_is_elastic: fdata.step1_is_elastic,
+    };
+
+    let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(&session.model, &fdata.domains);
+    let material = build_material_input(chosen, material_names, any_solid_plastic, static_result);
+    let mut extra_diags = Vec::new();
+    let series =
+        build_series(&session.model, static_result, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &ffs_req, &mut extra_diags)?;
+
+    let input = FfsAssessmentInput {
+        series,
+        material,
+        ring_exclusion: req.ring_exclusion,
+        domain_id: req.domain_id.clone(),
+        fad: Some(req.fad.clone()),
+        elastic_pairing: None,
+    };
+    let mut mat_cfg = MatConfig::new(req.t_min_k, req.t_max_k, req.fad.clone());
+    mat_cfg.n_points = req.n_points;
+    mat_cfg.ref_pressure_pa = req.ref_pressure_pa;
+
+    let mut report = ffs_part9::evaluate_mat(&input, &mat_cfg)?;
     report.diagnostics.extend(extra_diags);
     ffs_part9::finalize_diagnostics(&mut report.diagnostics);
     Ok(report)

@@ -1030,7 +1030,7 @@ impl ModelApp {
         }
         // The results display commands reply with what is shown, which the viewport shows.
         // The reaction sums, the forces, and FFS show in their own panels, not the context panel.
-        let in_panel = matches!(id, "results.reactions" | "results.fluid.forces" | "results.ffs");
+        let in_panel = matches!(id, "results.reactions" | "results.fluid.forces" | "results.ffs" | "results.ffs.mat");
         let display = (id.starts_with("results.") && !in_panel && id != "results.read") || id == "solve.run";
         // The reaction sums show in the results panel, however they were asked for.
         if id == "results.reactions"
@@ -1058,6 +1058,15 @@ impl ModelApp {
         {
             ffs.cached_report = Some(report);
             ffs.last_error = None;
+        }
+        if id == "results.ffs.mat"
+            && params.get("path").is_none()
+            && let Ok(v) = &r
+            && let Some(ffs) = self.ffs.as_mut()
+            && let Ok(report) = serde_json::from_value::<fieldcraft_engine::ffs::MatReport>(v.clone())
+        {
+            ffs.cached_mat_report = Some(report);
+            ffs.mat_last_error = None;
         }
         // The XY plot's series, however it was asked for; the panel opens on it.
         if id == "results.xy" && (r.is_ok() || params.get("path").is_none()) {
@@ -1132,7 +1141,7 @@ impl ModelApp {
         // A reply reads as one line; the whole of a rich one shows in the context panel (the
         // reaction sums and FFS assessment have their own panels).
         let mut line = format!("{label}: {}", reply::summary_in(id, v, Some(self.session.units())));
-        let in_panel = matches!(id, "results.reactions" | "results.fluid.forces" | "results.ffs");
+        let in_panel = matches!(id, "results.reactions" | "results.fluid.forces" | "results.ffs" | "results.ffs.mat");
         if reply::is_rich(v) && !(in_panel && self.plot().is_some()) {
             line.push_str(" (details in the panel)");
             // Kept with their units: a live reply runs again in whatever units are shown then.

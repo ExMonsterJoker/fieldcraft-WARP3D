@@ -531,3 +531,131 @@ fn option3_rejects_mixed_mode_and_constraint_and_plastic_collapse_with_secondary
     let v_pc = rep_pc.fad.as_ref().unwrap().active_verdict.as_ref().unwrap();
     assert_eq!(v_pc.limiting_mode, ffs_part9::LimitingMode::PlasticCollapse);
 }
+
+#[test]
+fn mat_mpt_sweep_master_curve_parity_annex9h_and_step1_load_scaling() {
+    use ffs_part9::{MatConfig, MatPointStatus, evaluate_mat};
+
+    let fad = FadConfig::new(
+        LrInput::ReferenceStress { sigma_ref_full: 200.0e6 },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: c_to_k(0.0), prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    let mut fad_uts = fad.clone();
+    fad_uts.sigma_uts = Some(550.0e6);
+
+    let input = make_input(vec![single_station(45.0e6, Some(-105.0e6))], 400.0e6, fad_uts.clone());
+    let mut cfg = MatConfig::new(c_to_k(-100.0), c_to_k(20.0), fad_uts.clone());
+    cfg.n_points = 13;
+    cfg.ref_pressure_pa = Some(10.0e6);
+
+    let report = evaluate_mat(&input, &cfg).unwrap();
+    assert_eq!(report.points.len(), 13);
+    assert!(report.mat_k.is_some());
+
+    // Verify each swept point against single-point evaluate() and closed-form p_allow = lam * ref_pressure (< 0.5%).
+    for pt in &report.points {
+        let mut fad_pt = fad_uts.clone();
+        fad_pt.toughness = ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: pt.temp_k, prob: Some(0.05), b_eff_m: Some(0.025) };
+        let single = evaluate(&make_input(vec![single_station(45.0e6, Some(-105.0e6))], 400.0e6, fad_pt)).unwrap();
+        let single_fad = single.fad.as_ref().unwrap();
+        let single_v = single_fad.active_verdict.as_ref().unwrap();
+
+        let rel_k = (pt.k_mat_pa_sqrt_m - single_fad.k_mat).abs() / single_fad.k_mat;
+        assert!(rel_k < 0.005, "K_mat mismatch at {} K: {rel_k}", pt.temp_k);
+        if let (Some(lam_mat), Some(lam_single)) = (pt.max_load_factor, single_v.reserve_factor) {
+            let rel_lam = (lam_mat - lam_single).abs() / lam_single;
+            assert!(rel_lam < 0.005, "lambda_max mismatch at {} K: {rel_lam}", pt.temp_k);
+            let p_allow = pt.p_allow_pa.unwrap();
+            assert!((p_allow - lam_mat * 10.0e6).abs() < 1.0e-6);
+        }
+    }
+
+    let expected_mat = report.points.iter().find(|p| p.max_load_factor.is_some_and(|l| l >= 1.0)).map(|p| p.temp_k);
+    assert_eq!(report.mat_k, expected_mat);
+
+    // Dynamic Annex 9H negative T-stress shifts MAT colder.
+    let mut fad_9h = fad_uts;
+    fad_9h.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: None });
+    let mut cfg_9h = MatConfig::new(c_to_k(-100.0), c_to_k(20.0), fad_9h);
+    cfg_9h.n_points = 13;
+    let rep_9h = evaluate_mat(&input, &cfg_9h).unwrap();
+    assert!(rep_9h.points.iter().all(|p| p.delta_t0_k.is_some_and(|dt| dt < 0.0)));
+    assert!(rep_9h.mat_k.unwrap() <= report.mat_k.unwrap());
+    assert!(
+        rep_9h.points.last().unwrap().status == MatPointStatus::Converged
+            || rep_9h.points.last().unwrap().status == MatPointStatus::LimitLoadGoverned
+    );
+
+    // Regression: elastic Step-1 NonlinearStatic at active_load_factor = 0.2 must scale
+    // max_load_factor, p_allow_pa, and mat_k to match the equivalent full-load Static case.
+    let mut nl_input = make_input(vec![single_station(0.2 * 45.0e6, Some(0.2 * -105.0e6))], 400.0e6, cfg.fad.clone());
+    nl_input.series.is_nonlinear = true;
+    nl_input.series.active_frame = Some(1);
+    nl_input.series.increments[0].frame_index = Some(1);
+    nl_input.series.increments[0].load_factor = 0.2;
+    let nl_report = evaluate_mat(&nl_input, &cfg).unwrap();
+    assert_eq!(nl_report.mat_k, report.mat_k);
+    for (pt_nl, pt_lin) in nl_report.points.iter().zip(report.points.iter()) {
+        assert!((pt_nl.k_mat_pa_sqrt_m - pt_lin.k_mat_pa_sqrt_m).abs() < 1.0e-3);
+        match (pt_nl.max_load_factor, pt_lin.max_load_factor) {
+            (Some(a), Some(b)) => assert!(rel_err(a, b) < 1.0e-6, "scaled lambda_max mismatch: {a} vs {b}"),
+            (None, None) => {}
+            other => panic!("status mismatch: {other:?}"),
+        }
+        match (pt_nl.p_allow_pa, pt_lin.p_allow_pa) {
+            (Some(a), Some(b)) => assert!(rel_err(a, b) < 1.0e-6, "scaled p_allow mismatch: {a} vs {b}"),
+            (None, None) => {}
+            other => panic!("p_allow mismatch: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn mat_mpt_sweep_secondary_fracture_and_validation_guards() {
+    use ffs_part9::{MatConfig, MatPointStatus, evaluate_mat};
+
+    let mut fad_sec = FadConfig::new(
+        LrInput::DirectLoadRatio { l_r_full: 0.4 },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(0.0), assessment_temp_k: c_to_k(0.0), prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad_sec.sigma_uts = Some(550.0e6);
+    fad_sec.secondary_override = Some(SecondaryOverride {
+        mode: SecondaryMode::Additive,
+        scaling: SecondaryScaling::Constant,
+        k_i_sr: 35.0e6,
+        sigma_ref_sr: 100.0e6,
+        t_11_sr: None,
+        flaw_size_m: Some(0.025),
+        plane_strain: true,
+    });
+
+    let input = make_input(vec![single_station(20.0e6, None)], 400.0e6, fad_sec.clone());
+    let mut cfg = MatConfig::new(c_to_k(-100.0), c_to_k(50.0), fad_sec.clone());
+    cfg.n_points = 16;
+    let rep = evaluate_mat(&input, &cfg).unwrap();
+    assert_eq!(rep.points.first().unwrap().status, MatPointStatus::SecondaryFractureAtZeroLoad);
+    assert!(rep.points.last().unwrap().max_load_factor.is_some());
+
+    // Zero primary load rejection (`ffs.mat.no_primary_load`).
+    let mut fad_zero = fad_sec.clone();
+    fad_zero.lr_input = LrInput::DirectLoadRatio { l_r_full: 0.0 };
+    let input_zero = make_input(vec![single_station(0.0, None)], 400.0e6, fad_zero.clone());
+    let err_zero = evaluate_mat(&input_zero, &MatConfig::new(c_to_k(-50.0), c_to_k(50.0), fad_zero)).unwrap_err();
+    assert!(err_zero.message.contains("ffs.mat.no_primary_load"));
+
+    // Reject Option3, ReactionRatio, KMat, and invalid n_points.
+    let mut fad_opt3 = fad_sec.clone();
+    fad_opt3.option = ffs_part9::FadOption::Option3;
+    assert_eq!(evaluate_mat(&input, &MatConfig::new(c_to_k(-50.0), c_to_k(50.0), fad_opt3)).unwrap_err().path, Some("fad/option"));
+
+    let mut fad_rr = fad_sec.clone();
+    fad_rr.lr_input = LrInput::ReactionRatio { bc_set: "fix".into(), component: ffs_part9::ReactionComponent::Magnitude, limit_load: 1.0e5 };
+    assert_eq!(evaluate_mat(&input, &MatConfig::new(c_to_k(-50.0), c_to_k(50.0), fad_rr)).unwrap_err().path, Some("fad/lr_mode"));
+
+    let fad_kmat = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.4 }, ToughnessInput::KMat { value: 100.0e6 });
+    assert_eq!(evaluate_mat(&input, &MatConfig::new(c_to_k(-50.0), c_to_k(50.0), fad_kmat)).unwrap_err().path, Some("fad/toughness_mode"));
+
+    let mut cfg_bad_n = MatConfig::new(c_to_k(-50.0), c_to_k(50.0), fad_sec);
+    cfg_bad_n.n_points = 1;
+    assert_eq!(evaluate_mat(&input, &cfg_bad_n).unwrap_err().path, Some("mat_sweep/n_points"));
+}

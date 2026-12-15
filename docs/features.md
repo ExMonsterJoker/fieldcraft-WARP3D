@@ -6,7 +6,7 @@ Every entry is a toolbar button. **Ready** entries run their command; **coming s
 shown greyed with the roadmap milestone that brings them (ROADMAP.md). Scripts, the command line,
 the control channel and AI agents over MCP (docs/mcp.md) run the same commands.
 
-121 ready, 23 coming soon.
+123 ready, 23 coming soon.
 
 ## Geometry
 
@@ -177,7 +177,7 @@ the control channel and AI agents over MCP (docs/mcp.md) run the same commands.
 | Query | Forces — A finite-volume step's wall forces: C_d and C_l over an averaging window, and the Strouhal number | ready | `results.fluid.forces` |
 | Query | Linearize — Membrane, bending and peak stresses along a path through a wall (ASME VIII-2 Annex 5-A) | ready | `results.linearize` |
 | Query | Free Body — Free-body forces across a cut | coming soon (M9) |  |
-| Plots | XY Plot — Plot a quantity against the load factor, time or mode | ready | `results.xy`, `results.ffs` |
+| Plots | XY Plot — Plot a quantity against the load factor, time or mode | ready | `results.xy`, `results.ffs`, `results.ffs.mat` |
 | Plots | Path Plot — Interpolate a solid nodal field along a reference-coordinate path, with CSV export | ready | `results.path` |
 | Plots | Cut — Section cuts through the model | coming soon (M9) |  |
 | Plots | Display Group — Show and hide parts of the model | coming soon (M9) |  |

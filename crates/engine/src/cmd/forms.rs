@@ -4318,9 +4318,20 @@ const FAD_CONFIG: &[Field] = &[
         .def("\"magnitude\"")
         .help("Reaction force component or Euclidean magnitude summed across `bc_set`."),
     greater_than("limit_load", "Limit load R_limit", D::Force, 0.0).help("Plastic collapse limit load R_limit (> 0), required for `reaction_ratio`."),
-    choice("toughness_mode", "Toughness input", &[("k_mat", "Fracture toughness K_mat"), ("j_ic", "Critical J-integral J_Ic")])
-        .def("\"k_mat\"")
-        .help("Whether material fracture toughness is supplied as K_mat or critical J_Ic."),
+    choice(
+        "toughness_mode",
+        "Toughness input",
+        &[
+            ("k_mat", "Fracture toughness K_mat"),
+            ("j_ic", "Critical J-integral J_Ic"),
+            ("asme_exemption", "ASME UCS-66 exemption curve"),
+            ("cvn_option_b", "Charpy V-Notch Option B (single-T)"),
+            ("cvn_option_c", "Charpy V-Notch Option C (T_28J)"),
+            ("master_curve", "ASTM E1921 Master Curve (T_0)"),
+        ],
+    )
+    .def("\"k_mat\"")
+    .help("Fracture toughness input or API 579-1 Annex 9F correlation model."),
     greater_than("k_mat", "Toughness K_mat", D::StressIntensity, 0.0)
         .help("Material fracture toughness K_mat (> 0), required when `toughness_mode` is `k_mat`."),
     greater_than("j_ic", "Critical J-integral J_Ic", D::Of(Quantity::ForcePerLength), 0.0)
@@ -4342,9 +4353,17 @@ const FAD_CONFIG: &[Field] = &[
     )
     .def("\"auto\"")
     .help("Applied stress-intensity source used in K_r = K_eff / K_mat."),
-    choice("station_mode", "Trajectory station", &[("governing", "Governing station per increment"), ("domain_id", "Named crack-front domain ID")])
-        .def("\"governing\"")
-        .help("Which crack-front station represents each increment along the FAD loading trajectory."),
+    choice(
+        "station_mode",
+        "Trajectory station",
+        &[
+            ("governing", "Governing station per increment"),
+            ("domain_id", "Named crack-front domain ID"),
+            ("annex9i", "Annex 9I front-averaged K_I"),
+        ],
+    )
+    .def("\"governing\"")
+    .help("Which crack-front station or front average represents each increment along the FAD loading trajectory."),
     text("domain_id", "Domain ID").help("WARP3D domain identifier (e.g. `cf_0001`), required when `station_mode` is `domain_id`."),
     greater_than("sigma_ys", "Yield strength σ_ys", D::Stress, 0.0)
         .help("Optional reference yield strength σ_ys (> 0); defaults to the crack-zone material's initial yield."),
@@ -4355,6 +4374,97 @@ const FAD_CONFIG: &[Field] = &[
         .help("Optional isotropic Young's modulus E (> 0); overrides crack-zone material extraction."),
     above("poisson", "Poisson's ratio ν", D::None, -1.0, 0.5)
         .help("Optional isotropic Poisson's ratio ν (-1.0 < ν < 0.5); overrides crack-zone material extraction."),
+    choice("ucs_curve", "UCS-66 curve", &[("a", "Curve A"), ("b", "Curve B"), ("c", "Curve C"), ("d", "Curve D")])
+        .def("\"b\"")
+        .help("ASME Section VIII-1 UCS-66 impact-test exemption curve group (`asme_exemption`)."),
+    flag("low_sulfur", "Low sulfur (≤ 0.01% S)")
+        .def("false")
+        .help("Use low-sulfur (≤ 0.01% S) UCS-66 correlation when true, or high-sulfur (> 0.01% S) when false."),
+    num("assessment_temp", "Assessment temperature", D::Temperature)
+        .help("Component assessment temperature for Annex 9F transition toughness models (sub-zero °C/°F allowed; > 0 K)."),
+    greater_than("cvn", "Charpy energy CVN", D::Joule, 0.0)
+        .help("Single-temperature Charpy V-Notch absorbed energy (> 0 J) for `cvn_option_b`."),
+    num("test_temp", "CVN test temperature", D::Temperature)
+        .help("Charpy V-Notch test temperature (> 0 K) for `cvn_option_b`."),
+    greater_than("cvn_sigma_ys", "CVN yield strength σ_ys", D::Stress, 0.0)
+        .help("Optional yield strength at CVN test temperature (> 0); defaults to `sigma_ys`."),
+    greater_than("specimen_width", "CVN specimen width B_s", D::Length, 0.0)
+        .help("Optional Charpy specimen width (0 < B_s ≤ 10 mm; defaults to 10 mm full-size)."),
+    num("t_28j", "Transition temperature T_28J", D::Temperature)
+        .help("28 J Charpy transition temperature (> 0 K) for `cvn_option_c`."),
+    greater_than("cv_us", "Upper-shelf CVN energy C_V-US", D::Joule, 0.0)
+        .help("Upper-shelf Charpy energy (> 0 J) for `cvn_option_c` (or falls back to `wallin_j1mm.use_energy`)."),
+    num("t_0", "Reference temperature T_0", D::Temperature)
+        .help("ASTM E1921 Master Curve reference temperature (> 0 K) for `master_curve`."),
+    above("toughness_prob", "Failure probability P_f", D::None, 0.0, 1.0)
+        .help("Master Curve failure probability (0 < P_f < 1; defaults to 0.05)."),
+    greater_than("b_eff", "Effective thickness B_eff", D::Length, 0.0)
+        .help("Effective crack-front thickness (> 0; defaults to 25 mm)."),
+    flag("mixed_mode", "Coplanar mixed-mode K_eff")
+        .def("false")
+        .help("Include Mode-II and Mode-III shear stress intensity factors in coplanar mixed-mode K_eff."),
+    variants(
+        "upper_shelf_cap",
+        "Upper-shelf cap",
+        &[
+            variant(
+                "fixed",
+                "Fixed K_max",
+                &[greater_than("k_max", "Maximum toughness K_max", D::StressIntensity, 0.0).req().help("Fixed upper-shelf toughness cap (> 0).")],
+            ),
+            variant(
+                "wallin_j1mm",
+                "Wallin J_1mm (Option A)",
+                &[
+                    greater_than("use_energy", "Upper-shelf CVN energy", D::Joule, 0.0)
+                        .req()
+                        .help("Upper-shelf Charpy energy C_V-US (> 0 J) for API 579-1 Eq. (9F.88)."),
+                    flag("lower_bound_5pct", "5% lower bound").def("true").help("Apply 5% lower-bound Wallin J_1mm factor when true."),
+                ],
+            ),
+        ],
+    )
+    .help("Optional upper-shelf fracture toughness cap for Annex 9F transition models."),
+    variants(
+        "constraint",
+        "Constraint shift",
+        &[variant(
+            "api579_annex9h",
+            "API 579 Annex 9H (T-stress)",
+            &[num("delta_t0_min", "Minimum ΔT_0 clamp", D::TemperatureDifference)
+                .help("Optional lower bound on negative ΔT_0 constraint shift (≤ 0).")],
+        )],
+    )
+    .help("Optional crack-tip constraint adjustment model."),
+    group(
+        "method_a_psf",
+        "Level 3 Method A PSFs",
+        &[
+            at_least("psf_p", "Primary factor PSF_p", D::None, 1.0).def("1.0").help("Primary load partial safety factor (≥ 1.0)."),
+            at_least("psf_sr", "Secondary factor PSF_sr", D::None, 1.0).def("1.0").help("Secondary/residual partial safety factor (≥ 1.0)."),
+            at_least("psf_k", "Toughness factor PSF_K", D::None, 1.0).def("1.0").help("Fracture toughness partial safety factor (≥ 1.0)."),
+        ],
+    )
+    .help("Optional API 579-1 Level 3 Method A partial safety factors."),
+    group(
+        "secondary_override",
+        "Secondary / residual override",
+        &[
+            choice("mode", "Combination mode", &[("additive", "Additive"), ("partitioned", "Partitioned")])
+                .def("\"additive\"")
+                .help("Whether secondary terms are added to FEA primary results or partitioned out of FEA total results."),
+            choice("scaling", "Load-factor scaling", &[("constant", "Constant"), ("proportional_to_load_factor", "Proportional to λ")])
+                .def("\"constant\"")
+                .help("Whether secondary/residual loads stay constant or scale with load factor λ during reserve-factor search."),
+            num("k_i_sr", "Secondary K_I^SR", D::StressIntensity).req().help("Secondary/residual Mode-I stress intensity factor."),
+            at_least("sigma_ref_sr", "Secondary σ_ref^SR", D::Stress, 0.0).req().help("Secondary/residual reference stress (≥ 0)."),
+            num("t_11_sr", "Secondary T-stress T_11^SR", D::Stress).help("Optional secondary T-stress for Annex 9H under `additive` mode."),
+            greater_than("flaw_size", "Flaw size a (for Φ_0)", D::Length, 0.0)
+                .help("Optional flaw size a (> 0) for exact Eq. (9.12)–(9.14) Φ_0; omits to use fallback."),
+            flag("plane_strain", "Plane strain (Φ_0)").def("true").help("Use plane-strain β_0 in Eq. (9.12)–(9.14) Φ_0 when true."),
+        ],
+    )
+    .help("Optional manual secondary/residual driving-force override with Sec. 9.4.3 Φ(L_r, L_r^SR)."),
 ];
 pub const RESULTS_FFS: &[Field] = &[
     reference("step", "Step", C::SolvedStep)
@@ -4371,6 +4481,29 @@ pub const RESULTS_FFS: &[Field] = &[
     .help("Inner q-domain rings discarded before computing mean J and ring spread."),
     group("fad", "FAD assessment", FAD_CONFIG).help("Optional API 579-1 / ASME FFS-1 Option 1, Option 2, or Option 3 Failure Assessment Diagram inputs."),
     path("path", "CSV file", true).help("Optional RFC 4180 CSV report path in display units (`trajectory` followed by `station` rows)."),
+];
+const MAT_SWEEP: &[Field] = &[
+    num("t_min", "Minimum temperature T_min", D::Temperature).req().help("Coldest temperature in the Annex 9J sweep (> 0 K)."),
+    num("t_max", "Maximum temperature T_max", D::Temperature).req().help("Warmest temperature in the Annex 9J sweep (≥ T_min)."),
+    int("n_points", "Sweep points", 2, 100).def("25").help("Number of equally spaced temperatures along [T_min, T_max] (2..=100)."),
+    greater_than("ref_pressure", "Reference pressure P_ref", D::Stress, 0.0)
+        .help("Optional reference internal pressure (> 0) at λ = 1 for computing Maximum Permissible Pressure P_allow = λ_max · P_ref."),
+];
+pub const RESULTS_FFS_MAT: &[Field] = &[
+    reference("step", "Step", C::SolvedStep)
+        .help("Solved linear `Static` (or elastic Step-1) step with fracture results; defaults to the shown step or sole current fracture step."),
+    int("frame", "Frame", 0, 1_000_000_000).help("Increment frame index (must be linear-elastic); empty evaluates the first elastic increment."),
+    text("domain_id", "Station domain ID").help("Optional crack-front domain ID; must match `fad/domain_id` if both are set."),
+    choice(
+        "exclude_inner_rings",
+        "Exclude inner rings",
+        &[("auto", "Auto (drop ring 1 when ≥3 rings)"), ("0", "0 rings"), ("1", "1 ring"), ("2", "2 rings"), ("3", "3 rings"), ("4", "4 rings")],
+    )
+    .def("\"auto\"")
+    .help("Inner q-domain rings discarded before computing mean J and K_I."),
+    group("fad", "FAD assessment", FAD_CONFIG).req().help("API 579-1 Option 1 FAD inputs with a temperature-dependent Annex 9F toughness model."),
+    group("mat_sweep", "MAT/MPT temperature sweep", MAT_SWEEP).req().help("Annex 9J temperature range, resolution, and optional reference pressure."),
+    path("path", "CSV file", true).help("Optional RFC 4180 CSV report path in display units."),
 ];
 pub const RESULTS_LINEARIZE: &[Field] = &[
     SOLVED,

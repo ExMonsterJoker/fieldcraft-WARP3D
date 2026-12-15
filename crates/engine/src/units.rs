@@ -605,6 +605,8 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
     ),
     ("deck.openfoam", &[("/location", Dim::Length)]),
     ("results.view.save", &[("/bound", Dim::Of(Quantity::StrainRate))]),
+    ("results.ffs", FFS),
+    ("results.ffs.mat", FFS_MAT),
     (
         "results.fluid.forces",
         &[
@@ -1012,7 +1014,6 @@ const GEOMETRY_REPLIES: &[(&str, Numbers)] = &[
         ],
     ),
     ("mesh.plan.apply", PLAN_APPLIED),
-    ("results.ffs", FFS),
 ];
 
 /// A static step's summary.
@@ -1123,6 +1124,16 @@ const FFS: &[(&str, Dim)] = &[
     ("/fad/active_verdict/k_eff", Dim::StressIntensity),
     ("/fad/active_verdict/delta_t0", Dim::TemperatureDifference),
     ("/fad/active_verdict/reaction_value", Dim::Force),
+];
+
+/// Annex 9J MAT/MPT sweep reply values (`results.ffs.mat`).
+const FFS_MAT: &[(&str, Dim)] = &[
+    ("/mat", Dim::Temperature),
+    ("/points/*/temp", Dim::Temperature),
+    ("/points/*/k_mat", Dim::StressIntensity),
+    ("/points/*/k_mat_uncapped", Dim::StressIntensity),
+    ("/points/*/delta_t0", Dim::TemperatureDifference),
+    ("/points/*/p_allow", Dim::Stress),
 ];
 
 /// Scale factor and formatted unit label (`<stress>·√<length>`) for stress-intensity factors
