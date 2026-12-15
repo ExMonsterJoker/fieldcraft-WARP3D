@@ -82,10 +82,10 @@ impl DiagnosticList {
     }
 
     fn finish(mut self, step: Option<String>) -> Warp3dCheckReport {
-        // Stable sort puts all Error diagnostics strictly before all Warning diagnostics.
+        // Stable sort puts Error < Warning < Info.
         self.0.sort_by_key(|d| d.severity);
         let errors = self.0.iter().filter(|d| d.severity == DiagnosticSeverity::Error).count();
-        let warnings = self.0.len().saturating_sub(errors);
+        let warnings = self.0.iter().filter(|d| d.severity == DiagnosticSeverity::Warning).count();
         let total = self.0.len();
         self.0.truncate(MAX_DIAGNOSTICS);
         let truncated = total.saturating_sub(self.0.len());
@@ -2146,5 +2146,20 @@ mod tests {
         let r_bad = validate_model(&model, Some("Conflict"), None, None, CheckScope::Export);
         assert!(!r_bad.ready, "{r_bad:?}");
         assert!(r_bad.diagnostics.iter().any(|d| d.code == "warp3d.conflicting_displacement"), "{r_bad:?}");
+    }
+
+    #[test]
+    fn info_diagnostic_does_not_increment_warnings_or_break_order() {
+        let mut list = DiagnosticList::new();
+        list.0.push(Warp3dDiagnostic { severity: DiagnosticSeverity::Info, code: "test.info", subject: "s".into(), message: "info msg".into() });
+        list.warning("test.warn", "s", "warn msg");
+        list.error("test.err", "s", "err msg");
+        let report = list.finish(None);
+        assert_eq!(report.errors, 1);
+        assert_eq!(report.warnings, 1);
+        assert_eq!(report.diagnostics.len(), 3);
+        assert_eq!(report.diagnostics[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(report.diagnostics[1].severity, DiagnosticSeverity::Warning);
+        assert_eq!(report.diagnostics[2].severity, DiagnosticSeverity::Info);
     }
 }

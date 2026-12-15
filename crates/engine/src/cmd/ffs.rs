@@ -487,21 +487,19 @@ fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         Some(nu) => Some(nu),
     };
 
-    Ok(Some(FadConfig {
-        option,
-        option2_curve,
-        elastic_step,
-        elastic_load_scale,
-        lr_input,
-        toughness,
-        kr_source,
-        station_selection,
-        sigma_ys,
-        sigma_uts,
-        l_r_max,
-        young,
-        poisson,
-    }))
+    let mut fad = FadConfig::new(lr_input, toughness);
+    fad.option = option;
+    fad.option2_curve = option2_curve;
+    fad.elastic_step = elastic_step;
+    fad.elastic_load_scale = elastic_load_scale;
+    fad.kr_source = kr_source;
+    fad.station_selection = station_selection;
+    fad.sigma_ys = sigma_ys;
+    fad.sigma_uts = sigma_uts;
+    fad.l_r_max = l_r_max;
+    fad.young = young;
+    fad.poisson = poisson;
+    Ok(Some(fad))
 }
 
 fn canonical_sym_normal(n: [f64; 3]) -> [f64; 3] {

@@ -18,6 +18,8 @@ pub enum DiagnosticSeverity {
     Error,
     /// Non-blocking condition users should review.
     Warning,
+    /// Informational provenance or clamping notice.
+    Info,
 }
 
 /// Structured error returned by [`crate::evaluate`] so callers can attribute parameter failures
@@ -91,14 +93,33 @@ pub struct FfsReport {
 }
 
 pub(crate) fn push_diag(diags: &mut Vec<FfsDiagnostic>, severity: DiagnosticSeverity, code: &'static str, message: impl Into<String>) {
-    if diags.len() < MAX_DIAGNOSTICS {
-        diags.push(FfsDiagnostic { severity, code: Cow::Borrowed(code), message: message.into() });
+    diags.push(FfsDiagnostic { severity, code: Cow::Borrowed(code), message: message.into() });
+}
+
+/// Deduplicate diagnostics by `(severity, code)` (keeping first message), sort stably by
+/// `Error < Warning < Info`, and cap at [`MAX_DIAGNOSTICS`] with `ffs.diagnostics_truncated`.
+pub fn finalize_diagnostics(diags: &mut Vec<FfsDiagnostic>) {
+    let mut seen: std::collections::BTreeSet<(DiagnosticSeverity, String)> = std::collections::BTreeSet::new();
+    diags.retain(|d| seen.insert((d.severity, d.code.as_ref().to_string())));
+    diags.sort_by_key(|d| d.severity);
+    if diags.len() > MAX_DIAGNOSTICS {
+        diags.truncate(MAX_DIAGNOSTICS - 1);
+        diags.push(FfsDiagnostic {
+            severity: DiagnosticSeverity::Info,
+            code: Cow::Borrowed("ffs.diagnostics_truncated"),
+            message: format!("diagnostic list truncated to {MAX_DIAGNOSTICS} entries"),
+        });
     }
 }
 
 pub(crate) fn sample_ids(ids: &[String]) -> String {
+    sample_ids_with_extra(ids, 0)
+}
+
+pub(crate) fn sample_ids_with_extra(ids: &[String], extra: usize) -> String {
     let shown: Vec<&str> = ids.iter().take(MAX_SAMPLE_IDS).map(String::as_str).collect();
-    match ids.len().saturating_sub(shown.len()) {
+    let total_more = ids.len().saturating_sub(shown.len()).saturating_add(extra);
+    match total_more {
         0 => shown.join(", "),
         more => format!("{}, and {more} more", shown.join(", ")),
     }

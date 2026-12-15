@@ -158,12 +158,8 @@ pub fn evaluate_step_ffs_with_elastic(
     };
 
     let mut report = ffs_part9::evaluate(&input)?;
-    for diag in extra_diags {
-        if report.diagnostics.len() >= MAX_DIAGNOSTICS {
-            break;
-        }
-        report.diagnostics.push(diag);
-    }
+    report.diagnostics.extend(extra_diags);
+    ffs_part9::finalize_diagnostics(&mut report.diagnostics);
     Ok(report)
 }
 
@@ -312,11 +308,18 @@ fn group_domains_by_step(model: &Model, domains: &[DomainIntegralResult]) -> BTr
     }
     by_step_raw
         .into_iter()
-        .map(|(step, step_domains)| {
+        .map(|(step, mut step_domains)| {
+            let all_s_pos = step_domains.iter().all(|d| d.s_position.is_some_and(f64::is_finite));
+            if all_s_pos {
+                step_domains.sort_by(|a, b| a.s_position.unwrap_or(0.0).total_cmp(&b.s_position.unwrap_or(0.0)));
+            }
+            const DUP_S_POS_TOL: f64 = 1.0e-12; // unit-factors: dimensionless s_position duplicate threshold
+            let duplicate_s_pos = all_s_pos
+                && step_domains.windows(2).any(|w| (w[1].s_position.unwrap_or(0.0) - w[0].s_position.unwrap_or(0.0)).abs() <= DUP_S_POS_TOL);
             let m = step_domains.len();
             let focus_nodes: Vec<Option<u32>> = step_domains.iter().map(|d| focus_node_for_domain(d)).collect();
             let coords: Vec<Option<[f64; 3]>> = focus_nodes.iter().map(|fn_id| fn_id.and_then(|id| model.node(id)).map(|n| n.xyz)).collect();
-            let all_coords = m > 0 && coords.iter().all(Option::is_some);
+            let all_coords = m > 0 && !duplicate_s_pos && coords.iter().all(Option::is_some);
             let mut cum_lengths = Vec::with_capacity(if all_coords { m } else { 0 });
             if all_coords {
                 cum_lengths.push(0.0_f64);

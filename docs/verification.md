@@ -1013,3 +1013,16 @@ The first cell's y⁺ is the measured Re_τ × 0.5 / N.
 Done for #664: the averaged statistics in the solve reply (`stop.averages`), the stop rule above,
 model-off results unchanged, and Poiseuille and Taylor–Green converging like Δ² with the model on
 (`crates/lbm/tests/turbulence.rs`).
+
+## API 579-1 / ASME FFS-1 (2021) Part 9 (`crates/ffs_part9`, PR A1)
+
+`crates/ffs_part9` is verified cleanly against published API 579-1 (2021) equations, API 579-2 / ASME PTB-14 (2023) Part 9 worked examples, Blanks (ASME PVP2025-151832), and the Euro Fracture Toughness Dataset in `crates/ffs_part9/tests/vv10_part9.rs`:
+
+| Benchmark / Dataset | Source Citation | Gate |
+|---|---|---|
+| PTB-14 Examples 9.10B, 9.10C, 9.10D (Annex 9F CVN Options B & C) | API 579-2 / ASME PTB-14 (2023) Tables E9.10B–E9.10E | $K_{Jc}$ within `< 0.5%` |
+| PTB-14 Examples 3.10 & 9.12 (ASME UCS-66 Exemption + Annex 9H Eq. 9H.6/9H.8) | API 579-2 (2023) Ex. 3.10, Ex. 9.12 Step 6 | $T_0$, $\Delta T_0$, $K_{\text{mat}}$ within `< 0.5%` |
+| Blanks Nozzle Flaw Annex 9H Constraint Shift | Blanks, D. (2025), ASME PVP2025-151832 (`-10.5 MPa -> -1.05 K`) | Exact SI Eq. (9H.8) + positive $T_{11} \to 0$ |
+| Sec. 9.4.3 Table 9.3 $\xi(L_r^P, X_J)$ & First-Crossing Solver | API 579-1 (2021) Table 9.3, Para. 9.4.3.2 Eq. (9.12)–(9.14) | `< 0.5%` + exact $\Phi_0$ when `flaw_size` supplied ($1/f(L_r^{SR})$ fallback when omitted) |
+| Annex 9I Linear Mode-I Front Averaging + Annex 9H | API 579-1 (2021) Eq. (9I.13)–(9I.14), Para. 9I.1.1 | `< 0.1%` parabolic analytical mean + conservative $\max(t_{11,\text{eff}})$ (curved-front `s_length` vs. parametric $\phi$ integration pending PTB-14 benchmark) |
+| Euro Fracture Toughness Dataset (`22NiMoCr37`, $N=757$ MML) | Heerens & Hellmann (2002) *EFM* 69(4):421–449; Wallin (2002) *EFM* 69(4):451–481 | `< 0.5%` on $K_0(T)$, `12.5–100 mm` size scaling, `5%/50%/95%` quantiles |

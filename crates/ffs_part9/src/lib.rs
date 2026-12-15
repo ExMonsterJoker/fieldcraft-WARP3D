@@ -9,20 +9,23 @@ pub mod profile;
 pub mod report;
 pub mod toughness;
 
-pub use fad::curves::{FAD_CURVE_POINTS, Option2Evaluator, evaluate_fad_curve, validate_table_points};
+pub use fad::curves::{FAD_CURVE_POINTS, Option2Evaluator, evaluate_fad_curve, table_9_3_xi, validate_table_points};
 pub use fad::{
-    FadConfig, FadOption, FadPoint, FadSummary, KrSource, LimitingMode, LrInput, Option2Curve, ReactionComponent, StationSelection, reserve_factor,
+    FadConfig, FadOption, FadPoint, FadSummary, KrSource, LimitingMode, LrInput, MethodAPsf, Option2Curve, ReactionComponent, SecondaryMode,
+    SecondaryOverride, SecondaryScaling, StationSelection, reserve_factor,
 };
 pub use input::{
     DrivingForceSeries, ElasticPairing, FfsAssessmentInput, IncrementSample, KinematicsMode, MAX_RING_EXCLUSION, MaterialInput, RingExclusion,
     RingSample, StationSample, StressState, StressStrainCurve,
 };
 pub use profile::{EvaluatedStep, SpreadStatus, StationProfile, StepStationPoint, build_station_profiles};
-pub use report::{DiagnosticSeverity, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, MAX_DIAGNOSTICS, MAX_SAMPLE_IDS};
-pub use toughness::ToughnessInput;
+pub use report::{
+    DiagnosticSeverity, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, MAX_DIAGNOSTICS, MAX_SAMPLE_IDS, finalize_diagnostics,
+};
+pub use toughness::{ConstraintConfig, ToughnessInput, Ucs66Curve, UpperShelfCap};
 
 use crate::fad::curves::validate_table_points as validate_tbl;
-use crate::profile::spread_rank;
+use crate::profile::{aggregate_profiles, spread_rank};
 use crate::report::push_diag;
 
 fn is_option2_curve_supported(material: &MaterialInput) -> bool {
@@ -101,12 +104,9 @@ pub fn evaluate(input: &FfsAssessmentInput) -> Result<FfsReport, FfsError> {
         None
     };
 
-    let (all_profiles, _, _, profile_diags) = build_station_profiles(&input.series, &input.material, input.ring_exclusion, elastic_override);
-    for d in profile_diags {
-        if diags.len() < MAX_DIAGNOSTICS {
-            diags.push(d);
-        }
-    }
+    let prep = aggregate_profiles(&input.series, &input.material, input.ring_exclusion, elastic_override);
+    let all_profiles = prep.all_profiles;
+    diags.extend(prep.diags);
 
     if let Some(top_dom) = input.domain_id.as_deref()
         && !all_profiles.iter().any(|p| p.domain_id == top_dom)
@@ -205,6 +205,7 @@ pub fn evaluate(input: &FfsAssessmentInput) -> Result<FfsReport, FfsError> {
             elastic_override,
             input.elastic_pairing.as_ref(),
             &all_profiles,
+            &prep.stations,
             active_warp_step,
             active_frame,
             active_load_factor,
@@ -213,6 +214,8 @@ pub fn evaluate(input: &FfsAssessmentInput) -> Result<FfsReport, FfsError> {
     } else {
         None
     };
+
+    finalize_diagnostics(&mut diags);
 
     Ok(FfsReport {
         step: input.series.step_name.clone(),

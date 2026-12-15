@@ -24,8 +24,8 @@ use std::sync::atomic::AtomicBool;
 use common::{E_API579A, N_API579A, NU_API579A, SIGMA_YS_API579A, api579a_steel_material, bench_threads, crack_mesh_to_model, sneddon_penny_ki};
 use ffs_part9::{
     DrivingForceSeries, ElasticPairing, FadConfig, FadOption, FfsAssessmentInput, FfsError, FfsReport, IncrementSample, KinematicsMode, KrSource,
-    LrInput, MaterialInput, Option2Curve, Option2Evaluator, RingExclusion, RingSample, SpreadStatus, StationProfile, StationSample, StationSelection,
-    StressState, StressStrainCurve, ToughnessInput, evaluate_fad_curve, reserve_factor,
+    LrInput, MaterialInput, Option2Evaluator, RingExclusion, RingSample, SpreadStatus, StationProfile, StationSample, StationSelection, StressState,
+    StressStrainCurve, ToughnessInput, evaluate_fad_curve, reserve_factor,
 };
 use fieldcraft_mesh::crack::{CrackParams, CrackTemplate, MidsidePosition, TipConnectivity, WallSide, generate_crack_mesh};
 use fieldcraft_model::units::Preset;
@@ -1563,19 +1563,8 @@ fn live_nonlinear_epfm_sparse_rings_step1_guard_and_api579_fad() {
         domain_id: None,
         step1_is_elastic: sol.step1_is_elastic,
         fad: Some(FadConfig {
-            option: FadOption::Option1,
-            option2_curve: Option2Curve::ModelMaterial,
-            elastic_step: None,
-            elastic_load_scale: None,
-            lr_input: LrInput::DirectLoadRatio { l_r_full: 0.72 },
-            toughness: ToughnessInput::KMat { value: 120.0e6 },
-            kr_source: KrSource::Auto,
-            station_selection: StationSelection::Governing,
-            sigma_ys: None,
             sigma_uts: Some(500.0e6),
-            l_r_max: None,
-            young: None,
-            poisson: None,
+            ..FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.72 }, ToughnessInput::KMat { value: 120.0e6 })
         }),
     };
     let rep1 = evaluate_step_ffs_detailed(&model, &sol.static_result, &sol.fracture, &sol.step_numbers, sol.domains_truncated, &req_opt1).unwrap();
@@ -2074,18 +2063,14 @@ fn live_api579a_flat_plate_surface_crack_option3_fad() {
         step1_is_elastic: sol_ep.step1_is_elastic,
         fad: Some(FadConfig {
             option: FadOption::Option3,
-            option2_curve: Option2Curve::ModelMaterial,
             elastic_step: Some("Elastic".into()),
-            elastic_load_scale: None,
-            lr_input: LrInput::DirectLoadRatio { l_r_full: 1.25 },
-            toughness: ToughnessInput::KMat { value: k_mat },
-            kr_source: KrSource::Auto,
             station_selection: StationSelection::DomainId { domain_id: deep_el.domain_id.clone() },
             sigma_ys: Some(SIGMA_YS_API579A),
             sigma_uts: Some(600.0e6),
             l_r_max: Some(2.0),
             young: Some(E_API579A),
             poisson: Some(NU_API579A),
+            ..FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 1.25 }, ToughnessInput::KMat { value: k_mat })
         }),
     };
     let rep = evaluate_step_ffs_with_elastic(
@@ -2213,18 +2198,14 @@ fn live_api579a_pipe_axial_external_pressurized_option3_fad() {
         step1_is_elastic: sol_ep.step1_is_elastic,
         fad: Some(FadConfig {
             option: FadOption::Option3,
-            option2_curve: Option2Curve::ModelMaterial,
             elastic_step: Some("Elastic".into()),
-            elastic_load_scale: None,
-            lr_input: LrInput::DirectLoadRatio { l_r_full: 1.05 },
-            toughness: ToughnessInput::KMat { value: k_mat },
-            kr_source: KrSource::Auto,
             station_selection: StationSelection::DomainId { domain_id: deep_el.domain_id.clone() },
             sigma_ys: Some(SIGMA_YS_API579A),
             sigma_uts: Some(600.0e6),
             l_r_max: Some(2.0),
             young: Some(E_API579A),
             poisson: Some(NU_API579A),
+            ..FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 1.05 }, ToughnessInput::KMat { value: k_mat })
         }),
     };
     let rep = evaluate_step_ffs_with_elastic(
@@ -2333,11 +2314,7 @@ fn live_api579a_pipe_axial_internal_pressurized_elastic_je_equivalence() {
     let e_prime = E_API579A / (1.0 - NU_API579A * NU_API579A);
     let base_fad = FadConfig {
         option: FadOption::Option3,
-        option2_curve: Option2Curve::ModelMaterial,
         elastic_step: Some("Elastic".into()),
-        elastic_load_scale: None,
-        lr_input: LrInput::DirectLoadRatio { l_r_full: 1.0 },
-        toughness: ToughnessInput::KMat { value: 120.0e6 },
         kr_source: KrSource::ElasticKi,
         station_selection: StationSelection::DomainId { domain_id: deep_el.domain_id.clone() },
         sigma_ys: Some(SIGMA_YS_API579A),
@@ -2345,6 +2322,7 @@ fn live_api579a_pipe_axial_internal_pressurized_elastic_je_equivalence() {
         l_r_max: Some(2.0),
         young: Some(E_API579A),
         poisson: Some(NU_API579A),
+        ..FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 1.0 }, ToughnessInput::KMat { value: 120.0e6 })
     };
 
     for bad_kr in [KrSource::ElasticKi, KrSource::KjPlaneStrain] {

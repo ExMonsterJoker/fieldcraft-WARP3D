@@ -11,10 +11,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use fieldcraft_engine::Session;
-use fieldcraft_engine::ffs::{
-    FadConfig, FadOption, FfsRequest, KrSource, LrInput, Option2Curve, RingExclusion, StationSelection, ToughnessInput,
-    evaluate_step_ffs_with_elastic,
-};
+use fieldcraft_engine::ffs::{FadConfig, FfsRequest, KrSource, LrInput, RingExclusion, ToughnessInput, evaluate_step_ffs_with_elastic};
 use fieldcraft_engine::native_fracture::{NativeFractureSolution, run_native_fracture};
 use fieldcraft_model::{
     BoundaryCondition, Directional, Elastic, ElementKind, Load, Material, NonlinearStatic, Procedure, Section, SectionKind, Set, Step, Target,
@@ -539,21 +536,8 @@ fn bm_l1b_01_pressurized_sent_dead_vs_follower() {
     }
 
     // Check engine::ffs -> ffs_part9 KrSource::Auto rejection vs KjPlaneStrain acceptance on FiniteStrain.
-    let mut fad = FadConfig {
-        option: FadOption::Option1,
-        option2_curve: Option2Curve::ModelMaterial,
-        elastic_step: None,
-        elastic_load_scale: None,
-        lr_input: LrInput::DirectLoadRatio { l_r_full: 0.5 },
-        toughness: ToughnessInput::KMat { value: 100.0e6 },
-        kr_source: KrSource::Auto,
-        station_selection: StationSelection::Governing,
-        sigma_ys: Some(400.0e6),
-        sigma_uts: None,
-        l_r_max: None,
-        young: None,
-        poisson: None,
-    };
+    let mut fad =
+        FadConfig { sigma_ys: Some(400.0e6), ..FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.5 }, ToughnessInput::KMat { value: 100.0e6 }) };
     let req_auto = FfsRequest {
         step: "FollowerHigh".into(),
         ring_exclusion: RingExclusion::Auto,

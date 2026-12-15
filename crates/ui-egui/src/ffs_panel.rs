@@ -879,6 +879,7 @@ fn draw_diagnostics(ui: &mut egui::Ui, report: Option<&FfsReport>, last_error: O
             let (prefix, color) = match d.severity {
                 fieldcraft_engine::ffs::DiagnosticSeverity::Error => ("✖ ", t.error),
                 fieldcraft_engine::ffs::DiagnosticSeverity::Warning => ("⚠ ", t.warm),
+                fieldcraft_engine::ffs::DiagnosticSeverity::Info => ("ℹ ", t.text_dim),
             };
             ui.add(egui::Label::new(RichText::new(format!("{prefix}{}", d.message)).small().color(color)).wrap());
         }

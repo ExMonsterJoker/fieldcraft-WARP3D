@@ -178,18 +178,14 @@ fn live_tier2_plate_surface_epfm_load_step_convergence() {
             step1_is_elastic: sol.step1_is_elastic,
             fad: Some(FadConfig {
                 option: FadOption::Option3,
-                option2_curve: Default::default(),
                 elastic_step: Some("Elastic".into()),
-                elastic_load_scale: None,
-                lr_input: LrInput::DirectLoadRatio { l_r_full: 1.25 },
-                toughness: ToughnessInput::KMat { value: 100.0e6 },
-                kr_source: KrSource::Auto,
                 station_selection: StationSelection::DomainId { domain_id: deep.domain_id.clone() },
                 sigma_ys: Some(SIGMA_YS_API579A),
                 sigma_uts: Some(600.0e6),
                 l_r_max: Some(2.0),
                 young: Some(E_API579A),
                 poisson: Some(NU_API579A),
+                ..FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 1.25 }, ToughnessInput::KMat { value: 100.0e6 })
             }),
         };
         let rep = evaluate_step_ffs_with_elastic(

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::input::{DrivingForceSeries, MAX_RING_EXCLUSION, MIN_J_DENOM, MaterialInput, RingExclusion, RingSample, StressState};
-use crate::report::{DiagnosticSeverity, FfsDiagnostic, push_diag, sample_ids};
+use crate::report::{DiagnosticSeverity, FfsDiagnostic, MAX_SAMPLE_IDS, push_diag, sample_ids, sample_ids_with_extra};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,8 +191,18 @@ pub fn build_station_profiles(
     });
 
     let mut clamped_ids = Vec::new();
+    let mut clamped_extra = 0usize;
     let mut insufficient_ids = Vec::new();
+    let mut insufficient_extra = 0usize;
     let mut nonpositive_j_ids = Vec::new();
+    let mut nonpositive_j_extra = 0usize;
+    let push_bounded = |ids: &mut Vec<String>, extra: &mut usize, id: &str| {
+        if ids.len() < MAX_SAMPLE_IDS {
+            ids.push(id.to_string());
+        } else {
+            *extra += 1;
+        }
+    };
     let total_stations: usize = series.increments.iter().map(|i| i.stations.len()).sum();
     let mut profiles = Vec::with_capacity(total_stations);
 
@@ -219,7 +229,7 @@ pub fn build_station_profiles(
                 t_11_mean,
                 t_33_mean,
             ) = if sorted_rings.is_empty() {
-                insufficient_ids.push(st.domain_id.clone());
+                push_bounded(&mut insufficient_ids, &mut insufficient_extra, &st.domain_id);
                 (
                     0usize,
                     0usize,
@@ -245,7 +255,7 @@ pub fn build_station_profiles(
                         let capped_count = count.min(MAX_RING_EXCLUSION);
                         let clamped = capped_count.min(total.saturating_sub(1));
                         if count > clamped {
-                            clamped_ids.push(st.domain_id.clone());
+                            push_bounded(&mut clamped_ids, &mut clamped_extra, &st.domain_id);
                         }
                         clamped
                     }
@@ -255,7 +265,7 @@ pub fn build_station_profiles(
                 let kept_refs: Vec<&RingSample> = kept_slice.iter().collect();
                 let kept_count = kept_refs.len();
                 if kept_count < 2 {
-                    insufficient_ids.push(st.domain_id.clone());
+                    push_bounded(&mut insufficient_ids, &mut insufficient_extra, &st.domain_id);
                 }
 
                 let mut j_sum = 0.0;
@@ -279,7 +289,7 @@ pub fn build_station_profiles(
                 };
 
                 if j_mean.is_finite() && j_mean < -MIN_J_DENOM {
-                    nonpositive_j_ids.push(st.domain_id.clone());
+                    push_bounded(&mut nonpositive_j_ids, &mut nonpositive_j_extra, &st.domain_id);
                 }
 
                 let status = if kept_count < 2 || !j_mean.is_finite() || j_mean.abs() <= MIN_J_DENOM || !ring_spread.is_finite() {
@@ -368,7 +378,7 @@ pub fn build_station_profiles(
             &mut diags,
             DiagnosticSeverity::Warning,
             "ffs.rings_clamped",
-            format!("inner ring exclusion clamped to retain at least 1 ring on: {}", sample_ids(&clamped_ids)),
+            format!("inner ring exclusion clamped to retain at least 1 ring on: {}", sample_ids_with_extra(&clamped_ids, clamped_extra)),
         );
     }
     if !insufficient_ids.is_empty() {
@@ -376,7 +386,10 @@ pub fn build_station_profiles(
             &mut diags,
             DiagnosticSeverity::Warning,
             "ffs.insufficient_rings",
-            format!("fewer than 2 kept rings remain for path-independence verification on: {}", sample_ids(&insufficient_ids)),
+            format!(
+                "fewer than 2 kept rings remain for path-independence verification on: {}",
+                sample_ids_with_extra(&insufficient_ids, insufficient_extra)
+            ),
         );
     }
     if !nonpositive_j_ids.is_empty() {
@@ -384,7 +397,10 @@ pub fn build_station_profiles(
             &mut diags,
             DiagnosticSeverity::Warning,
             "ffs.nonpositive_j",
-            format!("negative J-integral (possible crack closure/compression) on: {}", sample_ids(&nonpositive_j_ids)),
+            format!(
+                "negative J-integral (possible crack closure/compression) on: {}",
+                sample_ids_with_extra(&nonpositive_j_ids, nonpositive_j_extra)
+            ),
         );
     }
 
@@ -392,4 +408,82 @@ pub fn build_station_profiles(
     let worst_spread_status = profiles.iter().map(|p| p.spread_status).max_by_key(|&s| spread_rank(s)).unwrap_or(SpreadStatus::Unverified);
 
     (profiles, max_ring_spread, worst_spread_status, diags)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedStation {
+    pub profile_idx: usize,
+    pub increment: usize,
+    pub s_length: Option<f64>,
+    pub j_mean: f64,
+    pub k_i_mean: Option<f64>,
+    pub k_ii_mean: Option<f64>,
+    pub k_iii_mean: Option<f64>,
+    pub k_j_plane_strain: Option<f64>,
+    pub k_j_plane_stress: Option<f64>,
+    pub t_11_mean: Option<f64>,
+}
+
+#[allow(dead_code)] // Fields used by PR A2 mat.rs.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedStep {
+    pub increment: usize,
+    pub frame_index: Option<usize>,
+    pub converged_increment: usize,
+    pub load_factor: f64,
+    pub reaction_scalar: Option<f64>,
+    pub station_range: std::ops::Range<usize>,
+}
+
+#[allow(dead_code)] // Fields used by PR A2 mat.rs.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedStationSet {
+    pub all_profiles: Vec<StationProfile>,
+    pub stations: Vec<PreparedStation>,
+    pub steps: Vec<PreparedStep>,
+    pub max_ring_spread: f64,
+    pub worst_spread_status: SpreadStatus,
+    pub diags: Vec<FfsDiagnostic>,
+}
+
+/// Aggregate station profiles and contiguous numeric station slices per increment.
+pub(crate) fn aggregate_profiles(
+    series: &DrivingForceSeries,
+    material: &MaterialInput,
+    ring_exclusion: RingExclusion,
+    elastic_override: Option<(f64, f64)>,
+) -> PreparedStationSet {
+    let (all_profiles, max_ring_spread, worst_spread_status, diags) = build_station_profiles(series, material, ring_exclusion, elastic_override);
+    let mut stations = Vec::with_capacity(all_profiles.len());
+    let mut steps = Vec::with_capacity(series.increments.len());
+    let mut profile_cursor = 0usize;
+    for inc in &series.increments {
+        let start = stations.len();
+        for _ in &inc.stations {
+            if let Some(p) = all_profiles.get(profile_cursor) {
+                stations.push(PreparedStation {
+                    profile_idx: profile_cursor,
+                    increment: p.increment,
+                    s_length: p.s_length,
+                    j_mean: p.j_mean,
+                    k_i_mean: p.k_i_mean,
+                    k_ii_mean: p.k_ii_mean,
+                    k_iii_mean: p.k_iii_mean,
+                    k_j_plane_strain: p.k_j_plane_strain,
+                    k_j_plane_stress: p.k_j_plane_stress,
+                    t_11_mean: p.t_11_mean,
+                });
+            }
+            profile_cursor += 1;
+        }
+        steps.push(PreparedStep {
+            increment: inc.increment,
+            frame_index: inc.frame_index,
+            converged_increment: inc.converged_increment,
+            load_factor: inc.load_factor,
+            reaction_scalar: inc.reaction_scalar,
+            station_range: start..stations.len(),
+        });
+    }
+    PreparedStationSet { all_profiles, stations, steps, max_ring_spread, worst_spread_status, diags }
 }

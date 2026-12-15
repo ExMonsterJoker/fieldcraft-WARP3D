@@ -1111,12 +1111,17 @@ const FFS: &[(&str, Dim)] = &[
     ("/fad/sigma_ys", Dim::Stress),
     ("/fad/sigma_uts", Dim::Stress),
     ("/fad/k_mat", Dim::StressIntensity),
+    ("/fad/k_mat_uncapped", Dim::StressIntensity),
+    ("/fad/delta_t0", Dim::TemperatureDifference),
     ("/fad/j_mat", Dim::Of(Quantity::ForcePerLength)),
     ("/fad/trajectory/*/k_eff", Dim::StressIntensity),
+    ("/fad/trajectory/*/delta_t0", Dim::TemperatureDifference),
     ("/fad/trajectory/*/reaction_value", Dim::Force),
     ("/fad/active_stations/*/k_eff", Dim::StressIntensity),
+    ("/fad/active_stations/*/delta_t0", Dim::TemperatureDifference),
     ("/fad/active_stations/*/reaction_value", Dim::Force),
     ("/fad/active_verdict/k_eff", Dim::StressIntensity),
+    ("/fad/active_verdict/delta_t0", Dim::TemperatureDifference),
     ("/fad/active_verdict/reaction_value", Dim::Force),
 ];
 

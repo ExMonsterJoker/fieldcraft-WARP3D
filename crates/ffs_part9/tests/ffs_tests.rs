@@ -1,8 +1,9 @@
 use ffs_part9::fad::curves::build_option3_curve;
 use ffs_part9::{
-    DrivingForceSeries, ElasticPairing, EvaluatedStep, FadConfig, FadOption, FfsAssessmentInput, IncrementSample, KinematicsMode, KrSource,
-    LimitingMode, LrInput, MaterialInput, Option2Curve, Option2Evaluator, ReactionComponent, RingExclusion, RingSample, SpreadStatus, StationSample,
-    StationSelection, StressState, StressStrainCurve, ToughnessInput, build_station_profiles, evaluate, evaluate_fad_curve, reserve_factor,
+    ConstraintConfig, DiagnosticSeverity, DrivingForceSeries, ElasticPairing, EvaluatedStep, FadConfig, FadOption, FfsAssessmentInput, FfsDiagnostic,
+    IncrementSample, KinematicsMode, KrSource, LimitingMode, LrInput, MAX_DIAGNOSTICS, MaterialInput, MethodAPsf, Option2Evaluator,
+    ReactionComponent, RingExclusion, RingSample, SecondaryMode, SecondaryOverride, SecondaryScaling, SpreadStatus, StationSample, StressState,
+    StressStrainCurve, ToughnessInput, UpperShelfCap, build_station_profiles, evaluate, evaluate_fad_curve, finalize_diagnostics, reserve_factor,
 };
 
 fn sample_rings(rings: &[(usize, f64)], k_is: Option<&[f64]>) -> Vec<RingSample> {
@@ -111,18 +112,8 @@ fn api579_option2_elastic_equivalence_bilinear_table_ro_and_refusals() {
     let st = sample_station("cf_0001", vec![1], &[(1, 10.0e3), (2, 10.0e3)], Some(&[40.0e6, 40.0e6]));
     let mut fad_cfg = FadConfig {
         option: FadOption::Option2,
-        option2_curve: Option2Curve::ModelMaterial,
-        elastic_step: None,
-        elastic_load_scale: None,
-        lr_input: LrInput::DirectLoadRatio { l_r_full: 1.0 },
-        toughness: ToughnessInput::KMat { value: 100.0e6 },
-        kr_source: KrSource::Auto,
-        station_selection: StationSelection::Governing,
-        sigma_ys: None,
         sigma_uts: Some(550.0e6),
-        l_r_max: None,
-        young: None,
-        poisson: None,
+        ..FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 1.0 }, ToughnessInput::KMat { value: 100.0e6 })
     };
     let req_pp = FfsAssessmentInput {
         series: single_step_series("Load", vec![st.clone()]),
@@ -353,19 +344,11 @@ fn sparse_steps_frame_truncation_reaction_ratio_and_epfm_guard() {
     };
 
     let fad_cfg = FadConfig {
-        option: FadOption::Option1,
-        option2_curve: Option2Curve::ModelMaterial,
-        elastic_step: None,
-        elastic_load_scale: None,
-        lr_input: LrInput::ReactionRatio { bc_set: "fix".into(), component: ReactionComponent::Z, limit_load: 200.0e3 },
-        toughness: ToughnessInput::JIc { value: 100.0e3, plane_strain: true },
-        kr_source: KrSource::Auto,
-        station_selection: StationSelection::Governing,
-        sigma_ys: None,
         sigma_uts: Some(500.0e6),
-        l_r_max: None,
-        young: None,
-        poisson: None,
+        ..FadConfig::new(
+            LrInput::ReactionRatio { bc_set: "fix".into(), component: ReactionComponent::Z, limit_load: 200.0e3 },
+            ToughnessInput::JIc { value: 100.0e3, plane_strain: true },
+        )
     };
 
     let mat = default_material(Some(StressStrainCurve::Bilinear { young: 210.0e9, yield_stress: 400.0e6, hardening_modulus: 1.0e9 }));
@@ -582,18 +565,9 @@ fn api579_option3_equivalence_mode_a_mode_b_guards_and_envelope() {
 
     let base_opt3_fad = |toughness: ToughnessInput, lr_full: f64, l_r_max: Option<f64>| FadConfig {
         option: FadOption::Option3,
-        option2_curve: Option2Curve::ModelMaterial,
         elastic_step: Some("Elastic".into()),
-        elastic_load_scale: None,
-        lr_input: LrInput::DirectLoadRatio { l_r_full: lr_full },
-        toughness,
-        kr_source: KrSource::Auto,
-        station_selection: StationSelection::Governing,
-        sigma_ys: None,
-        sigma_uts: None,
         l_r_max,
-        young: None,
-        poisson: None,
+        ..FadConfig::new(LrInput::DirectLoadRatio { l_r_full: lr_full }, toughness)
     };
 
     for (toughness, j_crit) in [
@@ -653,21 +627,7 @@ fn finite_strain_auto_kr_source_rejects_and_kj_plane_strain_succeeds() {
     series.is_nonlinear = true;
     series.kinematics = KinematicsMode::FiniteStrain;
 
-    let mut fad = FadConfig {
-        option: FadOption::Option1,
-        option2_curve: Option2Curve::ModelMaterial,
-        elastic_step: None,
-        elastic_load_scale: None,
-        lr_input: LrInput::DirectLoadRatio { l_r_full: 0.5 },
-        toughness: ToughnessInput::KMat { value: 100.0e6 },
-        kr_source: KrSource::Auto,
-        station_selection: StationSelection::Governing,
-        sigma_ys: None,
-        sigma_uts: None,
-        l_r_max: None,
-        young: None,
-        poisson: None,
-    };
+    let mut fad = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.5 }, ToughnessInput::KMat { value: 100.0e6 });
     let material = default_material(None);
 
     let err = evaluate(&FfsAssessmentInput {
@@ -695,4 +655,160 @@ fn finite_strain_auto_kr_source_rejects_and_kj_plane_strain_succeeds() {
     let verdict = report.fad.as_ref().expect("fad").active_verdict.as_ref().expect("active_verdict");
     assert!(verdict.k_r.is_finite() && verdict.k_r > 0.0, "expected finite positive k_r, got {}", verdict.k_r);
     assert_eq!(verdict.kr_source_used, KrSource::KjPlaneStrain);
+}
+
+#[test]
+fn wave_a_pr_a1_wire_keys_temp_guards_upper_shelf_mixed_mode_psf_and_diagnostics() {
+    // 1. Wire keys strip `_k` suffixes and `delta_t0` serializes without `_k`.
+    let mut fad = FadConfig::new(
+        LrInput::DirectLoadRatio { l_r_full: 0.4 },
+        ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: 253.15, prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: Some(-30.0) });
+    let fad_json = serde_json::to_value(&fad).unwrap();
+    assert_eq!(fad_json["toughness"]["t_0"], 223.15);
+    assert_eq!(fad_json["toughness"]["assessment_temp"], 253.15);
+    assert_eq!(fad_json["constraint"]["delta_t0_min"], -30.0);
+    assert!(fad_json["toughness"].get("t_0_k").is_none());
+
+    // 2. Temperature <= 0 K rejected; < 73.15 K emits warning.
+    let mut fad_zero_k = fad.clone();
+    fad_zero_k.toughness = ToughnessInput::MasterCurve { t0_k: 0.0, assessment_temp_k: 250.0, prob: None, b_eff_m: None };
+    let st = sample_station("cf_0001", vec![1], &[(2, 5.0e3)], Some(&[20.0e6]));
+    let mut st_with_t11 = st.clone();
+    st_with_t11.rings[0].t_11 = Some(-10.0e6);
+    assert_eq!(
+        evaluate(&FfsAssessmentInput {
+            series: single_step_series("Load", vec![st_with_t11.clone()]),
+            material: default_material(None),
+            ring_exclusion: RingExclusion::Auto,
+            domain_id: None,
+            fad: Some(fad_zero_k),
+            elastic_pairing: None,
+        })
+        .unwrap_err()
+        .path,
+        Some("fad/t_0")
+    );
+
+    let mut fad_cold = FadConfig::new(
+        LrInput::DirectLoadRatio { l_r_full: 0.4 },
+        ToughnessInput::MasterCurve { t0_k: 60.0, assessment_temp_k: 70.0, prob: None, b_eff_m: None },
+    );
+    let rep_cold = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![st_with_t11]),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cold.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep_cold.diagnostics.iter().any(|d| d.code == "ffs.temperature.below_73k"));
+
+    // 3. UpperShelfCap rejected on KMat/JIc, WallinJ1mm caps high-T MasterCurve and sets k_mat_uncapped.
+    let mut fad_kmat_cap = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.3 }, ToughnessInput::KMat { value: 250.0e6 });
+    fad_kmat_cap.upper_shelf_cap = Some(UpperShelfCap::Fixed { k_max_pa_sqrt_m: 220.0e6 });
+    assert_eq!(
+        evaluate(&FfsAssessmentInput {
+            series: single_step_series("Load", vec![st.clone()]),
+            material: default_material(None),
+            ring_exclusion: RingExclusion::Auto,
+            domain_id: None,
+            fad: Some(fad_kmat_cap),
+            elastic_pairing: None,
+        })
+        .unwrap_err()
+        .path,
+        Some("fad/upper_shelf_cap")
+    );
+
+    fad_cold.toughness = ToughnessInput::MasterCurve { t0_k: 200.0, assessment_temp_k: 320.0, prob: Some(0.5), b_eff_m: Some(0.025) };
+    fad_cold.upper_shelf_cap = Some(UpperShelfCap::WallinJ1mm { use_energy_j: 80.0, lower_bound_5pct: true });
+    let rep_cap = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![st.clone()]),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cold),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    let fad_cap = rep_cap.fad.as_ref().unwrap();
+    assert!(fad_cap.k_mat_uncapped.unwrap() > fad_cap.k_mat);
+
+    // 4. Para. 9.4.3.2 Step 9 negative K_I^SR clamping under Additive; Partitioned rejects k_i_sr < 0.
+    let mut fad_sec = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.4 }, ToughnessInput::KMat { value: 100.0e6 });
+    fad_sec.secondary_override = Some(SecondaryOverride {
+        mode: SecondaryMode::Additive,
+        scaling: SecondaryScaling::Constant,
+        k_i_sr: -10.0e6,
+        sigma_ref_sr: 50.0e6,
+        t_11_sr: None,
+        flaw_size_m: None,
+        plane_strain: true,
+    });
+    let rep_sec = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![st.clone()]),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_sec.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep_sec.diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Info && d.code == "ffs.secondary.negative_k_clamped"));
+    assert_eq!(rep_sec.fad.as_ref().unwrap().active_verdict.as_ref().unwrap().phi_factor, Some(1.0));
+
+    fad_sec.secondary_override.as_mut().unwrap().mode = SecondaryMode::Partitioned;
+    assert_eq!(
+        evaluate(&FfsAssessmentInput {
+            series: single_step_series("Load", vec![st]),
+            material: default_material(None),
+            ring_exclusion: RingExclusion::Auto,
+            domain_id: None,
+            fad: Some(fad_sec),
+            elastic_pairing: None,
+        })
+        .unwrap_err()
+        .path,
+        Some("fad/secondary_override/k_i_sr")
+    );
+
+    // 5. Mixed-mode coplanar K_eff + Method A PSFs emit Info diagnostic.
+    let mut st_mm = sample_station("cf_mm", vec![1], &[(2, 5.0e3)], Some(&[20.0e6]));
+    st_mm.rings[0].k_ii = Some(10.0e6);
+    st_mm.rings[0].k_iii = Some(5.0e6);
+    let mut fad_mm = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.4 }, ToughnessInput::KMat { value: 100.0e6 });
+    fad_mm.mixed_mode = true;
+    fad_mm.method_a_psf = Some(MethodAPsf { psf_p: 1.1, psf_sr: 1.0, psf_k: 1.2 });
+    let rep_mm = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![st_mm]),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_mm),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep_mm.diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Info && d.code == "ffs.mixed_mode.nonzero_shear"));
+    let v_mm = rep_mm.fad.as_ref().unwrap().active_verdict.as_ref().unwrap();
+    assert!(v_mm.k_eff.unwrap() > 22.0e6);
+
+    // 6. finalize_diagnostics deduplicates by (severity, code), sorts Error < Warning < Info, and truncates at index 99.
+    let mut diags = Vec::new();
+    diags.push(FfsDiagnostic { severity: DiagnosticSeverity::Info, code: "dup".into(), message: "first".into() });
+    diags.push(FfsDiagnostic { severity: DiagnosticSeverity::Info, code: "dup".into(), message: "second".into() });
+    for i in 0..105 {
+        diags.push(FfsDiagnostic {
+            severity: if i % 2 == 0 { DiagnosticSeverity::Warning } else { DiagnosticSeverity::Error },
+            code: format!("code_{i:03}").into(),
+            message: "msg".into(),
+        });
+    }
+    finalize_diagnostics(&mut diags);
+    assert_eq!(diags.len(), MAX_DIAGNOSTICS);
+    assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+    assert_eq!(diags[MAX_DIAGNOSTICS - 1].code, "ffs.diagnostics_truncated");
+    assert_eq!(diags[MAX_DIAGNOSTICS - 1].severity, DiagnosticSeverity::Info);
 }
