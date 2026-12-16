@@ -8,8 +8,8 @@ pub use ffs_part9::{
     FadSummary, FfsAssessmentInput, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, IncrementSample, KinematicsMode, KrSource, LimitingMode,
     LrInput, MAX_DIAGNOSTICS, MAX_RING_EXCLUSION, MatConfig, MatPoint, MatPointStatus, MatReport, MaterialInput, MethodAPsf, Option2Curve,
     ReactionComponent, RingExclusion, RingSample, SecondaryMode, SecondaryOverride, SecondaryScaling, SpreadStatus, StationProfile, StationSample,
-    StationSelection, StepStationPoint, StressState, StressStrainCurve, ToughnessInput, Ucs66Curve, UpperShelfCap, evaluate_fad_curve, evaluate_mat,
-    reserve_factor, validate_table_points,
+    StationSelection, StepStationPoint, StressState, StressStrainCurve, TempSource, ToughnessInput, Ucs66Curve, UpperShelfCap,
+    evaluate_fad_curve, evaluate_mat, reserve_factor, validate_table_points,
 };
 use fieldcraft_model::{BoundaryCondition, Elastic, Material, Model, Plastic, Procedure, SectionKind, Step, Target};
 use fieldcraft_solver::StaticResult;
@@ -86,7 +86,7 @@ pub(crate) fn build_station_profiles_with_override(
         })
         .unwrap_or((None, None));
     let material =
-        MaterialInput { young, poisson, sigma_ys: None, sigma_uts: None, has_plasticity: false, model_curve: None, material_names: Vec::new() };
+        MaterialInput { young, poisson, sigma_ys: None, sigma_uts: None, has_plasticity: false, model_curve: None, sigma_ys_curve: None, material_names: Vec::new() };
     let series = DrivingForceSeries {
         step_name: String::new(),
         is_nonlinear: false,
@@ -170,11 +170,41 @@ pub fn evaluate_step_ffs_with_profiles(
     req: &FfsRequest,
     elastic_ref: Option<ElasticReference<'_>>,
 ) -> Result<(FfsReport, Vec<StationProfile>), FfsError> {
+    evaluate_step_ffs_with_history(model, static_result, domains, step_numbers, domains_truncated, req, elastic_ref, None)
+}
+
+/// Evaluate FFS report using optional per-frame [`fieldcraft_io::results::StepFractureHistory`]
+/// (carrying `time_s` and per-station `temperature_k`) and return all station profiles.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_step_ffs_with_history(
+    model: &Model,
+    static_result: &StaticResult,
+    domains: &[DomainIntegralResult],
+    step_numbers: &[usize],
+    domains_truncated: bool,
+    req: &FfsRequest,
+    elastic_ref: Option<ElasticReference<'_>>,
+    fracture_history: Option<&fieldcraft_io::results::StepFractureHistory>,
+) -> Result<(FfsReport, Vec<StationProfile>), FfsError> {
     let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(model, domains);
     let material = build_material_input(chosen, material_names, any_solid_plastic, static_result);
 
     let mut extra_diags = Vec::new();
-    let series = build_series(model, static_result, domains, step_numbers, domains_truncated, req, &mut extra_diags)?;
+    let series = if let Some(fh) = fracture_history.filter(|h| !h.frames.is_empty()) {
+        build_series_from_history(model, static_result, fh, domains_truncated, req, &mut extra_diags)?
+    } else {
+        build_series(model, static_result, domains, step_numbers, domains_truncated, req, &mut extra_diags)?
+    };
+    let thermal_active = static_result.temperature.is_some()
+        || fracture_history.is_some_and(|fh| fh.frames.iter().any(|f| f.stations.iter().any(|s| s.temperature_k.is_some())))
+        || model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Temperature { .. }));
+    if thermal_active && req.fad.as_ref().is_some_and(|f| f.secondary_override.is_none()) {
+        extra_diags.push(FfsDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: "ffs.thermal_split_pr_b1_warning".into(),
+            message: "thermal loads are active without `secondary_override`; PR B1 evaluates total K/J as primary until PR B2 adds dual-RHS F_P/F_SR splitting".into(),
+        });
+    }
     let elastic_pairing = elastic_ref.map(|eref| build_elastic_pairing(model, eref, &mut extra_diags)).transpose()?;
 
     let input = FfsAssessmentInput {
@@ -381,7 +411,7 @@ fn build_material_input(
     };
     let has_plasticity = mat_plastic.is_some() || any_solid_plastic || static_result.elements.iter().any(|e| !e.plastic_strain.is_empty());
 
-    MaterialInput { young, poisson, sigma_ys, sigma_uts: None, has_plasticity, model_curve, material_names }
+    MaterialInput { young, poisson, sigma_ys, sigma_uts: None, has_plasticity, model_curve, sigma_ys_curve: None, material_names }
 }
 
 fn to_ffs_stress_state(s: InteractionStressState) -> StressState {
@@ -459,6 +489,7 @@ fn group_domains_by_step(model: &Model, domains: &[DomainIntegralResult]) -> BTr
                             .map(|r| RingSample { ring: r.ring, j: r.j, k_i: r.k_i, k_ii: r.k_ii, k_iii: r.k_iii, t_11: r.t_11, t_33: r.t_33 })
                             .collect(),
                         interaction_stress_state: d.interaction_stress_state.map(to_ffs_stress_state),
+                        temperature_k: None,
                     }
                 })
                 .collect();
@@ -473,6 +504,7 @@ fn domains_to_increments(model: &Model, domains: &[DomainIntegralResult]) -> Vec
         .map(|(step, stations)| IncrementSample {
             increment: step,
             frame_index: None,
+            time_s: None,
             converged_increment: step,
             load_factor: 1.0,
             stations,
@@ -505,6 +537,55 @@ fn sum_reaction_scalar(vec: [f64; 3], component: ReactionComponent) -> f64 {
         ReactionComponent::Z => vec[2].abs(),
         ReactionComponent::Magnitude => (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt(),
     }
+}
+
+fn build_series_from_history(
+    model: &Model,
+    static_result: &StaticResult,
+    fh: &fieldcraft_io::results::StepFractureHistory,
+    domains_truncated: bool,
+    req: &FfsRequest,
+    _extra_diags: &mut Vec<FfsDiagnostic>,
+) -> Result<DrivingForceSeries, FfsError> {
+    let is_nonlinear = static_result.nonlinear.is_some();
+    let kinematics =
+        if model.step(&static_result.step).is_some_and(|s| matches!(s.procedure, Procedure::NonlinearStatic(ref nl) if nl.nonlinear_geometry)) {
+            KinematicsMode::FiniteStrain
+        } else {
+            KinematicsMode::SmallStrain
+        };
+    let mut increments = Vec::with_capacity(fh.frames.len());
+    for (idx, frame) in fh.frames.iter().enumerate() {
+        let doms: Vec<DomainIntegralResult> = frame.stations.iter().map(|s| s.domain.clone()).collect();
+        let mut grouped = group_domains_by_step(model, &doms);
+        let mut stations = grouped.into_values().next().unwrap_or_default();
+        for (st, rec) in stations.iter_mut().zip(&frame.stations) {
+            st.temperature_k = rec.temperature_k;
+        }
+        let inc_num = idx + 1;
+        increments.push(IncrementSample {
+            increment: inc_num,
+            frame_index: Some(frame.frame_index),
+            time_s: frame.time_s,
+            converged_increment: inc_num,
+            load_factor: 1.0,
+            stations,
+            reaction_scalar: None,
+        });
+    }
+    Ok(DrivingForceSeries {
+        step_name: static_result.step.clone(),
+        is_nonlinear,
+        kinematics,
+        increments,
+        active_frame: req.active_frame,
+        domains_truncated,
+        step1_is_elastic: req.step1_is_elastic,
+        planned_steps: Some(fh.frames.len()),
+        completed_steps: Some(fh.frames.len()),
+        reaction_truncated: false,
+        reaction_bc_has_mpc: false,
+    })
 }
 
 fn build_series(
@@ -580,6 +661,7 @@ fn build_series(
                 increments.push(IncrementSample {
                     increment: inc_num,
                     frame_index: None,
+                    time_s: None,
                     converged_increment: 1,
                     load_factor: 1.0,
                     stations,
@@ -637,6 +719,7 @@ fn build_series(
                     increments.push(IncrementSample {
                         increment: dom_step,
                         frame_index,
+                        time_s: None,
                         converged_increment,
                         load_factor,
                         stations,
@@ -707,6 +790,7 @@ fn build_elastic_pairing(model: &Model, eref: ElasticReference<'_>, extra_diags:
         increments: vec![IncrementSample {
             increment: selected.unwrap_or(1),
             frame_index: None,
+            time_s: None,
             converged_increment: 1,
             load_factor: 1.0,
             stations,

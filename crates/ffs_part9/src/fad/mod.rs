@@ -138,6 +138,14 @@ pub enum LimitingMode {
     PlasticCollapse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TempSource {
+    #[default]
+    Scalar,
+    StationField,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FadConfig {
     #[serde(default)]
@@ -174,6 +182,10 @@ pub struct FadConfig {
     pub method_a_psf: Option<MethodAPsf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_override: Option<SecondaryOverride>,
+    #[serde(default)]
+    pub temp_source: TempSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_ys_curve: Option<Vec<[f64; 2]>>,
 }
 
 impl FadConfig {
@@ -198,6 +210,8 @@ impl FadConfig {
             constraint: None,
             method_a_psf: None,
             secondary_override: None,
+            temp_source: TempSource::Scalar,
+            sigma_ys_curve: None,
         }
     }
 
@@ -361,6 +375,12 @@ pub struct FadPoint {
     pub k_r_primary: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k_r_secondary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment_temp_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_mat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_ys: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -662,24 +682,82 @@ pub(crate) fn evaluate_fad(
     let Some((young, poisson)) = elastic_override else {
         return Err(FfsError::param("fad/young", "elastic properties could not be resolved"));
     };
-    let sigma_ys = fad
-        .sigma_ys
-        .or(material.sigma_ys)
-        .ok_or_else(|| FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`"))?;
-    if !sigma_ys.is_finite() || sigma_ys <= 0.0 {
-        return Err(FfsError::param("fad/sigma_ys", "yield strength must be a positive finite number"));
+    if fad.temp_source == TempSource::StationField && fad.toughness.assessment_temp_k().is_some() {
+        return Err(FfsError::param(
+            "fad/temp_source",
+            "`temp_source: station_field` conflicts with explicit `fad/assessment_temp`; omit `assessment_temp` or use `temp_source: scalar`",
+        ));
+    }
+    let active_ys_curve = fad.sigma_ys_curve.as_deref().or(material.sigma_ys_curve.as_deref());
+    let station_temps: Vec<f64> = all_profiles.iter().filter_map(|p| p.temperature_k).filter(|t| t.is_finite()).collect();
+    let temps_vary = if let (Some(&tmin), Some(&tmax)) = (
+        station_temps.iter().min_by(|a, b| a.total_cmp(b)),
+        station_temps.iter().max_by(|a, b| a.total_cmp(b)),
+    ) {
+        (tmax - tmin).abs() > 1e-6
+    } else {
+        false
+    };
+    if fad.temp_source == TempSource::Scalar && temps_vary {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.transient_temp_overridden_by_scalar",
+            "station temperatures vary across frames/stations, but `temp_source` is `scalar`; evaluating at scalar `fad/assessment_temp`",
+        );
+    }
+    if fad.temp_source == TempSource::StationField && !fad.toughness.is_annex_9f() {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.station_temp_ignored_for_constant_toughness",
+            "`temp_source: station_field` is active with temperature-invariant `KMat`/`JIc` toughness",
+        );
+    }
+    if temps_vary && active_ys_curve.is_none() {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.transient_constant_sigma_ys",
+            "station temperatures vary across frames/stations without `sigma_ys_curve`; evaluating with constant `sigma_ys`",
+        );
+    }
+    if fad.temp_source == TempSource::StationField && matches!(fad.station_selection, StationSelection::Annex9I) {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Info,
+            "ffs.annex9i_station_temp_envelope",
+            "Annex 9I with `temp_source: station_field` evaluates K_mat(T) at min_s T(s, t_k) and sigma_ys(T) at max_s T(s, t_k)",
+        );
     }
 
-    if let Some(uts) = fad.sigma_uts
-        && uts < sigma_ys
-    {
-        return Err(FfsError::param("fad/sigma_uts", "ultimate tensile strength must be greater than or equal to yield strength"));
-    }
+    let scalar_ys_opt = fad.sigma_ys.or(material.sigma_ys);
+    let sigma_ys = if let Some(ys) = scalar_ys_opt {
+        if !ys.is_finite() || ys <= 0.0 {
+            return Err(FfsError::param("fad/sigma_ys", "yield strength must be a positive finite number"));
+        }
+        ys
+    } else if let Some(curve) = active_ys_curve {
+        let ref_t = fad.toughness.assessment_temp_k().or_else(|| station_temps.first().copied()).unwrap_or(293.15);
+        crate::mat::eval_sigma_ys_curve(Some(curve), None, ref_t)?
+    } else {
+        return Err(FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`"));
+    };
 
+    let mut sigma_ys_exceeds_uts_warned = false;
     let base_lr_max = if let Some(lrm) = fad.l_r_max {
         lrm
     } else if let Some(uts) = fad.sigma_uts {
-        (sigma_ys + uts) / (2.0 * sigma_ys)
+        if sigma_ys > uts {
+            if active_ys_curve.is_none() && fad.temp_source == TempSource::Scalar {
+                return Err(FfsError::param("fad/sigma_uts", "ultimate tensile strength must be greater than or equal to yield strength"));
+            }
+            sigma_ys_exceeds_uts_warned = true;
+            let sigma_flow = sigma_ys.max(0.5 * (sigma_ys + uts));
+            sigma_flow / sigma_ys
+        } else {
+            (sigma_ys + uts) / (2.0 * sigma_ys)
+        }
     } else {
         push_diag(
             diags,
@@ -689,6 +767,14 @@ pub(crate) fn evaluate_fad(
         );
         1.0
     };
+    if sigma_ys_exceeds_uts_warned {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.sigma_ys_exceeds_uts",
+            "cold-shock sigma_ys(T) exceeds sigma_uts; clamping sigma_flow = max(sigma_ys(T), (sigma_ys(T) + sigma_uts)/2) so L_r_max >= 1.0",
+        );
+    }
 
     let mat_label = material.material_names.first().map(String::as_str).unwrap_or("crack-zone");
     let (base_eff_lr_max, opt2_eval) = match fad.option {
@@ -768,7 +854,13 @@ pub(crate) fn evaluate_fad(
         },
     };
 
-    let base_toughness = resolve_toughness_full(fad.toughness, fad.upper_shelf_cap, None, young, poisson, sigma_ys)?;
+    let base_toughness_input = if fad.temp_source == TempSource::StationField && fad.toughness.is_annex_9f() {
+        let ref_t = station_temps.first().copied().unwrap_or(293.15);
+        fad.toughness.with_assessment_temp_k(ref_t)
+    } else {
+        fad.toughness
+    };
+    let base_toughness = resolve_toughness_full(base_toughness_input, fad.upper_shelf_cap, None, young, poisson, sigma_ys)?;
     if fad.option == FadOption::Option3 && base_toughness.below_73k {
         push_diag(
             diags,
@@ -1326,6 +1418,7 @@ pub(crate) fn evaluate_fad(
                 fad,
                 effective_lr_max,
                 sigma_ys,
+                sigma_ys_curve: active_ys_curve,
                 young,
                 poisson,
                 e_eff_toughness,
@@ -1542,6 +1635,9 @@ fn finish_fad_summary(
             phi_factor: None,
             k_r_primary: None,
             k_r_secondary: None,
+            assessment_temp_k: fad.toughness.assessment_temp_k(),
+            k_mat: Some(k_mat),
+            sigma_ys: Some(sigma_ys),
         })
     } else if matches!(fad.station_selection, StationSelection::Annex9I) {
         active_stations.first().cloned()
@@ -1628,6 +1724,7 @@ pub(crate) struct FrontEvalContext<'a> {
     pub fad: &'a FadConfig,
     pub effective_lr_max: f64,
     pub sigma_ys: f64,
+    pub sigma_ys_curve: Option<&'a [[f64; 2]]>,
     pub young: f64,
     pub poisson: f64,
     pub e_eff_toughness: f64,
@@ -1814,8 +1911,45 @@ pub(crate) fn evaluate_front_state(
             flags.annex9i_governing_t11_val = gov_t11_raw;
         }
 
+        let (t_kmat_opt, t_ys_opt) = if fad.temp_source == TempSource::StationField {
+            let mut t_min = f64::INFINITY;
+            let mut t_max = f64::NEG_INFINITY;
+            for st in stations {
+                let Some(t) = st.temperature_k.filter(|v| v.is_finite() && *v > 0.0) else {
+                    return Err(FfsError::param(
+                        "fad/temp_source",
+                        format!("`temp_source: station_field` requires finite positive station temperature_k at step {}", ctx.step_number),
+                    ));
+                };
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+            }
+            (Some(t_min), Some(t_max))
+        } else {
+            (fad.toughness.assessment_temp_k(), fad.toughness.assessment_temp_k())
+        };
+        let local_ys = match (t_ys_opt, ctx.sigma_ys_curve) {
+            (Some(t), Some(_)) => crate::mat::eval_sigma_ys_curve(ctx.sigma_ys_curve, Some(ctx.sigma_ys), t)?,
+            _ => ctx.sigma_ys,
+        };
+        let local_lr_max = match (fad.l_r_max, fad.sigma_uts) {
+            (Some(lrm), _) => lrm,
+            (None, Some(uts)) => {
+                let sigma_flow = local_ys.max(0.5 * (local_ys + uts));
+                sigma_flow / local_ys
+            }
+            (None, None) => ctx.effective_lr_max,
+        };
+        let local_lr_raw = match &fad.lr_input {
+            LrInput::ReferenceStress { sigma_ref_full } => ctx.load_factor.abs() * (*sigma_ref_full) / local_ys,
+            _ => ctx.l_r_raw,
+        };
+        let local_toughness = match t_kmat_opt {
+            Some(t) if fad.temp_source == TempSource::StationField => fad.toughness.with_assessment_temp_k(t),
+            _ => fad.toughness,
+        };
         let delta_t0_k = fad.constraint.map(|ConstraintConfig::Api579Annex9H { delta_t0_min_k }| annex_9h_delta_t0(max_t11_eff, delta_t0_min_k));
-        let resolved = resolve_toughness_full(fad.toughness, fad.upper_shelf_cap, delta_t0_k, ctx.young, ctx.poisson, ctx.sigma_ys)?;
+        let resolved = resolve_toughness_full(local_toughness, fad.upper_shelf_cap, delta_t0_k, ctx.young, ctx.poisson, local_ys)?;
         flags.below_73k |= resolved.below_73k;
         flags.outside_e1921_window |= resolved.outside_e1921_window;
 
@@ -1871,9 +2005,15 @@ pub(crate) fn evaluate_front_state(
         if !total_len.is_finite() || total_len <= 0.0 {
             return Err(FfsError::param("fad/station_mode", "`annex9i` requires positive total crack-front arc length"));
         }
+        let local_ctx = FrontEvalContext {
+            sigma_ys: local_ys,
+            effective_lr_max: local_lr_max,
+            l_r_raw: local_lr_raw,
+            ..*ctx
+        };
         let k_i_bar = integral / total_len;
         let (l_r, k_r, k_r_allow, k_eff_val, phi_factor, k_r_primary, k_r_secondary, rf, sm, acc, mode, inter) =
-            evaluate_station_or_front_point(k_i_bar, 0.0, 0.0, resolved, ctx, &mut flags);
+            evaluate_station_or_front_point(k_i_bar, 0.0, 0.0, resolved, &local_ctx, &mut flags);
 
         if let Some(pts) = out_points.as_deref_mut() {
             pts.push(FadPoint {
@@ -1902,6 +2042,9 @@ pub(crate) fn evaluate_front_state(
                 phi_factor,
                 k_r_primary,
                 k_r_secondary,
+                assessment_temp_k: t_kmat_opt,
+                k_mat: Some(resolved.k_mat),
+                sigma_ys: Some(local_ys),
             });
         }
 
@@ -1949,7 +2092,38 @@ pub(crate) fn evaluate_front_state(
             None => None,
         };
 
-        let resolved = resolve_toughness_full(fad.toughness, fad.upper_shelf_cap, delta_t0_k, ctx.young, ctx.poisson, ctx.sigma_ys)?;
+        let station_temp = if fad.temp_source == TempSource::StationField {
+            let Some(t) = st.temperature_k.filter(|v| v.is_finite() && *v > 0.0) else {
+                return Err(FfsError::param(
+                    "fad/temp_source",
+                    format!("`temp_source: station_field` requires finite positive station temperature_k on `{domain_id}` at step {}", ctx.step_number),
+                ));
+            };
+            Some(t)
+        } else {
+            fad.toughness.assessment_temp_k()
+        };
+        let local_ys = match (station_temp, ctx.sigma_ys_curve) {
+            (Some(t), Some(_)) => crate::mat::eval_sigma_ys_curve(ctx.sigma_ys_curve, Some(ctx.sigma_ys), t)?,
+            _ => ctx.sigma_ys,
+        };
+        let local_lr_max = match (fad.l_r_max, fad.sigma_uts) {
+            (Some(lrm), _) => lrm,
+            (None, Some(uts)) => {
+                let sigma_flow = local_ys.max(0.5 * (local_ys + uts));
+                sigma_flow / local_ys
+            }
+            (None, None) => ctx.effective_lr_max,
+        };
+        let local_lr_raw = match &fad.lr_input {
+            LrInput::ReferenceStress { sigma_ref_full } => ctx.load_factor.abs() * (*sigma_ref_full) / local_ys,
+            _ => ctx.l_r_raw,
+        };
+        let local_toughness = match station_temp {
+            Some(t) if fad.temp_source == TempSource::StationField => fad.toughness.with_assessment_temp_k(t),
+            _ => fad.toughness,
+        };
+        let resolved = resolve_toughness_full(local_toughness, fad.upper_shelf_cap, delta_t0_k, ctx.young, ctx.poisson, local_ys)?;
         flags.below_73k |= resolved.below_73k;
         flags.outside_e1921_window |= resolved.outside_e1921_window;
 
@@ -1984,8 +2158,14 @@ pub(crate) fn evaluate_front_state(
 
         let k_ii_p = if fad.mixed_mode { st.k_ii_mean.filter(|v| v.is_finite()).unwrap_or(0.0) } else { 0.0 };
         let k_iii_p = if fad.mixed_mode { st.k_iii_mean.filter(|v| v.is_finite()).unwrap_or(0.0) } else { 0.0 };
+        let local_ctx = FrontEvalContext {
+            sigma_ys: local_ys,
+            effective_lr_max: local_lr_max,
+            l_r_raw: local_lr_raw,
+            ..*ctx
+        };
         let (l_r, k_r, k_r_allow, k_eff_val, phi_factor, k_r_primary, k_r_secondary, rf, sm, acc, mode, inter) =
-            evaluate_station_or_front_point(k_i_p, k_ii_p, k_iii_p, resolved, ctx, &mut flags);
+            evaluate_station_or_front_point(k_i_p, k_ii_p, k_iii_p, resolved, &local_ctx, &mut flags);
 
         let replace_gov = match gov_result {
             None => true,
@@ -2076,6 +2256,9 @@ pub(crate) fn evaluate_front_state(
                 phi_factor,
                 k_r_primary,
                 k_r_secondary,
+                assessment_temp_k: station_temp,
+                k_mat: Some(resolved.k_mat),
+                sigma_ys: Some(local_ys),
             });
         }
     }

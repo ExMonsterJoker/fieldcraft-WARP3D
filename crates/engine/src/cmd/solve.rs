@@ -594,6 +594,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
     let backend = structural_backend(p)?;
     let deck_path = optional_deck_path(s, p, backend)?;
     let crack_front = optional_crack_front(s, p, backend)?;
+    let thermal_opts = parse_thermal_options(p)?;
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
     let thread_count = threads(s, p)?;
@@ -644,8 +645,18 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     if crack_front.is_some() {
-        let mut sol =
-            with_threads(thread_count, || crate::native_fracture::run_native_fracture(&s.model, &chosen, crack_front.as_ref(), first_pred, &limits))?;
+        let cached_heat = resolve_cached_heat(s, &thermal_opts)?;
+        let mut sol = with_threads(thread_count, || {
+            crate::native_fracture::run_native_fracture_with_thermal(
+                &s.model,
+                &chosen,
+                crack_front.as_ref(),
+                first_pred,
+                cached_heat,
+                &thermal_opts,
+                &limits,
+            )
+        })?;
         drop(predecessor);
         sol.static_result.warnings.extend(sol.warnings);
         let view_was_empty = s.results_view.is_none();
@@ -658,6 +669,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
             summary["fracture"] = json!(&sol.fracture);
         }
         s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_history(sol.history);
         s.store_fracture_results(
             chosen.clone(),
             sol.fracture,
@@ -763,10 +775,82 @@ pub(super) fn nonlinear_summary(r: &StaticResult, display: &DisplaySystem) -> Va
     })
 }
 
+fn parse_thermal_options(p: &Value) -> Result<crate::native_fracture::NativeThermalOptions> {
+    let heat_step = opt::<String>(p, "heat_step")?;
+    let crack_face_convection = opt::<bool>(p, "crack_face_convection")?.unwrap_or(false);
+    let (frame_stride, frame_indices) = match p.get("heat_frames") {
+        None | Some(Value::Null) => (None, None),
+        Some(Value::Object(obj)) => {
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "stride" | "indices") {
+                    return Err(EngineError::Params(format!("unknown `heat_frames` key `{k}` (expected `stride` or `indices`)")));
+                }
+            }
+            let stride = match obj.get("stride") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| EngineError::Params("`heat_frames.stride` must be a positive integer".into()))?;
+                    Some(usize::try_from(n).map_err(|_| EngineError::Params("`heat_frames.stride` is too large".into()))?)
+                }
+            };
+            let indices = match obj.get("indices") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        let n = v.as_u64().ok_or_else(|| EngineError::Params("`heat_frames.indices` entries must be non-negative integers".into()))?;
+                        out.push(usize::try_from(n).map_err(|_| EngineError::Params("`heat_frames.indices` entry is too large".into()))?);
+                    }
+                    Some(out)
+                }
+                Some(_) => return Err(EngineError::Params("`heat_frames.indices` must be an array of integers".into())),
+            };
+            (stride, indices)
+        }
+        Some(_) => return Err(EngineError::Params("`heat_frames` must be an object with `stride` or `indices`".into())),
+    };
+    Ok(crate::native_fracture::NativeThermalOptions { heat_step, frame_stride, frame_indices, crack_face_convection })
+}
+
+fn resolve_cached_heat<'a>(
+    s: &'a Session,
+    opts: &crate::native_fracture::NativeThermalOptions,
+) -> Result<Option<(&'a fieldcraft_solver::HeatResult, bool)>> {
+    if opts.heat_step.is_none() && opts.frame_stride.is_none() && opts.frame_indices.is_none() {
+        return Ok(None);
+    }
+    let heat_step_name = match opts.heat_step.as_deref() {
+        Some(name) => {
+            let st = s.model.step(name).ok_or_else(|| EngineError::Params(format!("heat step `{name}` does not exist")))?;
+            if !matches!(st.procedure, fieldcraft_model::Procedure::HeatTransfer { .. }) {
+                return Err(EngineError::Params(format!("step `{name}` is not a HeatTransfer step")));
+            }
+            name.to_string()
+        }
+        None => s
+            .model
+            .select_step(None, |p| matches!(p, fieldcraft_model::Procedure::HeatTransfer { .. }), "heat transfer")?
+            .name
+            .clone(),
+    };
+    let Some(res) = s.result(&heat_step_name) else {
+        return Err(EngineError::Params(format!("no cached HeatResult for step `{heat_step_name}`; run `solve.heat` first")));
+    };
+    let StepResult::Implicit(ImplicitResult::Heat(heat_res)) = res.as_ref() else {
+        return Err(EngineError::Params(format!("cached result for `{heat_step_name}` is not a HeatResult")));
+    };
+    let hash_current = s
+        .result_inputs
+        .get(&heat_step_name)
+        .is_some_and(|stored| fieldcraft_io::results::definition_hash(&s.model, &heat_step_name, &s.sources).is_ok_and(|cur| *stored == cur));
+    Ok(Some((heat_res, hash_current)))
+}
+
 fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     let backend = structural_backend(p)?;
     let deck_path = optional_deck_path(s, p, backend)?;
     let crack_front = optional_crack_front(s, p, backend)?;
+    let thermal_opts = parse_thermal_options(p)?;
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
     let thread_count = threads(s, p)?;
@@ -792,9 +876,27 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let _ = deck_path;
     if crack_front.is_some() {
-        let step_name = s.model.select_step(step.as_deref(), |p| matches!(p, Procedure::Static {}), "static")?.name.clone();
-        let mut sol =
-            with_threads(thread_count, || crate::native_fracture::run_native_fracture(&s.model, &step_name, crack_front.as_ref(), None, &limits))?;
+        let step_name = s
+            .model
+            .select_step(
+                step.as_deref(),
+                |p| matches!(p, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {}),
+                "static or coupled temperature–displacement",
+            )?
+            .name
+            .clone();
+        let cached_heat = resolve_cached_heat(s, &thermal_opts)?;
+        let mut sol = with_threads(thread_count, || {
+            crate::native_fracture::run_native_fracture_with_thermal(
+                &s.model,
+                &step_name,
+                crack_front.as_ref(),
+                None,
+                cached_heat,
+                &thermal_opts,
+                &limits,
+            )
+        })?;
         sol.static_result.warnings.extend(sol.warnings);
         let view_was_empty = s.results_view.is_none();
         let mut summary = static_summary(&sol.static_result, s.units());
@@ -803,6 +905,7 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
             summary["fracture"] = json!(&sol.fracture);
         }
         s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_history(sol.history);
         s.store_fracture_results(
             step_name.clone(),
             sol.fracture,

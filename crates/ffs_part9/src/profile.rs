@@ -42,6 +42,10 @@ pub struct StationProfile {
     pub t_33_mean: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction_stress_state: Option<StressState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_s: Option<f64>,
     #[serde(default)]
     pub rings: Vec<RingSample>,
 }
@@ -51,6 +55,8 @@ pub struct StepStationPoint {
     #[serde(rename = "warp_step")]
     pub increment: usize,
     pub frame_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_s: Option<f64>,
     pub load_factor: f64,
     pub j_mean: f64,
     pub k_j_plane_strain: Option<f64>,
@@ -60,6 +66,8 @@ pub struct StepStationPoint {
     pub k_iii_mean: Option<f64>,
     pub t_11_mean: Option<f64>,
     pub t_33_mean: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_k: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -368,6 +376,8 @@ pub fn build_station_profiles(
                 t_11_mean,
                 t_33_mean,
                 interaction_stress_state: st.interaction_stress_state,
+                temperature_k: st.temperature_k,
+                time_s: inc.time_s,
                 rings: sorted_rings,
             });
         }
@@ -422,6 +432,7 @@ pub(crate) struct PreparedStation {
     pub k_j_plane_strain: Option<f64>,
     pub k_j_plane_stress: Option<f64>,
     pub t_11_mean: Option<f64>,
+    pub temperature_k: Option<f64>,
 }
 
 #[allow(dead_code)] // Fields used by PR A2 mat.rs.
@@ -472,6 +483,7 @@ pub(crate) fn aggregate_profiles(
                     k_j_plane_strain: p.k_j_plane_strain,
                     k_j_plane_stress: p.k_j_plane_stress,
                     t_11_mean: p.t_11_mean,
+                    temperature_k: p.temperature_k,
                 });
             }
             profile_cursor += 1;

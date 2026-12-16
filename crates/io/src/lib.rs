@@ -64,10 +64,13 @@ use sha2::{Digest, Sha256};
 
 /// The format version of the files this version writes, and the latest it reads (it reads every
 /// earlier one through [`migrate`]).
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
 
 /// The format tag of the files this version writes: `fieldcraft/<FORMAT_VERSION>`.
-pub const FORMAT: &str = "fieldcraft/6";
+pub const FORMAT: &str = "fieldcraft/7";
+
+/// Legacy format tag written when optional `fracture.json` is absent.
+const LEGACY_FORMAT_6: &str = "fieldcraft/6";
 
 /// The file name extension.
 pub const EXTENSION: &str = "fieldcraft";
@@ -477,6 +480,8 @@ pub struct ModelFile {
     pub notes: Vec<String>,
     /// The solved results the file keeps (`results.bin`), in step name order.
     pub results: Vec<results::Stored>,
+    /// Solved fracture histories (`fracture.json`, format >= 7).
+    pub fracture: Vec<results::StepFractureHistory>,
     /// Imported result frames with their own sampling grids.
     pub external: Option<external::Series>,
     /// Display selection on the imported grid, checked by the engine against its frame.
@@ -512,6 +517,8 @@ struct Manifest {
 pub struct Extras<'a> {
     /// Solved results to keep (`results.bin`), by step name.
     pub results: Vec<(&'a str, results::StoredRef<'a>)>,
+    /// Solved fracture histories to keep (`fracture.json`; bumps manifest format to `fieldcraft/7`).
+    pub fracture: Option<&'a [results::StepFractureHistory]>,
     /// Imported result series to embed.
     pub external: Option<&'a external::Series>,
     /// Display parameters applied to the imported frames on open.
@@ -616,6 +623,10 @@ pub fn write_with(
     if !extras.results.is_empty() {
         parts.push((results::PART.into(), results::encode(&extras.results)?.into()));
     }
+    let has_fracture = extras.fracture.is_some_and(|h| !h.is_empty());
+    if let Some(histories) = extras.fracture.filter(|h| !h.is_empty()) {
+        parts.push((results::FRACTURE_PART.into(), results::encode_fracture_history(histories)?.into()));
+    }
     if let Some(series) = extras.external {
         parts.push((external::PART.into(), external::encode(series)?.into()));
     }
@@ -652,7 +663,7 @@ pub fn write_with(
         source.embedded = Some(name);
     }
     let manifest = Manifest {
-        format: FORMAT.into(),
+        format: if has_fracture { FORMAT } else { LEGACY_FORMAT_6 }.into(),
         generator: format!("FieldCraft {}", env!("CARGO_PKG_VERSION")),
         geometry,
         view: view.clone(),
@@ -741,8 +752,11 @@ pub fn read_versioned(bytes: &[u8]) -> Result<(ModelFile, u32)> {
     if format < 5 && manifest.get("external_view").is_some() {
         return invalid(format!("`{MANIFEST}` of format {format} cannot carry external_view"));
     }
-    let optional =
-        |name: &str| (format >= 3 && (name == results::PART || check_geometry_part(name).is_ok())) || (format >= 5 && name == external::PART);
+    let optional = |name: &str| {
+        (format >= 3 && (name == results::PART || check_geometry_part(name).is_ok()))
+            || (format >= 5 && name == external::PART)
+            || (format >= 7 && name == results::FRACTURE_PART)
+    };
     if let Some(extra) = listed.keys().find(|n| !required.contains(&n.as_str()) && !optional(n)) {
         return invalid(if format >= 3 {
             format!("`{MANIFEST}` lists an unexpected part `{}`", extra.chars().filter(|c| !c.is_control()).take(80).collect::<String>())
@@ -750,7 +764,7 @@ pub fn read_versioned(bytes: &[u8]) -> Result<(ModelFile, u32)> {
             format!("`{MANIFEST}` must list exactly the parts {MODEL}, {MESH} and {JOURNAL}")
         });
     }
-    if listed.len() > required.len() + 3 + MAX_MESH_SOURCES {
+    if listed.len() > required.len() + 4 + MAX_MESH_SOURCES {
         return Err(Error::Limit(format!("`{MANIFEST}` lists {} parts", listed.len())));
     }
     let mut seen = BTreeSet::new();
@@ -781,15 +795,20 @@ pub fn read_versioned(bytes: &[u8]) -> Result<(ModelFile, u32)> {
     }
     // Decoded at once, so the part's bytes are not kept beside the results.
     let decoded = if listed.contains_key(results::PART) { Some(results::decode(&part(results::PART, results::MAX_BYTES)?)?) } else { None };
+    let fracture = if listed.contains_key(results::FRACTURE_PART) {
+        results::decode_fracture_history(&part(results::FRACTURE_PART, results::MAX_FRACTURE_PART_BYTES)?)?
+    } else {
+        Vec::new()
+    };
     let external =
         if listed.contains_key(external::PART) { Some(external::decode(&part(external::PART, external::MAX_BYTES as u64)?)?) } else { None };
     let model_json = part(MODEL, MAX_TEXT_PART_BYTES)?;
     let mesh = part(MESH, mesh::MAX_BYTES)?;
     let journal_json = part(JOURNAL, MAX_TEXT_PART_BYTES)?;
-    // A current file is deserialised straight from its bytes (a duplicate key is an error there,
-    // and no copy of the parts is made); an older one goes through plain JSON for the steps.
+    // Format 6 and current format 7 share the exact same model/journal/mesh schema; use the
+    // direct deserialization fast path for both.
     let mut notes = Vec::new();
-    let (manifest, mut model, journal, mesh_bin): (Manifest, Model, JournalFile, Vec<u8>) = if format == FORMAT_VERSION {
+    let (manifest, mut model, journal, mesh_bin): (Manifest, Model, JournalFile, Vec<u8>) = if matches!(format, 6 | FORMAT_VERSION) {
         drop(manifest);
         (
             serde_json::from_slice(&manifest_bytes).map_err(|e| json_error(MANIFEST, e))?,
@@ -865,6 +884,7 @@ pub fn read_versioned(bytes: &[u8]) -> Result<(ModelFile, u32)> {
             notes,
             results,
             results_note,
+            fracture,
             external,
             external_view: manifest.external_view,
             embedded,

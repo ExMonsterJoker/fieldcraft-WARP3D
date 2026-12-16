@@ -166,6 +166,46 @@ fn emit_front_flags(flags: FrontDiagFlags, all_profiles: &[crate::profile::Stati
 
 /// Evaluate an API 579-1 (2021) Annex 9J Minimum Allowable Temperature (MAT) and
 /// Maximum Permissible Pressure (MPT) sweep on SI inputs.
+/// Evaluate temperature-dependent yield strength $\sigma_{ys}(T)$ (Pa) from a monotonic
+/// `(temp_k, sigma_ys_pa)` curve, falling back to `scalar_ys` when `curve` is `None`.
+/// Temperatures outside the curve domain are clamped to the nearest endpoint.
+pub fn eval_sigma_ys_curve(curve: Option<&[[f64; 2]]>, scalar_ys: Option<f64>, temp_k: f64) -> Result<f64, FfsError> {
+    if !temp_k.is_finite() || temp_k <= 0.0 {
+        return Err(FfsError::param("fad/assessment_temp", "temperature must be finite and > 0 K"));
+    }
+    if let Some(pts) = curve {
+        if pts.is_empty() {
+            return Err(FfsError::param("fad/sigma_ys_curve", "`sigma_ys_curve` must not be empty"));
+        }
+        for (i, &[t, ys]) in pts.iter().enumerate() {
+            if !t.is_finite() || t <= 0.0 || !ys.is_finite() || ys <= 0.0 {
+                return Err(FfsError::param("fad/sigma_ys_curve", "`sigma_ys_curve` entries must have finite positive temperature (K) and yield stress (Pa)"));
+            }
+            if i > 0 && t <= pts[i - 1][0] {
+                return Err(FfsError::param("fad/sigma_ys_curve", "`sigma_ys_curve` temperatures must be strictly increasing"));
+            }
+        }
+        if temp_k <= pts[0][0] {
+            return Ok(pts[0][1]);
+        }
+        if temp_k >= pts[pts.len() - 1][0] {
+            return Ok(pts[pts.len() - 1][1]);
+        }
+        let hi = pts.partition_point(|&[t, _]| t < temp_k).clamp(1, pts.len() - 1);
+        let lo = hi - 1;
+        let dt = pts[hi][0] - pts[lo][0];
+        let w = if dt > 0.0 { (temp_k - pts[lo][0]) / dt } else { 0.0 };
+        return Ok((1.0 - w) * pts[lo][1] + w * pts[hi][1]);
+    }
+    let ys = scalar_ys.ok_or_else(|| {
+        FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`")
+    })?;
+    if !ys.is_finite() || ys <= 0.0 {
+        return Err(FfsError::param("fad/sigma_ys", "yield strength must be a positive finite number"));
+    }
+    Ok(ys)
+}
+
 pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<MatReport, FfsError> {
     if let RingExclusion::Count { count } = input.ring_exclusion
         && count > MAX_RING_EXCLUSION
@@ -277,18 +317,16 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
         ));
     }
 
-    let (active_warp_step, active_frame, active_load_factor) = if !input.series.is_nonlinear {
-        (input.series.increments.first().map_or(1, |m| m.increment), None, 1.0)
-    } else if let Some(frame_idx) = input.series.active_frame {
-        if frame_idx == 0 {
+    let (active_warp_step, active_frame, active_load_factor) = if let Some(frame_idx) = input.series.active_frame {
+        if frame_idx == 0 && input.series.is_nonlinear {
             return Err(FfsError::param("frame", "cannot run MAT/MPT sweep on unloaded frame 0"));
         } else if let Some(inc) = input.series.increments.iter().find(|m| m.frame_index == Some(frame_idx)) {
             (inc.increment, Some(frame_idx), inc.load_factor)
         } else {
             return Err(FfsError::param("frame", format!("frame {frame_idx} was not found in fracture results")));
         }
-    } else if let Some(first) = input.series.increments.first() {
-        (first.increment, first.frame_index, first.load_factor)
+    } else if let Some(last) = input.series.increments.last() {
+        (last.increment, last.frame_index, last.load_factor)
     } else {
         return Err(FfsError::other("no fracture increments available for MAT/MPT sweep"));
     };

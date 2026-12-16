@@ -526,15 +526,15 @@ fn migrated_fixtures_save_and_reopen_bit_identical() {
         let name = f.name();
         let (file, _) = read_versioned(&std::fs::read(&f.path).unwrap()).unwrap();
         let saved = write(&file.model, &file.geometry, &file.journal, &file.journal_header, &file.view).unwrap();
-        assert_eq!(format_of(Cursor::new(&saved)), Some(FORMAT_VERSION), "{name}");
+        assert_eq!(format_of(Cursor::new(&saved)), Some(6), "{name}");
         let (again, format) = read_versioned(&saved).unwrap();
-        assert_eq!(format, FORMAT_VERSION, "{name}");
+        assert_eq!(format, 6, "{name}");
         // The same model; the migration's note is the old file's, not the saved one's.
         assert!(again.notes.is_empty(), "{name}");
         assert_eq!(again, fieldcraft_io::ModelFile { notes: Vec::new(), ..file }, "{name}");
         assert_eq!(write(&again.model, &again.geometry, &again.journal, &again.journal_header, &again.view).unwrap(), saved, "{name}: bytes");
         let manifest: Value = serde_json::from_slice(&parts(&saved)["fieldcraft.json"]).unwrap();
-        assert_eq!(manifest["format"], FORMAT);
+        assert_eq!(manifest["format"], "fieldcraft/6");
     }
 }
 
@@ -602,7 +602,7 @@ fn saving_over_an_older_format_keeps_a_copy_once() {
     assert_eq!(kept, dir.join("bracket.v1.fieldcraft"));
     assert_eq!(std::fs::read(&kept).unwrap(), original, "the copy is the original, byte for byte");
     assert_eq!(std::fs::read(&model).unwrap(), bytes);
-    assert_eq!(format_of_file(&model), Some(FORMAT_VERSION));
+    assert_eq!(format_of_file(&model), Some(6));
 
     // The next save replaces `.bak` as always, but makes no copy and leaves the first one.
     assert_eq!(save_model(&model, &bytes).unwrap(), None);

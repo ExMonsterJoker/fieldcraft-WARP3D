@@ -637,26 +637,195 @@ pub fn solve_static(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
     )?;
     crate::system::refuse_contact_in_step(model, step, "linear static")?;
     let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
-    static_on(&Setup { model, resolved: &resolved, mesh: &mesh, step }, limits)
+    static_on_with_field(&Setup { model, resolved: &resolved, mesh: &mesh, step }, limits, None)
+}
+
+/// Static equilibrium on `step` with an optional externally supplied nodal temperature field
+/// (in `mesh.labels` order, kelvin), used for peak-frame post-processing of transient thermal sweeps.
+pub fn solve_static_with_field(
+    model: &Model,
+    step: Option<&str>,
+    limits: &Limits,
+    external_field: Option<&[Option<f64>]>,
+) -> Result<StaticResult> {
+    fieldcraft_model::progress::check()?;
+    let resolved = model.resolve()?;
+    let step = model.select_step(
+        step,
+        |p| matches!(p, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {}),
+        "static or coupled temperature–displacement",
+    )?;
+    crate::system::refuse_contact_in_step(model, step, "linear static")?;
+    let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
+    if let Some(ext) = external_field {
+        if ext.len() != mesh.labels.len() {
+            return Err(Error::Invalid(format!(
+                "step `{}`: external temperature field length {} does not match mesh node count {}",
+                step.name,
+                ext.len(),
+                mesh.labels.len()
+            )));
+        }
+    }
+    static_on_with_field(&Setup { model, resolved: &resolved, mesh: &mesh, step }, limits, external_field)
+}
+
+/// Factor `kff` once for a linear `Static` step and solve a batch of nodal load vectors `rhs_loads`,
+/// invoking `on_frame(frame_index, &u)` without allocating `N` full [`StaticResult`] payloads.
+pub fn solve_static_batch_rhs<F>(
+    model: &Model,
+    step: Option<&str>,
+    limits: &Limits,
+    rhs_loads: &[&[f64]],
+    mut on_frame: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &[f64]) -> Result<()>,
+{
+    fieldcraft_model::progress::check()?;
+    let resolved = model.resolve()?;
+    let step = model.select_step(step, |p| matches!(p, Procedure::Static {}), "static")?;
+    crate::system::refuse_contact_in_step(model, step, "linear static")?;
+    ensure_constant_elasticity(model, step)?;
+    let mut warnings = Vec::new();
+    validate_thermal_references(model, step, false, &mut warnings)?;
+    let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
+    let ndofs = mesh.dofs();
+    for (i, f_i) in rhs_loads.iter().enumerate() {
+        if f_i.len() != ndofs {
+            return Err(Error::Invalid(format!(
+                "step `{}`: batch RHS {i} length {} does not match mesh DOF count {ndofs}",
+                step.name,
+                f_i.len()
+            )));
+        }
+    }
+    let (graph, order) = pattern(&mesh);
+    let red = reduction(&Setup { model, resolved: &resolved, mesh: &mesh, step }, true, &order, budget(limits, &mesh, &graph, 1), &mut warnings)?;
+    let k = assemble(&mesh, &graph, None)?.k;
+    if red.neq() == 0 {
+        return Err(Error::Invalid("every degree of freedom is prescribed; there is nothing to solve".into()));
+    }
+    let [kff] = red.reduce([&k])?;
+    let chol = factor_raw(&kff, limits).map_err(|e| factor_error(e, &mesh, &red))?;
+    drop(kff);
+    for (i, f_i) in rhs_loads.iter().enumerate() {
+        fieldcraft_model::progress::check()?;
+        let mut q = red.rhs(f_i, &k);
+        chol.solve(&mut q)?;
+        let u = red.expand(&q, true);
+        if u.iter().any(|x| !x.is_finite()) {
+            return Err(Error::Singular("the solution is not finite; the model is ill-conditioned".into()));
+        }
+        on_frame(i, &u)?;
+    }
+    Ok(())
+}
+
+fn ensure_constant_elasticity(model: &Model, step: &Step) -> Result<()> {
+    // `TemperatureDependent` currently models thermal/fluid tables (conductivity, specific heat,
+    // density, viscosity); guard here if elasticity tables are added in the future.
+    for (name, mat) in model.materials() {
+        if let Some(td) = &mat.temperature_dependent {
+            if td.tables().any(|(what, _)| what == "young" || what == "poisson") {
+                return Err(Error::Invalid(format!(
+                    "step `{}`: batch static thermal sweep does not support temperature-dependent elasticity on material `{name}`",
+                    step.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_thermal_references(model: &Model, step: &Step, log_ref: bool, warnings: &mut Vec<String>) -> Result<()> {
+    use fieldcraft_model::units::Quantity;
+    let display = model.display_units();
+    for (name, mat) in model.materials() {
+        let Some(th) = &mat.thermal else { continue };
+        if !th.reference_temperature.is_finite() || th.reference_temperature <= 0.0 {
+            return Err(Error::Invalid(format!(
+                "step `{}`: material `{name}` has invalid thermal reference_temperature {} K (must be finite and > 0 K)",
+                step.name, th.reference_temperature
+            )));
+        }
+        if log_ref {
+            let formatted = display
+                .map(|d| d.format(Quantity::Temperature, th.reference_temperature))
+                .unwrap_or_else(|| format!("{:.2} K", th.reference_temperature));
+            warnings.push(format!(
+                "material `{name}` thermal reference_temperature = {formatted} ({:.2} K)",
+                th.reference_temperature
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Static equilibrium on an already validated step and mesh, also used for a buckling preload.
+/// Build the constraint reduction for `step` (shared with native thermal-shock batch setup).
+pub fn reduction_for_step(
+    model: &Model,
+    resolved: &Resolved,
+    mesh: &Mesh,
+    step: &Step,
+    limits: &Limits,
+    warnings: &mut Vec<String>,
+) -> Result<crate::constraints::Reduction> {
+    let (graph, order) = pattern(mesh);
+    reduction(&Setup { model, resolved, mesh, step }, true, &order, budget(limits, mesh, &graph, 1), warnings)
+}
+
 pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResult> {
+    static_on_with_field(setup, limits, None)
+}
+
+fn static_on_with_field(setup: &Setup<'_>, limits: &Limits, external_field: Option<&[Option<f64>]>) -> Result<StaticResult> {
     fieldcraft_model::progress::check()?;
     let (model, resolved, mesh, step) = (setup.model, setup.resolved, setup.mesh, setup.step);
     let mut warnings: Vec<String> = resolved.warnings.iter().map(ToString::to_string).chain(mesh.warnings.iter().cloned()).collect();
     warnings.extend(inelastic_warnings(model));
-    // The temperature field: the coupled step's own heat solution, or the step's temperature
-    // loads.
+    // The temperature field: the coupled step's own heat solution, an external transient frame,
+    // or the step's temperature loads.
     let mut table_ranges = Vec::new();
-    let (field, temperature) = match step.procedure {
-        Procedure::CoupledTemperatureDisplacement {} => {
+    let (field, temperature) = match (step.procedure.clone(), external_field) {
+        (Procedure::CoupledTemperatureDisplacement {}, None) => {
             let field = crate::heat::temperatures_at(model, resolved, step, limits, &mesh.labels, &mut warnings, &mut table_ranges)?;
-            let temperature = field.iter().map(|t| t.unwrap_or(0.0)).collect();
+            let missing: Vec<u32> = mesh
+                .elements
+                .iter()
+                .flat_map(|e| e.nodes.iter().copied())
+                .chain(mesh.trusses.iter().flat_map(|t| t.nodes.iter().copied()))
+                .filter(|&n| !field.get(n).copied().flatten().is_some_and(f64::is_finite))
+                .filter_map(|n| mesh.labels.get(n).copied())
+                .collect::<std::collections::BTreeSet<u32>>()
+                .into_iter()
+                .take(8)
+                .collect();
+            if !missing.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "step `{}`: missing or non-finite nodal temperature(s) for node(s) {:?}",
+                    step.name, missing
+                )));
+            }
+            let temperature = field.iter().map(|t| t.unwrap_or(f64::NAN)).collect();
             (Some(field), Some(temperature))
         }
-        _ => (temperature_loads(model, resolved, mesh, step)?, None),
+        (Procedure::CoupledTemperatureDisplacement {}, Some(_)) => {
+            return Err(Error::Invalid(format!(
+                "step `{}`: CoupledTemperatureDisplacement cannot take an external temperature field",
+                step.name
+            )));
+        }
+        (_, Some(ext)) => {
+            let temperature = ext.iter().map(|t| t.unwrap_or(f64::NAN)).collect();
+            (Some(ext.to_vec()), Some(temperature))
+        }
+        (_, None) => (temperature_loads(model, resolved, mesh, step)?, None),
     };
+    let thermal_active = field.is_some()
+        || model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Temperature { .. }));
+    validate_thermal_references(model, step, thermal_active, &mut warnings)?;
     let initial = InitialState::new(model, mesh, step, &mut warnings)?;
     if field.is_some() && !mesh.structural.is_empty() {
         warnings.push("shells and beams take no thermal strain yet; the temperatures strain the solid, 2D and truss elements only".into());
@@ -1591,6 +1760,60 @@ mod tests {
             );
             assert_csr_bits(&many.k, &one.k, &format!("bench {name} K ({max_threads}T)"));
             assert_csr_bits(many.m.as_ref().unwrap(), one.m.as_ref().unwrap(), &format!("bench {name} M ({max_threads}T)"));
+        }
+    }
+
+    #[test]
+    fn solve_static_batch_rhs_matches_solve_static() {
+        let mut model = Model::default();
+        let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        for (i, xyz) in coords.iter().enumerate() {
+            model.add_node((i + 1) as u32, *xyz).unwrap();
+        }
+        model.add_element(1, ElementKind::Hex8, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("all", Set::Elements(vec![1])).unwrap();
+        model.add_set("x0", Set::Nodes(vec![1, 4, 5, 8])).unwrap();
+        model.add_set("y0", Set::Nodes(vec![1, 2, 5, 6])).unwrap();
+        model.add_set("z0", Set::Nodes(vec![1, 2, 3, 4])).unwrap();
+        model.add_set("n_all", Set::Nodes((1..=8).collect())).unwrap();
+        model
+            .add_material(
+                "Steel",
+                Material {
+                    elastic: Some(Elastic::Isotropic { young: 200e9, poisson: 0.3 }),
+                    thermal: Some(Thermal { expansion: Some(Directional::Isotropic(1.2e-5)), reference_temperature: 293.15, ..Thermal::default() }),
+                    ..Material::default()
+                },
+            )
+            .unwrap();
+        model.add_section("Solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Formulation::default(), reference_point: None }).unwrap();
+        model.add_boundary_condition("x0", BoundaryCondition::Displacement { target: Target::Set("x0".into()), components: [Some(0.0), None, None] }).unwrap();
+        model.add_boundary_condition("y0", BoundaryCondition::Displacement { target: Target::Set("y0".into()), components: [None, Some(0.0), None] }).unwrap();
+        model.add_boundary_condition("z0", BoundaryCondition::Displacement { target: Target::Set("z0".into()), components: [None, None, Some(0.0)] }).unwrap();
+        let mut step = Step::new("Static", Procedure::Static {});
+        for bc in ["x0", "y0", "z0"] {
+            step.boundary_conditions.insert(bc.into());
+        }
+        model.add_step(step, None).unwrap();
+
+        let resolved = model.resolve().unwrap();
+        let mesh = Mesh::new(&model, &resolved, Limits::default().max_dofs).unwrap();
+        let field = vec![Some(450.0); mesh.labels.len()];
+        let mut f = vec![0.0; mesh.dofs()];
+        add_thermal_loads(&mut f, &mesh, &field, &[]).unwrap();
+
+        let ref_res = solve_static_with_field(&model, Some("Static"), &Limits::default(), Some(&field)).unwrap();
+        let mut batch_u = Vec::new();
+        solve_static_batch_rhs(&model, Some("Static"), &Limits::default(), &[&f], |_, u| {
+            batch_u = u.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        for (n_idx, expected) in ref_res.displacement.iter().enumerate() {
+            let dofs = crate::system::translations(&mesh, n_idx).unwrap();
+            for k in 0..3 {
+                assert!((batch_u[dofs[k]] - expected[k]).abs() < 1e-12);
+            }
         }
     }
 }
