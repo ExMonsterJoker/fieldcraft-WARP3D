@@ -286,9 +286,54 @@ pub fn eval_element_voigt6_dx1(
     Ok(out)
 }
 
+/// Convert Cauchy stress `sigma` in canonical Voigt6 `(xx, yy, zz, xy, xz, yz)` order
+/// into isotropic small-strain engineering elastic strain `(xx, yy, zz, xy, xz, yz)`.
+pub fn isotropic_elastic_strain_voigt6(sigma: [f64; 6], young: f64, poisson: f64) -> [f64; 6] {
+    let inv_e = 1.0 / young;
+    let shear_coeff = 2.0 * (1.0 + poisson) * inv_e;
+    [
+        (sigma[0] - poisson * (sigma[1] + sigma[2])) * inv_e,
+        (sigma[1] - poisson * (sigma[0] + sigma[2])) * inv_e,
+        (sigma[2] - poisson * (sigma[0] + sigma[1])) * inv_e,
+        shear_coeff * sigma[3],
+        shear_coeff * sigma[4],
+        shear_coeff * sigma[5],
+    ]
+}
+
 /// Extrapolate small-strain total engineering strain `ε = sym(∇u)` in canonical
 /// Voigt6 `(xx, yy, zz, xy, xz, yz)` order to nodes and uniformly average over `halo_elements`.
 pub fn extrapolate_small_strain_halo(ctx: &FractureContext, cache: &DomainSubsetCache, halo_elements: &[u32]) -> Result<BTreeMap<u32, [f64; 6]>> {
+    extrapolate_small_strain_halo_mapped(ctx, cache, halo_elements, |_, _, eps_tot| Ok(eps_tot))
+}
+
+/// Recover and extrapolate the effective incompatible initial eigenstrain
+/// `ε^{init,eff} = ε^{tot} - ε^{th} - C^{-1} σ` in canonical engineering Voigt6
+/// `(xx, yy, zz, xy, xz, yz)` order for small-strain, linear-elastic models with
+/// Step-0 `InitialFields::stress`.
+pub fn extrapolate_effective_initial_eigenstrain_halo(
+    ctx: &FractureContext,
+    cache: &DomainSubsetCache,
+    halo_elements: &[u32],
+    young: f64,
+    poisson: f64,
+) -> Result<BTreeMap<u32, [f64; 6]>> {
+    extrapolate_small_strain_halo_mapped(ctx, cache, halo_elements, |elem_label, g, eps_tot| {
+        let gp = cache
+            .gauss_points(elem_label)
+            .and_then(|pts| pts.get(g))
+            .ok_or_else(|| FractureError::InvalidInput(format!("cache missing Gauss point {g} for element {elem_label}")))?;
+        let eps_el = isotropic_elastic_strain_voigt6(gp.sigma, young, poisson);
+        Ok([0, 1, 2, 3, 4, 5].map(|c| eps_tot[c] - gp.eps_thermal[c] - eps_el[c]))
+    })
+}
+
+fn extrapolate_small_strain_halo_mapped(
+    ctx: &FractureContext,
+    cache: &DomainSubsetCache,
+    halo_elements: &[u32],
+    mut map_gp: impl FnMut(u32, usize, [f64; 6]) -> Result<[f64; 6]>,
+) -> Result<BTreeMap<u32, [f64; 6]>> {
     let mut accum: BTreeMap<u32, ([f64; 6], usize)> = BTreeMap::new();
 
     for &elem_label in halo_elements {
@@ -303,7 +348,7 @@ pub fn extrapolate_small_strain_halo(ctx: &FractureContext, cache: &DomainSubset
 
         let pts = entry.rule.points();
         let mut gp_strains = Vec::with_capacity(pts.len());
-        for pt in pts {
+        for (g, pt) in pts.iter().enumerate() {
             let shape = match entry.kind {
                 ElementKind::Hex8 => hex8(pt.xi),
                 ElementKind::Hex20 => hex20(pt.xi),
@@ -339,14 +384,9 @@ pub fn extrapolate_small_strain_halo(ctx: &FractureContext, cache: &DomainSubset
                     }
                 }
             }
-            gp_strains.push([
-                grad_u[0][0],
-                grad_u[1][1],
-                grad_u[2][2],
-                grad_u[0][1] + grad_u[1][0],
-                grad_u[0][2] + grad_u[2][0],
-                grad_u[1][2] + grad_u[2][1],
-            ]);
+            let eps_tot =
+                [grad_u[0][0], grad_u[1][1], grad_u[2][2], grad_u[0][1] + grad_u[1][0], grad_u[0][2] + grad_u[2][0], grad_u[1][2] + grad_u[2][1]];
+            gp_strains.push(map_gp(elem_label, g, eps_tot)?);
         }
 
         let mut nodal = vec![[0.0_f64; 6]; n_nodes];

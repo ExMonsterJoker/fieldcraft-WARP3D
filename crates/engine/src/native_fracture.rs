@@ -142,15 +142,14 @@ fn run_static_fracture(
     crack: Option<&CrackFrontSpec>,
     limits: &Limits,
 ) -> Result<NativeFractureSolution> {
-    let mut prepared =
-        if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain, false)?) } else { None };
+    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain, false)?) } else { None };
 
     let static_result = solve_static(model, Some(&step.name), limits)?;
     let mut fracture: Vec<DomainIntegralResult> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
 
-    if let (Some(spec), Some(prep)) = (crack, prepared.as_mut()) {
+    if let (Some(spec), Some(prep)) = (crack, prepared.as_ref()) {
         let halo = prep.domain.halo_elements();
         let elem_props = collect_halo_element_props(model, resolved, halo)?;
         let nodal_initial_stress = if prep.has_initial_stress {
@@ -159,15 +158,6 @@ fn run_static_fracture(
         } else {
             BTreeMap::new()
         };
-
-        if prep.has_initial_stress {
-            let snap0 = StaticSnapshot::new(model, 0, 0.0, None, &elem_props, &nodal_initial_stress);
-            let baseline = prep.domain.capture_baseline(&snap0).map_err(fracture_to_engine)?;
-            prep.domain = prep
-                .domain
-                .with_residual(ResidualFormulation::InitialStateJ7J8 { baseline: Some(baseline), omit_j7_j8_front_elems: false })
-                .map_err(fracture_to_engine)?;
-        }
 
         let snap1 = StaticSnapshot::new(model, 1, 1.0, Some(&static_result), &elem_props, &nodal_initial_stress);
         let meta = StepMetadata { step_index: 0 };
@@ -203,6 +193,7 @@ fn run_nonlinear_fracture(
     is_chained: bool,
 ) -> Result<NativeFractureSolution> {
     let mut prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, kinematics, true)?) } else { None };
+    let has_plastic_material = model.materials().values().any(|mat| mat.plastic.is_some());
 
     let interaction_requested = crack.and_then(|c| c.interaction_integral).unwrap_or(false);
     let interaction_stress_state = crack.map(|c| c.interaction_stress_state.unwrap_or_default());
@@ -222,6 +213,7 @@ fn run_nonlinear_fracture(
         if inc == 0 {
             if let Some(prep) = prepared.as_mut()
                 && prep.has_initial_stress
+                && has_plastic_material
             {
                 let baseline = match prep.domain.capture_baseline(snap) {
                     Ok(b) => b,

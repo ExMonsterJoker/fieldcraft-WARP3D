@@ -1993,9 +1993,14 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
                 let pts = snap.element_gauss_points(1)?;
                 let max_wp = pts.iter().map(|gp| gp.w_plastic_0).fold(0.0_f64, f64::max);
                 history.push((snap.increment(), snap.load_factor(), max_wp));
-                assert!(matches!(dom.evaluate_interaction(snap, StepMetadata { step_index: 0 }), Err(FractureError::MechanicalOnlyViolation(_))));
                 let res = dom.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?;
-                assert!(matches!(res.stations[0].interaction, InteractionOutcome::Inapplicable(_)));
+                if max_wp == 0.0 {
+                    assert!(dom.evaluate_interaction(snap, StepMetadata { step_index: 0 }).is_ok());
+                    assert!(matches!(res.stations[0].interaction, InteractionOutcome::Computed(_)));
+                } else {
+                    assert!(matches!(dom.evaluate_interaction(snap, StepMetadata { step_index: 0 }), Err(FractureError::MechanicalOnlyViolation(_))));
+                    assert!(matches!(res.stations[0].interaction, InteractionOutcome::Inapplicable(_)));
+                }
                 if snap.increment() == 0 {
                     let b = dom.capture_baseline(snap).map_err(|e| solver::Error::Invalid(e.to_string()))?;
                     let db = dom

@@ -145,7 +145,7 @@ fn solve_secp_residual(fix: &CrackMeshFixture, prof: SecpProfile, use_eigenstrai
     let mut out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
         if out.is_none() {
-            out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
+            out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         }
         Ok(())
     };
@@ -232,6 +232,39 @@ fn bm05_secp_residual_p2_and_cosine_step0_and_superposition() {
 
         let res_j78 = solve_secp_residual(&fix, prof, false);
         let res_eig = solve_secp_residual(&fix, prof, true);
+        let InteractionOutcome::Computed(int_j78) = &res_j78.stations[0].interaction else {
+            panic!("{golden_name}: expected Computed interaction outcome for InitialStateJ7J8");
+        };
+        let InteractionOutcome::Computed(int_res) = &res_eig.stations[0].interaction else {
+            panic!("{golden_name}: expected Computed interaction outcome for EigenstrainGradient");
+        };
+        assert!(
+            int_j78.energy_consistency_rel_err.unwrap() < 0.015,
+            "{golden_name} J7+J8 energy_consistency_rel_err={:.4} >= 1.5%",
+            int_j78.energy_consistency_rel_err.unwrap()
+        );
+        let k_rel_diff = (int_j78.k_i - int_res.k_i).abs() / int_res.k_i.abs();
+        assert!(k_rel_diff < 1.0e-3, "{golden_name} J7+J8 vs Eigen K_I diff={:.4}% >= 0.1%", 100.0 * k_rel_diff);
+        let t11_diff = (int_j78.t_11 - int_res.t_11).abs();
+        let t33_diff = (int_j78.t_33 - int_res.t_33).abs();
+        assert!(
+            t11_diff < 5.0e-3 * SIGMA_0,
+            "{golden_name} J7+J8 vs Eigen T_11 diff={t11_diff:.4} (j78={:.4}, eig={:.4})",
+            int_j78.t_11,
+            int_res.t_11
+        );
+        assert!(
+            t33_diff < 5.0e-3 * SIGMA_0,
+            "{golden_name} J7+J8 vs Eigen T_33 diff={t33_diff:.4} (j78={:.4}, eig={:.4})",
+            int_j78.t_33,
+            int_res.t_33
+        );
+        let ring_2_5_ki: Vec<f64> = int_j78.rings.iter().filter(|r| (2..=5).contains(&r.ring)).map(|r| r.k_i).collect();
+        let int_spread = crate::common::ring_spread_pct(&ring_2_5_ki).unwrap();
+        assert!(int_spread < 2.0, "{golden_name} J7+J8 interaction ring 2..5 spread {int_spread:.3}% >= 2.0%");
+        assert!(int_j78.rings.iter().all(|r| r.i_init.is_some()));
+        assert!(int_res.energy_consistency_rel_err.unwrap() < 0.015);
+        assert!(int_res.rings.iter().all(|r| r.i_init.is_some()));
         let res_face = solve_secp_face_pressure(&fix, prof);
 
         for (label, res) in [("J7+J8", &res_j78), ("Eigen", &res_eig)] {

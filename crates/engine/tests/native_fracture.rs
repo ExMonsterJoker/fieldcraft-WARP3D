@@ -2,6 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use fieldcraft_engine::ffs::{
+    FadConfig, FfsRequest, KrSource, LrInput, RingExclusion, SecondaryMode, SecondaryOverride, SecondaryScaling, ToughnessInput,
+    evaluate_step_ffs_with_profiles,
+};
 use fieldcraft_engine::native_fracture::run_native_fracture;
 use fieldcraft_mesh::crack::{CrackMesh, CrackParams, CrackTemplate, MidsidePosition, TipConnectivity, generate_uniform_crack_mesh};
 use fieldcraft_model::{
@@ -285,4 +289,75 @@ fn native_fracture_continues_from_returns_ancestors_and_clears_step1_elastic() {
     assert_eq!(sol.static_result.step, "Step2");
     assert_eq!(sol.step1_is_elastic, None);
     assert!(!sol.fracture.is_empty());
+}
+
+#[test]
+fn native_fracture_static_initial_stress_flows_to_ffs_part9_interaction_and_secondary_fad() {
+    let mut model = plate_surface_model(false, 1);
+    let sigma0_y = 25.0e6_f64;
+    let stress_map: BTreeMap<u32, [f64; 6]> = model.nodes().keys().map(|&nid| (nid, [0.0, sigma0_y, 0.0, 0.0, 0.0, 0.0])).collect();
+    model.set_initial_field("s0", InitialField::Stress { values: stress_map, source: String::new() }).unwrap();
+
+    let crack = CrackFrontSpec {
+        set: "crack_front".into(),
+        normal: None,
+        symmetric: Some(true),
+        rings: Some(3),
+        ring_start: Some(1),
+        interaction_integral: Some(true),
+        interaction_stress_state: None,
+        function_type: CrackFunctionType::Pointwise,
+        every_step: None,
+        increment_interval: None,
+    };
+
+    let sol = run_native_fracture(&model, "Load", Some(&crack), None, &Limits::default()).expect("run_native_fracture static with initial stress");
+    assert_eq!(sol.step1_is_elastic, Some(true));
+    assert!(sol.warnings.is_empty(), "unexpected inapplicable warnings: {:?}", sol.warnings);
+    assert!(!sol.fracture.is_empty(), "expected non-empty fracture domains");
+
+    let first_dom = &sol.fracture[0];
+    let ki = first_dom.k_i_mean.expect("k_i_mean populated from Step-0 InitialField::Stress");
+    let t11 = first_dom.t_11_mean.expect("t_11_mean populated from Step-0 InitialField::Stress");
+    assert!(ki.is_finite() && ki > 0.0, "expected finite positive k_i_mean, got {ki}");
+    assert!(t11.is_finite(), "expected finite signed t_11_mean, got {t11}");
+    for dom in &sol.fracture {
+        assert!(dom.k_i_mean.is_some_and(f64::is_finite), "{} missing finite k_i_mean", dom.domain_id);
+        assert!(dom.t_11_mean.is_some_and(f64::is_finite), "{} missing finite t_11_mean", dom.domain_id);
+    }
+
+    let mut fad = FadConfig::new(LrInput::ReferenceStress { sigma_ref_full: 0.5 * SIGMA_YS_API579A }, ToughnessInput::KMat { value: 100.0e6 });
+    fad.kr_source = KrSource::ElasticKi;
+    fad.sigma_ys = Some(SIGMA_YS_API579A);
+    fad.secondary_override = Some(SecondaryOverride {
+        mode: SecondaryMode::Partitioned,
+        scaling: SecondaryScaling::Constant,
+        k_i_sr: ki,
+        sigma_ref_sr: sigma0_y,
+        t_11_sr: Some(t11),
+        flaw_size_m: Some(0.40 * 0.0254),
+        plane_strain: true,
+    });
+    let req = FfsRequest {
+        step: "Load".into(),
+        ring_exclusion: RingExclusion::Auto,
+        active_frame: None,
+        fad: Some(fad),
+        domain_id: None,
+        step1_is_elastic: sol.step1_is_elastic,
+    };
+
+    let (report, profiles) =
+        evaluate_step_ffs_with_profiles(&model, &sol.static_result, &sol.fracture, &sol.step_numbers, sol.domains_truncated, &req, None)
+            .expect("evaluate_step_ffs_with_profiles");
+
+    assert_eq!(profiles.len(), sol.fracture.len());
+    for prof in &profiles {
+        assert!(prof.k_i_mean.is_some_and(f64::is_finite), "{} profile missing finite k_i_mean", prof.domain_id);
+        assert!(prof.t_11_mean.is_some_and(f64::is_finite), "{} profile missing finite t_11_mean", prof.domain_id);
+    }
+    let fad_summary = report.fad.expect("FAD summary populated");
+    let verdict = fad_summary.active_verdict.expect("FAD active verdict");
+    let k_r_sec = verdict.k_r_secondary.expect("k_r_secondary populated via SecondaryOverride");
+    assert!(k_r_sec.is_finite() && k_r_sec > 0.0, "expected finite positive k_r_secondary, got {k_r_sec}");
 }

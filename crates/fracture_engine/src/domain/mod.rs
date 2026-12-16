@@ -7,8 +7,8 @@ pub mod q_field;
 pub mod rings;
 
 pub use extrap::{
-    eval_element_scalar_dx1, eval_element_voigt6_dx1, extrapolate_scalar_halo, extrapolate_small_strain_halo, extrapolate_voigt6_halo,
-    hex8_extrap_matrix, hex20_ls_extrap_matrix,
+    eval_element_scalar_dx1, eval_element_voigt6_dx1, extrapolate_effective_initial_eigenstrain_halo, extrapolate_scalar_halo,
+    extrapolate_small_strain_halo, extrapolate_voigt6_halo, hex8_extrap_matrix, hex20_ls_extrap_matrix, isotropic_elastic_strain_voigt6,
 };
 #[allow(deprecated)]
 pub use face_j::{evaluate_j_face_bar, evaluate_small_strain_j_face_bar, face_to_hex_xi};

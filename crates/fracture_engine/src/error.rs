@@ -37,6 +37,7 @@ impl fmt::Display for FiniteStrainConflict {
 pub enum MechanicalOnlyReason {
     Plasticity,
     InitialStateJ7J8,
+    #[deprecated(note = "linear-elastic initial stress is now supported in interaction integrals")]
     InitialStress,
     FiniteStrain,
 }
@@ -46,6 +47,7 @@ impl fmt::Display for MechanicalOnlyReason {
         match self {
             Self::Plasticity => f.write_str("plasticity"),
             Self::InitialStateJ7J8 => f.write_str("initial_state_j7_j8"),
+            #[allow(deprecated)]
             Self::InitialStress => f.write_str("initial_stress"),
             Self::FiniteStrain => f.write_str("finite_strain"),
         }
@@ -76,11 +78,8 @@ impl MechanicalOnlyDiagnostic {
         if self.plasticity_active {
             reasons.push(MechanicalOnlyReason::Plasticity);
         }
-        if self.initial_state_j7_j8_active {
+        if self.baseline_present {
             reasons.push(MechanicalOnlyReason::InitialStateJ7J8);
-        }
-        if self.initial_stress_active {
-            reasons.push(MechanicalOnlyReason::InitialStress);
         }
         if self.finite_strain_active {
             reasons.push(MechanicalOnlyReason::FiniteStrain);
@@ -231,8 +230,8 @@ mod tests {
             max_w_plastic_0: 2.0,
             max_thermal_strain: 0.0,
             max_initial_eigenstrain: 0.0,
-            initial_stress_active: false,
-            baseline_present: false,
+            initial_stress_active: true,
+            baseline_present: true,
             plasticity_active: true,
             finite_strain_active: true,
             initial_state_j7_j8_active: true,
@@ -244,20 +243,20 @@ mod tests {
         let msg = FractureError::MechanicalOnlyViolation(diag).to_string();
         assert!(msg.contains("reasons=[plasticity, initial_state_j7_j8, finite_strain]"));
 
-        let thermal_only = MechanicalOnlyDiagnostic {
+        let elastic_init = MechanicalOnlyDiagnostic {
             max_plastic_strain: 0.0,
             max_w_plastic_0: 0.0,
             max_thermal_strain: 1.0e-5,
             max_initial_eigenstrain: 0.0,
-            initial_stress_active: false,
+            initial_stress_active: true,
             baseline_present: false,
             plasticity_active: false,
             finite_strain_active: false,
-            initial_state_j7_j8_active: false,
+            initial_state_j7_j8_active: true,
         };
-        assert!(thermal_only.blocking_reasons().is_empty());
-        let thermal_msg = thermal_only.to_string();
-        assert!(!thermal_msg.contains("reasons="));
-        assert!(thermal_msg.starts_with("eps_p="));
+        assert!(elastic_init.blocking_reasons().is_empty());
+        let elastic_msg = elastic_init.to_string();
+        assert!(!elastic_msg.contains("reasons="));
+        assert!(elastic_msg.starts_with("eps_p="));
     }
 }
