@@ -173,7 +173,10 @@ pub fn eval_sigma_ys_curve(curve: Option<&[[f64; 2]]>, scalar_ys: Option<f64>, t
         }
         for (i, &[t, ys]) in pts.iter().enumerate() {
             if !t.is_finite() || t <= 0.0 || !ys.is_finite() || ys <= 0.0 {
-                return Err(FfsError::param("fad/sigma_ys_curve", "`sigma_ys_curve` entries must have finite positive temperature (K) and yield stress (Pa)"));
+                return Err(FfsError::param(
+                    "fad/sigma_ys_curve",
+                    "`sigma_ys_curve` entries must have finite positive temperature (K) and yield stress (Pa)",
+                ));
             }
             if i > 0 && t <= pts[i - 1][0] {
                 return Err(FfsError::param("fad/sigma_ys_curve", "`sigma_ys_curve` temperatures must be strictly increasing"));
@@ -191,9 +194,8 @@ pub fn eval_sigma_ys_curve(curve: Option<&[[f64; 2]]>, scalar_ys: Option<f64>, t
         let w = if dt > 0.0 { (temp_k - pts[lo][0]) / dt } else { 0.0 };
         return Ok((1.0 - w) * pts[lo][1] + w * pts[hi][1]);
     }
-    let ys = scalar_ys.ok_or_else(|| {
-        FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`")
-    })?;
+    let ys = scalar_ys
+        .ok_or_else(|| FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`"))?;
     if !ys.is_finite() || ys <= 0.0 {
         return Err(FfsError::param("fad/sigma_ys", "yield strength must be a positive finite number"));
     }
@@ -509,13 +511,7 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
             LrInput::ReferenceStress { sigma_ref_full } => active_load_factor * (*sigma_ref_full / local_ys),
             _ => l_r_raw,
         };
-        let ctx_t = FrontEvalContext {
-            fad: &fad_t,
-            sigma_ys: local_ys,
-            effective_lr_max: local_lr_max,
-            l_r_raw: local_lr_raw,
-            ..base_ctx
-        };
+        let ctx_t = FrontEvalContext { fad: &fad_t, sigma_ys: local_ys, effective_lr_max: local_lr_max, l_r_raw: local_lr_raw, ..base_ctx };
         let res = evaluate_front_state(step_slice, &ctx_t, None, None, &mut 0)?;
         flags_accum.merge(res.flags);
 

@@ -452,9 +452,7 @@ struct ThermalFrames<'a> {
 impl<'a> ThermalFrames<'a> {
     fn new(frames: ThermalFieldFrames<'a>, n_nodes: usize, step_name: &str) -> Result<Self> {
         if frames.times_s.is_empty() || frames.times_s.len() != frames.nodal_temps_k.len() {
-            return Err(Error::Invalid(format!(
-                "step `{step_name}`: ThermalFieldFrames requires non-empty times_s matching nodal_temps_k length"
-            )));
+            return Err(Error::Invalid(format!("step `{step_name}`: ThermalFieldFrames requires non-empty times_s matching nodal_temps_k length")));
         }
         for (k, &t) in frames.times_s.iter().enumerate() {
             if !t.is_finite() {
@@ -475,18 +473,12 @@ impl<'a> ThermalFrames<'a> {
                 )));
             }
             if let Some(bad) = row.iter().position(|v| !v.is_finite()) {
-                return Err(Error::Invalid(format!(
-                    "step `{step_name}`: ThermalFieldFrames nodal_temps_k[{k}][{bad}] is not finite"
-                )));
+                return Err(Error::Invalid(format!("step `{step_name}`: ThermalFieldFrames nodal_temps_k[{k}][{bad}] is not finite")));
             }
         }
         let t0 = frames.times_s[0];
         let total = frames.times_s[frames.times_s.len() - 1] - t0;
-        let taus = if total > 0.0 {
-            frames.times_s.iter().map(|&t| ((t - t0) / total).clamp(0.0, 1.0)).collect()
-        } else {
-            vec![0.0]
-        };
+        let taus = if total > 0.0 { frames.times_s.iter().map(|&t| ((t - t0) / total).clamp(0.0, 1.0)).collect() } else { vec![0.0] };
         Ok(Self { frames, taus })
     }
 
@@ -2094,11 +2086,8 @@ fn solve_on(
     let mut table_ranges = Vec::new();
     let initial_state = crate::system::InitialState::new(model, &mesh, step, &mut warnings)?;
     let initial_temps = initial_state.temperature;
-    let field = if options.thermal_frames.is_some() {
-        None
-    } else {
-        temperatures(model, &resolved, &mesh, step, limits, &mut warnings, &mut table_ranges)?
-    };
+    let field =
+        if options.thermal_frames.is_some() { None } else { temperatures(model, &resolved, &mesh, step, limits, &mut warnings, &mut table_ranges)? };
     let thermal_active = field.is_some()
         || options.thermal_frames.is_some()
         || model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Temperature { .. }));
@@ -2393,12 +2382,7 @@ fn solve_on(
                 )));
             }
             // An increment ends at the next point of the load path or target thermal frame at the latest.
-            let next_frame_tau = run
-                .problem
-                .thermal_frames
-                .as_ref()
-                .and_then(|tf| tf.taus.get(next_frame_idx).copied())
-                .unwrap_or(1.0);
+            let next_frame_tau = run.problem.thermal_frames.as_ref().and_then(|tf| tf.taus.get(next_frame_idx).copied()).unwrap_or(1.0);
             let turn = settings.next_turn(t).min(next_frame_tau);
             let remaining = turn - t;
             let (target, this) = if size >= remaining * (1.0 - SAME_TIME) { (turn, remaining) } else { (t + size, size) };
@@ -3482,7 +3466,8 @@ mod tests {
     fn initial_temperature_overrides_reference_temperature_matching_static() {
         use fieldcraft_model::InitialField;
         let mut model = Model::default();
-        let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
         for (i, xyz) in coords.iter().enumerate() {
             model.set_node((i + 1) as u32, *xyz).unwrap();
         }
@@ -3502,11 +3487,37 @@ mod tests {
                 },
             )
             .unwrap();
-        model.add_section("Solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Formulation::default(), reference_point: None }).unwrap();
+        model
+            .add_section(
+                "Solid",
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
         model.set_initial_field("T0", InitialField::Temperature { values: (1..=8).map(|n| (n, 400.0)).collect(), source: String::new() }).unwrap();
-        model.add_boundary_condition("x0", BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] }).unwrap();
-        model.add_boundary_condition("y0", BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] }).unwrap();
-        model.add_boundary_condition("z0", BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] }).unwrap();
+        model
+            .add_boundary_condition(
+                "x0",
+                BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "y0",
+                BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "z0",
+                BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
         model.add_load("heat", Load::Temperature { target: Target::Set("n_all".into()), value: 500.0 }).unwrap();
 
         let mut s_lin = Step::new("Static", Procedure::Static {});
@@ -3516,7 +3527,8 @@ mod tests {
         s_lin.loads.insert("heat".into());
         model.add_step(s_lin, None).unwrap();
 
-        let mut s_nl = Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 0.5, max_increment: 0.5, ..NonlinearStatic::default() }));
+        let mut s_nl =
+            Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 0.5, max_increment: 0.5, ..NonlinearStatic::default() }));
         for bc in ["x0", "y0", "z0"] {
             s_nl.boundary_conditions.insert(bc.into());
         }
@@ -3535,7 +3547,8 @@ mod tests {
     #[test]
     fn thermal_frames_pins_target_boundaries_and_rejects_jump() {
         let mut model = Model::default();
-        let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
         for (i, xyz) in coords.iter().enumerate() {
             model.set_node((i + 1) as u32, *xyz).unwrap();
         }
@@ -3554,11 +3567,40 @@ mod tests {
                 },
             )
             .unwrap();
-        model.add_section("Solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Formulation::default(), reference_point: None }).unwrap();
-        model.add_boundary_condition("x0", BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] }).unwrap();
-        model.add_boundary_condition("y0", BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] }).unwrap();
-        model.add_boundary_condition("z0", BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] }).unwrap();
-        let mut step = Step::new("Shock", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 0.4, max_increment: 0.4, ..NonlinearStatic::default() }));
+        model
+            .add_section(
+                "Solid",
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "x0",
+                BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "y0",
+                BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "z0",
+                BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        let mut step = Step::new(
+            "Shock",
+            Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 0.4, max_increment: 0.4, ..NonlinearStatic::default() }),
+        );
         for bc in ["x0", "y0", "z0"] {
             step.boundary_conditions.insert(bc.into());
         }

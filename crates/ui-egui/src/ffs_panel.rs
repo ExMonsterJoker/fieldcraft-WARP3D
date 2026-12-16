@@ -2971,20 +2971,13 @@ fn draw_fad_chart(
                 .assessment_temp_k
                 .and_then(|tk| units.express(Quantity::Temperature, tk).ok())
                 .map_or_else(|| "—".to_string(), |tv| with_unit(number(tv), Some(t_unit)));
-            let km_str = v
-                .k_mat
-                .map(|km| km * k_scale)
-                .filter(|x| x.is_finite())
-                .map_or_else(|| "—".to_string(), |km| with_unit(number(km), Some(k_unit)));
+            let km_str =
+                v.k_mat.map(|km| km * k_scale).filter(|x| x.is_finite()).map_or_else(|| "—".to_string(), |km| with_unit(number(km), Some(k_unit)));
             let ys_str = v
                 .sigma_ys
                 .and_then(|ys| units.express(Quantity::Pressure, ys).ok())
                 .map_or_else(|| "—".to_string(), |ys| with_unit(number(ys), Some(p_unit)));
-            let resp = ui.label(
-                RichText::new(format!("T_assess = {t_str} · K_mat = {km_str} · σ_ys = {ys_str}"))
-                    .small()
-                    .color(t.text_dim),
-            );
+            let resp = ui.label(RichText::new(format!("T_assess = {t_str} · K_mat = {km_str} · σ_ys = {ys_str}")).small().color(t.text_dim));
             if let Some(tk) = v.assessment_temp_k {
                 resp.on_hover_text(format!("Assessment temperature: {tk:.2} K"));
             }

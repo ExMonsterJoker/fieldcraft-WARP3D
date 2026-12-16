@@ -163,7 +163,13 @@ fn ptb14_asme_ucs66_exemption_and_annex_9h_example_9_12_and_blanks() {
     // Combined T = -196.7084 MPa -> Delta T_0 = -19.671 K -> K_mat = 146.85 MPa*sqrt(m)
     let mut fad_912 = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.3 },
-        ToughnessInput::AsmeExemption { curve: Ucs66Curve::B, low_sulfur: true, assessment_temp_k: Some(277.594), prob: Some(0.5), b_eff_m: Some(0.0381) },
+        ToughnessInput::AsmeExemption {
+            curve: Ucs66Curve::B,
+            low_sulfur: true,
+            assessment_temp_k: Some(277.594),
+            prob: Some(0.5),
+            b_eff_m: Some(0.0381),
+        },
     );
     fad_912.sigma_ys = Some(330.948e6);
     fad_912.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: None });
@@ -563,7 +569,8 @@ fn mat_mpt_sweep_master_curve_parity_annex9h_and_step1_load_scaling() {
     // Verify each swept point against single-point evaluate() and closed-form p_allow = lam * ref_pressure (< 0.5%).
     for pt in &report.points {
         let mut fad_pt = fad_uts.clone();
-        fad_pt.toughness = ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: Some(pt.temp_k), prob: Some(0.05), b_eff_m: Some(0.025) };
+        fad_pt.toughness =
+            ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: Some(pt.temp_k), prob: Some(0.05), b_eff_m: Some(0.025) };
         let single = evaluate(&make_input(vec![single_station(45.0e6, Some(-105.0e6))], 400.0e6, fad_pt)).unwrap();
         let single_fad = single.fad.as_ref().unwrap();
         let single_v = single_fad.active_verdict.as_ref().unwrap();

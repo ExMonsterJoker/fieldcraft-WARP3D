@@ -1459,7 +1459,7 @@ mod tests {
         assert!(r["summary"].as_str().unwrap().contains("kept as hex-static.v1.fieldcraft"), "{r}");
         assert_eq!(std::fs::read(&kept).unwrap(), original);
         assert_eq!(s.migrated_from, None);
-        assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(fieldcraft_io::FORMAT_VERSION));
+        assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(6));
         let r = s.execute("file.save", &json!({})).unwrap();
         assert!(r.get("backup").is_none(), "{r}");
         assert_eq!(std::fs::read(&kept).unwrap(), original, "the copy stays as it was");
@@ -2250,7 +2250,7 @@ mod tests {
             assert!(s.result_steps().next().is_none(), "{release}: the MCRSLT05 results are dropped");
             assert_eq!(std::fs::read(&path).unwrap(), original, "{release}: opening writes nothing");
             s.execute("file.save", &json!({})).unwrap();
-            assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(fieldcraft_io::FORMAT_VERSION), "{release}");
+            assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(6), "{release}");
             assert_eq!(std::fs::read(dir.join("design-mesh-results.v3.fieldcraft")).unwrap(), original, "{release}: the format 3 file is kept");
             let _ = std::fs::remove_dir_all(&dir);
         }

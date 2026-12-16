@@ -753,3 +753,98 @@ fn outputs_never_replace_a_model_or_a_design() {
     assert_eq!(protected_kind(&dir.join("missing.fieldcraft")), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
+    use fieldcraft_io::results::{FRACTURE_PART, FrameFractureRecord, StationFractureRecord, StepFractureHistory};
+    use fieldcraft_io::{Extras, write_with};
+    use fracture_engine::DomainIntegralResult;
+
+    let (file, _) = read_versioned(&std::fs::read(&fixtures(1)[0].path).unwrap()).unwrap();
+
+    // Without fracture histories (None or empty slice), writer stays on fieldcraft/6 without fracture.json.
+    let saved_v6 = write_with(
+        &file.model,
+        &file.geometry,
+        &file.journal,
+        &file.journal_header,
+        &file.view,
+        &Extras { fracture: Some(&[]), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(format_of(Cursor::new(&saved_v6)), Some(6));
+    let ps_v6 = parts(&saved_v6);
+    assert!(!ps_v6.contains_key(FRACTURE_PART));
+    let manifest_v6: Value = serde_json::from_slice(&ps_v6["fieldcraft.json"]).unwrap();
+    assert_eq!(manifest_v6["format"], "fieldcraft/6");
+    let (back_v6, fmt_v6) = read_versioned(&saved_v6).unwrap();
+    assert_eq!(fmt_v6, 6);
+    assert!(back_v6.fracture.is_empty());
+
+    // With non-empty fracture histories, writer bumps to fieldcraft/7 and round-trips fracture.json.
+    let histories = vec![StepFractureHistory {
+        step: "Load".into(),
+        frames: vec![FrameFractureRecord {
+            frame_index: 0,
+            time_s: Some(12.5),
+            stations: vec![StationFractureRecord {
+                domain_id: "cf_0001".into(),
+                temperature_k: Some(250.0),
+                domain: DomainIntegralResult {
+                    domain_id: "cf_0001".into(),
+                    step: 1,
+                    front_nodes: vec![1, 2],
+                    s_position: Some(0.0),
+                    normal: [0.0, 1.0, 0.0],
+                    tangent: [0.0, 0.0, 1.0],
+                    advance: [1.0, 0.0, 0.0],
+                    area_aq: 1.0e-4,
+                    rings: Vec::new(),
+                    j_mean: 1200.0,
+                    j_min: 1180.0,
+                    j_max: 1220.0,
+                    ring_spread: 0.03,
+                    j_total: Some(1200.0),
+                    k_j_plane_strain: Some(16.0e6),
+                    k_j_plane_stress: Some(15.0e6),
+                    k_i_mean: Some(16.0e6),
+                    k_ii_mean: None,
+                    k_iii_mean: None,
+                    t_11_mean: Some(-50.0e6),
+                    t_33_mean: None,
+                    interaction_stress_state: None,
+                },
+            }],
+        }],
+    }];
+    let saved_v7 = write_with(
+        &file.model,
+        &file.geometry,
+        &file.journal,
+        &file.journal_header,
+        &file.view,
+        &Extras { fracture: Some(&histories), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(format_of(Cursor::new(&saved_v7)), Some(7));
+    let mut ps_v7 = parts(&saved_v7);
+    assert!(ps_v7.contains_key(FRACTURE_PART));
+    let manifest_v7: Value = serde_json::from_slice(&ps_v7["fieldcraft.json"]).unwrap();
+    assert_eq!(manifest_v7["format"], "fieldcraft/7");
+    let (back_v7, fmt_v7) = read_versioned(&saved_v7).unwrap();
+    assert_eq!(fmt_v7, 7);
+    assert_eq!(back_v7.fracture, histories);
+
+    // Format-6 file carrying fracture.json must be rejected as an unexpected part.
+    let mut forged_manifest = manifest_v7;
+    forged_manifest["format"] = Value::from("fieldcraft/6");
+    ps_v7.insert("fieldcraft.json".into(), serde_json::to_vec(&forged_manifest).unwrap());
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, b) in &ps_v7 {
+        zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, b).unwrap();
+    }
+    let forged = zip.finish().unwrap().into_inner();
+    let err = read_versioned(&forged).unwrap_err();
+    assert!(matches!(err, fieldcraft_io::Error::Invalid(ref m) if m.contains(FRACTURE_PART)), "unexpected error: {err}");
+}

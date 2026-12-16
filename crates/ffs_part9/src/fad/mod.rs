@@ -690,10 +690,9 @@ pub(crate) fn evaluate_fad(
     }
     let active_ys_curve = fad.sigma_ys_curve.as_deref().or(material.sigma_ys_curve.as_deref());
     let station_temps: Vec<f64> = all_profiles.iter().filter_map(|p| p.temperature_k).filter(|t| t.is_finite()).collect();
-    let temps_vary = if let (Some(&tmin), Some(&tmax)) = (
-        station_temps.iter().min_by(|a, b| a.total_cmp(b)),
-        station_temps.iter().max_by(|a, b| a.total_cmp(b)),
-    ) {
+    let temps_vary = if let (Some(&tmin), Some(&tmax)) =
+        (station_temps.iter().min_by(|a, b| a.total_cmp(b)), station_temps.iter().max_by(|a, b| a.total_cmp(b)))
+    {
         (tmax - tmin).abs() > 1e-6
     } else {
         false
@@ -2036,12 +2035,7 @@ pub(crate) fn evaluate_front_state(
         if !total_len.is_finite() || total_len <= 0.0 {
             return Err(FfsError::param("fad/station_mode", "`annex9i` requires positive total crack-front arc length"));
         }
-        let local_ctx = FrontEvalContext {
-            sigma_ys: local_ys,
-            effective_lr_max: local_lr_max,
-            l_r_raw: local_lr_raw,
-            ..*ctx
-        };
+        let local_ctx = FrontEvalContext { sigma_ys: local_ys, effective_lr_max: local_lr_max, l_r_raw: local_lr_raw, ..*ctx };
         let k_i_bar = integral / total_len;
         let (l_r, k_r, k_r_allow, k_eff_val, phi_factor, k_r_primary, k_r_secondary, rf, sm, acc, mode, inter) =
             evaluate_station_or_front_point(k_i_bar, 0.0, 0.0, resolved, &local_ctx, &mut flags);
@@ -2127,7 +2121,10 @@ pub(crate) fn evaluate_front_state(
             let Some(t) = st.temperature_k.filter(|v| v.is_finite() && *v > 0.0) else {
                 return Err(FfsError::param(
                     "fad/temp_source",
-                    format!("`temp_source: station_field` requires finite positive station temperature_k on `{domain_id}` at step {}", ctx.step_number),
+                    format!(
+                        "`temp_source: station_field` requires finite positive station temperature_k on `{domain_id}` at step {}",
+                        ctx.step_number
+                    ),
                 ));
             };
             Some(t)
@@ -2182,12 +2179,7 @@ pub(crate) fn evaluate_front_state(
 
         let k_ii_p = if fad.mixed_mode { st.k_ii_mean.filter(|v| v.is_finite()).unwrap_or(0.0) } else { 0.0 };
         let k_iii_p = if fad.mixed_mode { st.k_iii_mean.filter(|v| v.is_finite()).unwrap_or(0.0) } else { 0.0 };
-        let local_ctx = FrontEvalContext {
-            sigma_ys: local_ys,
-            effective_lr_max: local_lr_max,
-            l_r_raw: local_lr_raw,
-            ..*ctx
-        };
+        let local_ctx = FrontEvalContext { sigma_ys: local_ys, effective_lr_max: local_lr_max, l_r_raw: local_lr_raw, ..*ctx };
         let (l_r, k_r, k_r_allow, k_eff_val, phi_factor, k_r_primary, k_r_secondary, rf, sm, acc, mode, inter) =
             evaluate_station_or_front_point(k_i_p, k_ii_p, k_iii_p, resolved, &local_ctx, &mut flags);
 

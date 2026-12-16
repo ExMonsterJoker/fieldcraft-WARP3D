@@ -8,8 +8,8 @@ pub use ffs_part9::{
     FadSummary, FfsAssessmentInput, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, IncrementSample, KinematicsMode, KrSource, LimitingMode,
     LrInput, MAX_DIAGNOSTICS, MAX_RING_EXCLUSION, MatConfig, MatPoint, MatPointStatus, MatReport, MaterialInput, MethodAPsf, Option2Curve,
     ReactionComponent, RingExclusion, RingSample, SecondaryMode, SecondaryOverride, SecondaryScaling, SpreadStatus, StationProfile, StationSample,
-    StationSelection, StepStationPoint, StressState, StressStrainCurve, TempSource, ToughnessInput, Ucs66Curve, UpperShelfCap,
-    evaluate_fad_curve, evaluate_mat, reserve_factor, validate_table_points,
+    StationSelection, StepStationPoint, StressState, StressStrainCurve, TempSource, ToughnessInput, Ucs66Curve, UpperShelfCap, evaluate_fad_curve,
+    evaluate_mat, reserve_factor, validate_table_points,
 };
 use fieldcraft_model::{BoundaryCondition, Elastic, Material, Model, Plastic, Procedure, SectionKind, Step, Target};
 use fieldcraft_solver::StaticResult;
@@ -85,8 +85,16 @@ pub(crate) fn build_station_profiles_with_override(
             _ => None,
         })
         .unwrap_or((None, None));
-    let material =
-        MaterialInput { young, poisson, sigma_ys: None, sigma_uts: None, has_plasticity: false, model_curve: None, sigma_ys_curve: None, material_names: Vec::new() };
+    let material = MaterialInput {
+        young,
+        poisson,
+        sigma_ys: None,
+        sigma_uts: None,
+        has_plasticity: false,
+        model_curve: None,
+        sigma_ys_curve: None,
+        material_names: Vec::new(),
+    };
     let series = DrivingForceSeries {
         step_name: String::new(),
         is_nonlinear: false,

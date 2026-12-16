@@ -642,12 +642,7 @@ pub fn solve_static(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
 
 /// Static equilibrium on `step` with an optional externally supplied nodal temperature field
 /// (in `mesh.labels` order, kelvin), used for peak-frame post-processing of transient thermal sweeps.
-pub fn solve_static_with_field(
-    model: &Model,
-    step: Option<&str>,
-    limits: &Limits,
-    external_field: Option<&[Option<f64>]>,
-) -> Result<StaticResult> {
+pub fn solve_static_with_field(model: &Model, step: Option<&str>, limits: &Limits, external_field: Option<&[Option<f64>]>) -> Result<StaticResult> {
     fieldcraft_model::progress::check()?;
     let resolved = model.resolve()?;
     let step = model.select_step(
@@ -672,13 +667,7 @@ pub fn solve_static_with_field(
 
 /// Factor `kff` once for a linear `Static` step and solve a batch of nodal load vectors `rhs_loads`,
 /// invoking `on_frame(frame_index, &u)` without allocating `N` full [`StaticResult`] payloads.
-pub fn solve_static_batch_rhs<F>(
-    model: &Model,
-    step: Option<&str>,
-    limits: &Limits,
-    rhs_loads: &[&[f64]],
-    mut on_frame: F,
-) -> Result<()>
+pub fn solve_static_batch_rhs<F>(model: &Model, step: Option<&str>, limits: &Limits, rhs_loads: &[&[f64]], mut on_frame: F) -> Result<()>
 where
     F: FnMut(usize, &[f64]) -> Result<()>,
 {
@@ -693,11 +682,7 @@ where
     let ndofs = mesh.dofs();
     for (i, f_i) in rhs_loads.iter().enumerate() {
         if f_i.len() != ndofs {
-            return Err(Error::Invalid(format!(
-                "step `{}`: batch RHS {i} length {} does not match mesh DOF count {ndofs}",
-                step.name,
-                f_i.len()
-            )));
+            return Err(Error::Invalid(format!("step `{}`: batch RHS {i} length {} does not match mesh DOF count {ndofs}", step.name, f_i.len())));
         }
     }
     let (graph, order) = pattern(&mesh);
@@ -753,10 +738,7 @@ pub(crate) fn validate_thermal_references(model: &Model, step: &Step, log_ref: b
             let formatted = display
                 .and_then(|d| Quantity::Temperature.format(th.reference_temperature, d).ok())
                 .unwrap_or_else(|| format!("{:.2} K", th.reference_temperature));
-            warnings.push(format!(
-                "material `{name}` thermal reference_temperature = {formatted} ({:.2} K)",
-                th.reference_temperature
-            ));
+            warnings.push(format!("material `{name}` thermal reference_temperature = {formatted} ({:.2} K)", th.reference_temperature));
         }
     }
     Ok(())
@@ -803,19 +785,13 @@ fn static_on_with_field(setup: &Setup<'_>, limits: &Limits, external_field: Opti
                 .take(8)
                 .collect();
             if !missing.is_empty() {
-                return Err(Error::Invalid(format!(
-                    "step `{}`: missing or non-finite nodal temperature(s) for node(s) {:?}",
-                    step.name, missing
-                )));
+                return Err(Error::Invalid(format!("step `{}`: missing or non-finite nodal temperature(s) for node(s) {:?}", step.name, missing)));
             }
             let temperature = field.iter().map(|t| t.unwrap_or(f64::NAN)).collect();
             (Some(field), Some(temperature))
         }
         (Procedure::CoupledTemperatureDisplacement {}, Some(_)) => {
-            return Err(Error::Invalid(format!(
-                "step `{}`: CoupledTemperatureDisplacement cannot take an external temperature field",
-                step.name
-            )));
+            return Err(Error::Invalid(format!("step `{}`: CoupledTemperatureDisplacement cannot take an external temperature field", step.name)));
         }
         (_, Some(ext)) => {
             let temperature = ext.iter().map(|t| t.unwrap_or(f64::NAN)).collect();
@@ -823,8 +799,7 @@ fn static_on_with_field(setup: &Setup<'_>, limits: &Limits, external_field: Opti
         }
         (_, None) => (temperature_loads(model, resolved, mesh, step)?, None),
     };
-    let thermal_active = field.is_some()
-        || model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Temperature { .. }));
+    let thermal_active = field.is_some() || model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Temperature { .. }));
     validate_thermal_references(model, step, thermal_active, &mut warnings)?;
     let initial = InitialState::new(model, mesh, step, &mut warnings)?;
     if field.is_some() && !mesh.structural.is_empty() {
@@ -1766,7 +1741,8 @@ mod tests {
     #[test]
     fn solve_static_batch_rhs_matches_solve_static() {
         let mut model = Model::default();
-        let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
         for (i, xyz) in coords.iter().enumerate() {
             model.set_node((i + 1) as u32, *xyz).unwrap();
         }
@@ -1786,10 +1762,36 @@ mod tests {
                 },
             )
             .unwrap();
-        model.add_section("Solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Formulation::default(), reference_point: None }).unwrap();
-        model.add_boundary_condition("x0", BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] }).unwrap();
-        model.add_boundary_condition("y0", BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] }).unwrap();
-        model.add_boundary_condition("z0", BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] }).unwrap();
+        model
+            .add_section(
+                "Solid",
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "x0",
+                BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "y0",
+                BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "z0",
+                BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
         let mut step = Step::new("Static", Procedure::Static {});
         for bc in ["x0", "y0", "z0"] {
             step.boundary_conditions.insert(bc.into());

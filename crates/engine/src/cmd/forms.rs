@@ -3815,6 +3815,20 @@ const CRACK_FRONT_FIELD: Field =
 const AUTO_CRACK_FRONT: Field = flag("auto_crack_front", "Auto-bind canonical crack_front")
     .hint("false under native; true under warp3d")
     .help("Automatically bind canonical `crack_front` and `crack_ring_*` sets when `crack_front` is omitted (defaults to false under `native`, true under `warp3d`).");
+const HEAT_STEP_FIELD: Field = reference("heat_step", "Heat step", C::Step)
+    .help("The heat-transfer step whose cached frames drive the thermal fracture load; the only heat-transfer step when empty. Refused on a coupled temperature–displacement step, which computes its own temperature field.")
+    .hint("the only heat-transfer step");
+const FRAME_INDEX: Field = int("", "Frame index", 0, 1_000_000_000).help("A heat-result frame index, from zero.");
+const HEAT_FRAMES: &[Field] = &[
+    int("stride", "Frame stride", 1, i64::MAX)
+        .help("Take every Nth heat frame (the last frame is always taken). At most one of `stride` and `indices`."),
+    list("indices", "Frame indices", &FRAME_INDEX, 10_000)
+        .help("The heat frames to take, by index from zero. At most one of `stride` and `indices`."),
+];
+const HEAT_FRAMES_FIELD: Field = group("heat_frames", "Heat frames", HEAT_FRAMES)
+    .help("Which frames of the cached heat result the thermal fracture load uses: `stride` (every Nth, with the last) or `indices` (named frames); every frame when empty. Refused on a coupled temperature–displacement step.");
+const CRACK_FACE_CONVECTION_FIELD: Field = flag("crack_face_convection", "Crack-face convection")
+    .help("Apply the step's convection loads on the crack faces in the thermal fracture load (default false).");
 
 #[cfg(feature = "warp3d")]
 pub const WARP3D_CHECK: &[Field] = &[
@@ -3827,7 +3841,19 @@ pub const WARP3D_CHECK: &[Field] = &[
 
 pub const SOLVE_RUN: &[Field] = &[AUTO_CRACK_FRONT];
 pub const SOLVE_HEAT: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
-pub const SOLVE_STATIC: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS, SOLVER_BACKEND, DECK_PATH, CRACK_FRONT_FIELD, AUTO_CRACK_FRONT];
+pub const SOLVE_STATIC: &[Field] = &[
+    STEP,
+    MAX_DOFS,
+    MAX_FACTOR,
+    THREADS,
+    SOLVER_BACKEND,
+    DECK_PATH,
+    CRACK_FRONT_FIELD,
+    AUTO_CRACK_FRONT,
+    HEAT_STEP_FIELD,
+    HEAT_FRAMES_FIELD,
+    CRACK_FACE_CONVECTION_FIELD,
+];
 pub const SOLVE_NONLINEAR: &[Field] = &[
     STEP,
     MAX_DOFS,
@@ -3838,6 +3864,9 @@ pub const SOLVE_NONLINEAR: &[Field] = &[
     DECK_PATH,
     CRACK_FRONT_FIELD,
     AUTO_CRACK_FRONT,
+    HEAT_STEP_FIELD,
+    HEAT_FRAMES_FIELD,
+    CRACK_FACE_CONVECTION_FIELD,
 ];
 pub const SOLVE_FREQUENCY: &[Field] = &[
     STEP,

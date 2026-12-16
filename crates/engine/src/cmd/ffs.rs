@@ -672,6 +672,9 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
     let sigma_ys_curve = match fobj.get("sigma_ys_curve") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) => {
+            if arr.len() > 256 {
+                return Err(EngineError::param("fad/sigma_ys_curve", ProblemKind::TooManyRows { max: 256 }));
+            }
             let mut pts = Vec::with_capacity(arr.len());
             for item in arr {
                 let Some(pair) = item.as_array() else {
@@ -686,7 +689,7 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
             }
             Some(pts)
         }
-        Some(_) => return Err(EngineError::param("fad/sigma_ys_curve", ProblemKind::TooManyRows { max: 256 })),
+        Some(_) => return Err(EngineError::invalid("fad/sigma_ys_curve", "expected an array of [temperature, yield_strength] pairs")),
     };
 
     let mut fad = FadConfig::new(lr_input, toughness);
@@ -1635,9 +1638,10 @@ pub(super) mod tests {
             assert!(header.contains(&format!("k_eff [{k_unit}]")), "{header}");
             assert!(header.contains(&format!("t_11_mean [{}]", display.symbol(Quantity::Pressure))), "{header}");
             let dt_unit = display.symbol(Quantity::TemperatureDifference);
+            let t_unit = display.symbol(Quantity::Temperature);
+            let p_unit = display.symbol(Quantity::Pressure);
             let expected_tail = format!(
-                ",interaction_stress_state,k_ii_mean [{k_unit}],k_iii_mean [{k_unit}],t_33_mean [{}],k_mat_uncapped [{k_unit}],delta_t0 [{dt_unit}],phi_factor,k_r_primary,k_r_secondary",
-                display.symbol(Quantity::Pressure)
+                ",interaction_stress_state,k_ii_mean [{k_unit}],k_iii_mean [{k_unit}],t_33_mean [{p_unit}],k_mat_uncapped [{k_unit}],delta_t0 [{dt_unit}],phi_factor,k_r_primary,k_r_secondary,assessment_temp [{t_unit}],k_mat [{k_unit}],sigma_ys [{p_unit}]",
             );
             assert!(header.ends_with(&expected_tail), "{header}");
             let data_rows: Vec<&str> = lines.collect();
@@ -2066,5 +2070,38 @@ pub(super) mod tests {
         assert_eq!(traj[1]["load_factor"].as_f64().unwrap(), 1.0);
         assert_eq!(traj[1]["increment"], 3);
         assert_eq!(traj[1]["kr_source_used"], "linear_scaled_step1_ki");
+    }
+
+    #[test]
+    fn fad_sigma_ys_curve_rejects_non_array_and_too_many_rows() {
+        use crate::schema::ProblemKind;
+        use serde_json::Value;
+
+        let non_array = json!({
+            "lr_mode": "direct_load_ratio",
+            "l_r_full": 0.5,
+            "toughness_mode": "k_mat",
+            "k_mat": 100.0,
+            "sigma_ys_curve": "not_an_array"
+        });
+        let err = super::parse_fad_config(Some(&non_array)).unwrap_err();
+        assert!(
+            matches!(err, EngineError::Param(ref p) if p.path == "fad/sigma_ys_curve" && matches!(p.kind, ProblemKind::Invalid(_))),
+            "expected Invalid problem for non-array sigma_ys_curve, got {err:?}"
+        );
+
+        let rows: Vec<Value> = (0..257).map(|i| json!([200.0 + i as f64, 400.0e6])).collect();
+        let too_many = json!({
+            "lr_mode": "direct_load_ratio",
+            "l_r_full": 0.5,
+            "toughness_mode": "k_mat",
+            "k_mat": 100.0,
+            "sigma_ys_curve": rows
+        });
+        let err_rows = super::parse_fad_config(Some(&too_many)).unwrap_err();
+        assert!(
+            matches!(err_rows, EngineError::Param(ref p) if p.path == "fad/sigma_ys_curve" && matches!(p.kind, ProblemKind::TooManyRows { max: 256 })),
+            "expected TooManyRows problem for >256 rows, got {err_rows:?}"
+        );
     }
 }

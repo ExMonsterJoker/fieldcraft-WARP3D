@@ -11,13 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use fieldcraft_fem::element::{Formulation, Solid, ThermalStrain};
 use fieldcraft_fem::material::{Elasticity, elasticity};
 use fieldcraft_fem::snapshot::{GaussPointData, GaussPointSnapshot};
+use fieldcraft_io::results::{FrameFractureRecord, StationFractureRecord, StepFractureHistory};
 use fieldcraft_model::{
     BoundaryCondition, Directional, ElementKind, InitialField, Load, Model, Plastic, Procedure, Resolved, SectionKind, Step, Target,
 };
-use fieldcraft_io::results::{FrameFractureRecord, StationFractureRecord, StepFractureHistory};
 use fieldcraft_solver::{
-    HeatResult, Limits, NonlinearOptions, StaticResult, ThermalFieldFrames, solve_nonlinear_chain_with, solve_static,
-    solve_static_batch_rhs, solve_static_with_field,
+    HeatResult, Limits, NonlinearOptions, StaticResult, ThermalFieldFrames, solve_nonlinear_chain_with, solve_static, solve_static_batch_rhs,
+    solve_static_with_field,
 };
 use fracture_engine::{
     AdvanceHint, CrackFrontSpec, CrackFunctionType, DEFAULT_ELASTIC_DOMAIN_RINGS, DEFAULT_EPFM_DOMAIN_RINGS, DomainConfig, DomainIntegralResult,
@@ -96,6 +96,9 @@ fn classify_native_fracture_step(model: &Model, step: &Step) -> std::result::Res
             step.procedure.name()
         ));
     }
+    if !matches!(step.procedure, Procedure::CoupledTemperatureDisplacement {}) && step_has_non_structural_thermal(model, step) {
+        return Err(thermal_unsupported_message("heat-transfer loads or temperature boundary conditions"));
+    }
     let has_init_temp = model.initial_fields().values().any(|f| matches!(f, InitialField::Temperature { .. }));
     if let Procedure::NonlinearStatic(nl) = &step.procedure {
         if chain_has_imperfection(model, &step.name) {
@@ -105,7 +108,8 @@ fn classify_native_fracture_step(model: &Model, step: &Step) -> std::result::Res
             return Err(thermal_unsupported_message("FiniteStrain with thermal loads"));
         }
     }
-    let thermal_active = has_init_temp || chain_has_thermal(model, &step.name) || matches!(step.procedure, Procedure::CoupledTemperatureDisplacement {});
+    let thermal_active =
+        has_init_temp || chain_has_thermal(model, &step.name) || matches!(step.procedure, Procedure::CoupledTemperatureDisplacement {});
     let is_nl = matches!(step.procedure, Procedure::NonlinearStatic(_));
     for section in model.sections().values() {
         if !matches!(section.kind, SectionKind::Solid {}) {
@@ -272,9 +276,7 @@ fn station_mean_temperature(front_nodes: &[u32], temp_lookup: &BTreeMap<u32, f64
     let mut sum = 0.0;
     for &nid in front_nodes {
         let Some(&t) = temp_lookup.get(&nid).filter(|v| v.is_finite()) else {
-            return Err(EngineError::Params(format!(
-                "step `{step_name}`: crack-front node {nid} lacks a finite nodal temperature"
-            )));
+            return Err(EngineError::Params(format!("step `{step_name}`: crack-front node {nid} lacks a finite nodal temperature")));
         };
         sum += t;
     }
@@ -329,10 +331,8 @@ fn check_crack_zone_materials(model: &Model, resolved: &Resolved, halo_elements:
         }
     }
     if mats.len() > 1 {
-        let desc: Vec<String> = mats
-            .into_iter()
-            .map(|(m, secs)| format!("`{m}` (section(s): {})", secs.into_iter().collect::<Vec<_>>().join(", ")))
-            .collect();
+        let desc: Vec<String> =
+            mats.into_iter().map(|(m, secs)| format!("`{m}` (section(s): {})", secs.into_iter().collect::<Vec<_>>().join(", "))).collect();
         return Err(EngineError::Params(format!(
             "bimaterial crack-zone interface is not supported until I_mat is implemented (found materials: {})",
             desc.join("; ")
@@ -367,12 +367,7 @@ fn check_crack_face_convection_warning(
             if nodes.len() >= 3 {
                 let mut key_nodes = nodes.clone();
                 key_nodes.sort_unstable();
-                let key = [
-                    key_nodes[0],
-                    key_nodes[1],
-                    key_nodes[2],
-                    key_nodes.get(3).copied().unwrap_or(u32::MAX),
-                ];
+                let key = [key_nodes[0], key_nodes[1], key_nodes[2], key_nodes.get(3).copied().unwrap_or(u32::MAX)];
                 let entry = face_counts.entry(key).or_insert_with(|| (0, Vec::new(), nodes));
                 entry.0 += 1;
                 if entry.0 == 1 {
@@ -418,9 +413,7 @@ fn check_crack_face_convection_warning(
             let Some(rset) = resolved.sets.get(set_name) else { continue };
             let hits_node = rset.nodes.iter().any(|n| endpoints.contains(n) || crack_front_exterior_nodes.contains(n))
                 || rset.faces.iter().any(|fc| {
-                    model
-                        .face_nodes(*fc)
-                        .is_some_and(|nodes| nodes.iter().any(|n| endpoints.contains(n) || crack_front_exterior_nodes.contains(n)))
+                    model.face_nodes(*fc).is_some_and(|nodes| nodes.iter().any(|n| endpoints.contains(n) || crack_front_exterior_nodes.contains(n)))
                 });
             if hits_node {
                 touches = true;
@@ -493,10 +486,7 @@ fn run_static_fracture(
         let mut frame_fields: Vec<Vec<Option<f64>>> = Vec::with_capacity(frame_indices.len());
         for &fi in &frame_indices {
             let hframe = &heat_res.frames[fi];
-            let field: Vec<Option<f64>> = heat_map
-                .iter()
-                .map(|&hi| if hi == usize::MAX { None } else { hframe.get(hi).copied() })
-                .collect();
+            let field: Vec<Option<f64>> = heat_map.iter().map(|&hi| if hi == usize::MAX { None } else { hframe.get(hi).copied() }).collect();
             let mut f_i = mech_f.clone();
             fieldcraft_solver::system::add_thermal_loads(&mut f_i, &mesh, &field, &initial.temperature)?;
             initial.add_stress_loads(&mut f_i, &mesh)?;
@@ -506,18 +496,9 @@ fn run_static_fracture(
         let rhs_refs: Vec<&[f64]> = rhs_storage.iter().map(Vec::as_slice).collect();
 
         let elem_props = prepared.as_ref().map(|p| collect_halo_element_props(model, resolved, p.domain.halo_elements())).transpose()?;
-        let nodal_initial_stress = if prepared.as_ref().is_some_and(|p| p.has_initial_stress) {
-            model.initial_state()?.1
-        } else {
-            BTreeMap::new()
-        };
-        let init_temp_map: BTreeMap<u32, f64> = mesh
-            .labels
-            .iter()
-            .copied()
-            .zip(initial.temperature.iter().copied())
-            .filter_map(|(l, t)| t.map(|v| (l, v)))
-            .collect();
+        let nodal_initial_stress = if prepared.as_ref().is_some_and(|p| p.has_initial_stress) { model.initial_state()?.1 } else { BTreeMap::new() };
+        let init_temp_map: BTreeMap<u32, f64> =
+            mesh.labels.iter().copied().zip(initial.temperature.iter().copied()).filter_map(|(l, t)| t.map(|v| (l, v))).collect();
 
         let mut frame_records: Vec<FrameFractureRecord> = Vec::with_capacity(frame_indices.len());
         let mut peak_k: Option<usize> = None;
@@ -546,10 +527,8 @@ fn run_static_fracture(
                         mesh.dof(slot, fieldcraft_fem::DofKind::Uy),
                         mesh.dof(slot, fieldcraft_fem::DofKind::Uz),
                     ) {
-                        disp_by_node.insert(
-                            label,
-                            [u.get(dx).copied().unwrap_or(0.0), u.get(dy).copied().unwrap_or(0.0), u.get(dz).copied().unwrap_or(0.0)],
-                        );
+                        disp_by_node
+                            .insert(label, [u.get(dx).copied().unwrap_or(0.0), u.get(dy).copied().unwrap_or(0.0), u.get(dz).copied().unwrap_or(0.0)]);
                     }
                 }
                 let snap = StaticSnapshot {
@@ -573,7 +552,15 @@ fn run_static_fracture(
                         return Err(fieldcraft_solver::Error::Internal("fracture_engine evaluation failed".into()));
                     }
                 };
-                map_step_result(&step_res, prep, spec.function_type, interaction_stress_state, &mut frame_domains, &mut warnings, &mut warned_inapplicable);
+                map_step_result(
+                    &step_res,
+                    prep,
+                    spec.function_type,
+                    interaction_stress_state,
+                    &mut frame_domains,
+                    &mut warnings,
+                    &mut warned_inapplicable,
+                );
                 match frame_max_j(&frame_domains, &step.name) {
                     Ok(Some(j_val)) => {
                         if peak_k.is_none() || j_val > peak_j {
@@ -640,10 +627,8 @@ fn run_static_fracture(
         map_step_result(&step_res, prep, spec.function_type, interaction_stress_state, &mut fracture, &mut warnings, &mut warned_inapplicable);
     }
 
-    let temp_lookup: Option<BTreeMap<u32, f64>> = static_result
-        .temperature
-        .as_ref()
-        .map(|temps| static_result.nodes.iter().copied().zip(temps.iter().copied()).collect());
+    let temp_lookup: Option<BTreeMap<u32, f64>> =
+        static_result.temperature.as_ref().map(|temps| static_result.nodes.iter().copied().zip(temps.iter().copied()).collect());
     let stations = build_station_records(&fracture, temp_lookup.as_ref(), &step.name)?;
     let history = if stations.is_empty() {
         None
@@ -786,7 +771,15 @@ fn run_nonlinear_fracture(
                         return Err(fieldcraft_solver::Error::Internal("fracture_engine evaluation failed".into()));
                     }
                 };
-                map_step_result(&step_res, prep, function_type, interaction_stress_state, &mut frame_domains, &mut warnings, &mut warned_inapplicable);
+                map_step_result(
+                    &step_res,
+                    prep,
+                    function_type,
+                    interaction_stress_state,
+                    &mut frame_domains,
+                    &mut warnings,
+                    &mut warned_inapplicable,
+                );
                 fracture.extend(frame_domains.iter().cloned());
             }
             let stations = match build_station_records(&frame_domains, Some(&temp_by_node), &step.name) {
@@ -1713,10 +1706,14 @@ mod tests {
         let mut model = Model::default();
         model.set_node(1, [0.0, 0.0, 0.0]).unwrap();
         model.set_initial_field("t0", InitialField::Temperature { values: BTreeMap::from([(1, 20.0)]), source: String::new() }).unwrap();
-        model.add_step(Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic::default())), None).unwrap();
+        model
+            .add_step(Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic { nonlinear_geometry: false, ..NonlinearStatic::default() })), None)
+            .unwrap();
+        model.add_step(Step::new("NLFinite", Procedure::NonlinearStatic(NonlinearStatic::default())), None).unwrap();
         model.add_step(Step::new("Static", Procedure::Static {}), None).unwrap();
         assert!(classify_native_fracture_step(&model, model.step("Static").unwrap()).is_ok());
         assert!(classify_native_fracture_step(&model, model.step("NL").unwrap()).is_ok());
+        assert!(classify_native_fracture_step(&model, model.step("NLFinite").unwrap()).is_err());
 
         // Gate 1: FiniteStrain + thermal in continues_from chain is rejected.
         let mut model2 = Model::default();
@@ -2387,5 +2384,146 @@ mod tests {
         let (normal, _) = resolve_crack_normal_and_symmetry(&session.model, &resolved, step_ref, &spec, &ordered.corners).unwrap();
         let detected = detect_crack_face_loads(&session.model, &resolved, step_ref, &ordered.corners, normal);
         assert_eq!(detected, vec!["crack_face".to_string()]);
+    }
+
+    #[test]
+    fn bimaterial_crack_zone_refused_until_imat() {
+        let mut model = Model::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+            (9, [2.0, 0.0, 0.0]),
+            (10, [2.0, 1.0, 0.0]),
+            (11, [2.0, 0.0, 1.0]),
+            (12, [2.0, 1.0, 1.0]),
+        ] {
+            model.set_node(id, xyz).unwrap();
+        }
+        model.set_element(1, fieldcraft_model::ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.set_element(2, fieldcraft_model::ElementKind::Hex8, vec![2, 9, 10, 3, 6, 11, 12, 7]).unwrap();
+        model.add_set("left", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("right", Set { elements: vec![2], ..Set::default() }).unwrap();
+        model.add_set("crack_front", Set { nodes: vec![2, 6], ..Set::default() }).unwrap();
+        model.add_set("fix_nodes", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        model
+            .add_material(
+                "SteelA",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model
+            .add_material(
+                "SteelB",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "sec_a",
+                fieldcraft_model::Section {
+                    set: "left".into(),
+                    material: "SteelA".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "sec_b",
+                fieldcraft_model::Section {
+                    set: "right".into(),
+                    material: "SteelB".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model.add_boundary_condition("fix", BoundaryCondition::Fixed { target: Target::Set("fix_nodes".into()) }).unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.insert("fix".into());
+        model.add_step(step, None).unwrap();
+
+        let crack = CrackFrontSpec {
+            set: "crack_front".into(),
+            normal: Some([0.0, 1.0, 0.0]),
+            symmetric: Some(false),
+            rings: Some(2),
+            ring_start: None,
+            interaction_integral: None,
+            interaction_stress_state: None,
+            function_type: CrackFunctionType::Pointwise,
+            every_step: None,
+            increment_interval: None,
+        };
+        let err = run_native_fracture(&model, "Load", Some(&crack), None, &Limits::default()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("bimaterial crack-zone interface is not supported"), "unexpected error: {msg}");
+        assert!(msg.contains("SteelA") && msg.contains("SteelB"), "expected both materials in error: {msg}");
+    }
+
+    #[test]
+    fn coupled_temperature_displacement_rejects_heat_step() {
+        let mut model = Model::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+        ] {
+            model.set_node(id, xyz).unwrap();
+        }
+        model.set_element(1, fieldcraft_model::ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("crack_front", Set { nodes: vec![1, 2], ..Set::default() }).unwrap();
+        model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    thermal: Some(fieldcraft_model::Thermal {
+                        conductivity: Some(fieldcraft_model::Directional::Isotropic(50.0)),
+                        expansion: Some(fieldcraft_model::Directional::Isotropic(1.2e-5)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "solid",
+                fieldcraft_model::Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model.add_step(Step::new("Coupled", Procedure::CoupledTemperatureDisplacement {}), None).unwrap();
+
+        let opts = NativeThermalOptions { heat_step: Some("Heat".into()), ..Default::default() };
+        let err = run_native_fracture_with_thermal(&model, "Coupled", None, None, None, &opts, &Limits::default()).unwrap_err();
+        assert!(err.to_string().contains("CoupledTemperatureDisplacement computes its own temperature field"), "unexpected error: {err}");
     }
 }
