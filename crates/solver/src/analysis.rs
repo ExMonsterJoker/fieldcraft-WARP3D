@@ -657,15 +657,15 @@ pub fn solve_static_with_field(
     )?;
     crate::system::refuse_contact_in_step(model, step, "linear static")?;
     let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
-    if let Some(ext) = external_field {
-        if ext.len() != mesh.labels.len() {
-            return Err(Error::Invalid(format!(
-                "step `{}`: external temperature field length {} does not match mesh node count {}",
-                step.name,
-                ext.len(),
-                mesh.labels.len()
-            )));
-        }
+    if let Some(ext) = external_field
+        && ext.len() != mesh.labels.len()
+    {
+        return Err(Error::Invalid(format!(
+            "step `{}`: external temperature field length {} does not match mesh node count {}",
+            step.name,
+            ext.len(),
+            mesh.labels.len()
+        )));
     }
     static_on_with_field(&Setup { model, resolved: &resolved, mesh: &mesh, step }, limits, external_field)
 }
@@ -726,13 +726,13 @@ fn ensure_constant_elasticity(model: &Model, step: &Step) -> Result<()> {
     // `TemperatureDependent` currently models thermal/fluid tables (conductivity, specific heat,
     // density, viscosity); guard here if elasticity tables are added in the future.
     for (name, mat) in model.materials() {
-        if let Some(td) = &mat.temperature_dependent {
-            if td.tables().any(|(what, _)| what == "young" || what == "poisson") {
-                return Err(Error::Invalid(format!(
-                    "step `{}`: batch static thermal sweep does not support temperature-dependent elasticity on material `{name}`",
-                    step.name
-                )));
-            }
+        if let Some(td) = &mat.temperature_dependent
+            && td.tables().any(|(what, _)| what == "young" || what == "poisson")
+        {
+            return Err(Error::Invalid(format!(
+                "step `{}`: batch static thermal sweep does not support temperature-dependent elasticity on material `{name}`",
+                step.name
+            )));
         }
     }
     Ok(())
@@ -751,7 +751,7 @@ pub(crate) fn validate_thermal_references(model: &Model, step: &Step, log_ref: b
         }
         if log_ref {
             let formatted = display
-                .map(|d| d.format(Quantity::Temperature, th.reference_temperature))
+                .and_then(|d| Quantity::Temperature.format(th.reference_temperature, d).ok())
                 .unwrap_or_else(|| format!("{:.2} K", th.reference_temperature));
             warnings.push(format!(
                 "material `{name}` thermal reference_temperature = {formatted} ({:.2} K)",

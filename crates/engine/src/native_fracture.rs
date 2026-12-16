@@ -356,7 +356,7 @@ fn check_crack_face_convection_warning(
     }
     let endpoints = [corners[0], corners[corners.len() - 1]];
     // Build exterior solid faces (faces belonging to exactly 1 solid element).
-    let mut face_counts: BTreeMap<[u32; 4], (usize, Vec<u32>)> = BTreeMap::new();
+    let mut face_counts: BTreeMap<[u32; 4], (usize, Vec<u32>, Vec<u32>)> = BTreeMap::new();
     let mut front_elems = BTreeSet::new();
     for (&eid, elem) in model.elements() {
         if elem.nodes.iter().any(|n| endpoints.contains(n)) {
@@ -374,10 +374,10 @@ fn check_crack_face_convection_warning(
                         key_nodes[2],
                         key_nodes.get(3).copied().unwrap_or(u32::MAX),
                     ];
-                    let entry = face_counts.entry(key).or_insert((0, nodes));
+                    let entry = face_counts.entry(key).or_insert_with(|| (0, Vec::new(), nodes));
                     entry.0 += 1;
                     if entry.0 == 1 {
-                        entry.1 = vec![eid];
+                        entry.1.push(eid);
                     }
                 }
             }
@@ -385,15 +385,13 @@ fn check_crack_face_convection_warning(
     }
     let mut exterior_nodes = BTreeSet::new();
     let mut crack_front_exterior_nodes = BTreeSet::new();
-    for (key, (cnt, elems)) in &face_counts {
+    for (cnt, elems, face_nodes) in face_counts.values() {
         if *cnt == 1 {
             let is_front_elem = elems.iter().any(|e| front_elems.contains(e));
-            for &nid in key {
-                if nid != u32::MAX {
-                    exterior_nodes.insert(nid);
-                    if is_front_elem {
-                        crack_front_exterior_nodes.insert(nid);
-                    }
+            for &nid in face_nodes {
+                exterior_nodes.insert(nid);
+                if is_front_elem {
+                    crack_front_exterior_nodes.insert(nid);
                 }
             }
         }
@@ -524,14 +522,12 @@ fn run_static_fracture(
         let mut peak_k: Option<usize> = None;
         let mut peak_j: f64 = f64::NEG_INFINITY;
         let mut peak_domains: Vec<DomainIntegralResult> = Vec::new();
-        let mut step_numbers: Vec<usize> = Vec::with_capacity(frame_indices.len());
 
         let mut cb_err: Option<EngineError> = None;
         solve_static_batch_rhs(model, Some(&step.name), limits, &rhs_refs, |k, u| {
             let fi = frame_indices[k];
             let time_s = heat_res.times.get(fi).copied();
             let step_num = k + 1;
-            step_numbers.push(step_num);
 
             let mut temp_by_node = BTreeMap::new();
             for (n_idx, &label) in mesh.labels.iter().enumerate() {
@@ -607,6 +603,7 @@ fn run_static_fracture(
         let chosen_k = peak_k.unwrap_or_else(|| frame_indices.len().saturating_sub(1));
         let static_result = solve_static_with_field(model, Some(&step.name), limits, Some(&frame_fields[chosen_k]))?;
         let history = Some(StepFractureHistory { step: step.name.clone(), frames: frame_records });
+        let step_numbers = if peak_domains.is_empty() { Vec::new() } else { vec![chosen_k + 1] };
         return Ok(NativeFractureSolution {
             static_result,
             ancestor_results: Vec::new(),
@@ -741,19 +738,35 @@ fn run_nonlinear_fracture(
         let row_refs: Vec<&[f64]> = rows.iter().map(Vec::as_slice).collect();
         let tf = ThermalFieldFrames { times_s: &times_s, nodal_temps_k: &row_refs };
 
-        let elem_props = prepared.as_ref().map(|p| collect_halo_element_props(model, resolved, p.domain.halo_elements())).transpose()?;
-        let nodal_initial_stress = if prepared.as_ref().is_some_and(|p| p.has_initial_stress) {
-            model.initial_state()?.1
-        } else {
-            BTreeMap::new()
-        };
         let mut frame_records: Vec<FrameFractureRecord> = Vec::with_capacity(frame_indices.len());
         let mut cb_err: Option<EngineError> = None;
-        let mesh = fieldcraft_solver::system::Mesh::new(model, resolved, limits.max_dofs)?;
-        let mut on_target_frame = |k: usize, time_s: f64, u: &[f64], temps: &[f64]| -> fieldcraft_solver::Result<()> {
+        let mut on_target_frame = |k: usize, time_s: f64, snap: &dyn GaussPointSnapshot, temps: &[f64]| -> fieldcraft_solver::Result<()> {
             let fi = frame_indices[k];
             let step_num = k + 1;
             step_numbers.push(step_num);
+            if k == 0
+                && let Some(prep) = prepared.as_mut()
+                && prep.has_initial_stress
+                && has_plastic_material
+            {
+                let baseline = match prep.domain.capture_baseline(snap) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        cb_err = Some(fracture_to_engine(e));
+                        return Err(fieldcraft_solver::Error::Internal("fracture_engine baseline capture failed".into()));
+                    }
+                };
+                prep.domain = match prep
+                    .domain
+                    .with_residual(ResidualFormulation::InitialStateJ7J8 { baseline: Some(baseline), omit_j7_j8_front_elems: false })
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        cb_err = Some(fracture_to_engine(e));
+                        return Err(fieldcraft_solver::Error::Internal("fracture_engine residual update failed".into()));
+                    }
+                };
+            }
             let mut temp_by_node = BTreeMap::new();
             for (n_idx, &label) in mesh_labels.iter().enumerate() {
                 if let Some(&t) = temps.get(n_idx) {
@@ -761,33 +774,11 @@ fn run_nonlinear_fracture(
                 }
             }
             let mut frame_domains = Vec::new();
-            if let (Some(spec), Some(prep), Some(props)) = (crack, prepared.as_ref(), elem_props.as_ref()) {
-                let mut disp_by_node = BTreeMap::new();
-                for (slot, &label) in mesh.labels.iter().enumerate() {
-                    if let Ok(dofs) = fieldcraft_solver::system::translations(&mesh, slot) {
-                        disp_by_node.insert(
-                            label,
-                            [
-                                u.get(dofs[0]).copied().unwrap_or(0.0),
-                                u.get(dofs[1]).copied().unwrap_or(0.0),
-                                u.get(dofs[2]).copied().unwrap_or(0.0),
-                            ],
-                        );
-                    }
-                }
-                let snap = StaticSnapshot {
-                    model,
-                    increment: step_num,
-                    load_factor: 1.0,
-                    disp_by_node,
-                    has_thermal_field: true,
-                    temp_by_node: temp_by_node.clone(),
-                    init_temp_by_node: BTreeMap::new(),
-                    elem_props: props,
-                    nodal_initial_stress: &nodal_initial_stress,
-                };
+            if crack.is_some()
+                && let Some(prep) = prepared.as_ref()
+            {
                 let meta = StepMetadata { step_index: k };
-                let step_res = match if interaction_requested { prep.domain.evaluate_all(&snap, meta) } else { prep.domain.evaluate_j(&snap, meta) } {
+                let step_res = match if interaction_requested { prep.domain.evaluate_all(snap, meta) } else { prep.domain.evaluate_j(snap, meta) } {
                     Ok(r) => r,
                     Err(e) => {
                         cb_err = Some(fracture_to_engine(e));

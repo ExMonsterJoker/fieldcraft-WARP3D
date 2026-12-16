@@ -1707,8 +1707,8 @@ pub struct ThermalFieldFrames<'a> {
     pub nodal_temps_k: &'a [&'a [f64]],
 }
 
-/// Callback invoked at each converged target frame boundary `(frame_index, time_s, u, nodal_temps_k)`.
-pub type TargetFrameObserver<'a> = &'a mut dyn FnMut(usize, f64, &[f64], &[f64]) -> Result<()>;
+/// Callback invoked at each converged target frame boundary `(frame_index, time_s, snapshot, nodal_temps_k)`.
+pub type TargetFrameObserver<'a> = &'a mut dyn FnMut(usize, f64, &dyn fieldcraft_fem::snapshot::GaussPointSnapshot, &[f64]) -> Result<()>;
 
 /// Options for [`solve_nonlinear_with`].
 #[derive(Default)]
@@ -2171,9 +2171,9 @@ fn solve_on(
     let prev_temps = prev_state.and_then(|es| es.temperatures.clone());
     let thermal_frames = match options.thermal_frames {
         Some(tf) => {
-            if !scheduled.is_empty() || !follower_loads.is_empty() {
+            if !scheduled.is_empty() || !follower_loads.is_empty() || settings.load_path.is_some() {
                 return Err(Error::Invalid(format!(
-                    "step `{}`: transient ThermalFieldFrames cannot be combined with load_paths or follower loads",
+                    "step `{}`: transient ThermalFieldFrames cannot be combined with load_path, load_paths, or follower loads",
                     step.name
                 )));
             }
@@ -2369,7 +2369,8 @@ fn solve_on(
     } else {
         if let (Some(tf), Some(cb)) = (run.problem.thermal_frames.as_ref(), on_target_frame.as_mut()) {
             let u_init = run.problem.expand_state(&state_start, 0.0);
-            cb(0, tf.frames.times_s[0], &u_init, tf.frames.nodal_temps_k[0])?;
+            let snap = SolverSnapshot { mesh: &mesh, problem: &run.problem, u: &u_init, committed: &run.committed, lambda: 0.0, increment: 0 };
+            cb(0, tf.frames.times_s[0], &snap, tf.frames.nodal_temps_k[0])?;
         }
         let mut next_frame_idx = 1usize;
         let mut state = state_start;
@@ -2453,14 +2454,14 @@ fn solve_on(
                     let u = run.problem.expand_state(&state, lambda);
                     recorder.push(&run, &mut history, lambda, &u, &state.couplings, &c.evaluation, true, &mut warnings)?;
                     run.commit_increment(&state, lambda, &c.evaluation);
+                    let snap = SolverSnapshot { mesh: &mesh, problem: &run.problem, u: &u, committed: &run.committed, lambda, increment: number };
                     if let Some(obs) = observer.as_mut() {
-                        let snap = SolverSnapshot { mesh: &mesh, problem: &run.problem, u: &u, committed: &run.committed, lambda, increment: number };
                         obs(&snap)?;
                     }
                     if let Some(tf) = run.problem.thermal_frames.as_ref() {
                         while next_frame_idx < tf.frames.times_s.len() && (t - tf.taus[next_frame_idx]).abs() <= SAME_TIME {
                             if let Some(cb) = on_target_frame.as_mut() {
-                                cb(next_frame_idx, tf.frames.times_s[next_frame_idx], &u, tf.frames.nodal_temps_k[next_frame_idx])?;
+                                cb(next_frame_idx, tf.frames.times_s[next_frame_idx], &snap, tf.frames.nodal_temps_k[next_frame_idx])?;
                             }
                             next_frame_idx += 1;
                         }
@@ -3125,7 +3126,8 @@ mod tests {
     use super::*;
     use crate::analysis::reduction;
     use fieldcraft_model::{
-        Coupling, CouplingKind, Distribution, Dofs, Elastic, ElementKind, Formulation, Material, ReferencePoint, Section, Set, Target,
+        Coupling, CouplingKind, Directional, Distribution, Dofs, Elastic, ElementKind, Formulation, Material, ReferencePoint, Section, Set, Target,
+        Thermal,
     };
 
     fn coupled_cantilever_model(max_iterations: u32, force: [f64; 3], moment: [f64; 3]) -> Model {
@@ -3568,7 +3570,7 @@ mod tests {
         let f2 = [400.0; 8];
         let rows: [&[f64]; 3] = [&f0, &f1, &f2];
         let mut seen = Vec::new();
-        let mut cb = |k: usize, t_s: f64, _u: &[f64], temps: &[f64]| {
+        let mut cb = |k: usize, t_s: f64, _snap: &dyn fieldcraft_fem::snapshot::GaussPointSnapshot, temps: &[f64]| {
             seen.push((k, t_s, temps[0]));
             Ok(())
         };

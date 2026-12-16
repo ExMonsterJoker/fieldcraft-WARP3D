@@ -876,15 +876,19 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let _ = deck_path;
     if crack_front.is_some() {
-        let step_name = s
-            .model
-            .select_step(
-                step.as_deref(),
-                |p| matches!(p, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {}),
-                "static or coupled temperature–displacement",
-            )?
-            .name
-            .clone();
+        let step_def = s.model.select_step(
+            step.as_deref(),
+            |p| matches!(p, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {}),
+            "static or coupled temperature–displacement",
+        )?;
+        let step_name = step_def.name.clone();
+        if matches!(step_def.procedure, Procedure::CoupledTemperatureDisplacement {})
+            && (thermal_opts.heat_step.is_some() || thermal_opts.frame_stride.is_some() || thermal_opts.frame_indices.is_some())
+        {
+            return Err(EngineError::Params(
+                "CoupledTemperatureDisplacement computes its own temperature field; omit `heat_step`/`heat_frames` or switch to `Static`/`NonlinearStatic`".into(),
+            ));
+        }
         let cached_heat = resolve_cached_heat(s, &thermal_opts)?;
         let mut sol = with_threads(thread_count, || {
             crate::native_fracture::run_native_fracture_with_thermal(

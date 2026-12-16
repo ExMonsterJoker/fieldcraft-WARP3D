@@ -557,10 +557,14 @@ fn build_series_from_history(
     let mut increments = Vec::with_capacity(fh.frames.len());
     for (idx, frame) in fh.frames.iter().enumerate() {
         let doms: Vec<DomainIntegralResult> = frame.stations.iter().map(|s| s.domain.clone()).collect();
-        let mut grouped = group_domains_by_step(model, &doms);
+        let grouped = group_domains_by_step(model, &doms);
         let mut stations = grouped.into_values().next().unwrap_or_default();
-        for (st, rec) in stations.iter_mut().zip(&frame.stations) {
-            st.temperature_k = rec.temperature_k;
+        let temp_by_domain: BTreeMap<&str, Option<f64>> =
+            frame.stations.iter().map(|rec| (rec.domain.domain_id.as_str(), rec.temperature_k)).collect();
+        for st in &mut stations {
+            if let Some(&t) = temp_by_domain.get(st.domain_id.as_str()) {
+                st.temperature_k = t;
+            }
         }
         let inc_num = idx + 1;
         increments.push(IncrementSample {

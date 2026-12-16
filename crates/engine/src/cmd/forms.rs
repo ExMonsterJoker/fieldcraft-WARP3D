@@ -4465,6 +4465,8 @@ const FAD_CONFIG: &[Field] = &[
         ],
     )
     .help("Optional manual secondary/residual driving-force override with Sec. 9.4.3 Φ(L_r, L_r^SR)."),
+    table("sigma_ys_curve", "Yield strength curve σ_ys(T)", D::YieldCurve, &["temperature", "yield strength"], 256)
+        .help("Optional monotonic [temperature, yield strength] curve for temperature-dependent σ_ys(T)."),
 ];
 pub const RESULTS_FFS: &[Field] = &[
     reference("step", "Step", C::SolvedStep)

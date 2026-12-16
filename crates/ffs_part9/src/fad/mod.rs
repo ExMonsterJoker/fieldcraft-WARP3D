@@ -1310,6 +1310,9 @@ pub(crate) fn evaluate_fad(
                     phi_factor: None,
                     k_r_primary: None,
                     k_r_secondary: None,
+                    assessment_temp_k: fad.toughness.assessment_temp_k(),
+                    k_mat: Some(k_mat),
+                    sigma_ys: Some(sigma_ys),
                 });
             }
 
@@ -1529,6 +1532,14 @@ pub(crate) fn evaluate_fad(
                 "assessment temperature is outside ASTM E1921 Master Curve window (T - T_0 outside [-50 K, +50 K])",
             );
         }
+        if !sigma_ys_exceeds_uts_warned && flags_accum.sigma_ys_exceeds_uts {
+            push_diag(
+                diags,
+                DiagnosticSeverity::Warning,
+                "ffs.sigma_ys_exceeds_uts",
+                "cold-shock sigma_ys(T) exceeds sigma_uts; clamping sigma_flow = max(sigma_ys(T), (sigma_ys(T) + sigma_uts)/2) so L_r_max >= 1.0",
+            );
+        }
         if let Some(active_t) = active_resolved_toughness {
             return finish_fad_summary(
                 fad,
@@ -1688,6 +1699,7 @@ pub(crate) struct FrontDiagFlags {
     pub outside_e1921_window: bool,
     pub below_73k: bool,
     pub phi0_lr_sr_fallback: bool,
+    pub sigma_ys_exceeds_uts: bool,
     pub annex9i_governing_t11_profile_idx: Option<usize>,
     pub annex9i_governing_t11_val: f64,
 }
@@ -1700,6 +1712,7 @@ impl FrontDiagFlags {
         self.outside_e1921_window |= other.outside_e1921_window;
         self.below_73k |= other.below_73k;
         self.phi0_lr_sr_fallback |= other.phi0_lr_sr_fallback;
+        self.sigma_ys_exceeds_uts |= other.sigma_ys_exceeds_uts;
         if self.annex9i_governing_t11_profile_idx.is_none() && other.annex9i_governing_t11_profile_idx.is_some() {
             self.annex9i_governing_t11_profile_idx = other.annex9i_governing_t11_profile_idx;
             self.annex9i_governing_t11_val = other.annex9i_governing_t11_val;
@@ -1862,6 +1875,31 @@ fn evaluate_station_or_front_point(
     }
 }
 
+fn resolve_local_lr_max(ctx: &FrontEvalContext<'_>, local_ys: f64, flags: &mut FrontDiagFlags) -> f64 {
+    let fad = ctx.fad;
+    let local_lr_max = match (fad.l_r_max, fad.sigma_uts) {
+        (Some(lrm), _) => lrm,
+        (None, Some(uts)) => {
+            if local_ys > uts {
+                flags.sigma_ys_exceeds_uts = true;
+            }
+            let sigma_flow = local_ys.max(0.5 * (local_ys + uts));
+            sigma_flow / local_ys
+        }
+        (None, None) => 1.0,
+    };
+    match ctx.opt2_eval {
+        Some(Option2Evaluator::Bilinear { yield_stress, hardening_modulus, .. }) if *hardening_modulus == 0.0 => {
+            local_lr_max.min(*yield_stress / local_ys)
+        }
+        Some(Option2Evaluator::Table { points, .. }) => {
+            let last_stress = points.last().map_or(local_ys, |p| p.1);
+            local_lr_max.min(last_stress / local_ys)
+        }
+        _ => local_lr_max,
+    }
+}
+
 /// Slice-based, allocation-free front-state evaluator shared by `evaluate()` and `mat::evaluate_mat()`.
 /// When `out_points` is `Some`, populates `FadPoint` entries for reporting; when `None`, performs zero heap allocations.
 pub(crate) fn evaluate_front_state(
@@ -1932,14 +1970,7 @@ pub(crate) fn evaluate_front_state(
             (Some(t), Some(_)) => crate::mat::eval_sigma_ys_curve(ctx.sigma_ys_curve, Some(ctx.sigma_ys), t)?,
             _ => ctx.sigma_ys,
         };
-        let local_lr_max = match (fad.l_r_max, fad.sigma_uts) {
-            (Some(lrm), _) => lrm,
-            (None, Some(uts)) => {
-                let sigma_flow = local_ys.max(0.5 * (local_ys + uts));
-                sigma_flow / local_ys
-            }
-            (None, None) => ctx.effective_lr_max,
-        };
+        let local_lr_max = resolve_local_lr_max(ctx, local_ys, &mut flags);
         let local_lr_raw = match &fad.lr_input {
             LrInput::ReferenceStress { sigma_ref_full } => ctx.load_factor.abs() * (*sigma_ref_full) / local_ys,
             _ => ctx.l_r_raw,
@@ -2107,14 +2138,7 @@ pub(crate) fn evaluate_front_state(
             (Some(t), Some(_)) => crate::mat::eval_sigma_ys_curve(ctx.sigma_ys_curve, Some(ctx.sigma_ys), t)?,
             _ => ctx.sigma_ys,
         };
-        let local_lr_max = match (fad.l_r_max, fad.sigma_uts) {
-            (Some(lrm), _) => lrm,
-            (None, Some(uts)) => {
-                let sigma_flow = local_ys.max(0.5 * (local_ys + uts));
-                sigma_flow / local_ys
-            }
-            (None, None) => ctx.effective_lr_max,
-        };
+        let local_lr_max = resolve_local_lr_max(ctx, local_ys, &mut flags);
         let local_lr_raw = match &fad.lr_input {
             LrInput::ReferenceStress { sigma_ref_full } => ctx.load_factor.abs() * (*sigma_ref_full) / local_ys,
             _ => ctx.l_r_raw,
@@ -2301,6 +2325,7 @@ mod tests {
             s_length: None,
             rings: vec![RingSample { ring: 1, j: j_val, k_i, k_ii: None, k_iii: None, t_11: None, t_33: None }],
             interaction_stress_state: None,
+            temperature_k: None,
         };
         let series = DrivingForceSeries {
             step_name: "Step1".to_string(),
@@ -2309,6 +2334,7 @@ mod tests {
             increments: vec![IncrementSample {
                 increment: 1,
                 frame_index: None,
+                time_s: None,
                 converged_increment: 1,
                 load_factor: 1.0,
                 stations: vec![station],
@@ -2329,6 +2355,7 @@ mod tests {
             sigma_uts: Some(550.0e6),
             has_plasticity: false,
             model_curve: None,
+            sigma_ys_curve: None,
             material_names: vec!["Steel".to_string()],
         };
         let mut fad = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.5 }, ToughnessInput::KMat { value: 50.0e6 });
@@ -2359,6 +2386,8 @@ mod tests {
             t_11_mean: None,
             t_33_mean: None,
             interaction_stress_state: None,
+            temperature_k: None,
+            time_s: None,
             rings: Vec::new(),
         };
         (series, material, fad, vec![profile])
