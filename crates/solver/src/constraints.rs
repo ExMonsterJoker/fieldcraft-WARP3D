@@ -1697,14 +1697,36 @@ impl Reduction {
 
     /// The reduced right-hand side T_fᵀ (f − K T_p u_p); `k` is over the mesh's degrees of freedom.
     pub fn rhs(&self, f: &[f64], k: &Csr) -> Vec<f64> {
-        let mut ku = Vec::new();
-        if self.prescribed_motion.iter().any(|v| *v != 0.0) {
-            ku = vec![0.0; k.n];
+        let ku = self.prescribed_ku(k);
+        self.rhs_with_ku(f, &ku)
+    }
+
+    /// Whether any constraint row introduced a nonzero inhomogeneous constant offset (`constant_motion`).
+    pub fn has_constant_motion(&self) -> bool {
+        self.constant_motion.iter().any(|&v| v != 0.0)
+    }
+
+    /// The prescribed values last set on this reduction, per degree of freedom (`0.0` where free).
+    pub fn prescribed_values(&self) -> &[f64] {
+        &self.prescribed_values
+    }
+
+    /// Precompute `K * prescribed_motion` once per prescribed-displacement partition (empty if all zeros).
+    pub fn prescribed_ku(&self, k: &Csr) -> Vec<f64> {
+        if self.prescribed_motion.iter().any(|&v| v != 0.0) {
+            let mut ku = vec![0.0; k.n];
             k.mul(self.prescribed_motion.get(..k.n).unwrap_or_default(), &mut ku);
+            ku
+        } else {
+            Vec::new()
         }
+    }
+
+    /// The reduced right-hand side `T_fᵀ (f − ku_p)` using a precomputed `ku_p = K T_p u_p`.
+    pub fn rhs_with_ku(&self, f: &[f64], ku_p: &[f64]) -> Vec<f64> {
         let mut rhs = vec![0.0; self.neq()];
         for (dof, fv) in f.iter().enumerate() {
-            let g = fv - ku.get(dof).copied().unwrap_or(0.0);
+            let g = fv - ku_p.get(dof).copied().unwrap_or(0.0);
             for (e, c) in self.free.row(dof) {
                 if let Some(r) = rhs.get_mut(e) {
                     *r += c * g;

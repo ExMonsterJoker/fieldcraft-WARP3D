@@ -122,6 +122,34 @@ pub struct SecondaryOverride {
     pub plane_strain: bool,
 }
 
+/// Configuration for automatic primary/secondary $\Phi(L_r^P, L_r^{SR})$ evaluation on split
+/// fracture profiles (`StationProfile::split`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SecondaryPhiConfig {
+    #[serde(default, rename = "flaw_size", skip_serializing_if = "Option::is_none")]
+    pub flaw_size_m: Option<f64>,
+    #[serde(default = "default_true")]
+    pub plane_strain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_ref_sr: Option<f64>,
+}
+
+impl Default for SecondaryPhiConfig {
+    fn default() -> Self {
+        Self { flaw_size_m: None, plane_strain: true, sigma_ref_sr: None }
+    }
+}
+
+/// Provenance of secondary/residual inputs used during FAD evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondarySource {
+    ManualOverride,
+    AutoSplit,
+    #[default]
+    None,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MethodAPsf {
     pub psf_p: f64,
@@ -182,6 +210,8 @@ pub struct FadConfig {
     pub method_a_psf: Option<MethodAPsf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_override: Option<SecondaryOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_phi: Option<SecondaryPhiConfig>,
     #[serde(default)]
     pub temp_source: TempSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +240,7 @@ impl FadConfig {
             constraint: None,
             method_a_psf: None,
             secondary_override: None,
+            secondary_phi: None,
             temp_source: TempSource::Scalar,
             sigma_ys_curve: None,
         }
@@ -308,6 +339,18 @@ impl FadConfig {
                 return Err(FfsError::param("fad/secondary_override", "`secondary_override` is not supported with Option 3 FAD"));
             }
         }
+        if let Some(phi_cfg) = self.secondary_phi {
+            if let Some(a) = phi_cfg.flaw_size_m
+                && (!a.is_finite() || a <= 0.0)
+            {
+                return Err(FfsError::param("fad/secondary_phi/flaw_size", "`flaw_size` must be a positive finite length"));
+            }
+            if let Some(s) = phi_cfg.sigma_ref_sr
+                && (!s.is_finite() || s <= 0.0)
+            {
+                return Err(FfsError::param("fad/secondary_phi/sigma_ref_sr", "`sigma_ref_sr` must be a positive finite stress"));
+            }
+        }
         if self.option == FadOption::Option3 {
             if !matches!(self.kr_source, KrSource::Auto | KrSource::ElasticJe) {
                 return Err(FfsError::param(
@@ -401,6 +444,8 @@ pub struct FadSummary {
     pub trajectory: Vec<FadPoint>,
     pub active_stations: Vec<FadPoint>,
     pub active_verdict: Option<FadPoint>,
+    #[serde(default)]
+    pub secondary_source: SecondarySource,
 }
 
 /// Compute radial Reserve Factor (`RF`), safety margin (`RF - 1`), acceptability, limiting mode,
@@ -621,6 +666,7 @@ fn resolve_paired_elastic_je(
         completed_steps: Some(1),
         reaction_truncated: false,
         reaction_bc_has_mpc: false,
+        has_unsplit_secondary: false,
     };
     let (e_profiles, _, _, _) = build_station_profiles(&single_series, material, ring_exclusion, elastic_override);
     let mut e_by_dom: BTreeMap<String, &StationProfile> = BTreeMap::new();
@@ -923,6 +969,9 @@ pub(crate) fn evaluate_fad(
             if !limit_load.is_finite() || *limit_load <= 0.0 {
                 return Err(FfsError::param("fad/limit_load", "`limit_load` must be a positive finite number"));
             }
+            if series.has_unsplit_secondary {
+                return Err(FfsError::param("fad/lr_mode", reaction_ratio_unsplit_error(series.is_nonlinear)));
+            }
             if series.reaction_bc_has_mpc {
                 push_diag(
                     diags,
@@ -964,6 +1013,17 @@ pub(crate) fn evaluate_fad(
         && monotonic_positive_lambdas
         && !step1_k_by_domain.is_empty();
 
+    if series.is_nonlinear
+        && fad.option != FadOption::Option3
+        && fad.secondary_override.is_none()
+        && (series.has_unsplit_secondary || prepared_stations.iter().any(|st| st.split.is_some()))
+    {
+        return Err(FfsError::param(
+            "fad/option",
+            "nonlinear steps with thermal or residual secondary loading require `option: \"option3\"` (Level 3 Method C) unless `secondary_override` is supplied",
+        ));
+    }
+
     if fad.option == FadOption::Option3 {
         if !matches!(fad.kr_source, KrSource::Auto | KrSource::ElasticJe) {
             return Err(FfsError::param(
@@ -989,7 +1049,9 @@ pub(crate) fn evaluate_fad(
             KrSource::Auto => {
                 if elastic_pairing.is_some() {
                     KrSource::ElasticJe
-                } else if !material.has_plasticity {
+                } else if !material.has_plasticity
+                    || (fad.secondary_override.is_none() && !prepared_stations.is_empty() && prepared_stations.iter().all(|s| s.split.is_some()))
+                {
                     KrSource::ElasticKi
                 } else if can_linear_scale_step1 {
                     KrSource::LinearScaledStep1Ki
@@ -1478,67 +1540,19 @@ pub(crate) fn evaluate_fad(
             }
         }
 
-        if flags_accum.negative_k_sr_clamped {
-            push_diag(
-                diags,
-                DiagnosticSeverity::Info,
-                "ffs.secondary.negative_k_clamped",
-                "negative secondary stress intensity K_I^SR < 0 clamped to 0.0 per API 579-1 Para. 9.4.3.2 Step 9 (Phi = 1.0)",
-            );
+        let secondary_source = if fad.secondary_override.is_some() {
+            SecondarySource::ManualOverride
+        } else if flags_accum.used_auto_split {
+            SecondarySource::AutoSplit
+        } else {
+            SecondarySource::None
+        };
+        if sigma_ys_exceeds_uts_warned {
+            flags_accum.sigma_ys_exceeds_uts = false;
         }
-        if flags_accum.nonzero_shear {
-            push_diag(
-                diags,
-                DiagnosticSeverity::Info,
-                "ffs.mixed_mode.nonzero_shear",
-                "nonzero Mode-II/Mode-III shear stress intensity included in coplanar mixed-mode K_eff",
-            );
-        }
-        if flags_accum.ignored_t11_sr {
-            push_diag(
-                diags,
-                DiagnosticSeverity::Info,
-                "ffs.annex9h.t11_sr_ignored_partitioned",
-                "`secondary_override.t_11_sr` ignored under `partitioned` mode (FEA total `t_11_mean` used directly)",
-            );
-        }
-        if let Some(idx) = flags_accum.annex9i_governing_t11_profile_idx
-            && let Some(prof) = all_profiles.get(idx)
-        {
-            push_diag(
-                diags,
-                DiagnosticSeverity::Info,
-                "ffs.annex9h.annex9i_governing_t11",
-                format!(
-                    "Annex 9I + Annex 9H selected conservative governing T-stress from `{}` (t_11_mean = {:.4e} Pa)",
-                    prof.domain_id, flags_accum.annex9i_governing_t11_val
-                ),
-            );
-        }
-        if flags_accum.below_73k {
-            push_diag(
-                diags,
-                DiagnosticSeverity::Warning,
-                "ffs.temperature.below_73k",
-                "temperature below 73.15 K (-200 °C) is outside standard ferritic correlation range",
-            );
-        }
-        if flags_accum.outside_e1921_window {
-            push_diag(
-                diags,
-                DiagnosticSeverity::Warning,
-                "ffs.master_curve.outside_e1921_window",
-                "assessment temperature is outside ASTM E1921 Master Curve window (T - T_0 outside [-50 K, +50 K])",
-            );
-        }
-        if !sigma_ys_exceeds_uts_warned && flags_accum.sigma_ys_exceeds_uts {
-            push_diag(
-                diags,
-                DiagnosticSeverity::Warning,
-                "ffs.sigma_ys_exceeds_uts",
-                "cold-shock sigma_ys(T) exceeds sigma_uts; clamping sigma_flow = max(sigma_ys(T), (sigma_ys(T) + sigma_uts)/2) so L_r_max >= 1.0",
-            );
-        }
+        // `ffs.secondary.phi0_lr_sr_fallback` is already emitted upfront in `evaluate_fad`.
+        flags_accum.phi0_lr_sr_fallback = false;
+        emit_front_flags(flags_accum, all_profiles, diags);
         if let Some(active_t) = active_resolved_toughness {
             return finish_fad_summary(
                 fad,
@@ -1559,11 +1573,13 @@ pub(crate) fn evaluate_fad(
                 active_stations,
                 &nonpositive_k_ids,
                 nonpositive_k_extra,
+                secondary_source,
                 diags,
             );
         }
     }
 
+    let secondary_source = if fad.secondary_override.is_some() { SecondarySource::ManualOverride } else { SecondarySource::None };
     finish_fad_summary(
         fad,
         series,
@@ -1583,6 +1599,7 @@ pub(crate) fn evaluate_fad(
         active_stations,
         &nonpositive_k_ids,
         nonpositive_k_extra,
+        secondary_source,
         diags,
     )
 }
@@ -1607,6 +1624,7 @@ fn finish_fad_summary(
     active_stations: Vec<FadPoint>,
     nonpositive_k_ids: &[String],
     nonpositive_k_extra: usize,
+    secondary_source: SecondarySource,
     diags: &mut Vec<FfsDiagnostic>,
 ) -> Result<FadSummary, FfsError> {
     if !nonpositive_k_ids.is_empty() {
@@ -1687,12 +1705,104 @@ fn finish_fad_summary(
         trajectory,
         active_stations,
         active_verdict,
+        secondary_source,
     })
+}
+
+pub(crate) fn emit_front_flags(flags: FrontDiagFlags, all_profiles: &[StationProfile], diags: &mut Vec<FfsDiagnostic>) {
+    if flags.negative_k_sr_clamped {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Info,
+            "ffs.secondary.negative_k_clamped",
+            "negative secondary stress intensity K_I^SR < 0 clamped to 0.0 per API 579-1 Para. 9.4.3.2 Step 9 (Phi = 1.0)",
+        );
+    }
+    if flags.split_phi_clamped_nonpositive {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Info,
+            "ffs.secondary_phi.clamped_nonpositive",
+            "non-positive secondary stress intensity K_I^SR <= 0 clamped Phi = 1.0 per API 579-1 Para. 9.4.3.2 Step 9",
+        );
+    }
+    if flags.split_phi0_sigma_ref_surrogate {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Info,
+            "ffs.secondary_phi.sigma_ref_surrogate",
+            "secondary_phi.flaw_size omitted; using 1/f_Opt1(L_r^SR) surrogate from sigma_ref_sr for Phi_0 instead of Eq. (9.12)-(9.14)",
+        );
+    }
+    if flags.nonzero_shear {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Info,
+            "ffs.mixed_mode.nonzero_shear",
+            "nonzero Mode-II/Mode-III shear stress intensity included in coplanar mixed-mode K_eff",
+        );
+    }
+    if flags.ignored_t11_sr {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Info,
+            "ffs.annex9h.t11_sr_ignored_partitioned",
+            "`secondary_override.t_11_sr` ignored under `partitioned` mode (FEA total `t_11_mean` used directly)",
+        );
+    }
+    if let Some(idx) = flags.annex9i_governing_t11_profile_idx
+        && let Some(prof) = all_profiles.get(idx)
+    {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Info,
+            "ffs.annex9h.annex9i_governing_t11",
+            format!(
+                "Annex 9I + Annex 9H selected conservative governing T-stress from `{}` (t_11_mean = {:.4e} Pa)",
+                prof.domain_id, flags.annex9i_governing_t11_val
+            ),
+        );
+    }
+    if flags.below_73k {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.temperature.below_73k",
+            "temperature below 73.15 K (-200 °C) is outside standard ferritic correlation range",
+        );
+    }
+    if flags.outside_e1921_window {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.master_curve.outside_e1921_window",
+            "assessment temperature is outside ASTM E1921 Master Curve window (T - T_0 outside [-50 K, +50 K])",
+        );
+    }
+    if flags.phi0_lr_sr_fallback {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Info,
+            "ffs.secondary.phi0_lr_sr_fallback",
+            "secondary_override.flaw_size omitted; using 1/f_Opt1(L_r^SR) surrogate for Phi_0 instead of Eq. (9.12)-(9.14)",
+        );
+    }
+    if flags.sigma_ys_exceeds_uts {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.sigma_ys_exceeds_uts",
+            "cold-shock sigma_ys(T) exceeds sigma_uts; clamping sigma_flow = max(sigma_ys(T), (sigma_ys(T) + sigma_uts)/2) so L_r_max >= 1.0",
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FrontDiagFlags {
     pub negative_k_sr_clamped: bool,
+    pub split_phi_clamped_nonpositive: bool,
+    pub split_phi0_sigma_ref_surrogate: bool,
+    pub used_auto_split: bool,
     pub nonzero_shear: bool,
     pub ignored_t11_sr: bool,
     pub outside_e1921_window: bool,
@@ -1706,6 +1816,9 @@ pub(crate) struct FrontDiagFlags {
 impl FrontDiagFlags {
     pub fn merge(&mut self, other: Self) {
         self.negative_k_sr_clamped |= other.negative_k_sr_clamped;
+        self.split_phi_clamped_nonpositive |= other.split_phi_clamped_nonpositive;
+        self.split_phi0_sigma_ref_surrogate |= other.split_phi0_sigma_ref_surrogate;
+        self.used_auto_split |= other.used_auto_split;
         self.nonzero_shear |= other.nonzero_shear;
         self.ignored_t11_sr |= other.ignored_t11_sr;
         self.outside_e1921_window |= other.outside_e1921_window;
@@ -1794,14 +1907,22 @@ pub(crate) fn raw_k_for_station(st: &PreparedStation, st_idx: usize, ctx: &Front
     }
 }
 
+struct SplitPointInput {
+    k_i_sr: f64,
+    /// `(t_11_p, t_11_sr_clamped, delta_t0_min_k, local_toughness)` when Annex 9H is active.
+    annex9h: Option<(f64, f64, Option<f64>, ToughnessInput)>,
+}
+
+#[allow(clippy::type_complexity)]
 fn evaluate_station_or_front_point(
     k_i_p: f64,
     k_ii_p: f64,
     k_iii_p: f64,
     resolved: ResolvedToughness,
+    split_input: Option<SplitPointInput>,
     ctx: &FrontEvalContext<'_>,
     flags: &mut FrontDiagFlags,
-) -> (f64, f64, f64, f64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>, bool, LimitingMode, Option<[f64; 2]>) {
+) -> Result<(f64, f64, f64, f64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>, bool, LimitingMode, Option<[f64; 2]>), FfsError> {
     let fad = ctx.fad;
     let psf_p = fad.method_a_psf.map_or(1.0, |p| p.psf_p);
     let psf_sr = fad.method_a_psf.map_or(1.0, |p| p.psf_sr);
@@ -1863,14 +1984,76 @@ fn evaluate_station_or_front_point(
         } else {
             reserve_factor(l_r_eff_1, k_r_1, ctx.effective_lr_max, kr_allow_fn)
         };
-        (l_r_eff_1, k_r_1, k_r_allow_1, k_eff_1, Some(phi_1), Some(k_r_primary_unit), Some(k_r_secondary_1), rf, sm, acc, mode, inter)
+        Ok((l_r_eff_1, k_r_1, k_r_allow_1, k_eff_1, Some(phi_1), Some(k_r_primary_unit), Some(k_r_secondary_1), rf, sm, acc, mode, inter))
+    } else if let Some(sp) = split_input {
+        flags.used_auto_split = true;
+        if !sp.k_i_sr.is_finite() {
+            return Err(FfsError::param("fad/secondary_phi", "non-finite secondary stress intensity K_I^SR"));
+        }
+        let l_r_eff_1 = psf_p * ctx.l_r_raw;
+        let (k_i_sr_eff, l_r_sr_base, flaw_size_m, plane_strain, phi_1) = if sp.k_i_sr <= 0.0 {
+            flags.split_phi_clamped_nonpositive = true;
+            (0.0, 0.0, None, true, 1.0)
+        } else {
+            let Some(phi_cfg) = fad.secondary_phi else {
+                return Err(FfsError::param(
+                    "fad/secondary_phi",
+                    "positive secondary K_I^SR > 0 requires `fad.secondary_phi` with either `flaw_size` or `sigma_ref_sr`",
+                ));
+            };
+            let (l_r_sr_base, flaw_size_m) = if phi_cfg.flaw_size_m.is_some() {
+                (0.0, phi_cfg.flaw_size_m)
+            } else if let Some(sigma_ref_sr) = phi_cfg.sigma_ref_sr {
+                flags.split_phi0_sigma_ref_surrogate = true;
+                (sigma_ref_sr / ctx.sigma_ys, None)
+            } else {
+                return Err(FfsError::param(
+                    "fad/secondary_phi",
+                    "positive secondary K_I^SR > 0 requires either `flaw_size` or `sigma_ref_sr` in `fad.secondary_phi`",
+                ));
+            };
+            let phi_1 =
+                sec_9_4_3_phi(l_r_eff_1, psf_sr * l_r_sr_base, psf_p * k_i_p, psf_sr * sp.k_i_sr, ctx.sigma_ys, flaw_size_m, phi_cfg.plane_strain);
+            (sp.k_i_sr, l_r_sr_base, flaw_size_m, phi_cfg.plane_strain, phi_1)
+        };
+        let k_eff_1 = psf_p * k_i_p + phi_1 * psf_sr * k_i_sr_eff;
+        let k_r_1 = k_eff_1 / k_mat_eff;
+        let k_r_allow_1 = kr_allow_fn(l_r_eff_1);
+        let k_r_primary_unit = (psf_p * k_i_p) / k_mat_eff;
+        let k_r_secondary_1 = (phi_1 * psf_sr * k_i_sr_eff) / k_mat_eff;
+
+        let (rf, sm, acc, mode, inter) = if k_i_sr_eff > 0.0 || sp.annex9h.is_some() {
+            let k_mat_eff_at = |lam: f64| -> f64 {
+                if let Some((t11_p, t11_sr_clamped, delta_t0_min_k, local_toughness)) = sp.annex9h {
+                    let dt0 = annex_9h_delta_t0(lam * t11_p + t11_sr_clamped, delta_t0_min_k);
+                    resolve_toughness_full(local_toughness, fad.upper_shelf_cap, Some(dt0), ctx.young, ctx.poisson, ctx.sigma_ys)
+                        .map_or(f64::NAN, |r| r.k_mat / psf_k)
+                } else {
+                    k_mat_eff
+                }
+            };
+            first_crossing_reserve_factor(ctx.effective_lr_max, l_r_eff_1, k_r_primary_unit, |lam| {
+                let lr_lam = lam * l_r_eff_1;
+                let k_sr_lam = psf_sr * k_i_sr_eff;
+                let phi_lam = if k_i_sr_eff > 0.0 {
+                    sec_9_4_3_phi(lr_lam, psf_sr * l_r_sr_base, lam * psf_p * k_i_p, k_sr_lam, ctx.sigma_ys, flaw_size_m, plane_strain)
+                } else {
+                    1.0
+                };
+                let k_eff_lam = lam * psf_p * k_i_p + phi_lam * k_sr_lam;
+                (lr_lam, k_eff_lam / k_mat_eff_at(lam), kr_allow_fn(lr_lam))
+            })
+        } else {
+            reserve_factor(l_r_eff_1, k_r_1, ctx.effective_lr_max, kr_allow_fn)
+        };
+        Ok((l_r_eff_1, k_r_1, k_r_allow_1, k_eff_1, Some(phi_1), Some(k_r_primary_unit), Some(k_r_secondary_1), rf, sm, acc, mode, inter))
     } else {
         let l_r_eff = psf_p * ctx.l_r_raw;
         let k_eff_1 = combine_k(psf_p * k_i_p, 1.0);
         let k_r_1 = k_eff_1 / k_mat_eff;
         let k_r_allow_1 = kr_allow_fn(l_r_eff);
         let (rf, sm, acc, mode, inter) = reserve_factor(l_r_eff, k_r_1, ctx.effective_lr_max, kr_allow_fn);
-        (l_r_eff, k_r_1, k_r_allow_1, k_eff_1, None, None, None, rf, sm, acc, mode, inter)
+        Ok((l_r_eff, k_r_1, k_r_allow_1, k_eff_1, None, None, None, rf, sm, acc, mode, inter))
     }
 }
 
@@ -1899,6 +2082,14 @@ fn resolve_local_lr_max(ctx: &FrontEvalContext<'_>, local_ys: f64, flags: &mut F
     }
 }
 
+pub(crate) fn reaction_ratio_unsplit_error(is_nonlinear: bool) -> &'static str {
+    if is_nonlinear {
+        "`reaction_ratio` cannot be used on a nonlinear step with secondary thermal or initial-stress loads (`split_primary_secondary` is not supported on nonlinear steps); use `reference_stress` or `direct_load_ratio`"
+    } else {
+        "`reaction_ratio` cannot be used on an unsplit solve with secondary thermal, initial-stress, or nonzero prescribed-displacement loads; re-solve with `split_primary_secondary: true`"
+    }
+}
+
 /// Slice-based, allocation-free front-state evaluator shared by `evaluate()` and `mat::evaluate_mat()`.
 /// When `out_points` is `Some`, populates `FadPoint` entries for reporting; when `None`, performs zero heap allocations.
 pub(crate) fn evaluate_front_state(
@@ -1911,42 +2102,33 @@ pub(crate) fn evaluate_front_state(
     let mut flags = FrontDiagFlags::default();
     let fad = ctx.fad;
 
+    if fad.secondary_override.is_none() && fad.mixed_mode && stations.iter().any(|s| s.split.is_some()) {
+        return Err(FfsError::param("fad/mixed_mode", "`mixed_mode` is not supported with primary/secondary split profiles"));
+    }
+
     if matches!(fad.station_selection, StationSelection::Annex9I) {
         if stations.len() < 2 {
             return Err(FfsError::param("fad/station_mode", "`annex9i` requires at least 2 crack-front stations"));
         }
-        let mut max_t11_eff = f64::NEG_INFINITY;
-        let mut gov_t11_profile_idx: Option<usize> = None;
-        let mut gov_t11_raw = 0.0_f64;
-
-        if let Some(ConstraintConfig::Api579Annex9H { .. }) = fad.constraint {
-            let t11_sr_cap = match fad.secondary_override {
-                Some(sec) if sec.mode == SecondaryMode::Additive => sec.t_11_sr.map(|sr| sr.max(-0.4 * ctx.sigma_ys)).unwrap_or(0.0),
-                Some(sec) if sec.mode == SecondaryMode::Partitioned => {
-                    if sec.t_11_sr.is_some() {
-                        flags.ignored_t11_sr = true;
-                    }
-                    0.0
-                }
-                _ => 0.0,
-            };
-            for st in stations {
-                let Some(t11) = st.t_11_mean.filter(|v| v.is_finite()) else {
-                    return Err(FfsError::param(
-                        "fad/constraint",
-                        "`api579_annex9h` with `annex9i` requires finite `t_11_mean` on all crack-front stations",
-                    ));
-                };
-                let eff = t11 + t11_sr_cap;
-                if eff > max_t11_eff {
-                    max_t11_eff = eff;
-                    gov_t11_profile_idx = Some(st.profile_idx);
-                    gov_t11_raw = t11;
-                }
+        let any_split = stations.iter().any(|s| s.split.is_some());
+        let all_split = stations.iter().all(|s| s.split.is_some());
+        let use_split = if fad.secondary_override.is_none() && any_split {
+            if !all_split {
+                return Err(FfsError::param(
+                    "fad/station_mode",
+                    "`annex9i` requires consistent primary/secondary split ring data across all crack-front stations",
+                ));
             }
-            flags.annex9i_governing_t11_profile_idx = gov_t11_profile_idx;
-            flags.annex9i_governing_t11_val = gov_t11_raw;
-        }
+            if !matches!(ctx.kr_source_effective, KrSource::Auto | KrSource::ElasticKi) {
+                return Err(FfsError::param(
+                    "fad/kr_source",
+                    "primary/secondary split evaluation requires `kr_source: \"auto\"` or `\"elastic_ki\"`",
+                ));
+            }
+            true
+        } else {
+            false
+        };
 
         let (t_kmat_opt, t_ys_opt) = if fad.temp_source == TempSource::StationField {
             let mut t_min = f64::INFINITY;
@@ -1978,34 +2160,103 @@ pub(crate) fn evaluate_front_state(
             Some(t) if fad.temp_source == TempSource::StationField => fad.toughness.with_assessment_temp_k(t),
             _ => fad.toughness,
         };
+
+        let mut max_t11_eff = f64::NEG_INFINITY;
+        let mut gov_t11_profile_idx: Option<usize> = None;
+        let mut gov_t11_raw = 0.0_f64;
+        let mut gov_split_t11: Option<(f64, f64)> = None;
+
+        if let Some(ConstraintConfig::Api579Annex9H { .. }) = fad.constraint {
+            if use_split {
+                for st in stations {
+                    let Some(sp) = st.split else { continue };
+                    if !sp.t_11_primary.is_finite() || !sp.t_11_secondary.is_finite() {
+                        return Err(FfsError::param(
+                            "fad/constraint",
+                            "`api579_annex9h` with `annex9i` requires finite split T-stresses on all crack-front stations",
+                        ));
+                    }
+                    let t11_sr_clamped = sp.t_11_secondary.max(-0.4 * local_ys);
+                    let eff = sp.t_11_primary + t11_sr_clamped;
+                    if eff > max_t11_eff {
+                        max_t11_eff = eff;
+                        gov_t11_profile_idx = Some(st.profile_idx);
+                        gov_t11_raw = sp.t_11_primary + sp.t_11_secondary;
+                        gov_split_t11 = Some((sp.t_11_primary, t11_sr_clamped));
+                    }
+                }
+            } else {
+                let t11_sr_cap = match fad.secondary_override {
+                    Some(sec) if sec.mode == SecondaryMode::Additive => sec.t_11_sr.map(|sr| sr.max(-0.4 * local_ys)).unwrap_or(0.0),
+                    Some(sec) if sec.mode == SecondaryMode::Partitioned => {
+                        if sec.t_11_sr.is_some() {
+                            flags.ignored_t11_sr = true;
+                        }
+                        0.0
+                    }
+                    _ => 0.0,
+                };
+                for st in stations {
+                    let Some(t11) = st.t_11_mean.filter(|v| v.is_finite()) else {
+                        return Err(FfsError::param(
+                            "fad/constraint",
+                            "`api579_annex9h` with `annex9i` requires finite `t_11_mean` on all crack-front stations",
+                        ));
+                    };
+                    let eff = t11 + t11_sr_cap;
+                    if eff > max_t11_eff {
+                        max_t11_eff = eff;
+                        gov_t11_profile_idx = Some(st.profile_idx);
+                        gov_t11_raw = t11;
+                    }
+                }
+            }
+            flags.annex9i_governing_t11_profile_idx = gov_t11_profile_idx;
+            flags.annex9i_governing_t11_val = gov_t11_raw;
+        }
+
         let delta_t0_k = fad.constraint.map(|ConstraintConfig::Api579Annex9H { delta_t0_min_k }| annex_9h_delta_t0(max_t11_eff, delta_t0_min_k));
         let resolved = resolve_toughness_full(local_toughness, fad.upper_shelf_cap, delta_t0_k, ctx.young, ctx.poisson, local_ys)?;
         flags.below_73k |= resolved.below_73k;
         flags.outside_e1921_window |= resolved.outside_e1921_window;
 
         let mut total_len = 0.0_f64;
-        let mut integral = 0.0_f64;
+        let mut integral_p = 0.0_f64;
+        let mut integral_sr = 0.0_f64;
         let mut prev_s = 0.0_f64;
-        let mut prev_k = 0.0_f64;
+        let mut prev_kp = 0.0_f64;
+        let mut prev_ksr = 0.0_f64;
         let mut used_src_first = KrSource::ElasticKi;
 
         for (i, st) in stations.iter().enumerate() {
             let Some(s_len) = st.s_length.filter(|s| s.is_finite()) else {
                 return Err(FfsError::param("fad/station_mode", "`annex9i` requires finite `s_length` on all stations"));
             };
-            let (used_src, raw_k) = raw_k_for_station(st, i, ctx);
-            if i == 0 {
-                used_src_first = used_src;
-            }
-            let Some(k_val) = raw_k.filter(|k| k.is_finite()) else {
-                return Err(FfsError::param(
-                    "fad/kr_source",
-                    format!("missing or non-finite K_eff for {used_src:?} at step {} in `annex9i`", ctx.step_number),
-                ));
-            };
-            let k_p_raw = match fad.secondary_override {
-                Some(sec) if sec.mode == SecondaryMode::Partitioned => k_val - sec.k_i_sr,
-                _ => k_val,
+            let (k_p_raw, k_sr_val) = if use_split {
+                let sp = st.split.ok_or_else(|| FfsError::param("fad/station_mode", "missing split data in `annex9i`"))?;
+                if !sp.k_i_primary.is_finite() || !sp.k_i_secondary.is_finite() {
+                    return Err(FfsError::param("fad/kr_source", format!("non-finite split K_I at step {} in `annex9i`", ctx.step_number)));
+                }
+                if i == 0 {
+                    used_src_first = KrSource::ElasticKi;
+                }
+                (sp.k_i_primary, sp.k_i_secondary)
+            } else {
+                let (used_src, raw_k) = raw_k_for_station(st, i, ctx);
+                if i == 0 {
+                    used_src_first = used_src;
+                }
+                let Some(k_val) = raw_k.filter(|k| k.is_finite()) else {
+                    return Err(FfsError::param(
+                        "fad/kr_source",
+                        format!("missing or non-finite K_eff for {used_src:?} at step {} in `annex9i`", ctx.step_number),
+                    ));
+                };
+                let k_p_raw = match fad.secondary_override {
+                    Some(sec) if sec.mode == SecondaryMode::Partitioned => k_val - sec.k_i_sr,
+                    _ => k_val,
+                };
+                (k_p_raw, 0.0)
             };
             let k_p = if k_p_raw < 0.0 {
                 if let Some(ids) = nonpositive_k_ids.as_deref_mut() {
@@ -2026,19 +2277,35 @@ pub(crate) fn evaluate_front_state(
                 if ds < 0.0 {
                     return Err(FfsError::param("fad/station_mode", "`annex9i` requires monotonic `s_length` ordering"));
                 }
-                integral += 0.5 * (prev_k + k_p) * ds;
+                integral_p += 0.5 * (prev_kp + k_p) * ds;
+                if use_split {
+                    integral_sr += 0.5 * (prev_ksr + k_sr_val) * ds;
+                }
                 total_len += ds;
             }
             prev_s = s_len;
-            prev_k = k_p;
+            prev_kp = k_p;
+            prev_ksr = k_sr_val;
         }
         if !total_len.is_finite() || total_len <= 0.0 {
             return Err(FfsError::param("fad/station_mode", "`annex9i` requires positive total crack-front arc length"));
         }
         let local_ctx = FrontEvalContext { sigma_ys: local_ys, effective_lr_max: local_lr_max, l_r_raw: local_lr_raw, ..*ctx };
-        let k_i_bar = integral / total_len;
+        let k_i_bar = integral_p / total_len;
+        let split_input = if use_split {
+            let k_i_sr_bar = integral_sr / total_len;
+            let annex9h = match (fad.constraint, gov_split_t11) {
+                (Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k }), Some((t11_p, t11_sr_clamped))) => {
+                    Some((t11_p, t11_sr_clamped, delta_t0_min_k, local_toughness))
+                }
+                _ => None,
+            };
+            Some(SplitPointInput { k_i_sr: k_i_sr_bar, annex9h })
+        } else {
+            None
+        };
         let (l_r, k_r, k_r_allow, k_eff_val, phi_factor, k_r_primary, k_r_secondary, rf, sm, acc, mode, inter) =
-            evaluate_station_or_front_point(k_i_bar, 0.0, 0.0, resolved, &local_ctx, &mut flags);
+            evaluate_station_or_front_point(k_i_bar, 0.0, 0.0, resolved, split_input, &local_ctx, &mut flags)?;
 
         if let Some(pts) = out_points.as_deref_mut() {
             pts.push(FadPoint {
@@ -2097,26 +2364,6 @@ pub(crate) fn evaluate_front_state(
             continue;
         }
 
-        let delta_t0_k = match fad.constraint {
-            Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k }) => {
-                let Some(t11) = st.t_11_mean.filter(|v| v.is_finite()) else {
-                    return Err(FfsError::param("fad/constraint", format!("`api579_annex9h` requires finite `t_11_mean` on station `{domain_id}`")));
-                };
-                let t11_sr_cap = match fad.secondary_override {
-                    Some(sec) if sec.mode == SecondaryMode::Additive => sec.t_11_sr.map(|sr| sr.max(-0.4 * ctx.sigma_ys)).unwrap_or(0.0),
-                    Some(sec) if sec.mode == SecondaryMode::Partitioned => {
-                        if sec.t_11_sr.is_some() {
-                            flags.ignored_t11_sr = true;
-                        }
-                        0.0
-                    }
-                    _ => 0.0,
-                };
-                Some(annex_9h_delta_t0(t11 + t11_sr_cap, delta_t0_min_k))
-            }
-            None => None,
-        };
-
         let station_temp = if fad.temp_source == TempSource::StationField {
             let Some(t) = st.temperature_k.filter(|v| v.is_finite() && *v > 0.0) else {
                 return Err(FfsError::param(
@@ -2144,25 +2391,76 @@ pub(crate) fn evaluate_front_state(
             Some(t) if fad.temp_source == TempSource::StationField => fad.toughness.with_assessment_temp_k(t),
             _ => fad.toughness,
         };
+
+        let use_split = fad.secondary_override.is_none() && st.split.is_some();
+        if use_split && !matches!(ctx.kr_source_effective, KrSource::Auto | KrSource::ElasticKi) {
+            return Err(FfsError::param("fad/kr_source", "primary/secondary split evaluation requires `kr_source: \"auto\"` or `\"elastic_ki\"`"));
+        }
+
+        let mut split_annex9h: Option<(f64, f64, Option<f64>, ToughnessInput)> = None;
+        let delta_t0_k = match fad.constraint {
+            Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k }) => {
+                if use_split {
+                    let sp = st.split.ok_or_else(|| FfsError::param("fad/constraint", "missing split data"))?;
+                    if !sp.t_11_primary.is_finite() || !sp.t_11_secondary.is_finite() {
+                        return Err(FfsError::param(
+                            "fad/constraint",
+                            format!("`api579_annex9h` requires finite split T-stresses on station `{domain_id}`"),
+                        ));
+                    }
+                    let t11_sr_clamped = sp.t_11_secondary.max(-0.4 * local_ys);
+                    split_annex9h = Some((sp.t_11_primary, t11_sr_clamped, delta_t0_min_k, local_toughness));
+                    Some(annex_9h_delta_t0(sp.t_11_primary + t11_sr_clamped, delta_t0_min_k))
+                } else {
+                    let Some(t11) = st.t_11_mean.filter(|v| v.is_finite()) else {
+                        return Err(FfsError::param(
+                            "fad/constraint",
+                            format!("`api579_annex9h` requires finite `t_11_mean` on station `{domain_id}`"),
+                        ));
+                    };
+                    let t11_sr_cap = match fad.secondary_override {
+                        Some(sec) if sec.mode == SecondaryMode::Additive => sec.t_11_sr.map(|sr| sr.max(-0.4 * local_ys)).unwrap_or(0.0),
+                        Some(sec) if sec.mode == SecondaryMode::Partitioned => {
+                            if sec.t_11_sr.is_some() {
+                                flags.ignored_t11_sr = true;
+                            }
+                            0.0
+                        }
+                        _ => 0.0,
+                    };
+                    Some(annex_9h_delta_t0(t11 + t11_sr_cap, delta_t0_min_k))
+                }
+            }
+            None => None,
+        };
         let resolved = resolve_toughness_full(local_toughness, fad.upper_shelf_cap, delta_t0_k, ctx.young, ctx.poisson, local_ys)?;
         flags.below_73k |= resolved.below_73k;
         flags.outside_e1921_window |= resolved.outside_e1921_window;
 
-        let (used_src, raw_k) = raw_k_for_station(st, i, ctx);
-        let Some(k_val) = raw_k.filter(|k| k.is_finite()) else {
-            let hint = if ctx.kinematics == KinematicsMode::FiniteStrain && matches!(used_src, KrSource::ElasticKi) {
-                " (for FiniteStrain with inapplicable interaction integral, use KrSource::KjPlaneStrain)"
-            } else {
-                ""
+        let (used_src, k_p_raw, split_input) = if use_split {
+            let sp = st.split.ok_or_else(|| FfsError::param("fad/kr_source", "missing split data"))?;
+            if !sp.k_i_primary.is_finite() || !sp.k_i_secondary.is_finite() {
+                return Err(FfsError::param("fad/kr_source", format!("non-finite split K_I at step {} domain `{domain_id}`", ctx.step_number)));
+            }
+            (KrSource::ElasticKi, sp.k_i_primary, Some(SplitPointInput { k_i_sr: sp.k_i_secondary, annex9h: split_annex9h }))
+        } else {
+            let (used_src, raw_k) = raw_k_for_station(st, i, ctx);
+            let Some(k_val) = raw_k.filter(|k| k.is_finite()) else {
+                let hint = if ctx.kinematics == KinematicsMode::FiniteStrain && matches!(used_src, KrSource::ElasticKi) {
+                    " (for FiniteStrain with inapplicable interaction integral, use KrSource::KjPlaneStrain)"
+                } else {
+                    ""
+                };
+                return Err(FfsError::param(
+                    "fad/kr_source",
+                    format!("missing or non-finite K_eff for {used_src:?} at step {} domain `{domain_id}`{hint}", ctx.step_number),
+                ));
             };
-            return Err(FfsError::param(
-                "fad/kr_source",
-                format!("missing or non-finite K_eff for {used_src:?} at step {} domain `{domain_id}`{hint}", ctx.step_number),
-            ));
-        };
-        let k_p_raw = match fad.secondary_override {
-            Some(sec) if sec.mode == SecondaryMode::Partitioned => k_val - sec.k_i_sr,
-            _ => k_val,
+            let k_p_raw = match fad.secondary_override {
+                Some(sec) if sec.mode == SecondaryMode::Partitioned => k_val - sec.k_i_sr,
+                _ => k_val,
+            };
+            (used_src, k_p_raw, None)
         };
         let k_i_p = if k_p_raw < 0.0 {
             if let Some(ids) = nonpositive_k_ids.as_deref_mut() {
@@ -2181,7 +2479,7 @@ pub(crate) fn evaluate_front_state(
         let k_iii_p = if fad.mixed_mode { st.k_iii_mean.filter(|v| v.is_finite()).unwrap_or(0.0) } else { 0.0 };
         let local_ctx = FrontEvalContext { sigma_ys: local_ys, effective_lr_max: local_lr_max, l_r_raw: local_lr_raw, ..*ctx };
         let (l_r, k_r, k_r_allow, k_eff_val, phi_factor, k_r_primary, k_r_secondary, rf, sm, acc, mode, inter) =
-            evaluate_station_or_front_point(k_i_p, k_ii_p, k_iii_p, resolved, &local_ctx, &mut flags);
+            evaluate_station_or_front_point(k_i_p, k_ii_p, k_iii_p, resolved, split_input, &local_ctx, &mut flags)?;
 
         let replace_gov = match gov_result {
             None => true,
@@ -2315,7 +2613,19 @@ mod tests {
             focus_node: None,
             s_norm: 0.0,
             s_length: None,
-            rings: vec![RingSample { ring: 1, j: j_val, k_i, k_ii: None, k_iii: None, t_11: None, t_33: None }],
+            rings: vec![RingSample {
+                ring: 1,
+                j: j_val,
+                k_i,
+                k_ii: None,
+                k_iii: None,
+                t_11: None,
+                t_33: None,
+                k_i_primary: None,
+                k_i_secondary: None,
+                t_11_primary: None,
+                t_11_secondary: None,
+            }],
             interaction_stress_state: None,
             temperature_k: None,
         };
@@ -2339,6 +2649,7 @@ mod tests {
             completed_steps: Some(1),
             reaction_truncated: false,
             reaction_bc_has_mpc: false,
+            has_unsplit_secondary: false,
         };
         let material = MaterialInput {
             young: Some(210.0e9),
@@ -2381,6 +2692,7 @@ mod tests {
             temperature_k: None,
             time_s: None,
             rings: Vec::new(),
+            split: None,
         };
         (series, material, fad, vec![profile])
     }

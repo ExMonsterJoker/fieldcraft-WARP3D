@@ -82,12 +82,41 @@ pub const FRACTURE_PART: &str = "fracture.json";
 /// Size cap on `fracture.json` (`64 MiB`).
 pub const MAX_FRACTURE_PART_BYTES: u64 = 64 << 20;
 
+fn default_one() -> f64 {
+    1.0
+}
+
+/// Solve-time primary/secondary splitting provenance stored in format-7 `fracture.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SplitProvenance {
+    #[serde(default)]
+    pub primary_override_bcs: Vec<String>,
+    #[serde(default)]
+    pub thermal_as_primary: bool,
+}
+
+/// Per-ring Mode-I split driving forces (`K_I` and `T_11`) persisted on [`StationFractureRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SplitRingSample {
+    pub ring: usize,
+    pub k_i_primary: f64,
+    pub k_i_secondary: f64,
+    pub t_11_primary: f64,
+    pub t_11_secondary: f64,
+}
+
 /// Per-step fracture history wrapping `fracture_engine::DomainIntegralResult` without modifying
 /// the upstream `WARP3D-RUST` type.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StepFractureHistory {
     pub step: String,
     pub frames: Vec<FrameFractureRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_provenance: Option<SplitProvenance>,
+    /// Sparse primary-only nodal translational reactions `R_P = K u_P - f_P` (when `F_P` is
+    /// constant across frames).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_reaction: Option<Vec<(u32, [f64; 3])>>,
 }
 
 /// One frame (steady state or transient time step) of crack-front domain integral results.
@@ -95,7 +124,12 @@ pub struct StepFractureHistory {
 pub struct FrameFractureRecord {
     pub frame_index: usize,
     pub time_s: Option<f64>,
+    #[serde(default = "default_one")]
+    pub load_factor: f64,
     pub stations: Vec<StationFractureRecord>,
+    /// Per-frame sparse primary-only reactions when `thermal_as_primary: true` varies `F_P(t_k)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_reaction: Option<Vec<(u32, [f64; 3])>>,
 }
 
 /// One crack-front station's domain integral result and local temperature at a frame.
@@ -104,6 +138,8 @@ pub struct StationFractureRecord {
     pub domain_id: String,
     pub temperature_k: Option<f64>,
     pub domain: fracture_engine::DomainIntegralResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_rings: Option<Vec<SplitRingSample>>,
 }
 
 /// Encode `StepFractureHistory` entries to JSON, enforcing [`MAX_FRACTURE_PART_BYTES`].

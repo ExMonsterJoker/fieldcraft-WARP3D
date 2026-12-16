@@ -3829,6 +3829,12 @@ const HEAT_FRAMES_FIELD: Field = group("heat_frames", "Heat frames", HEAT_FRAMES
     .help("Which frames of the cached heat result the thermal fracture load uses: `stride` (every Nth, with the last) or `indices` (named frames); every frame when empty. Refused on a coupled temperature–displacement step.");
 const CRACK_FACE_CONVECTION_FIELD: Field = flag("crack_face_convection", "Crack-face convection")
     .help("Apply the step's convection loads on the crack faces in the thermal fracture load (default false).");
+const SPLIT_PRIMARY_SECONDARY_FIELD: Field = flag("split_primary_secondary", "Split primary/secondary loads")
+    .help("Solve single-factorization dual RHS (primary vs secondary/residual) for linear static or coupled temperature–displacement fracture assessment (default false). Requires `crack_front`.");
+const PRIMARY_OVERRIDE_BCS_FIELD: Field = references("primary_override_bcs", "Primary override BCs", C::BoundaryCondition)
+    .help("Prescribed `Displacement` boundary conditions treated as primary loads instead of secondary in split mode; requires `split_primary_secondary: true`.");
+const THERMAL_AS_PRIMARY_FIELD: Field = flag("thermal_as_primary", "Thermal as primary")
+    .help("Treat thermal strain loads as primary instead of secondary in split mode (default false); requires `split_primary_secondary: true`.");
 
 #[cfg(feature = "warp3d")]
 pub const WARP3D_CHECK: &[Field] = &[
@@ -3853,6 +3859,9 @@ pub const SOLVE_STATIC: &[Field] = &[
     HEAT_STEP_FIELD,
     HEAT_FRAMES_FIELD,
     CRACK_FACE_CONVECTION_FIELD,
+    SPLIT_PRIMARY_SECONDARY_FIELD,
+    PRIMARY_OVERRIDE_BCS_FIELD,
+    THERMAL_AS_PRIMARY_FIELD,
 ];
 pub const SOLVE_NONLINEAR: &[Field] = &[
     STEP,
@@ -4497,6 +4506,18 @@ const FAD_CONFIG: &[Field] = &[
         ],
     )
     .help("Optional manual secondary/residual driving-force override with Sec. 9.4.3 Φ(L_r, L_r^SR)."),
+    group(
+        "secondary_phi",
+        "Secondary Φ(L_r^P, L_r^SR)",
+        &[
+            greater_than("flaw_size", "Flaw size a (for Φ_0)", D::Length, 0.0)
+                .help("Crack depth/half-length a (> 0) for exact Eq. (9.12)–(9.14) Φ_0 when FEA split secondary K_I^SR > 0 is present."),
+            flag("plane_strain", "Plane strain (Φ_0)").def("true").help("Use plane-strain β_0 in Eq. (9.12)–(9.14) Φ_0 when true."),
+            greater_than("sigma_ref_sr", "Secondary σ_ref^SR", D::Stress, 0.0)
+                .help("Manual positive secondary reference stress σ_ref^SR (> 0) for Φ_0 when `flaw_size` is omitted."),
+        ],
+    )
+    .help("Optional API 579-1 Sec. 9.4.3 Φ(L_r^P, L_r^SR) interaction configuration for FEA dual-RHS split secondary loads."),
     table("sigma_ys_curve", "Yield strength curve σ_ys(T)", D::YieldCurve, &["temperature", "yield strength"], 256)
         .help("Optional monotonic [temperature, yield strength] curve for temperature-dependent σ_ys(T)."),
 ];

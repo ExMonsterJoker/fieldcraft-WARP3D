@@ -7,11 +7,11 @@ pub use ffs_part9::{
     ConstraintConfig, DiagnosticSeverity, DrivingForceSeries, ElasticPairing, EvaluatedStep, FAD_CURVE_POINTS, FadConfig, FadOption, FadPoint,
     FadSummary, FfsAssessmentInput, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, IncrementSample, KinematicsMode, KrSource, LimitingMode,
     LrInput, MAX_DIAGNOSTICS, MAX_RING_EXCLUSION, MatConfig, MatPoint, MatPointStatus, MatReport, MaterialInput, MethodAPsf, Option2Curve,
-    ReactionComponent, RingExclusion, RingSample, SecondaryMode, SecondaryOverride, SecondaryScaling, SpreadStatus, StationProfile, StationSample,
-    StationSelection, StepStationPoint, StressState, StressStrainCurve, TempSource, ToughnessInput, Ucs66Curve, UpperShelfCap, evaluate_fad_curve,
-    evaluate_mat, reserve_factor, validate_table_points,
+    ReactionComponent, RingExclusion, RingSample, SecondaryMode, SecondaryOverride, SecondaryPhiConfig, SecondaryScaling, SecondarySource,
+    SplitMode1, SpreadStatus, StationProfile, StationSample, StationSelection, StepStationPoint, StressState, StressStrainCurve, TempSource,
+    ToughnessInput, Ucs66Curve, UpperShelfCap, evaluate_fad_curve, evaluate_mat, reserve_factor, validate_table_points,
 };
-use fieldcraft_model::{BoundaryCondition, Elastic, Material, Model, Plastic, Procedure, SectionKind, Step, Target};
+use fieldcraft_model::{BoundaryCondition, Elastic, InitialField, Load, Material, Model, Plastic, Procedure, SectionKind, Step, Target};
 use fieldcraft_solver::StaticResult;
 pub use fracture_engine::{DomainIntegralResult, InteractionStressState, RingIntegral};
 
@@ -107,6 +107,7 @@ pub(crate) fn build_station_profiles_with_override(
         completed_steps: None,
         reaction_truncated: false,
         reaction_bc_has_mpc: false,
+        has_unsplit_secondary: false,
     };
     ffs_part9::build_station_profiles(&series, &material, ring_exclusion, elastic_override)
 }
@@ -203,10 +204,9 @@ pub fn evaluate_step_ffs_with_history(
     } else {
         build_series(model, static_result, domains, step_numbers, domains_truncated, req, &mut extra_diags)?
     };
-    let thermal_active = static_result.temperature.is_some()
-        || fracture_history.is_some_and(|fh| fh.frames.iter().any(|f| f.stations.iter().any(|s| s.temperature_k.is_some())))
-        || model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Temperature { .. }));
-    if thermal_active && req.fad.as_ref().is_some_and(|f| f.secondary_override.is_none()) {
+    let thermal_active = step_has_thermal_loading(model, &static_result.step, static_result, fracture_history);
+    let has_split = fracture_history.is_some_and(|fh| fh.split_provenance.is_some());
+    if !has_split && thermal_active && req.fad.as_ref().is_some_and(|f| f.secondary_override.is_none()) {
         extra_diags.push(FfsDiagnostic {
             severity: DiagnosticSeverity::Warning,
             code: "ffs.thermal_split_pr_b1_warning".into(),
@@ -244,7 +244,7 @@ pub fn evaluate_step_mat(session: &Session, req: &MatRequest) -> Result<MatRepor
         .ok_or_else(|| FfsError::other(format!("no fracture results are stored for step `{}`", req.step)))?;
 
     let effective_frame = match &step_def.procedure {
-        Procedure::Static {} => req.active_frame,
+        Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => req.active_frame,
         Procedure::NonlinearStatic(_) => {
             if fdata.step1_is_elastic != Some(true) {
                 return Err(FfsError::param(
@@ -280,8 +280,11 @@ pub fn evaluate_step_mat(session: &Session, req: &MatRequest) -> Result<MatRepor
     let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(&session.model, &fdata.domains);
     let material = build_material_input(chosen, material_names, any_solid_plastic, static_result);
     let mut extra_diags = Vec::new();
-    let series =
-        build_series(&session.model, static_result, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &ffs_req, &mut extra_diags)?;
+    let series = if let Some(fh) = session.fracture_history(&req.step).filter(|h| !h.frames.is_empty()) {
+        build_series_from_history(&session.model, static_result, fh, fdata.domains_truncated, &ffs_req, &mut extra_diags)?
+    } else {
+        build_series(&session.model, static_result, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &ffs_req, &mut extra_diags)?
+    };
 
     let input = FfsAssessmentInput {
         series,
@@ -494,7 +497,19 @@ fn group_domains_by_step(model: &Model, domains: &[DomainIntegralResult]) -> BTr
                         rings: d
                             .rings
                             .iter()
-                            .map(|r| RingSample { ring: r.ring, j: r.j, k_i: r.k_i, k_ii: r.k_ii, k_iii: r.k_iii, t_11: r.t_11, t_33: r.t_33 })
+                            .map(|r| RingSample {
+                                ring: r.ring,
+                                j: r.j,
+                                k_i: r.k_i,
+                                k_ii: r.k_ii,
+                                k_iii: r.k_iii,
+                                t_11: r.t_11,
+                                t_33: r.t_33,
+                                k_i_primary: None,
+                                k_i_secondary: None,
+                                t_11_primary: None,
+                                t_11_secondary: None,
+                            })
                             .collect(),
                         interaction_stress_state: d.interaction_stress_state.map(to_ffs_stress_state),
                         temperature_k: None,
@@ -547,6 +562,70 @@ fn sum_reaction_scalar(vec: [f64; 3], component: ReactionComponent) -> f64 {
     }
 }
 
+struct ReactionSpec {
+    component: ReactionComponent,
+    node_indices: BTreeSet<usize>,
+    bc_nodes: BTreeSet<u32>,
+    has_mpc: bool,
+}
+
+fn resolve_reaction_spec(model: &Model, static_result: &StaticResult, req: &FfsRequest) -> Result<Option<ReactionSpec>, FfsError> {
+    let Some(LrInput::ReactionRatio { bc_set, component, limit_load }) = req.fad.as_ref().map(|f| &f.lr_input) else {
+        return Ok(None);
+    };
+    if !limit_load.is_finite() || *limit_load <= 0.0 {
+        return Err(FfsError::param("fad/limit_load", "`limit_load` must be a positive finite number"));
+    }
+    let Some(rset) = model.resolve_set_partial(bc_set) else {
+        return Err(FfsError::param("fad/bc_set", format!("set `{bc_set}` does not exist")));
+    };
+    let node_indices: BTreeSet<usize> = rset.nodes.iter().filter_map(|l| static_result.nodes.binary_search(l).ok()).collect();
+    if node_indices.is_empty() {
+        return Err(FfsError::param("fad/bc_set", format!("set `{bc_set}` has no nodes in solved step `{}`", req.step)));
+    }
+    let bc_nodes: BTreeSet<u32> = rset.nodes.iter().copied().collect();
+    let has_mpc = check_bc_set_mpc(model, &static_result.step, &bc_nodes);
+    Ok(Some(ReactionSpec { component: *component, node_indices, bc_nodes, has_mpc }))
+}
+
+fn step_has_thermal_loading(
+    model: &Model,
+    step_name: &str,
+    static_result: &StaticResult,
+    fh: Option<&fieldcraft_io::results::StepFractureHistory>,
+) -> bool {
+    static_result.temperature.is_some()
+        || static_result.thermal_state.as_ref().is_some_and(|ts| ts.field.is_some())
+        || fh.is_some_and(|h| h.frames.iter().any(|f| f.stations.iter().any(|s| s.temperature_k.is_some())))
+        || model.step(step_name).is_some_and(|st| {
+            matches!(st.procedure, Procedure::CoupledTemperatureDisplacement {})
+                || st.loads.iter().any(|l| matches!(model.load(l), Some(Load::Temperature { .. })))
+        })
+}
+
+fn step_has_secondary_loads(
+    model: &Model,
+    step_name: &str,
+    static_result: &StaticResult,
+    fh: Option<&fieldcraft_io::results::StepFractureHistory>,
+) -> bool {
+    let thermal_active = step_has_thermal_loading(model, step_name, static_result, fh);
+    let initial_stress_active = model.initial_fields().values().any(|f| matches!(f, InitialField::Stress { .. }));
+    let step = model.step(step_name);
+    let is_nonlinear = step.is_some_and(|st| matches!(st.procedure, Procedure::NonlinearStatic(_)));
+    let nonzero_disp_bc = !is_nonlinear
+        && step.is_some_and(|st| {
+            st.boundary_conditions.iter().filter_map(|n| model.boundary_condition(n)).any(|bc| match bc {
+                BoundaryCondition::Displacement { values, .. } => values.iter().flatten().any(|&v| v != 0.0),
+                BoundaryCondition::Cylindrical { radial, axial, tangential, .. } => {
+                    [radial, axial, tangential].into_iter().flatten().any(|&v| v != 0.0)
+                }
+                _ => false,
+            })
+        });
+    thermal_active || initial_stress_active || nonzero_disp_bc
+}
+
 fn build_series_from_history(
     model: &Model,
     static_result: &StaticResult,
@@ -562,6 +641,9 @@ fn build_series_from_history(
         } else {
             KinematicsMode::SmallStrain
         };
+    let reaction_spec = resolve_reaction_spec(model, static_result, req)?;
+    let has_unsplit_secondary = fh.split_provenance.is_none() && step_has_secondary_loads(model, &static_result.step, static_result, Some(fh));
+
     let mut increments = Vec::with_capacity(fh.frames.len());
     for (idx, frame) in fh.frames.iter().enumerate() {
         let doms: Vec<DomainIntegralResult> = frame.stations.iter().map(|s| s.domain.clone()).collect();
@@ -569,20 +651,63 @@ fn build_series_from_history(
         let mut stations = grouped.into_values().next().unwrap_or_default();
         let temp_by_domain: BTreeMap<&str, Option<f64>> =
             frame.stations.iter().map(|rec| (rec.domain.domain_id.as_str(), rec.temperature_k)).collect();
+        let split_by_domain: BTreeMap<&str, BTreeMap<usize, &fieldcraft_io::results::SplitRingSample>> = frame
+            .stations
+            .iter()
+            .filter_map(|rec| rec.split_rings.as_deref().map(|sr| (rec.domain.domain_id.as_str(), sr.iter().map(|s| (s.ring, s)).collect())))
+            .collect();
         for st in &mut stations {
             if let Some(&t) = temp_by_domain.get(st.domain_id.as_str()) {
                 st.temperature_k = t;
             }
+            if let Some(sr_map) = split_by_domain.get(st.domain_id.as_str()) {
+                for ring in &mut st.rings {
+                    if let Some(sr) = sr_map.get(&ring.ring) {
+                        ring.k_i_primary = Some(sr.k_i_primary);
+                        ring.k_i_secondary = Some(sr.k_i_secondary);
+                        ring.t_11_primary = Some(sr.t_11_primary);
+                        ring.t_11_secondary = Some(sr.t_11_secondary);
+                    }
+                }
+            }
         }
+        let reaction_scalar = if let Some(ref rspec) = reaction_spec {
+            if fh.split_provenance.is_some() {
+                let Some(rxn) = frame.primary_reaction.as_deref().or(fh.primary_reaction.as_deref()) else {
+                    return Err(FfsError::param(
+                        "fad/lr_mode",
+                        format!("`reaction_ratio` on split step `{}` requires stored `primary_reaction`", req.step),
+                    ));
+                };
+                let sum = rxn
+                    .iter()
+                    .filter(|(label, _)| rspec.bc_nodes.contains(label))
+                    .fold([0.0; 3], |acc, (_, r)| [acc[0] + r[0], acc[1] + r[1], acc[2] + r[2]]);
+                Some(sum_reaction_scalar(sum, rspec.component))
+            } else if has_unsplit_secondary {
+                None
+            } else if !is_nonlinear && !static_result.reaction.is_empty() {
+                let sum = rspec
+                    .node_indices
+                    .iter()
+                    .filter_map(|&idx| static_result.reaction.get(idx))
+                    .fold([0.0; 3], |acc, r| [acc[0] + r[0], acc[1] + r[1], acc[2] + r[2]]);
+                Some(sum_reaction_scalar(sum, rspec.component))
+            } else {
+                return Err(FfsError::param("fad/lr_mode", format!("`reaction_ratio` on step `{}` has no primary-only reactions stored", req.step)));
+            }
+        } else {
+            None
+        };
         let inc_num = idx + 1;
         increments.push(IncrementSample {
             increment: inc_num,
             frame_index: Some(frame.frame_index),
             time_s: frame.time_s,
             converged_increment: inc_num,
-            load_factor: 1.0,
+            load_factor: frame.load_factor,
             stations,
-            reaction_scalar: None,
+            reaction_scalar,
         });
     }
     Ok(DrivingForceSeries {
@@ -596,7 +721,8 @@ fn build_series_from_history(
         planned_steps: Some(fh.frames.len()),
         completed_steps: Some(fh.frames.len()),
         reaction_truncated: false,
-        reaction_bc_has_mpc: false,
+        reaction_bc_has_mpc: reaction_spec.is_some_and(|r| r.has_mpc),
+        has_unsplit_secondary,
     })
 }
 
@@ -618,24 +744,8 @@ fn build_series(
             KinematicsMode::SmallStrain
         };
 
-    let reaction_spec = match req.fad.as_ref().map(|f| &f.lr_input) {
-        Some(LrInput::ReactionRatio { bc_set, component, limit_load }) => {
-            if !limit_load.is_finite() || *limit_load <= 0.0 {
-                return Err(FfsError::param("fad/limit_load", "`limit_load` must be a positive finite number"));
-            }
-            let Some(rset) = model.resolve_set_partial(bc_set) else {
-                return Err(FfsError::param("fad/bc_set", format!("set `{bc_set}` does not exist")));
-            };
-            let node_index_set: BTreeSet<usize> = rset.nodes.iter().filter_map(|l| static_result.nodes.binary_search(l).ok()).collect();
-            if node_index_set.is_empty() {
-                return Err(FfsError::param("fad/bc_set", format!("set `{bc_set}` has no nodes in solved step `{}`", req.step)));
-            }
-            let bc_nodes: BTreeSet<u32> = rset.nodes.iter().copied().collect();
-            let has_mpc = check_bc_set_mpc(model, &static_result.step, &bc_nodes);
-            Some((*component, node_index_set, has_mpc))
-        }
-        _ => None,
-    };
+    let reaction_spec = resolve_reaction_spec(model, static_result, req)?;
+    let has_unsplit_secondary = step_has_secondary_loads(model, &static_result.step, static_result, None);
 
     let mut by_step = group_domains_by_step(model, domains);
 
@@ -659,15 +769,16 @@ fn build_series(
             if let Some(inc_num) = selected
                 && let Some(stations) = by_step.remove(&inc_num)
             {
-                let reaction_scalar = reaction_spec.as_ref().and_then(|(comp, node_indices, _)| {
+                let reaction_scalar = reaction_spec.as_ref().and_then(|rspec| {
                     if static_result.reaction.is_empty() {
                         None
                     } else {
-                        let sum = node_indices
+                        let sum = rspec
+                            .node_indices
                             .iter()
                             .filter_map(|&idx| static_result.reaction.get(idx))
                             .fold([0.0; 3], |acc, r| [acc[0] + r[0], acc[1] + r[1], acc[2] + r[2]]);
-                        Some(sum_reaction_scalar(sum, *comp))
+                        Some(sum_reaction_scalar(sum, rspec.component))
                     }
                 });
                 increments.push(IncrementSample {
@@ -706,7 +817,7 @@ fn build_series(
                         hist.frames.get(frame_idx).map(|f| f.load_factor).or_else(|| conv_inc.map(|inc| inc.load_factor)).unwrap_or(1.0);
                     let converged_increment = conv_inc.map_or(p + 1, |inc| inc.number);
                     let frame_index = (frame_idx < hist.frames.len()).then_some(frame_idx);
-                    let reaction_scalar = reaction_spec.as_ref().and_then(|(comp, node_indices, _)| {
+                    let reaction_scalar = reaction_spec.as_ref().and_then(|rspec| {
                         let Some(fi) = frame_index else {
                             reaction_truncated = true;
                             return None;
@@ -724,9 +835,9 @@ fn build_series(
                         let sum = frame
                             .reaction
                             .iter()
-                            .filter(|(idx, _)| node_indices.contains(idx))
+                            .filter(|(idx, _)| rspec.node_indices.contains(idx))
                             .fold([0.0; 3], |acc, (_, r)| [acc[0] + r[0], acc[1] + r[1], acc[2] + r[2]]);
-                        Some(sum_reaction_scalar(sum, *comp))
+                        Some(sum_reaction_scalar(sum, rspec.component))
                     });
                     increments.push(IncrementSample {
                         increment: dom_step,
@@ -774,7 +885,8 @@ fn build_series(
         planned_steps,
         completed_steps,
         reaction_truncated,
-        reaction_bc_has_mpc: reaction_spec.is_some_and(|(_, _, has_mpc)| has_mpc),
+        reaction_bc_has_mpc: reaction_spec.is_some_and(|r| r.has_mpc),
+        has_unsplit_secondary,
     })
 }
 
@@ -815,6 +927,7 @@ fn build_elastic_pairing(model: &Model, eref: ElasticReference<'_>, extra_diags:
         completed_steps: Some(1),
         reaction_truncated: false,
         reaction_bc_has_mpc: false,
+        has_unsplit_secondary: false,
     };
     Ok(ElasticPairing { series, load_scale: eref.load_scale })
 }
@@ -912,5 +1025,390 @@ mod tests {
         let series = build_series(&model, &static_result, &[dom], &[1, 2], false, &req, &mut diags).unwrap();
         assert_eq!(series.planned_steps, Some(2));
         assert_eq!(series.completed_steps, Some(2));
+    }
+
+    #[test]
+    fn split_history_ffs_reaction_ratio_secondary_phi_and_mat() {
+        let mut s = crate::Session::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+        ] {
+            s.model.set_node(id, xyz).unwrap();
+        }
+        s.model.set_element(1, fieldcraft_model::ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        s.model.add_set("all", fieldcraft_model::Set { elements: vec![1], ..Default::default() }).unwrap();
+        s.model.add_set("clamp", fieldcraft_model::Set { nodes: vec![1, 2, 3, 4], ..Default::default() }).unwrap();
+        s.model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    plastic: Some(fieldcraft_model::Plastic::Bilinear {
+                        yield_stress: 400.0e6,
+                        hardening_modulus: 1.0e9,
+                        hardening: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        s.model
+            .add_section(
+                "solid",
+                fieldcraft_model::Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        s.model
+            .add_boundary_condition("fix", fieldcraft_model::BoundaryCondition::Fixed { target: fieldcraft_model::Target::Set("clamp".into()) })
+            .unwrap();
+        let mut st_coupled = Step::new("Coupled", Procedure::CoupledTemperatureDisplacement {});
+        st_coupled.boundary_conditions.insert("fix".into());
+        s.model.add_step(st_coupled, None).unwrap();
+
+        let sr = StaticResult {
+            step: "Coupled".into(),
+            nodes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            displacement: vec![[0.0; 3]; 8],
+            rotation: vec![[0.0; 3]; 8],
+            reaction: vec![[0.0, 0.0, -90.0e3]; 8], // total reaction = -360 kN (vs primary = -100 kN)
+            reaction_moment: vec![[0.0; 3]; 8],
+            stress: vec![[0.0; 6]; 8],
+            von_mises: vec![0.0; 8],
+            elements: Vec::new(),
+            shells: Vec::new(),
+            beams: Vec::new(),
+            contacts: Vec::new(),
+            thermal_state: None,
+            applied_total: [0.0; 3],
+            reaction_total: [0.0, 0.0, -360.0e3],
+            reference_points: Vec::new(),
+            temperature: Some(vec![300.0; 8]),
+            table_ranges: Vec::new(),
+            nonlinear: None,
+            stats: Stats { dofs: 24, equations: 12, factor_entries: 100, lanczos_vectors: 0 },
+            warnings: Vec::new(),
+        };
+        let dom = DomainIntegralResult {
+            domain_id: "cf_0001".into(),
+            step: 1,
+            front_nodes: vec![1, 2],
+            s_position: Some(0.0),
+            normal: [0.0, 1.0, 0.0],
+            tangent: [0.0, 0.0, 1.0],
+            advance: [1.0, 0.0, 0.0],
+            area_aq: 1.0,
+            rings: vec![
+                RingIntegral { ring: 1, j: 8_000.0, k_i: Some(36.0e6), k_ii: Some(0.0), k_iii: Some(0.0), t_11: Some(-10.0e6), t_33: Some(0.0) },
+                RingIntegral { ring: 2, j: 10_000.0, k_i: Some(40.0e6), k_ii: Some(0.0), k_iii: Some(0.0), t_11: Some(-10.0e6), t_33: Some(0.0) },
+            ],
+            j_mean: 10_000.0,
+            j_min: 10_000.0,
+            j_max: 10_000.0,
+            ring_spread: 0.0,
+            j_total: None,
+            k_j_plane_strain: Some(40.0e6),
+            k_j_plane_stress: Some(38.0e6),
+            k_i_mean: Some(40.0e6),
+            k_ii_mean: Some(0.0),
+            k_iii_mean: Some(0.0),
+            t_11_mean: Some(-10.0e6),
+            t_33_mean: Some(0.0),
+            interaction_stress_state: Some(fracture_engine::InteractionStressState::PlaneStrain),
+        };
+        let split_rings = vec![
+            fieldcraft_io::results::SplitRingSample {
+                ring: 1,
+                k_i_primary: 24.0e6,
+                k_i_secondary: 12.0e6,
+                t_11_primary: -5.0e6,
+                t_11_secondary: -5.0e6,
+            },
+            fieldcraft_io::results::SplitRingSample {
+                ring: 2,
+                k_i_primary: 25.0e6,
+                k_i_secondary: 15.0e6,
+                t_11_primary: -5.0e6,
+                t_11_secondary: -5.0e6,
+            },
+        ];
+        let fh = fieldcraft_io::results::StepFractureHistory {
+            step: "Coupled".into(),
+            frames: vec![fieldcraft_io::results::FrameFractureRecord {
+                frame_index: 0,
+                time_s: Some(0.0),
+                load_factor: 1.0,
+                stations: vec![fieldcraft_io::results::StationFractureRecord {
+                    domain_id: "cf_0001".into(),
+                    temperature_k: Some(293.15),
+                    domain: dom.clone(),
+                    split_rings: Some(split_rings),
+                }],
+                primary_reaction: None,
+            }],
+            split_provenance: Some(fieldcraft_io::results::SplitProvenance { primary_override_bcs: Vec::new(), thermal_as_primary: false }),
+            primary_reaction: Some(vec![(1, [0.0, 0.0, -25.0e3]), (2, [0.0, 0.0, -25.0e3]), (3, [0.0, 0.0, -25.0e3]), (4, [0.0, 0.0, -25.0e3])]),
+        };
+
+        let mut fad = FadConfig::new(
+            LrInput::ReactionRatio { bc_set: "clamp".into(), component: ReactionComponent::Magnitude, limit_load: 200.0e3 },
+            ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: Some(293.15), prob: None, b_eff_m: None },
+        );
+        fad.secondary_phi = Some(ffs_part9::SecondaryPhiConfig { flaw_size_m: Some(0.01), plane_strain: true, sigma_ref_sr: None });
+
+        let req = FfsRequest {
+            step: "Coupled".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            fad: Some(fad.clone()),
+            domain_id: None,
+            step1_is_elastic: None,
+        };
+        let (rep, _) = evaluate_step_ffs_with_history(&s.model, &sr, std::slice::from_ref(&dom), &[1], false, &req, None, Some(&fh)).unwrap();
+        let fad_summary = rep.fad.as_ref().expect("fad summary");
+        assert_eq!(fad_summary.secondary_source, ffs_part9::SecondarySource::AutoSplit);
+        // Must NOT emit PR B1 unsplit warning when split_provenance is present.
+        assert!(!rep.diagnostics.iter().any(|d| d.code == "ffs.thermal_split_pr_b1_warning"));
+        // Primary reaction total on clamp is 100 kN / 200 kN = 0.5 (not total 360 kN / 200 kN = 1.8).
+        let pt = &fad_summary.active_stations[0];
+        assert!((pt.l_r - 0.5).abs() < 1e-9, "expected primary L_r = 0.5, got {}", pt.l_r);
+        assert!(pt.phi_factor.is_some(), "expected phi_factor in split mode");
+
+        // Also exercise evaluate_step_mat on CoupledTemperatureDisplacement with split history.
+        s.store_result(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Static(sr)));
+        s.store_fracture_results("Coupled".into(), vec![dom], vec![1], false, Some(true), Some("front"));
+        s.store_fracture_history(Some(fh));
+
+        let mut fad_mat = FadConfig::new(
+            LrInput::DirectLoadRatio { l_r_full: 0.5 },
+            ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: Some(293.15), prob: None, b_eff_m: None },
+        );
+        fad_mat.secondary_phi = fad.secondary_phi;
+        let mat_rep = evaluate_step_mat(
+            &s,
+            &MatRequest {
+                step: "Coupled".into(),
+                ring_exclusion: RingExclusion::Auto,
+                active_frame: None,
+                domain_id: None,
+                t_min_k: 200.0,
+                t_max_k: 320.0,
+                n_points: 5,
+                ref_pressure_pa: Some(10.0e6),
+                fad: fad_mat,
+            },
+        )
+        .unwrap();
+        assert_eq!(mat_rep.points.len(), 5);
+    }
+
+    #[test]
+    fn displacement_controlled_nonlinear_and_idle_initial_temp_allow_reaction_ratio() {
+        use fieldcraft_solver::StaticThermalState;
+        use fieldcraft_solver::nonlinear::{History, Increment};
+
+        let mut model = Model::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+        ] {
+            model.set_node(id, xyz).unwrap();
+        }
+        model.set_element(1, fieldcraft_model::ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("all", fieldcraft_model::Set { elements: vec![1], ..Default::default() }).unwrap();
+        model.add_set("clamp", fieldcraft_model::Set { nodes: vec![1, 2, 3, 4], ..Default::default() }).unwrap();
+        model.add_set("top", fieldcraft_model::Set { nodes: vec![5, 6, 7, 8], ..Default::default() }).unwrap();
+        model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    plastic: Some(fieldcraft_model::Plastic::Bilinear {
+                        yield_stress: 400.0e6,
+                        hardening_modulus: 1.0e9,
+                        hardening: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "solid",
+                fieldcraft_model::Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model.add_boundary_condition("fix", BoundaryCondition::Fixed { target: Target::Set("clamp".into()) }).unwrap();
+        model
+            .add_boundary_condition(
+                "pull_disp",
+                BoundaryCondition::Displacement { target: Target::Set("top".into()), values: [None, None, Some(1.0e-3), None, None, None] },
+            )
+            .unwrap();
+        // Idle InitialField::Temperature with no thermal load / heat_step / Coupled step.
+        model.set_initial_field("t0", InitialField::Temperature { values: (1..=8).map(|n| (n, 293.15)).collect(), source: String::new() }).unwrap();
+
+        let mut nl_step = Step::new("NLDisp", Procedure::NonlinearStatic(Default::default()));
+        nl_step.boundary_conditions.insert("fix".into());
+        nl_step.boundary_conditions.insert("pull_disp".into());
+        model.add_step(nl_step, None).unwrap();
+
+        let mut st_idle = Step::new("StaticIdleT0", Procedure::Static {});
+        st_idle.boundary_conditions.insert("fix".into());
+        model.add_step(st_idle, None).unwrap();
+
+        let dom = DomainIntegralResult {
+            domain_id: "cf_0001".into(),
+            step: 1,
+            front_nodes: vec![1, 2],
+            s_position: Some(0.0),
+            normal: [0.0, 1.0, 0.0],
+            tangent: [0.0, 0.0, 1.0],
+            advance: [1.0, 0.0, 0.0],
+            area_aq: 1.0,
+            rings: vec![RingIntegral {
+                ring: 2,
+                j: 10_000.0,
+                k_i: Some(40.0e6),
+                k_ii: Some(0.0),
+                k_iii: Some(0.0),
+                t_11: Some(-10.0e6),
+                t_33: Some(0.0),
+            }],
+            j_mean: 10_000.0,
+            j_min: 10_000.0,
+            j_max: 10_000.0,
+            ring_spread: 0.0,
+            j_total: None,
+            k_j_plane_strain: Some(40.0e6),
+            k_j_plane_stress: Some(38.0e6),
+            k_i_mean: Some(40.0e6),
+            k_ii_mean: Some(0.0),
+            k_iii_mean: Some(0.0),
+            t_11_mean: Some(-10.0e6),
+            t_33_mean: Some(0.0),
+            interaction_stress_state: Some(fracture_engine::InteractionStressState::PlaneStrain),
+        };
+
+        let mut fad_rr = FadConfig::new(
+            LrInput::ReactionRatio { bc_set: "clamp".into(), component: ReactionComponent::Magnitude, limit_load: 200.0e3 },
+            ToughnessInput::KMat { value: 100.0e6 },
+        );
+        fad_rr.option = FadOption::Option1;
+
+        // 1) Displacement-controlled NonlinearStatic with idle InitialField::Temperature must allow ReactionRatio and Option1.
+        let sr_nl = StaticResult {
+            step: "NLDisp".into(),
+            nodes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            displacement: vec![[0.0; 3]; 8],
+            rotation: vec![[0.0; 3]; 8],
+            reaction: vec![[0.0, 0.0, -25.0e3]; 8],
+            reaction_moment: vec![[0.0; 3]; 8],
+            stress: vec![[0.0; 6]; 8],
+            von_mises: vec![0.0; 8],
+            elements: Vec::new(),
+            shells: Vec::new(),
+            beams: Vec::new(),
+            contacts: Vec::new(),
+            thermal_state: Some(Box::new(StaticThermalState { field: None, initial_temperature: vec![Some(293.15); 8] })),
+            applied_total: [0.0; 3],
+            reaction_total: [0.0, 0.0, -100.0e3],
+            reference_points: Vec::new(),
+            temperature: None,
+            table_ranges: Vec::new(),
+            nonlinear: Some(History {
+                increments: vec![Increment {
+                    number: 1,
+                    load_factor: 1.0,
+                    size: 1.0,
+                    iterations: Vec::new(),
+                    converged: true,
+                    cutback: None,
+                    negative_pivots: 0,
+                    augmentations: 0,
+                }],
+                frames: vec![
+                    fieldcraft_solver::nonlinear::Frame {
+                        load_factor: 0.0,
+                        displacement: vec![[0.0; 3]; 8],
+                        reaction: Vec::new(),
+                        reference_points: Vec::new(),
+                        stress: vec![[0.0; 6]; 8],
+                        contacts: Vec::new(),
+                    },
+                    fieldcraft_solver::nonlinear::Frame {
+                        load_factor: 1.0,
+                        displacement: vec![[0.0; 3]; 8],
+                        reaction: (0..4).map(|idx| (idx, [0.0, 0.0, -25.0e3])).collect(),
+                        reference_points: Vec::new(),
+                        stress: vec![[0.0; 6]; 8],
+                        contacts: Vec::new(),
+                    },
+                ],
+                iterations: 2,
+                ..Default::default()
+            }),
+            stats: Stats { dofs: 24, equations: 12, factor_entries: 100, lanczos_vectors: 0 },
+            warnings: Vec::new(),
+        };
+        let req_nl = FfsRequest {
+            step: "NLDisp".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            fad: Some(fad_rr.clone()),
+            domain_id: None,
+            step1_is_elastic: Some(true),
+        };
+        let (rep_nl, _) = evaluate_step_ffs_with_history(&model, &sr_nl, std::slice::from_ref(&dom), &[1], false, &req_nl, None, None).unwrap();
+        let pt_nl = &rep_nl.fad.as_ref().unwrap().active_stations[0];
+        assert!((pt_nl.l_r - 0.5).abs() < 1e-9, "expected L_r = 0.5, got {}", pt_nl.l_r);
+        assert!(!rep_nl.diagnostics.iter().any(|d| d.code == "ffs.thermal_split_pr_b1_warning"));
+
+        // 2) Static step with idle InitialField::Temperature (no Load::Temperature / heat_step / Coupled) also allows ReactionRatio.
+        let sr_idle = StaticResult { step: "StaticIdleT0".into(), nonlinear: None, ..sr_nl.clone() };
+        let req_idle = FfsRequest {
+            step: "StaticIdleT0".into(),
+            ring_exclusion: RingExclusion::Auto,
+            active_frame: None,
+            fad: Some(fad_rr.clone()),
+            domain_id: None,
+            step1_is_elastic: None,
+        };
+        let (rep_idle, _) = evaluate_step_ffs_with_history(&model, &sr_idle, std::slice::from_ref(&dom), &[1], false, &req_idle, None, None).unwrap();
+        let pt_idle = &rep_idle.fad.as_ref().unwrap().active_stations[0];
+        assert!((pt_idle.l_r - 0.5).abs() < 1e-9);
+        assert!(!rep_idle.diagnostics.iter().any(|d| d.code == "ffs.thermal_split_pr_b1_warning"));
+
+        // 3) NonlinearStatic with active thermal loading gives a nonlinear-specific ReactionRatio error without split hint.
+        let mut sr_nl_hot = sr_nl;
+        sr_nl_hot.temperature = Some(vec![350.0; 8]);
+        let err_nl_hot = evaluate_step_ffs_with_history(&model, &sr_nl_hot, &[dom], &[1], false, &req_nl, None, None).unwrap_err();
+        assert_eq!(err_nl_hot.path, Some("fad/lr_mode"));
+        assert!(err_nl_hot.message.contains("not supported on nonlinear steps"), "unexpected error: {}", err_nl_hot.message);
+        assert!(!err_nl_hot.message.contains("re-solve with `split_primary_secondary: true`"), "unexpected hint: {}", err_nl_hot.message);
     }
 }

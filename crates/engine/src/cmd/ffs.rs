@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use crate::ffs::{
     ConstraintConfig, DiagnosticSeverity, ElasticReference, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource,
     LimitingMode, LrInput, MAX_DIAGNOSTICS, MethodAPsf, Option2Curve, ReactionComponent, RingExclusion, SecondaryMode, SecondaryOverride,
-    SecondaryScaling, SpreadStatus, StationProfile, StationSelection, StressState, TempSource, ToughnessInput, Ucs66Curve, UpperShelfCap,
-    evaluate_step_ffs_with_history,
+    SecondaryPhiConfig, SecondaryScaling, SpreadStatus, StationProfile, StationSelection, StressState, TempSource, ToughnessInput, Ucs66Curve,
+    UpperShelfCap, evaluate_step_ffs_with_history,
 };
 use fieldcraft_io::roots::Access;
 use fieldcraft_model::units::Quantity;
@@ -76,6 +76,7 @@ const ALLOWED_FAD_KEYS: &[&str] = &[
     "constraint",
     "method_a_psf",
     "secondary_override",
+    "secondary_phi",
     "temp_source",
     "sigma_ys_curve",
 ];
@@ -669,6 +670,25 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         Some(_) => return Err(EngineError::param("fad/secondary_override", ProblemKind::NotAnObject)),
     };
 
+    let secondary_phi = match fobj.get("secondary_phi") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(sobj)) => {
+            for k in sobj.keys() {
+                if !matches!(k.as_str(), "flaw_size" | "plane_strain" | "sigma_ref_sr") {
+                    return Err(EngineError::invalid(format!("fad/secondary_phi/{k}"), format!("unknown `secondary_phi` field `{k}`")));
+                }
+            }
+            let flaw_size_m =
+                opt_f64(sobj, "flaw_size", "fad/secondary_phi/flaw_size")?.map(|v| check_gt(v, 0.0, "fad/secondary_phi/flaw_size")).transpose()?;
+            let plane_strain = opt_bool(sobj, "plane_strain", "fad/secondary_phi/plane_strain", true)?;
+            let sigma_ref_sr = opt_f64(sobj, "sigma_ref_sr", "fad/secondary_phi/sigma_ref_sr")?
+                .map(|v| check_gt(v, 0.0, "fad/secondary_phi/sigma_ref_sr"))
+                .transpose()?;
+            Some(SecondaryPhiConfig { flaw_size_m, plane_strain, sigma_ref_sr })
+        }
+        Some(_) => return Err(EngineError::param("fad/secondary_phi", ProblemKind::NotAnObject)),
+    };
+
     let sigma_ys_curve = match fobj.get("sigma_ys_curve") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) => {
@@ -709,6 +729,7 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
     fad.constraint = constraint;
     fad.method_a_psf = method_a_psf;
     fad.secondary_override = secondary_override;
+    fad.secondary_phi = secondary_phi;
     fad.temp_source = temp_source;
     fad.sigma_ys_curve = sigma_ys_curve;
     Ok(Some(fad))
@@ -2103,5 +2124,46 @@ pub(super) mod tests {
             matches!(err_rows, EngineError::Param(ref p) if p.path == "fad/sigma_ys_curve" && matches!(p.kind, ProblemKind::TooManyRows { max: 256 })),
             "expected TooManyRows problem for >256 rows, got {err_rows:?}"
         );
+    }
+
+    #[test]
+    fn fad_secondary_phi_schema_and_parsing() {
+        let valid = json!({
+            "lr_mode": "direct_load_ratio",
+            "l_r_full": 0.5,
+            "toughness_mode": "k_mat",
+            "k_mat": 100.0e6,
+            "secondary_phi": {
+                "flaw_size": 0.015,
+                "plane_strain": false,
+                "sigma_ref_sr": 80.0e6
+            }
+        });
+        let cfg = super::parse_fad_config(Some(&valid)).unwrap().unwrap();
+        let phi = cfg.secondary_phi.expect("expected secondary_phi");
+        assert!((phi.flaw_size_m.unwrap() - 0.015).abs() < 1e-12);
+        assert!(!phi.plane_strain);
+        assert!((phi.sigma_ref_sr.unwrap() - 80.0e6).abs() < 1e-12);
+
+        for (bad_phi, expected_path) in [
+            (json!({"unknown_key": 1.0}), "fad/secondary_phi/unknown_key"),
+            (json!({"flaw_size": 0.0}), "fad/secondary_phi/flaw_size"),
+            (json!({"sigma_ref_sr": 0.0}), "fad/secondary_phi/sigma_ref_sr"),
+            (json!({"plane_strain": "no"}), "fad/secondary_phi/plane_strain"),
+            (json!("not_an_object"), "fad/secondary_phi"),
+        ] {
+            let v = json!({
+                "lr_mode": "direct_load_ratio",
+                "l_r_full": 0.5,
+                "toughness_mode": "k_mat",
+                "k_mat": 100.0e6,
+                "secondary_phi": bad_phi
+            });
+            let err = super::parse_fad_config(Some(&v)).unwrap_err();
+            assert!(matches!(err, EngineError::Param(ref pr) if pr.path == expected_path), "expected {expected_path}, got {err:?}");
+        }
+        assert!(crate::schema::field_at(crate::cmd::forms::RESULTS_FFS, "fad/secondary_phi/flaw_size").is_some());
+        assert!(crate::schema::field_at(crate::cmd::forms::RESULTS_FFS, "fad/secondary_phi/plane_strain").is_some());
+        assert!(crate::schema::field_at(crate::cmd::forms::RESULTS_FFS, "fad/secondary_phi/sigma_ref_sr").is_some());
     }
 }
