@@ -308,8 +308,10 @@ impl Session {
             }
             _ => None,
         };
+        let fracture_histories = if keep.results { self.stored_fracture_histories() } else { Vec::new() };
         let extras = fieldcraft_io::Extras {
             results: if keep.results { self.stored_results() } else { Vec::new() },
+            fracture: (!fracture_histories.is_empty()).then_some(fracture_histories.as_slice()),
             external,
             external_view,
             embed: copies.iter().map(|(sha, b)| (sha.clone(), b.as_slice())).collect(),
@@ -479,6 +481,12 @@ impl Session {
                 ));
             }
         }
+        for hist in file.fracture {
+            let step_name = hist.step.clone();
+            if session.result(&step_name).is_some() {
+                session.fracture_histories.insert(step_name, (session.revision, hist));
+            }
+        }
         (session, warnings, names)
     }
 
@@ -534,7 +542,7 @@ fn load(s: &mut Session, bytes: &[u8], path: Option<String>, saved: bool) -> Res
         Some(p) => s.checked_path(p, Access::Read).ok().and_then(|p| fieldcraft_io::fs::format_of_file(Path::new(&p))),
         None => None,
     };
-    opened.migrated_from = on_disk.filter(|&f| f < fieldcraft_io::FORMAT_VERSION);
+    opened.migrated_from = on_disk.filter(|&f| f < 6);
     opened.path = path;
     if saved {
         opened.saved_revision = Some(opened.revision);
@@ -1451,7 +1459,7 @@ mod tests {
         assert!(r["summary"].as_str().unwrap().contains("kept as hex-static.v1.fieldcraft"), "{r}");
         assert_eq!(std::fs::read(&kept).unwrap(), original);
         assert_eq!(s.migrated_from, None);
-        assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(fieldcraft_io::FORMAT_VERSION));
+        assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(6));
         let r = s.execute("file.save", &json!({})).unwrap();
         assert!(r.get("backup").is_none(), "{r}");
         assert_eq!(std::fs::read(&kept).unwrap(), original, "the copy stays as it was");
@@ -2242,7 +2250,7 @@ mod tests {
             assert!(s.result_steps().next().is_none(), "{release}: the MCRSLT05 results are dropped");
             assert_eq!(std::fs::read(&path).unwrap(), original, "{release}: opening writes nothing");
             s.execute("file.save", &json!({})).unwrap();
-            assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(fieldcraft_io::FORMAT_VERSION), "{release}");
+            assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(6), "{release}");
             assert_eq!(std::fs::read(dir.join("design-mesh-results.v3.fieldcraft")).unwrap(), original, "{release}: the format 3 file is kept");
             let _ = std::fs::remove_dir_all(&dir);
         }

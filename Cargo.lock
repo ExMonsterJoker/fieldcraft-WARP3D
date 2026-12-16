@@ -2342,6 +2342,7 @@ dependencies = [
  "fieldcraft-model",
  "fieldcraft-solver",
  "flate2",
+ "fracture_engine",
  "log",
  "quick-xml 0.42.0",
  "roxmltree",

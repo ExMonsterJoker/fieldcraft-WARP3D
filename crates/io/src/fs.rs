@@ -335,7 +335,7 @@ mod disk {
     /// copy cannot be made. Returns the copy's path.
     pub fn save_model(path: &Path, bytes: &[u8]) -> Result<Option<PathBuf>> {
         let format = format_of_file(path);
-        let kept = if path.exists() && format != Some(FORMAT_VERSION) { Some(keep_copy(path, format)?) } else { None };
+        let kept = if path.exists() && !matches!(format, Some(6 | FORMAT_VERSION)) { Some(keep_copy(path, format)?) } else { None };
         write_atomic(path, bytes, true)?;
         Ok(kept)
     }

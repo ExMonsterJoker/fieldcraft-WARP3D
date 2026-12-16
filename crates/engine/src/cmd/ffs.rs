@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use crate::ffs::{
     ConstraintConfig, DiagnosticSeverity, ElasticReference, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource,
     LimitingMode, LrInput, MAX_DIAGNOSTICS, MethodAPsf, Option2Curve, ReactionComponent, RingExclusion, SecondaryMode, SecondaryOverride,
-    SecondaryScaling, SpreadStatus, StationProfile, StationSelection, StressState, ToughnessInput, Ucs66Curve, UpperShelfCap,
-    evaluate_step_ffs_with_profiles,
+    SecondaryScaling, SpreadStatus, StationProfile, StationSelection, StressState, TempSource, ToughnessInput, Ucs66Curve, UpperShelfCap,
+    evaluate_step_ffs_with_history,
 };
 use fieldcraft_io::roots::Access;
 use fieldcraft_model::units::Quantity;
@@ -76,6 +76,8 @@ const ALLOWED_FAD_KEYS: &[&str] = &[
     "constraint",
     "method_a_psf",
     "secondary_override",
+    "temp_source",
+    "sigma_ys_curve",
 ];
 
 fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
@@ -220,7 +222,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             if fad_cfg.elastic_load_scale.is_some() {
                 manual_override_scale = Some(load_scale);
             }
-            evaluate_step_ffs_with_profiles(
+            evaluate_step_ffs_with_history(
                 &s.model,
                 sr,
                 &fdata.domains,
@@ -228,15 +230,34 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
                 fdata.domains_truncated,
                 &req,
                 Some(ElasticReference { domains: &elastic_fdata.domains, load_scale }),
+                s.fracture_history(&step_name),
             )
         } else {
             if fad_cfg.elastic_load_scale.is_some() {
                 return Err(EngineError::invalid("fad/elastic_load_scale", "`elastic_load_scale` requires `fad/elastic_step`"));
             }
-            evaluate_step_ffs_with_profiles(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req, None)
+            evaluate_step_ffs_with_history(
+                &s.model,
+                sr,
+                &fdata.domains,
+                &fdata.step_numbers,
+                fdata.domains_truncated,
+                &req,
+                None,
+                s.fracture_history(&step_name),
+            )
         }
     } else {
-        evaluate_step_ffs_with_profiles(&s.model, sr, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &req, None)
+        evaluate_step_ffs_with_history(
+            &s.model,
+            sr,
+            &fdata.domains,
+            &fdata.step_numbers,
+            fdata.domains_truncated,
+            &req,
+            None,
+            s.fracture_history(&step_name),
+        )
     }
     .map_err(|e| match e.path {
         Some(path) => EngineError::invalid(path, e.message),
@@ -464,6 +485,20 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
     };
     let opt_b_eff = || -> Result<Option<f64>> { opt_f64(fobj, "b_eff", "fad/b_eff")?.map(|v| check_gt(v, 0.0, "fad/b_eff")).transpose() };
 
+    let temp_source = match opt_str(fobj, "temp_source", "fad/temp_source")? {
+        None | Some("scalar") => TempSource::Scalar,
+        Some("station_field") => TempSource::StationField,
+        Some(_) => return Err(EngineError::param("fad/temp_source", ProblemKind::NotAChoice)),
+    };
+
+    let parse_assessment_temp = || -> Result<Option<f64>> {
+        let t = opt_f64(fobj, "assessment_temp", "fad/assessment_temp")?.map(|v| check_gt(v, 0.0, "fad/assessment_temp")).transpose()?;
+        if temp_source == TempSource::Scalar && t.is_none() {
+            return Err(EngineError::param("fad/assessment_temp", ProblemKind::Required));
+        }
+        Ok(t)
+    };
+
     let toughness_mode_str = opt_str(fobj, "toughness_mode", "fad/toughness_mode")?.unwrap_or("k_mat");
     let toughness = match toughness_mode_str {
         "k_mat" => {
@@ -484,7 +519,7 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
                 _ => return Err(EngineError::param("fad/ucs_curve", ProblemKind::NotAChoice)),
             };
             let low_sulfur = opt_bool(fobj, "low_sulfur", "fad/low_sulfur", false)?;
-            let assessment_temp_k = check_gt(req_f64(fobj, "assessment_temp", "fad/assessment_temp")?, 0.0, "fad/assessment_temp")?;
+            let assessment_temp_k = parse_assessment_temp()?;
             ToughnessInput::AsmeExemption { curve, low_sulfur, assessment_temp_k, prob: opt_prob()?, b_eff_m: opt_b_eff()? }
         }
         "cvn_option_b" => {
@@ -493,7 +528,7 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
             let sigma_ys_pa = opt_f64(fobj, "cvn_sigma_ys", "fad/cvn_sigma_ys")?.map(|v| check_gt(v, 0.0, "fad/cvn_sigma_ys")).transpose()?;
             let specimen_width_m =
                 opt_f64(fobj, "specimen_width", "fad/specimen_width")?.map(|v| check_gt(v, 0.0, "fad/specimen_width")).transpose()?;
-            let assessment_temp_k = check_gt(req_f64(fobj, "assessment_temp", "fad/assessment_temp")?, 0.0, "fad/assessment_temp")?;
+            let assessment_temp_k = parse_assessment_temp()?;
             ToughnessInput::CvnOptionB {
                 cvn_j,
                 test_temp_k,
@@ -507,12 +542,12 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         "cvn_option_c" => {
             let t_28j_k = check_gt(req_f64(fobj, "t_28j", "fad/t_28j")?, 0.0, "fad/t_28j")?;
             let cv_us_j = opt_f64(fobj, "cv_us", "fad/cv_us")?.map(|v| check_gt(v, 0.0, "fad/cv_us")).transpose()?;
-            let assessment_temp_k = check_gt(req_f64(fobj, "assessment_temp", "fad/assessment_temp")?, 0.0, "fad/assessment_temp")?;
+            let assessment_temp_k = parse_assessment_temp()?;
             ToughnessInput::CvnOptionC { t_28j_k, cv_us_j, assessment_temp_k, prob: opt_prob()?, b_eff_m: opt_b_eff()? }
         }
         "master_curve" => {
             let t0_k = check_gt(req_f64(fobj, "t_0", "fad/t_0")?, 0.0, "fad/t_0")?;
-            let assessment_temp_k = check_gt(req_f64(fobj, "assessment_temp", "fad/assessment_temp")?, 0.0, "fad/assessment_temp")?;
+            let assessment_temp_k = parse_assessment_temp()?;
             ToughnessInput::MasterCurve { t0_k, assessment_temp_k, prob: opt_prob()?, b_eff_m: opt_b_eff()? }
         }
         _ => return Err(EngineError::param("fad/toughness_mode", ProblemKind::NotAChoice)),
@@ -634,6 +669,29 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
         Some(_) => return Err(EngineError::param("fad/secondary_override", ProblemKind::NotAnObject)),
     };
 
+    let sigma_ys_curve = match fobj.get("sigma_ys_curve") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            if arr.len() > 256 {
+                return Err(EngineError::param("fad/sigma_ys_curve", ProblemKind::TooManyRows { max: 256 }));
+            }
+            let mut pts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(pair) = item.as_array() else {
+                    return Err(EngineError::param("fad/sigma_ys_curve", ProblemKind::NotAVector { len: 2 }));
+                };
+                if pair.len() != 2 {
+                    return Err(EngineError::invalid("fad/sigma_ys_curve", "each point must be [temperature_k, sigma_ys_pa]"));
+                }
+                let t = pair[0].as_f64().ok_or_else(|| EngineError::param("fad/sigma_ys_curve", ProblemKind::NotANumber))?;
+                let ys = pair[1].as_f64().ok_or_else(|| EngineError::param("fad/sigma_ys_curve", ProblemKind::NotANumber))?;
+                pts.push([check_gt(t, 0.0, "fad/sigma_ys_curve")?, check_gt(ys, 0.0, "fad/sigma_ys_curve")?]);
+            }
+            Some(pts)
+        }
+        Some(_) => return Err(EngineError::invalid("fad/sigma_ys_curve", "expected an array of [temperature, yield_strength] pairs")),
+    };
+
     let mut fad = FadConfig::new(lr_input, toughness);
     fad.option = option;
     fad.option2_curve = option2_curve;
@@ -651,6 +709,8 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
     fad.constraint = constraint;
     fad.method_a_psf = method_a_psf;
     fad.secondary_override = secondary_override;
+    fad.temp_source = temp_source;
+    fad.sigma_ys_curve = sigma_ys_curve;
     Ok(Some(fad))
 }
 
@@ -953,6 +1013,9 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
         "phi_factor".to_string(),
         "k_r_primary".to_string(),
         "k_r_secondary".to_string(),
+        titled("assessment_temp", Some(display.symbol(Quantity::Temperature))),
+        titled("k_mat", Some(&k_unit)),
+        titled("sigma_ys", Some(p_unit)),
     ];
 
     let express = |q: Quantity, v: f64| -> Result<Cell> {
@@ -1040,6 +1103,9 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
             phi_factor,
             k_r_primary,
             k_r_secondary,
+            assessment_temp,
+            k_mat_col,
+            sigma_ys_col,
         ) = if let Some(fp) = pt {
             (
                 req_num(fp.l_r),
@@ -1059,9 +1125,15 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
                 opt_num(fp.phi_factor),
                 opt_num(fp.k_r_primary),
                 opt_num(fp.k_r_secondary),
+                opt_express(Quantity::Temperature, fp.assessment_temp_k)?,
+                opt_k(fp.k_mat),
+                opt_express(Quantity::Pressure, fp.sigma_ys)?,
             )
         } else {
             (
+                Cell::Empty,
+                Cell::Empty,
+                Cell::Empty,
                 Cell::Empty,
                 Cell::Empty,
                 Cell::Empty,
@@ -1126,6 +1198,9 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
             phi_factor,
             k_r_primary,
             k_r_secondary,
+            assessment_temp,
+            k_mat_col,
+            sigma_ys_col,
         ]);
         Ok(())
     };
@@ -1431,6 +1506,8 @@ pub(super) mod tests {
             "l_r_max",
             "young",
             "poisson",
+            "temp_source",
+            "sigma_ys_curve",
             "unknown_key",
         ];
         for key in nested_keys {
@@ -1561,9 +1638,10 @@ pub(super) mod tests {
             assert!(header.contains(&format!("k_eff [{k_unit}]")), "{header}");
             assert!(header.contains(&format!("t_11_mean [{}]", display.symbol(Quantity::Pressure))), "{header}");
             let dt_unit = display.symbol(Quantity::TemperatureDifference);
+            let t_unit = display.symbol(Quantity::Temperature);
+            let p_unit = display.symbol(Quantity::Pressure);
             let expected_tail = format!(
-                ",interaction_stress_state,k_ii_mean [{k_unit}],k_iii_mean [{k_unit}],t_33_mean [{}],k_mat_uncapped [{k_unit}],delta_t0 [{dt_unit}],phi_factor,k_r_primary,k_r_secondary",
-                display.symbol(Quantity::Pressure)
+                ",interaction_stress_state,k_ii_mean [{k_unit}],k_iii_mean [{k_unit}],t_33_mean [{p_unit}],k_mat_uncapped [{k_unit}],delta_t0 [{dt_unit}],phi_factor,k_r_primary,k_r_secondary,assessment_temp [{t_unit}],k_mat [{k_unit}],sigma_ys [{p_unit}]",
             );
             assert!(header.ends_with(&expected_tail), "{header}");
             let data_rows: Vec<&str> = lines.collect();
@@ -1992,5 +2070,38 @@ pub(super) mod tests {
         assert_eq!(traj[1]["load_factor"].as_f64().unwrap(), 1.0);
         assert_eq!(traj[1]["increment"], 3);
         assert_eq!(traj[1]["kr_source_used"], "linear_scaled_step1_ki");
+    }
+
+    #[test]
+    fn fad_sigma_ys_curve_rejects_non_array_and_too_many_rows() {
+        use crate::schema::ProblemKind;
+        use serde_json::Value;
+
+        let non_array = json!({
+            "lr_mode": "direct_load_ratio",
+            "l_r_full": 0.5,
+            "toughness_mode": "k_mat",
+            "k_mat": 100.0,
+            "sigma_ys_curve": "not_an_array"
+        });
+        let err = super::parse_fad_config(Some(&non_array)).unwrap_err();
+        assert!(
+            matches!(err, EngineError::Param(ref p) if p.path == "fad/sigma_ys_curve" && matches!(p.kind, ProblemKind::Invalid(_))),
+            "expected Invalid problem for non-array sigma_ys_curve, got {err:?}"
+        );
+
+        let rows: Vec<Value> = (0..257).map(|i| json!([200.0 + i as f64, 400.0e6])).collect();
+        let too_many = json!({
+            "lr_mode": "direct_load_ratio",
+            "l_r_full": 0.5,
+            "toughness_mode": "k_mat",
+            "k_mat": 100.0,
+            "sigma_ys_curve": rows
+        });
+        let err_rows = super::parse_fad_config(Some(&too_many)).unwrap_err();
+        assert!(
+            matches!(err_rows, EngineError::Param(ref p) if p.path == "fad/sigma_ys_curve" && matches!(p.kind, ProblemKind::TooManyRows { max: 256 })),
+            "expected TooManyRows problem for >256 rows, got {err_rows:?}"
+        );
     }
 }

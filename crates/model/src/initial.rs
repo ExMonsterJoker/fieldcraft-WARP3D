@@ -9,7 +9,7 @@
 //!   the step, σ = D (ε − ε_th) + σ₀; what of it is not in equilibrium with the supports is
 //!   released into deformation (warpage after ejection) and the stress that remains.
 //!
-//! The fields act in every linear static and coupled temperature–displacement step ([`acts_in`]). They
+//! The fields act in every static, nonlinear static and coupled temperature–displacement step ([`acts_in`]). They
 //! are tied to node labels: a remeshed part keeps them only where the labels survive, so a field
 //! is mapped again after remeshing.
 
@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, MAX_NODES, Model, Procedure, Result, Step, context, insert_new, remove_existing};
 
-/// Whether initial fields act in a step of this procedure: linear static and coupled
+/// Whether initial fields act in a step of this procedure: static, nonlinear static and coupled
 /// temperature–displacement steps (other procedures leave them out and say so).
 pub fn acts_in(procedure: &Procedure) -> bool {
-    matches!(procedure, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {})
+    matches!(procedure, Procedure::Static {} | Procedure::NonlinearStatic(_) | Procedure::CoupledTemperatureDisplacement {})
 }
 
 /// The warning for a step that leaves the model's initial fields out (every solver gives it,
@@ -30,7 +30,7 @@ pub fn acts_in(procedure: &Procedure) -> bool {
 pub fn left_out(model: &Model, step: &Step) -> Option<String> {
     (!model.initial_fields().is_empty() && !acts_in(&step.procedure)).then(|| {
         format!(
-            "the initial fields act in static and coupled temperature–displacement steps only; step `{}` starts without them (at rest, at the reference temperature)",
+            "the initial fields act in static, nonlinear static and coupled temperature–displacement steps only; step `{}` starts without them (at rest, at the reference temperature)",
             step.name
         )
     })

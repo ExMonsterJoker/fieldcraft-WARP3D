@@ -13,6 +13,7 @@ fieldcraft-model = { workspace = true }
 fieldcraft-mesh = { workspace = true }
 # The solvers' result types, kept in `results.bin`.
 fieldcraft-solver = { workspace = true }
+fracture_engine = { workspace = true }
 fieldcraft-explicit = { workspace = true }
 fieldcraft-lbm = { workspace = true }
 # The finite-volume fluid result, kept in `results.bin` (kind 8).

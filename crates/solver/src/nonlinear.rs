@@ -418,9 +418,16 @@ struct Problem<'a> {
     materials: Vec<MaterialModel>,
     /// Predecessor's nodal temperature state `(weight_of_t_ref, offset)` at λ = 0, if any.
     prev_temps: Option<(Vec<f64>, Vec<f64>)>,
+    /// Nodal initial temperatures from `InitialField::Temperature` (per mesh node index, kelvin).
+    initial_temps: Vec<Option<f64>>,
     /// The step's temperature field at λ = 1, per mesh node (`None` where the field leaves a
     /// node at its material's reference temperature); `None` without one.
     field: Option<Vec<Option<f64>>>,
+    /// Borrowed transient temperature frames and normalized step fractions `tau_k` in `[0, 1]`.
+    thermal_frames: Option<ThermalFrames<'a>>,
+    /// Elements on their linear stiffness (`!finite && !path_dependent`), whose thermal loads are
+    /// assembled as equivalent nodal forces.
+    linear_elements: Vec<bool>,
     /// The tangent's pattern, zero, and the mesh's node graph it comes from (contact adds the
     /// blocks of its face pairs to it).
     pattern: Csr,
@@ -437,6 +444,70 @@ struct Problem<'a> {
 
 /// A dead load with its own load path: the path and its nonzero forces at factor 1, by degree
 /// of freedom.
+struct ThermalFrames<'a> {
+    frames: ThermalFieldFrames<'a>,
+    taus: Vec<f64>,
+}
+
+impl<'a> ThermalFrames<'a> {
+    fn new(frames: ThermalFieldFrames<'a>, n_nodes: usize, step_name: &str) -> Result<Self> {
+        if frames.times_s.is_empty() || frames.times_s.len() != frames.nodal_temps_k.len() {
+            return Err(Error::Invalid(format!("step `{step_name}`: ThermalFieldFrames requires non-empty times_s matching nodal_temps_k length")));
+        }
+        for (k, &t) in frames.times_s.iter().enumerate() {
+            if !t.is_finite() {
+                return Err(Error::Invalid(format!("step `{step_name}`: ThermalFieldFrames times_s[{k}] = {t} is not finite")));
+            }
+            if k > 0 && t <= frames.times_s[k - 1] {
+                return Err(Error::Invalid(format!(
+                    "step `{step_name}`: ThermalFieldFrames times_s must be strictly increasing ({} <= {})",
+                    t,
+                    frames.times_s[k - 1]
+                )));
+            }
+            let row = frames.nodal_temps_k[k];
+            if row.len() != n_nodes {
+                return Err(Error::Invalid(format!(
+                    "step `{step_name}`: ThermalFieldFrames nodal_temps_k[{k}] length {} != mesh node count {n_nodes}",
+                    row.len()
+                )));
+            }
+            if let Some(bad) = row.iter().position(|v| !v.is_finite()) {
+                return Err(Error::Invalid(format!("step `{step_name}`: ThermalFieldFrames nodal_temps_k[{k}][{bad}] is not finite")));
+            }
+        }
+        let t0 = frames.times_s[0];
+        let total = frames.times_s[frames.times_s.len() - 1] - t0;
+        let taus = if total > 0.0 { frames.times_s.iter().map(|&t| ((t - t0) / total).clamp(0.0, 1.0)).collect() } else { vec![0.0] };
+        Ok(Self { frames, taus })
+    }
+
+    fn interpolate_node(&self, lambda: f64, node: usize) -> f64 {
+        let m = self.frames.times_s.len();
+        if m == 1 || lambda <= 0.0 {
+            return self.frames.nodal_temps_k[0].get(node).copied().unwrap_or(0.0);
+        }
+        if lambda >= 1.0 {
+            return self.frames.nodal_temps_k[m - 1].get(node).copied().unwrap_or(0.0);
+        }
+        let t0 = self.frames.times_s[0];
+        let t_end = self.frames.times_s[m - 1];
+        let t_target = t0 + lambda * (t_end - t0);
+        let hi = self.frames.times_s.partition_point(|&t| t < t_target).clamp(1, m - 1);
+        let lo = hi - 1;
+        let dt = self.frames.times_s[hi] - self.frames.times_s[lo];
+        let w = if dt > 0.0 { ((t_target - self.frames.times_s[lo]) / dt).clamp(0.0, 1.0) } else { 0.0 };
+        let a = self.frames.nodal_temps_k[lo].get(node).copied().unwrap_or(0.0);
+        let b = self.frames.nodal_temps_k[hi].get(node).copied().unwrap_or(0.0);
+        (1.0 - w) * a + w * b
+    }
+
+    fn interpolate_field(&self, lambda: f64) -> Vec<Option<f64>> {
+        let n = self.frames.nodal_temps_k.first().map_or(0, |r| r.len());
+        (0..n).map(|node| Some(self.interpolate_node(lambda, node))).collect()
+    }
+}
+
 struct Scheduled {
     path: Vec<[f64; 2]>,
     force: Vec<(usize, f64)>,
@@ -582,7 +653,7 @@ impl Problem<'_> {
     /// temperature, or no expansion from the Johnson–Cook room temperature; `None` without a
     /// field (or predecessor temperatures) or for a material neither affects.
     fn temperature(&self, e: usize, lambda: f64) -> Option<Temperature> {
-        if self.field.is_none() && self.prev_temps.is_none() {
+        if self.field.is_none() && self.prev_temps.is_none() && self.thermal_frames.is_none() {
             return None;
         }
         let el = self.mesh.elements.get(e)?;
@@ -592,16 +663,23 @@ impl Problem<'_> {
             None if softens => ([0.0; 3], el.plastic.as_ref().map_or(0.0, |j2| j2.initial_temperature())),
             None => return None,
         };
+        let initial_at = |n: usize| self.initial_temps.get(n).copied().flatten().unwrap_or(reference);
         let nodal: Vec<f64> = el
             .nodes
             .iter()
             .map(|n| {
-                let start = match &self.prev_temps {
-                    Some((w, o)) => w.get(*n).copied().unwrap_or(1.0) * reference + o.get(*n).copied().unwrap_or(0.0),
-                    None => reference,
+                let t0 = initial_at(*n);
+                let temp = if let Some(tf) = &self.thermal_frames {
+                    tf.interpolate_node(lambda, *n)
+                } else {
+                    let start = match &self.prev_temps {
+                        Some((w, o)) => w.get(*n).copied().unwrap_or(1.0) * reference + o.get(*n).copied().unwrap_or(0.0),
+                        None => t0,
+                    };
+                    let end = self.field.as_ref().and_then(|f| f.get(*n).copied().flatten()).unwrap_or(start);
+                    (1.0 - lambda) * start + lambda * end
                 };
-                let end = self.field.as_ref().and_then(|f| f.get(*n).copied().flatten()).unwrap_or(reference);
-                (1.0 - lambda) * start + lambda * end
+                if softens { temp } else { temp - t0 + reference }
             })
             .collect();
         (softens || nodal.iter().any(|t| *t != reference)).then_some(Temperature { alpha, reference, nodal })
@@ -609,6 +687,11 @@ impl Problem<'_> {
 
     /// End-of-step nodal temperature representation `(weight_of_t_ref, offset)` at final `lambda`.
     fn end_temperatures(&self, lambda: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+        if let Some(tf) = &self.thermal_frames {
+            let n = self.mesh.labels.len();
+            let offsets: Vec<f64> = (0..n).map(|i| tf.interpolate_node(lambda, i)).collect();
+            return Some((vec![0.0; n], offsets));
+        }
         if self.prev_temps.is_none() && self.field.is_none() {
             return None;
         }
@@ -618,11 +701,14 @@ impl Problem<'_> {
         for i in 0..n {
             let (w0, o0) = match &self.prev_temps {
                 Some((w, o)) => (w.get(i).copied().unwrap_or(1.0), o.get(i).copied().unwrap_or(0.0)),
-                None => (1.0, 0.0),
+                None => match self.initial_temps.get(i).copied().flatten() {
+                    Some(t0) => (0.0, t0),
+                    None => (1.0, 0.0),
+                },
             };
             let (w1, o1) = match self.field.as_ref().and_then(|f| f.get(i).copied().flatten()) {
                 Some(t) => (0.0, t),
-                None => (1.0, 0.0),
+                None => (w0, o0),
             };
             weights.push((1.0 - lambda) * w0 + lambda * w1);
             offsets.push((1.0 - lambda) * o0 + lambda * o1);
@@ -696,7 +782,7 @@ impl Problem<'_> {
     }
 
     /// Dead and scheduled load vector at load factor λ (without follower pressures).
-    fn evaluate_dead(&self, lambda: f64) -> Vec<f64> {
+    fn evaluate_dead(&self, lambda: f64) -> Result<Vec<f64>> {
         let mut external: Vec<f64> = self.dead_start.iter().zip(&self.dead_end).map(|(a, b)| (1.0 - lambda) * a + lambda * b).collect();
         // With scheduled loads the step has no load path of its own, so λ is the step fraction.
         for s in &self.scheduled {
@@ -707,7 +793,13 @@ impl Problem<'_> {
                 }
             }
         }
-        external
+        if let Some(tf) = &self.thermal_frames {
+            let field = tf.interpolate_field(lambda);
+            add_element_thermal_loads(&mut external, self.mesh, &field, &self.initial_temps, |i| {
+                self.linear_elements.get(i).copied().unwrap_or(false)
+            })?;
+        }
+        Ok(external)
     }
 
     /// The forces at displacements `u` and load factor λ, and the tangent (symmetric part of the
@@ -816,7 +908,7 @@ impl Problem<'_> {
                 }
             }
         }
-        let mut external = self.evaluate_dead(lambda);
+        let mut external = self.evaluate_dead(lambda)?;
         for f in &self.followers {
             let (force, kl) = self.follower(f, u, lambda)?;
             for (d, v) in f.dofs.iter().zip(&force) {
@@ -1598,11 +1690,25 @@ fn followers(
 /// Callback invoked after each converged increment (including Step 0 when active).
 pub type StepObserver<'a> = &'a mut dyn FnMut(&dyn fieldcraft_fem::snapshot::GaussPointSnapshot) -> Result<()>;
 
+/// Borrowed transient nodal temperature frames (in kelvin, `mesh.labels` order) for
+/// `NonlinearStatic` thermal-shock sweeps.
+#[derive(Clone, Copy)]
+pub struct ThermalFieldFrames<'a> {
+    pub times_s: &'a [f64],
+    /// Row-major nodal temperatures (K): `nodal_temps_k.len() == times_s.len()`, each `&[f64]` length `n_nodes`.
+    pub nodal_temps_k: &'a [&'a [f64]],
+}
+
+/// Callback invoked at each converged target frame boundary `(frame_index, time_s, snapshot, nodal_temps_k)`.
+pub type TargetFrameObserver<'a> = &'a mut dyn FnMut(usize, f64, &dyn fieldcraft_fem::snapshot::GaussPointSnapshot, &[f64]) -> Result<()>;
+
 /// Options for [`solve_nonlinear_with`].
 #[derive(Default)]
 pub struct NonlinearOptions<'a> {
     pub initial: Option<&'a fieldcraft_fem::initial::InitialFields>,
     pub observer: Option<StepObserver<'a>>,
+    pub thermal_frames: Option<ThermalFieldFrames<'a>>,
+    pub on_target_frame: Option<TargetFrameObserver<'a>>,
 }
 
 struct SolverSnapshot<'a> {
@@ -1978,7 +2084,14 @@ fn solve_on(
     let (scheduled, dead_step) = scheduled(model, &resolved, &mesh, step, settings, dead_step, &red.active)?;
     let mut dead_end = loads(model, &resolved, &mesh, &dead_step, &red.active)?;
     let mut table_ranges = Vec::new();
-    let field = temperatures(model, &resolved, &mesh, step, limits, &mut warnings, &mut table_ranges)?;
+    let initial_state = crate::system::InitialState::new(model, &mesh, step, &mut warnings)?;
+    let initial_temps = initial_state.temperature;
+    let field =
+        if options.thermal_frames.is_some() { None } else { temperatures(model, &resolved, &mesh, step, limits, &mut warnings, &mut table_ranges)? };
+    let thermal_active = field.is_some()
+        || options.thermal_frames.is_some()
+        || model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Temperature { .. }));
+    crate::analysis::validate_thermal_references(model, step, thermal_active, &mut warnings)?;
     let springs = if mesh.discrete.has_stiffness() {
         let mut s = graph.zero_matrix(&mesh.layout);
         mesh.discrete.add_stiffness(&mut s)?;
@@ -1997,11 +2110,11 @@ fn solve_on(
             None => MaterialModel::from_elasticity(&e.d, e.hyperelastic.as_ref()),
         })
         .collect();
+    let linear_elements: Vec<bool> = materials.iter().map(|m| !settings.nonlinear_geometry && !m.is_path_dependent()).collect();
     // Elements on their linear stiffness take the thermal strain as the equivalent nodal
     // forces, a dead load proportional to the load factor like the temperatures.
     if let Some(field) = field.as_ref() {
-        let linear: Vec<bool> = materials.iter().map(|m| !settings.nonlinear_geometry && !m.is_path_dependent()).collect();
-        add_element_thermal_loads(&mut dead_end, &mesh, field, &[], |i| linear.get(i).copied().unwrap_or(false))?;
+        add_element_thermal_loads(&mut dead_end, &mesh, field, &initial_temps, |i| linear_elements.get(i).copied().unwrap_or(false))?;
     }
     let (mut committed0, contact0): (Vec<Vec<f64>>, Vec<contact::Committed>) = match prev_state {
         Some(es) => {
@@ -2045,6 +2158,47 @@ fn solve_on(
         None => Vec::new(),
     };
     let prev_temps = prev_state.and_then(|es| es.temperatures.clone());
+    let thermal_frames = match options.thermal_frames {
+        Some(tf) => {
+            if !scheduled.is_empty() || !follower_loads.is_empty() || settings.load_path.is_some() {
+                return Err(Error::Invalid(format!(
+                    "step `{}`: transient ThermalFieldFrames cannot be combined with load_path, load_paths, or follower loads",
+                    step.name
+                )));
+            }
+            let has_new_mech = match prev_state {
+                Some(_) => dead_end.iter().zip(&dead_start).any(|(a, b)| (a - b).abs() > 1e-12),
+                None => dead_end.iter().any(|v| v.abs() > 1e-12),
+            };
+            if has_new_mech {
+                return Err(Error::Invalid(format!(
+                    "step `{}`: transient ThermalFieldFrames rejects new mechanical loads (carry constant preload via continues_from)",
+                    step.name
+                )));
+            }
+            let parsed = ThermalFrames::new(tf, mesh.labels.len(), &step.name)?;
+            let t0_row = parsed.frames.nodal_temps_k[0];
+            for el in &mesh.elements {
+                let Some((_, reference)) = el.expansion else { continue };
+                for &n in &el.nodes {
+                    let t_prev = match &prev_temps {
+                        Some((w, o)) => w.get(n).copied().unwrap_or(1.0) * reference + o.get(n).copied().unwrap_or(0.0),
+                        None => initial_temps.get(n).copied().flatten().unwrap_or(reference),
+                    };
+                    let t_start = t0_row.get(n).copied().unwrap_or(t_prev);
+                    if (t_start - t_prev).abs() > 1e-3 {
+                        let label = mesh.labels.get(n).copied().unwrap_or(0);
+                        return Err(Error::Invalid(format!(
+                            "step `{}`: ThermalFieldFrames T(t_0) = {t_start:.4} K at node {label} differs from predecessor/initial baseline {t_prev:.4} K by more than 1e-3 K",
+                            step.name
+                        )));
+                    }
+                }
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
     let problem = Problem {
         mesh: &mesh,
         red,
@@ -2063,7 +2217,10 @@ fn solve_on(
         element_kinds,
         materials,
         prev_temps,
+        initial_temps,
         field,
+        thermal_frames,
+        linear_elements,
         pattern: graph.zero_matrix(&mesh.layout),
         graph,
         contacts,
@@ -2134,6 +2291,7 @@ fn solve_on(
 
     let mut history = History::default();
     let mut observer = options.observer;
+    let mut on_target_frame = options.on_target_frame;
     let mut state_start = NonlinearState { q: vec![0.0; neq], couplings: run.couplings_committed.clone() };
     if has_initial_stress {
         if undeformed.elem_inf_scale > 0.0 {
@@ -2193,11 +2351,17 @@ fn solve_on(
         drop(undeformed);
     }
     let (state, lambda, last) = if let Some(arc) = &settings.arc_length {
-        if run.problem.field.is_some() || run.problem.prev_temps.is_some() {
+        if run.problem.field.is_some() || run.problem.prev_temps.is_some() || run.problem.thermal_frames.is_some() {
             return Err(Error::NotSupported(format!("temperatures in arc-length steps (step `{}`)", step.name)));
         }
         arc_length(&mut run, arc, step, &state_start, &mut history, &mut warnings, &mut recorder, &mut observer)?
     } else {
+        if let (Some(tf), Some(cb)) = (run.problem.thermal_frames.as_ref(), on_target_frame.as_mut()) {
+            let u_init = run.problem.expand_state(&state_start, 0.0);
+            let snap = SolverSnapshot { mesh: &mesh, problem: &run.problem, u: &u_init, committed: &run.committed, lambda: 0.0, increment: 0 };
+            cb(0, tf.frames.times_s[0], &snap, tf.frames.nodal_temps_k[0])?;
+        }
+        let mut next_frame_idx = 1usize;
         let mut state = state_start;
         // The step fraction t and the load factor λ(t) of the step's load path (λ = t without one).
         let (mut t, mut lambda) = (0.0f64, 0.0f64);
@@ -2217,8 +2381,9 @@ fn solve_on(
                     step.name, settings.max_increments
                 )));
             }
-            // An increment ends at the next point of the load path at the latest.
-            let turn = settings.next_turn(t);
+            // An increment ends at the next point of the load path or target thermal frame at the latest.
+            let next_frame_tau = run.problem.thermal_frames.as_ref().and_then(|tf| tf.taus.get(next_frame_idx).copied()).unwrap_or(1.0);
+            let turn = settings.next_turn(t).min(next_frame_tau);
             let remaining = turn - t;
             let (target, this) = if size >= remaining * (1.0 - SAME_TIME) { (turn, remaining) } else { (t + size, size) };
             let target_lambda = settings.load_factor(target);
@@ -2273,9 +2438,17 @@ fn solve_on(
                     let u = run.problem.expand_state(&state, lambda);
                     recorder.push(&run, &mut history, lambda, &u, &state.couplings, &c.evaluation, true, &mut warnings)?;
                     run.commit_increment(&state, lambda, &c.evaluation);
+                    let snap = SolverSnapshot { mesh: &mesh, problem: &run.problem, u: &u, committed: &run.committed, lambda, increment: number };
                     if let Some(obs) = observer.as_mut() {
-                        let snap = SolverSnapshot { mesh: &mesh, problem: &run.problem, u: &u, committed: &run.committed, lambda, increment: number };
                         obs(&snap)?;
+                    }
+                    if let Some(tf) = run.problem.thermal_frames.as_ref() {
+                        while next_frame_idx < tf.frames.times_s.len() && (t - tf.taus[next_frame_idx]).abs() <= SAME_TIME {
+                            if let Some(cb) = on_target_frame.as_mut() {
+                                cb(next_frame_idx, tf.frames.times_s[next_frame_idx], &snap, tf.frames.nodal_temps_k[next_frame_idx])?;
+                            }
+                            next_frame_idx += 1;
+                        }
                     }
                     last = Some(c.evaluation);
                     fast = if count <= FAST_ITERATIONS { fast + 1 } else { 0 };
@@ -2351,7 +2524,7 @@ fn solve_on(
         committed: run.committed.clone(),
         contact: run.contact.clone(),
         external: evaluation.external.clone(),
-        dead_external: run.problem.evaluate_dead(lambda),
+        dead_external: run.problem.evaluate_dead(lambda)?,
         internal: evaluation.internal.clone(),
         follower_mags,
         temperatures: run.problem.end_temperatures(lambda),
@@ -2937,7 +3110,8 @@ mod tests {
     use super::*;
     use crate::analysis::reduction;
     use fieldcraft_model::{
-        Coupling, CouplingKind, Distribution, Dofs, Elastic, ElementKind, Formulation, Material, ReferencePoint, Section, Set, Target,
+        Coupling, CouplingKind, Directional, Distribution, Dofs, Elastic, ElementKind, Formulation, Material, ReferencePoint, Section, Set, Target,
+        Thermal,
     };
 
     fn coupled_cantilever_model(max_iterations: u32, force: [f64; 3], moment: [f64; 3]) -> Model {
@@ -3042,7 +3216,10 @@ mod tests {
             element_kinds,
             materials,
             prev_temps: None,
+            initial_temps: Vec::new(),
             field: None,
+            thermal_frames: None,
+            linear_elements: Vec::new(),
             pattern: graph.zero_matrix(&mesh.layout),
             graph,
             contacts: Vec::new(),
@@ -3283,5 +3460,187 @@ mod tests {
             assert!((eps[1] - expected).abs() < 1e-12, "expected eps_thermal[1]={expected}, got {}", eps[1]);
             assert!((eps[2] - expected).abs() < 1e-12, "expected eps_thermal[2]={expected}, got {}", eps[2]);
         }
+    }
+
+    #[test]
+    fn initial_temperature_overrides_reference_temperature_matching_static() {
+        use fieldcraft_model::InitialField;
+        let mut model = Model::default();
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        for (i, xyz) in coords.iter().enumerate() {
+            model.set_node((i + 1) as u32, *xyz).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("x0", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        model.add_set("y0", Set { nodes: vec![1, 2, 5, 6], ..Set::default() }).unwrap();
+        model.add_set("z0", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model.add_set("n_all", Set { nodes: (1..=8).collect(), ..Set::default() }).unwrap();
+        model
+            .add_material(
+                "Steel",
+                Material {
+                    elastic: Some(Elastic::Isotropic { young: 200e9, poisson: 0.3 }),
+                    thermal: Some(Thermal { expansion: Some(Directional::Isotropic(1.2e-5)), reference_temperature: 293.15, ..Thermal::default() }),
+                    ..Material::default()
+                },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "Solid",
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model.set_initial_field("T0", InitialField::Temperature { values: (1..=8).map(|n| (n, 400.0)).collect(), source: String::new() }).unwrap();
+        model
+            .add_boundary_condition(
+                "x0",
+                BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "y0",
+                BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "z0",
+                BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        model.add_load("heat", Load::Temperature { target: Target::Set("n_all".into()), value: 500.0 }).unwrap();
+
+        let mut s_lin = Step::new("Static", Procedure::Static {});
+        for bc in ["x0", "y0", "z0"] {
+            s_lin.boundary_conditions.insert(bc.into());
+        }
+        s_lin.loads.insert("heat".into());
+        model.add_step(s_lin, None).unwrap();
+
+        let mut s_nl =
+            Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 0.5, max_increment: 0.5, ..NonlinearStatic::default() }));
+        for bc in ["x0", "y0", "z0"] {
+            s_nl.boundary_conditions.insert(bc.into());
+        }
+        s_nl.loads.insert("heat".into());
+        model.add_step(s_nl, None).unwrap();
+
+        let r_lin = crate::solve_static(&model, Some("Static"), &Limits::default()).unwrap();
+        let r_nl = solve_nonlinear(&model, Some("NL"), &Limits::default()).unwrap();
+        for (a, b) in r_lin.displacement.iter().zip(&r_nl.displacement) {
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 1e-12, "displacement mismatch: {} vs {}", a[k], b[k]);
+            }
+        }
+    }
+
+    #[test]
+    fn thermal_frames_pins_target_boundaries_and_rejects_jump() {
+        let mut model = Model::default();
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        for (i, xyz) in coords.iter().enumerate() {
+            model.set_node((i + 1) as u32, *xyz).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("x0", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        model.add_set("y0", Set { nodes: vec![1, 2, 5, 6], ..Set::default() }).unwrap();
+        model.add_set("z0", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model
+            .add_material(
+                "Steel",
+                Material {
+                    elastic: Some(Elastic::Isotropic { young: 200e9, poisson: 0.3 }),
+                    thermal: Some(Thermal { expansion: Some(Directional::Isotropic(1e-5)), reference_temperature: 300.0, ..Thermal::default() }),
+                    ..Material::default()
+                },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "Solid",
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "x0",
+                BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "y0",
+                BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "z0",
+                BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        let mut step = Step::new(
+            "Shock",
+            Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 0.4, max_increment: 0.4, ..NonlinearStatic::default() }),
+        );
+        for bc in ["x0", "y0", "z0"] {
+            step.boundary_conditions.insert(bc.into());
+        }
+        model.add_step(step, None).unwrap();
+
+        let times = [0.0, 3.0, 10.0];
+        let f0 = [300.0; 8];
+        let f1 = [330.0; 8];
+        let f2 = [400.0; 8];
+        let rows: [&[f64]; 3] = [&f0, &f1, &f2];
+        let mut seen = Vec::new();
+        let mut cb = |k: usize, t_s: f64, _snap: &dyn fieldcraft_fem::snapshot::GaussPointSnapshot, temps: &[f64]| {
+            seen.push((k, t_s, temps[0]));
+            Ok(())
+        };
+        solve_nonlinear_chain_with(
+            &model,
+            Some("Shock"),
+            &Limits::default(),
+            None,
+            NonlinearOptions {
+                thermal_frames: Some(ThermalFieldFrames { times_s: &times, nodal_temps_k: &rows }),
+                on_target_frame: Some(&mut cb),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![(0, 0.0, 300.0), (1, 3.0, 330.0), (2, 10.0, 400.0)]);
+
+        // T(t_0) != T_ref by > 1e-3 K must be rejected.
+        let bad_f0 = [305.0; 8];
+        let bad_rows: [&[f64]; 2] = [&bad_f0, &f2];
+        let err = solve_nonlinear_chain_with(
+            &model,
+            Some("Shock"),
+            &Limits::default(),
+            None,
+            NonlinearOptions { thermal_frames: Some(ThermalFieldFrames { times_s: &[0.0, 10.0], nodal_temps_k: &bad_rows }), ..Default::default() },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "expected Invalid for T(t_0) jump, got {err:?}");
     }
 }

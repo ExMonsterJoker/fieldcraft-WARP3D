@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::fad::{
-    FadConfig, FadOption, FrontDiagFlags, FrontEvalContext, KrSource, LimitingMode, LrInput, StationSelection, evaluate_front_state,
+    FadConfig, FadOption, FrontDiagFlags, FrontEvalContext, KrSource, LimitingMode, LrInput, StationSelection, TempSource, evaluate_front_state,
     raw_k_for_station,
 };
 use crate::input::{FfsAssessmentInput, MAX_RING_EXCLUSION, RingExclusion};
@@ -83,21 +83,7 @@ pub struct MatReport {
 }
 
 fn with_assessment_temp(toughness: ToughnessInput, temp_k: f64) -> Option<ToughnessInput> {
-    match toughness {
-        ToughnessInput::AsmeExemption { curve, low_sulfur, prob, b_eff_m, .. } => {
-            Some(ToughnessInput::AsmeExemption { curve, low_sulfur, assessment_temp_k: temp_k, prob, b_eff_m })
-        }
-        ToughnessInput::CvnOptionB { cvn_j, test_temp_k, sigma_ys_pa, specimen_width_m, prob, b_eff_m, .. } => {
-            Some(ToughnessInput::CvnOptionB { cvn_j, test_temp_k, sigma_ys_pa, specimen_width_m, assessment_temp_k: temp_k, prob, b_eff_m })
-        }
-        ToughnessInput::CvnOptionC { t_28j_k, cv_us_j, prob, b_eff_m, .. } => {
-            Some(ToughnessInput::CvnOptionC { t_28j_k, cv_us_j, assessment_temp_k: temp_k, prob, b_eff_m })
-        }
-        ToughnessInput::MasterCurve { t0_k, prob, b_eff_m, .. } => {
-            Some(ToughnessInput::MasterCurve { t0_k, assessment_temp_k: temp_k, prob, b_eff_m })
-        }
-        ToughnessInput::KMat { .. } | ToughnessInput::JIc { .. } => None,
-    }
+    toughness.is_annex_9f().then(|| toughness.with_assessment_temp_k(temp_k))
 }
 
 fn emit_front_flags(flags: FrontDiagFlags, all_profiles: &[crate::profile::StationProfile], diags: &mut Vec<FfsDiagnostic>) {
@@ -162,10 +148,60 @@ fn emit_front_flags(flags: FrontDiagFlags, all_profiles: &[crate::profile::Stati
             "secondary_override.flaw_size omitted; using 1/f_Opt1(L_r^SR) surrogate for Phi_0 instead of Eq. (9.12)-(9.14)",
         );
     }
+    if flags.sigma_ys_exceeds_uts {
+        push_diag(
+            diags,
+            DiagnosticSeverity::Warning,
+            "ffs.sigma_ys_exceeds_uts",
+            "cold-shock sigma_ys(T) exceeds sigma_uts; clamping sigma_flow = max(sigma_ys(T), (sigma_ys(T) + sigma_uts)/2) so L_r_max >= 1.0",
+        );
+    }
 }
 
 /// Evaluate an API 579-1 (2021) Annex 9J Minimum Allowable Temperature (MAT) and
 /// Maximum Permissible Pressure (MPT) sweep on SI inputs.
+/// Evaluate temperature-dependent yield strength $\sigma_{ys}(T)$ (Pa) from a monotonic
+/// `(temp_k, sigma_ys_pa)` curve, falling back to `scalar_ys` when `curve` is `None`.
+/// Temperatures outside the curve domain are clamped to the nearest endpoint.
+pub fn eval_sigma_ys_curve(curve: Option<&[[f64; 2]]>, scalar_ys: Option<f64>, temp_k: f64) -> Result<f64, FfsError> {
+    if !temp_k.is_finite() || temp_k <= 0.0 {
+        return Err(FfsError::param("fad/assessment_temp", "temperature must be finite and > 0 K"));
+    }
+    if let Some(pts) = curve {
+        if pts.is_empty() {
+            return Err(FfsError::param("fad/sigma_ys_curve", "`sigma_ys_curve` must not be empty"));
+        }
+        for (i, &[t, ys]) in pts.iter().enumerate() {
+            if !t.is_finite() || t <= 0.0 || !ys.is_finite() || ys <= 0.0 {
+                return Err(FfsError::param(
+                    "fad/sigma_ys_curve",
+                    "`sigma_ys_curve` entries must have finite positive temperature (K) and yield stress (Pa)",
+                ));
+            }
+            if i > 0 && t <= pts[i - 1][0] {
+                return Err(FfsError::param("fad/sigma_ys_curve", "`sigma_ys_curve` temperatures must be strictly increasing"));
+            }
+        }
+        if temp_k <= pts[0][0] {
+            return Ok(pts[0][1]);
+        }
+        if temp_k >= pts[pts.len() - 1][0] {
+            return Ok(pts[pts.len() - 1][1]);
+        }
+        let hi = pts.partition_point(|&[t, _]| t < temp_k).clamp(1, pts.len() - 1);
+        let lo = hi - 1;
+        let dt = pts[hi][0] - pts[lo][0];
+        let w = if dt > 0.0 { (temp_k - pts[lo][0]) / dt } else { 0.0 };
+        return Ok((1.0 - w) * pts[lo][1] + w * pts[hi][1]);
+    }
+    let ys = scalar_ys
+        .ok_or_else(|| FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`"))?;
+    if !ys.is_finite() || ys <= 0.0 {
+        return Err(FfsError::param("fad/sigma_ys", "yield strength must be a positive finite number"));
+    }
+    Ok(ys)
+}
+
 pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<MatReport, FfsError> {
     if let RingExclusion::Count { count } = input.ring_exclusion
         && count > MAX_RING_EXCLUSION
@@ -228,15 +264,20 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
     if !poisson.is_finite() || !(poisson > -1.0 && poisson < 0.5) {
         return Err(FfsError::param("fad/poisson", "Poisson's ratio must satisfy -1.0 < poisson < 0.5"));
     }
-    let sigma_ys = fad
-        .sigma_ys
-        .or(input.material.sigma_ys)
-        .ok_or_else(|| FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`"))?;
+    let active_ys_curve = fad.sigma_ys_curve.as_deref().or(input.material.sigma_ys_curve.as_deref());
+    let sigma_ys = if let Some(ys) = fad.sigma_ys.or(input.material.sigma_ys) {
+        ys
+    } else if let Some(curve) = active_ys_curve {
+        eval_sigma_ys_curve(Some(curve), None, config.t_min_k)?
+    } else {
+        return Err(FfsError::param("fad/sigma_ys", "yield strength could not be derived from crack-zone material; specify `fad/sigma_ys`"));
+    };
     if !sigma_ys.is_finite() || sigma_ys <= 0.0 {
         return Err(FfsError::param("fad/sigma_ys", "yield strength must be a positive finite number"));
     }
     if let Some(uts) = fad.sigma_uts
         && uts < sigma_ys
+        && active_ys_curve.is_none()
     {
         return Err(FfsError::param("fad/sigma_uts", "ultimate tensile strength must be greater than or equal to yield strength"));
     }
@@ -254,7 +295,12 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
     let effective_lr_max = if let Some(lrm) = fad.l_r_max {
         lrm
     } else if let Some(uts) = fad.sigma_uts {
-        (sigma_ys + uts) / (2.0 * sigma_ys)
+        if sigma_ys > uts {
+            let sigma_flow = sigma_ys.max(0.5 * (sigma_ys + uts));
+            sigma_flow / sigma_ys
+        } else {
+            (sigma_ys + uts) / (2.0 * sigma_ys)
+        }
     } else {
         push_diag(
             &mut diags,
@@ -277,18 +323,16 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
         ));
     }
 
-    let (active_warp_step, active_frame, active_load_factor) = if !input.series.is_nonlinear {
-        (input.series.increments.first().map_or(1, |m| m.increment), None, 1.0)
-    } else if let Some(frame_idx) = input.series.active_frame {
-        if frame_idx == 0 {
+    let (active_warp_step, active_frame, active_load_factor) = if let Some(frame_idx) = input.series.active_frame {
+        if frame_idx == 0 && input.series.is_nonlinear {
             return Err(FfsError::param("frame", "cannot run MAT/MPT sweep on unloaded frame 0"));
         } else if let Some(inc) = input.series.increments.iter().find(|m| m.frame_index == Some(frame_idx)) {
             (inc.increment, Some(frame_idx), inc.load_factor)
         } else {
             return Err(FfsError::param("frame", format!("frame {frame_idx} was not found in fracture results")));
         }
-    } else if let Some(first) = input.series.increments.first() {
-        (first.increment, first.frame_index, first.load_factor)
+    } else if let Some(last) = input.series.increments.last() {
+        (last.increment, last.frame_index, last.load_factor)
     } else {
         return Err(FfsError::other("no fracture increments available for MAT/MPT sweep"));
     };
@@ -373,6 +417,7 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
         fad,
         effective_lr_max,
         sigma_ys,
+        sigma_ys_curve: active_ys_curve,
         young,
         poisson,
         e_eff_toughness,
@@ -424,6 +469,7 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
     let mut mat_k: Option<f64> = None;
 
     let mut fad_t = fad.clone();
+    fad_t.temp_source = TempSource::Scalar;
     fad_t.toughness =
         with_assessment_temp(fad.toughness, config.t_min_k).ok_or_else(|| FfsError::param("fad/toughness_mode", "unsupported toughness"))?;
     let base_toughness = resolve_toughness_full(fad_t.toughness, fad_t.upper_shelf_cap, None, young, poisson, sigma_ys)?;
@@ -449,7 +495,23 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
         let temp_k = if i + 1 == n { config.t_max_k } else { config.t_min_k + frac * (config.t_max_k - config.t_min_k) };
         fad_t.toughness =
             with_assessment_temp(fad.toughness, temp_k).ok_or_else(|| FfsError::param("fad/toughness_mode", "unsupported toughness"))?;
-        let ctx_t = FrontEvalContext { fad: &fad_t, ..base_ctx };
+        let local_ys = eval_sigma_ys_curve(active_ys_curve, Some(sigma_ys), temp_k)?;
+        let local_lr_max = if let Some(lrm) = fad.l_r_max {
+            lrm
+        } else if let Some(uts) = fad.sigma_uts {
+            if local_ys > uts {
+                flags_accum.sigma_ys_exceeds_uts = true;
+            }
+            let sigma_flow = local_ys.max(0.5 * (local_ys + uts));
+            sigma_flow / local_ys
+        } else {
+            1.0
+        };
+        let local_lr_raw = match &fad.lr_input {
+            LrInput::ReferenceStress { sigma_ref_full } => active_load_factor * (*sigma_ref_full / local_ys),
+            _ => l_r_raw,
+        };
+        let ctx_t = FrontEvalContext { fad: &fad_t, sigma_ys: local_ys, effective_lr_max: local_lr_max, l_r_raw: local_lr_raw, ..base_ctx };
         let res = evaluate_front_state(step_slice, &ctx_t, None, None, &mut 0)?;
         flags_accum.merge(res.flags);
 

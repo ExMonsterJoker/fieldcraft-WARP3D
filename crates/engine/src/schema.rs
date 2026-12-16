@@ -470,6 +470,8 @@ pub enum Dim {
     FanCurve,
     /// A base-acceleration PSD table's `[frequency, spectral density]` rows.
     PsdCurve,
+    /// A temperature-dependent yield strength curve's `[temperature, yield strength]` rows.
+    YieldCurve,
     /// A mass-normalised mode's participation factors `[Γ_x, Γ_y, Γ_z, Γ_rx, Γ_ry, Γ_rz]`: √mass for
     /// the translations, √mass·length for the rotations (a half power of the mass unit, which no
     /// [`Quantity`] holds).
@@ -496,6 +498,7 @@ impl Dim {
             | Dim::DofDisplacement
             | Dim::FanCurve
             | Dim::PsdCurve
+            | Dim::YieldCurve
             | Dim::Participation
             | Dim::Finding => {
                 return None;
@@ -565,6 +568,7 @@ impl Dim {
             }
             Dim::FanCurve => Some(if index == 0 { Q::VolumeFlow } else { Q::Pressure }),
             Dim::PsdCurve => Some(if index == 0 { Q::Frequency } else { Q::AccelerationPsd }),
+            Dim::YieldCurve => Some(if index == 0 { Q::Temperature } else { Q::Pressure }),
             Dim::Finding => Some(if parent.and_then(|p| p.get("kind")).and_then(Value::as_str) == Some("small_face") { Q::Area } else { Q::Length }),
             d => d.quantity(),
         }
@@ -584,6 +588,7 @@ impl Dim {
             Dim::DofDisplacement => "displacement",
             Dim::FanCurve => "volume flow and pressure",
             Dim::PsdCurve => "frequency and acceleration PSD",
+            Dim::YieldCurve => "temperature and yield strength",
             Dim::Participation => "participation factor",
             Dim::Finding => "length",
             d => d.quantity().map(Quantity::name)?,

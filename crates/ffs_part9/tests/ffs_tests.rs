@@ -23,6 +23,7 @@ fn sample_station(domain_id: &str, front_nodes: Vec<u32>, rings: &[(usize, f64)]
         s_length: None,
         rings: sample_rings(rings, k_is),
         interaction_stress_state: None,
+        temperature_k: None,
     }
 }
 
@@ -35,6 +36,7 @@ fn default_material(model_curve: Option<StressStrainCurve>) -> MaterialInput {
         sigma_uts: None,
         has_plasticity,
         model_curve,
+        sigma_ys_curve: None,
         material_names: vec!["Steel".to_string()],
     }
 }
@@ -47,6 +49,7 @@ fn single_step_series(step_name: &str, stations: Vec<StationSample>) -> DrivingF
         increments: vec![IncrementSample {
             increment: 1,
             frame_index: None,
+            time_s: None,
             converged_increment: 1,
             load_factor: 1.0,
             stations,
@@ -241,6 +244,7 @@ fn ring_exclusion_spread_boundaries_empty_rings_and_multi_material_defaults() {
         sigma_uts: None,
         has_plasticity: true,
         model_curve: Some(StressStrainCurve::Bilinear { young: 70.0e9, yield_stress: 250.0e6, hardening_modulus: 500.0e6 }),
+        sigma_ys_curve: None,
         material_names: vec!["Alu".to_string(), "Steel".to_string()],
     };
     let stations = vec![
@@ -312,6 +316,7 @@ fn sparse_steps_frame_truncation_reaction_ratio_and_epfm_guard() {
             IncrementSample {
                 increment: 1,
                 frame_index: Some(1),
+                time_s: None,
                 converged_increment: 1,
                 load_factor: 0.25,
                 stations: vec![sample_station("cf_0001", vec![1], &[(2, 2.0e3), (3, 2.0e3)], Some(&[20.0e6, 20.0e6]))],
@@ -320,6 +325,7 @@ fn sparse_steps_frame_truncation_reaction_ratio_and_epfm_guard() {
             IncrementSample {
                 increment: 10,
                 frame_index: Some(2),
+                time_s: None,
                 converged_increment: 2,
                 load_factor: 0.60,
                 stations: vec![sample_station("cf_0001", vec![1], &[(2, 14.0e3), (3, 14.0e3)], Some(&[48.0e6, 48.0e6]))],
@@ -328,6 +334,7 @@ fn sparse_steps_frame_truncation_reaction_ratio_and_epfm_guard() {
             IncrementSample {
                 increment: 15,
                 frame_index: None,
+                time_s: None,
                 converged_increment: 3,
                 load_factor: 1.00,
                 stations: vec![sample_station("cf_0001", vec![1], &[(2, 45.0e3), (3, 45.0e3)], Some(&[80.0e6, 80.0e6]))],
@@ -422,6 +429,7 @@ fn ffs_report_rings_step_history_evaluated_steps_and_domain_id_precedence() {
             IncrementSample {
                 increment: 1,
                 frame_index: Some(1),
+                time_s: None,
                 converged_increment: 1,
                 load_factor: 0.25,
                 stations: vec![d_a_1, d_b_1],
@@ -430,6 +438,7 @@ fn ffs_report_rings_step_history_evaluated_steps_and_domain_id_precedence() {
             IncrementSample {
                 increment: 3,
                 frame_index: Some(3),
+                time_s: None,
                 converged_increment: 3,
                 load_factor: 1.00,
                 stations: vec![d_a_3, d_b_3],
@@ -523,6 +532,7 @@ fn api579_option3_equivalence_mode_a_mode_b_guards_and_envelope() {
             IncrementSample {
                 increment: 1,
                 frame_index: Some(1),
+                time_s: None,
                 converged_increment: 1,
                 load_factor: 0.25,
                 stations: vec![
@@ -534,6 +544,7 @@ fn api579_option3_equivalence_mode_a_mode_b_guards_and_envelope() {
             IncrementSample {
                 increment: 2,
                 frame_index: Some(2),
+                time_s: None,
                 converged_increment: 2,
                 load_factor: 0.50,
                 stations: vec![
@@ -545,6 +556,7 @@ fn api579_option3_equivalence_mode_a_mode_b_guards_and_envelope() {
             IncrementSample {
                 increment: 3,
                 frame_index: Some(3),
+                time_s: None,
                 converged_increment: 3,
                 load_factor: 1.00,
                 stations: vec![
@@ -622,6 +634,7 @@ fn finite_strain_auto_kr_source_rejects_and_kj_plane_strain_succeeds() {
         s_length: None,
         rings: vec![RingSample { ring: 2, j: 1.5e4, k_i: None, k_ii: None, k_iii: None, t_11: None, t_33: None }],
         interaction_stress_state: None,
+        temperature_k: None,
     };
     let mut series = single_step_series("FiniteStrainLoad", vec![station]);
     series.is_nonlinear = true;
@@ -662,7 +675,7 @@ fn wave_a_pr_a1_wire_keys_temp_guards_upper_shelf_mixed_mode_psf_and_diagnostics
     // 1. Wire keys strip `_k` suffixes and `delta_t0` serializes without `_k`.
     let mut fad = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.4 },
-        ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: 253.15, prob: Some(0.05), b_eff_m: Some(0.025) },
+        ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: Some(253.15), prob: Some(0.05), b_eff_m: Some(0.025) },
     );
     fad.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: Some(-30.0) });
     let fad_json = serde_json::to_value(&fad).unwrap();
@@ -673,7 +686,7 @@ fn wave_a_pr_a1_wire_keys_temp_guards_upper_shelf_mixed_mode_psf_and_diagnostics
 
     // 2. Temperature <= 0 K rejected; < 73.15 K emits warning.
     let mut fad_zero_k = fad.clone();
-    fad_zero_k.toughness = ToughnessInput::MasterCurve { t0_k: 0.0, assessment_temp_k: 250.0, prob: None, b_eff_m: None };
+    fad_zero_k.toughness = ToughnessInput::MasterCurve { t0_k: 0.0, assessment_temp_k: Some(250.0), prob: None, b_eff_m: None };
     let st = sample_station("cf_0001", vec![1], &[(2, 5.0e3)], Some(&[20.0e6]));
     let mut st_with_t11 = st.clone();
     st_with_t11.rings[0].t_11 = Some(-10.0e6);
@@ -693,7 +706,7 @@ fn wave_a_pr_a1_wire_keys_temp_guards_upper_shelf_mixed_mode_psf_and_diagnostics
 
     let mut fad_cold = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.4 },
-        ToughnessInput::MasterCurve { t0_k: 60.0, assessment_temp_k: 70.0, prob: None, b_eff_m: None },
+        ToughnessInput::MasterCurve { t0_k: 60.0, assessment_temp_k: Some(70.0), prob: None, b_eff_m: None },
     );
     let rep_cold = evaluate(&FfsAssessmentInput {
         series: single_step_series("Load", vec![st_with_t11]),
@@ -723,7 +736,7 @@ fn wave_a_pr_a1_wire_keys_temp_guards_upper_shelf_mixed_mode_psf_and_diagnostics
         Some("fad/upper_shelf_cap")
     );
 
-    fad_cold.toughness = ToughnessInput::MasterCurve { t0_k: 200.0, assessment_temp_k: 320.0, prob: Some(0.5), b_eff_m: Some(0.025) };
+    fad_cold.toughness = ToughnessInput::MasterCurve { t0_k: 200.0, assessment_temp_k: Some(320.0), prob: Some(0.5), b_eff_m: Some(0.025) };
     fad_cold.upper_shelf_cap = Some(UpperShelfCap::WallinJ1mm { use_energy_j: 80.0, lower_bound_5pct: true });
     let rep_cap = evaluate(&FfsAssessmentInput {
         series: single_step_series("Load", vec![st.clone()]),
@@ -811,4 +824,155 @@ fn wave_a_pr_a1_wire_keys_temp_guards_upper_shelf_mixed_mode_psf_and_diagnostics
     assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
     assert_eq!(diags[MAX_DIAGNOSTICS - 1].code, "ffs.diagnostics_truncated");
     assert_eq!(diags[MAX_DIAGNOSTICS - 1].severity, DiagnosticSeverity::Info);
+}
+
+#[test]
+fn station_field_conflicts_with_explicit_assessment_temp() {
+    use ffs_part9::TempSource;
+
+    let mut st = sample_station("cf_0001", vec![1], &[(2, 2.0e3)], Some(&[20.0e6]));
+    st.temperature_k = Some(250.0);
+
+    let mut fad = FadConfig::new(
+        LrInput::DirectLoadRatio { l_r_full: 0.4 },
+        ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: Some(250.0), prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad.temp_source = TempSource::StationField;
+
+    let err = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![st]),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad),
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err.path, Some("fad/temp_source"));
+    assert!(err.to_string().contains("assessment_temp"), "unexpected error: {err}");
+}
+
+#[test]
+fn annex9i_station_field_uses_min_temp_for_k_mat_and_max_temp_for_sigma_ys() {
+    use ffs_part9::{StationSelection, TempSource, eval_sigma_ys_curve};
+
+    let t_cold = 213.15;
+    let t_warm = 333.15;
+    let mut s1 = sample_station("cf_0001", vec![1], &[(2, 4.0e3)], Some(&[25.0e6]));
+    s1.s_length = Some(0.0);
+    s1.temperature_k = Some(t_cold);
+
+    let mut s2 = sample_station("cf_0002", vec![2], &[(2, 6.0e3)], Some(&[35.0e6]));
+    s2.s_length = Some(0.02);
+    s2.temperature_k = Some(t_warm);
+
+    let ys_curve = vec![[200.0, 520.0e6], [300.0, 420.0e6], [400.0, 320.0e6]];
+    let mut fad = FadConfig::new(
+        LrInput::ReferenceStress { sigma_ref_full: 180.0e6 },
+        ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: None, prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad.station_selection = StationSelection::Annex9I;
+    fad.temp_source = TempSource::StationField;
+    fad.sigma_ys = None;
+    fad.sigma_uts = Some(550.0e6);
+    fad.sigma_ys_curve = Some(ys_curve.clone());
+
+    let mut mat = default_material(None);
+    mat.sigma_ys = None;
+
+    let rep = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![s1, s2]),
+        material: mat,
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep.diagnostics.iter().any(|d| d.code == "ffs.annex9i_station_temp_envelope"));
+
+    let fad_summary = rep.fad.as_ref().unwrap();
+    let verdict = fad_summary.active_verdict.as_ref().unwrap();
+    assert_eq!(verdict.domain_id, "annex9i_front");
+    assert_eq!(verdict.assessment_temp_k, Some(t_cold));
+
+    let expected_ys_warm = eval_sigma_ys_curve(Some(&ys_curve), None, t_warm).unwrap();
+    assert!((verdict.sigma_ys.unwrap() - expected_ys_warm).abs() < 1e-6);
+    assert!((verdict.l_r - 180.0e6 / expected_ys_warm).abs() < 1e-12);
+
+    // Confirm K_mat matches single-station Master Curve evaluated at T_cold (min_s T).
+    let mut s_cold_only = sample_station("cf_0001", vec![1], &[(2, 4.0e3)], Some(&[25.0e6]));
+    s_cold_only.temperature_k = Some(t_cold);
+    let mut fad_cold = FadConfig::new(
+        LrInput::DirectLoadRatio { l_r_full: 0.4 },
+        ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: Some(t_cold), prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad_cold.sigma_ys = Some(expected_ys_warm);
+    fad_cold.sigma_uts = Some(550.0e6);
+    let rep_cold = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![s_cold_only]),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_cold),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!((verdict.k_mat.unwrap() - rep_cold.fad.unwrap().k_mat).abs() < 1e-6);
+}
+
+#[test]
+fn cold_shock_sigma_ys_above_uts_clamps_sigma_flow_for_curve_and_station_field() {
+    use ffs_part9::TempSource;
+
+    let mut st = sample_station("cf_0001", vec![1], &[(2, 2.0e3)], Some(&[5.0e6]));
+    st.temperature_k = Some(150.0);
+
+    let mut fad = FadConfig::new(
+        LrInput::ReferenceStress { sigma_ref_full: 660.0e6 },
+        ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: None, prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad.temp_source = TempSource::StationField;
+    fad.sigma_ys = None;
+    fad.sigma_uts = Some(550.0e6);
+    fad.sigma_ys_curve = Some(vec![[150.0, 650.0e6], [300.0, 400.0e6]]);
+
+    let mut mat = default_material(None);
+    mat.sigma_ys = None;
+
+    let rep = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![st.clone()]),
+        material: mat,
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(
+        rep.diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Warning && d.code == "ffs.sigma_ys_exceeds_uts"),
+        "expected cold-shock clamp warning: {:?}",
+        rep.diagnostics
+    );
+    let verdict = rep.fad.as_ref().unwrap().active_verdict.as_ref().unwrap();
+    assert!((verdict.sigma_ys.unwrap() - 650.0e6).abs() < 1e-6);
+    // sigma_flow = max(sigma_ys, (sigma_ys + sigma_uts)/2) = 650 MPa => L_r_max = 1.0, so L_r = 660/650 > 1.0 fails by PlasticCollapse at L_r = 1.0.
+    assert!(!verdict.acceptable);
+    assert_eq!(verdict.limiting_mode, LimitingMode::PlasticCollapse);
+    assert!((verdict.intersection.unwrap()[0] - 1.0).abs() < 1e-12);
+
+    // By contrast, scalar mode without a curve still refuses sigma_ys > sigma_uts.
+    let mut fad_scalar = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.5 }, ToughnessInput::KMat { value: 100.0e6 });
+    fad_scalar.sigma_ys = Some(650.0e6);
+    fad_scalar.sigma_uts = Some(550.0e6);
+    let err = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Load", vec![st]),
+        material: default_material(None),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_scalar),
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err.path, Some("fad/sigma_uts"));
 }

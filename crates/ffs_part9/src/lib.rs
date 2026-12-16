@@ -13,13 +13,13 @@ pub mod toughness;
 pub use fad::curves::{FAD_CURVE_POINTS, Option2Evaluator, evaluate_fad_curve, table_9_3_xi, validate_table_points};
 pub use fad::{
     FadConfig, FadOption, FadPoint, FadSummary, KrSource, LimitingMode, LrInput, MethodAPsf, Option2Curve, ReactionComponent, SecondaryMode,
-    SecondaryOverride, SecondaryScaling, StationSelection, reserve_factor,
+    SecondaryOverride, SecondaryScaling, StationSelection, TempSource, reserve_factor,
 };
 pub use input::{
     DrivingForceSeries, ElasticPairing, FfsAssessmentInput, IncrementSample, KinematicsMode, MAX_RING_EXCLUSION, MaterialInput, RingExclusion,
     RingSample, StationSample, StressState, StressStrainCurve,
 };
-pub use mat::{MatConfig, MatPoint, MatPointStatus, MatReport, evaluate_mat};
+pub use mat::{MatConfig, MatPoint, MatPointStatus, MatReport, eval_sigma_ys_curve, evaluate_mat};
 pub use profile::{EvaluatedStep, SpreadStatus, StationProfile, StepStationPoint, build_station_profiles};
 pub use report::{
     DiagnosticSeverity, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, MAX_DIAGNOSTICS, MAX_SAMPLE_IDS, finalize_diagnostics,
@@ -125,10 +125,8 @@ pub fn evaluate_with_profiles(input: &FfsAssessmentInput) -> Result<(FfsReport, 
         ));
     }
 
-    let (active_warp_step, active_frame, active_load_factor) = if !input.series.is_nonlinear {
-        (input.series.increments.first().map_or(1, |m| m.increment), None, 1.0)
-    } else if let Some(frame_idx) = input.series.active_frame {
-        if frame_idx == 0 {
+    let (active_warp_step, active_frame, active_load_factor) = if let Some(frame_idx) = input.series.active_frame {
+        if frame_idx == 0 && input.series.is_nonlinear {
             (0, Some(0), 0.0)
         } else if let Some(inc) = input.series.increments.iter().find(|m| m.frame_index == Some(frame_idx)) {
             (inc.increment, Some(frame_idx), inc.load_factor)
@@ -138,7 +136,7 @@ pub fn evaluate_with_profiles(input: &FfsAssessmentInput) -> Result<(FfsReport, 
     } else if let Some(last) = input.series.increments.last() {
         (last.increment, last.frame_index, last.load_factor)
     } else {
-        (0, None, 1.0)
+        (if input.series.is_nonlinear { 0 } else { 1 }, None, 1.0)
     };
 
     let active_profiles: Vec<StationProfile> =
@@ -185,6 +183,7 @@ pub fn evaluate_with_profiles(input: &FfsAssessmentInput) -> Result<(FfsReport, 
                 Some(StepStationPoint {
                     increment: ms.increment,
                     frame_index: ms.frame_index,
+                    time_s: ms.time_s,
                     load_factor: ms.load_factor,
                     j_mean: prof.j_mean,
                     k_j_plane_strain: prof.k_j_plane_strain,
@@ -194,6 +193,7 @@ pub fn evaluate_with_profiles(input: &FfsAssessmentInput) -> Result<(FfsReport, 
                     k_iii_mean: prof.k_iii_mean,
                     t_11_mean: prof.t_11_mean,
                     t_33_mean: prof.t_33_mean,
+                    temperature_k: prof.temperature_k,
                 })
             })
             .collect()

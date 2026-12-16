@@ -447,6 +447,8 @@ pub struct Session {
     /// 3D fracture domain-integral results by step name, tagged with the revision they
     /// were solved or imported at (stored in SI). Not persisted in `.fieldcraft` files.
     pub(crate) fracture_results: BTreeMap<String, (u64, FractureData)>,
+    /// Per-frame, per-station fracture histories persisted via optional `fracture.json` (format >= 7).
+    pub(crate) fracture_histories: BTreeMap<String, (u64, fieldcraft_io::results::StepFractureHistory)>,
     /// Invalidation fingerprints for [`Session::fracture_results`] (`definition_hash` plus
     /// optional crack-front `Set` snapshot).
     pub(crate) fracture_inputs: BTreeMap<String, FractureInputKey>,
@@ -978,6 +980,26 @@ impl Session {
             .iter()
             .filter(|(_, (rev, data))| *rev == self.revision && !data.domains.is_empty())
             .map(|(step, _)| step.as_str())
+            .collect()
+    }
+
+    /// Stored per-frame fracture history for `step` at the current session revision.
+    pub fn fracture_history(&self, step: &str) -> Option<&fieldcraft_io::results::StepFractureHistory> {
+        self.fracture_histories.get(step).and_then(|(rev, h)| (*rev == self.revision).then_some(h))
+    }
+
+    pub(crate) fn store_fracture_history(&mut self, history: Option<fieldcraft_io::results::StepFractureHistory>) {
+        if let Some(h) = history {
+            self.fracture_histories.insert(h.step.clone(), (self.revision, h));
+            self.results_stored = self.results_stored.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn stored_fracture_histories(&self) -> Vec<fieldcraft_io::results::StepFractureHistory> {
+        self.fracture_histories
+            .values()
+            .filter(|(rev, h)| *rev == self.revision && self.model.step(&h.step).is_some())
+            .map(|(_, h)| h.clone())
             .collect()
     }
 

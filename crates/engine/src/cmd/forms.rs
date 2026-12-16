@@ -3815,6 +3815,20 @@ const CRACK_FRONT_FIELD: Field =
 const AUTO_CRACK_FRONT: Field = flag("auto_crack_front", "Auto-bind canonical crack_front")
     .hint("false under native; true under warp3d")
     .help("Automatically bind canonical `crack_front` and `crack_ring_*` sets when `crack_front` is omitted (defaults to false under `native`, true under `warp3d`).");
+const HEAT_STEP_FIELD: Field = reference("heat_step", "Heat step", C::Step)
+    .help("The heat-transfer step whose cached frames drive the thermal fracture load; the only heat-transfer step when empty. Refused on a coupled temperature–displacement step, which computes its own temperature field.")
+    .hint("the only heat-transfer step");
+const FRAME_INDEX: Field = int("", "Frame index", 0, 1_000_000_000).help("A heat-result frame index, from zero.");
+const HEAT_FRAMES: &[Field] = &[
+    int("stride", "Frame stride", 1, i64::MAX)
+        .help("Take every Nth heat frame (the last frame is always taken). At most one of `stride` and `indices`."),
+    list("indices", "Frame indices", &FRAME_INDEX, 10_000)
+        .help("The heat frames to take, by index from zero. At most one of `stride` and `indices`."),
+];
+const HEAT_FRAMES_FIELD: Field = group("heat_frames", "Heat frames", HEAT_FRAMES)
+    .help("Which frames of the cached heat result the thermal fracture load uses: `stride` (every Nth, with the last) or `indices` (named frames); every frame when empty. Refused on a coupled temperature–displacement step.");
+const CRACK_FACE_CONVECTION_FIELD: Field = flag("crack_face_convection", "Crack-face convection")
+    .help("Apply the step's convection loads on the crack faces in the thermal fracture load (default false).");
 
 #[cfg(feature = "warp3d")]
 pub const WARP3D_CHECK: &[Field] = &[
@@ -3827,7 +3841,19 @@ pub const WARP3D_CHECK: &[Field] = &[
 
 pub const SOLVE_RUN: &[Field] = &[AUTO_CRACK_FRONT];
 pub const SOLVE_HEAT: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
-pub const SOLVE_STATIC: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS, SOLVER_BACKEND, DECK_PATH, CRACK_FRONT_FIELD, AUTO_CRACK_FRONT];
+pub const SOLVE_STATIC: &[Field] = &[
+    STEP,
+    MAX_DOFS,
+    MAX_FACTOR,
+    THREADS,
+    SOLVER_BACKEND,
+    DECK_PATH,
+    CRACK_FRONT_FIELD,
+    AUTO_CRACK_FRONT,
+    HEAT_STEP_FIELD,
+    HEAT_FRAMES_FIELD,
+    CRACK_FACE_CONVECTION_FIELD,
+];
 pub const SOLVE_NONLINEAR: &[Field] = &[
     STEP,
     MAX_DOFS,
@@ -3838,6 +3864,9 @@ pub const SOLVE_NONLINEAR: &[Field] = &[
     DECK_PATH,
     CRACK_FRONT_FIELD,
     AUTO_CRACK_FRONT,
+    HEAT_STEP_FIELD,
+    HEAT_FRAMES_FIELD,
+    CRACK_FACE_CONVECTION_FIELD,
 ];
 pub const SOLVE_FREQUENCY: &[Field] = &[
     STEP,
@@ -4380,6 +4409,9 @@ const FAD_CONFIG: &[Field] = &[
     flag("low_sulfur", "Low sulfur (≤ 0.01% S)")
         .def("false")
         .help("Use low-sulfur (≤ 0.01% S) UCS-66 correlation when true, or high-sulfur (> 0.01% S) when false."),
+    choice("temp_source", "Temperature source", &[("scalar", "Scalar (`assessment_temp`)"), ("station_field", "Crack-front station field")])
+        .def("\"scalar\"")
+        .help("Whether assessment temperature comes from scalar `assessment_temp` or per-station crack-front temperatures."),
     num("assessment_temp", "Assessment temperature", D::Temperature)
         .help("Component assessment temperature for Annex 9F transition toughness models (sub-zero °C/°F allowed; > 0 K)."),
     greater_than("cvn", "Charpy energy CVN", D::Joule, 0.0)
@@ -4465,6 +4497,8 @@ const FAD_CONFIG: &[Field] = &[
         ],
     )
     .help("Optional manual secondary/residual driving-force override with Sec. 9.4.3 Φ(L_r, L_r^SR)."),
+    table("sigma_ys_curve", "Yield strength curve σ_ys(T)", D::YieldCurve, &["temperature", "yield strength"], 256)
+        .help("Optional monotonic [temperature, yield strength] curve for temperature-dependent σ_ys(T)."),
 ];
 pub const RESULTS_FFS: &[Field] = &[
     reference("step", "Step", C::SolvedStep)

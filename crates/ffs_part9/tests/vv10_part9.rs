@@ -9,8 +9,8 @@
 
 use ffs_part9::{
     ConstraintConfig, DiagnosticSeverity, DrivingForceSeries, FadConfig, IncrementSample, KinematicsMode, LrInput, MaterialInput, RingExclusion,
-    RingSample, SecondaryMode, SecondaryOverride, SecondaryScaling, StationSample, StationSelection, ToughnessInput, Ucs66Curve, UpperShelfCap,
-    evaluate, table_9_3_xi,
+    RingSample, SecondaryMode, SecondaryOverride, SecondaryScaling, StationSample, StationSelection, TempSource, ToughnessInput, Ucs66Curve,
+    UpperShelfCap, evaluate, table_9_3_xi,
 };
 
 const KELVIN: f64 = 273.15;
@@ -32,6 +32,7 @@ fn make_input(stations: Vec<StationSample>, sigma_ys: f64, fad: FadConfig) -> ff
             increments: vec![IncrementSample {
                 increment: 1,
                 frame_index: None,
+                time_s: None,
                 converged_increment: 1,
                 load_factor: 1.0,
                 stations,
@@ -52,6 +53,7 @@ fn make_input(stations: Vec<StationSample>, sigma_ys: f64, fad: FadConfig) -> ff
             sigma_uts: Some(550.0e6),
             has_plasticity: false,
             model_curve: None,
+            sigma_ys_curve: None,
             material_names: vec!["FerriticSteel".into()],
         },
         ring_exclusion: RingExclusion::Auto,
@@ -73,6 +75,7 @@ fn single_station(k_i: f64, t_11: Option<f64>) -> StationSample {
             RingSample { ring: 3, j: k_i * k_i * (1.0 - 0.09) / 206.0e9, k_i: Some(k_i), k_ii: None, k_iii: None, t_11, t_33: None },
         ],
         interaction_stress_state: None,
+        temperature_k: None,
     }
 }
 
@@ -91,7 +94,7 @@ fn ptb14_examples_9_10_cvn_options_b_and_c_within_half_percent() {
             test_temp_k: c_to_k(25.0),
             sigma_ys_pa: Some(sigma_ys),
             specimen_width_m: Some(0.010),
-            assessment_temp_k: t_assess_k,
+            assessment_temp_k: Some(t_assess_k),
             prob,
             b_eff_m: b_eff,
         },
@@ -110,7 +113,7 @@ fn ptb14_examples_9_10_cvn_options_b_and_c_within_half_percent() {
             test_temp_k: c_to_k(65.0),
             sigma_ys_pa: Some(sigma_ys),
             specimen_width_m: Some(0.010),
-            assessment_temp_k: t_assess_k,
+            assessment_temp_k: Some(t_assess_k),
             prob,
             b_eff_m: b_eff,
         },
@@ -123,7 +126,7 @@ fn ptb14_examples_9_10_cvn_options_b_and_c_within_half_percent() {
     // Example 9.10D: CVN Option C, T_28J = -11.7117 °C, C_{V-US} = 150.0 J -> K_Jc = 71.1356 MPa*sqrt(m)
     let fad_d = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.4 },
-        ToughnessInput::CvnOptionC { t_28j_k: c_to_k(-11.7117), cv_us_j: Some(150.0), assessment_temp_k: t_assess_k, prob, b_eff_m: b_eff },
+        ToughnessInput::CvnOptionC { t_28j_k: c_to_k(-11.7117), cv_us_j: Some(150.0), assessment_temp_k: Some(t_assess_k), prob, b_eff_m: b_eff },
     );
     let rep_d = evaluate(&make_input(vec![single_station(20.0e6, None)], sigma_ys, fad_d)).unwrap();
     let k_mat_d = rep_d.fad.as_ref().unwrap().k_mat / 1.0e6;
@@ -141,14 +144,14 @@ fn ptb14_asme_ucs66_exemption_and_annex_9h_example_9_12_and_blanks() {
         ToughnessInput::AsmeExemption {
             curve: Ucs66Curve::D,
             low_sulfur: false,
-            assessment_temp_k: t_assess_k,
+            assessment_temp_k: Some(t_assess_k),
             prob: Some(0.05),
             b_eff_m: Some(0.025),
         },
     );
     let fad_310_ref = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.3 },
-        ToughnessInput::MasterCurve { t0_k: c_to_k(t0_ex310), assessment_temp_k: t_assess_k, prob: Some(0.05), b_eff_m: Some(0.025) },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(t0_ex310), assessment_temp_k: Some(t_assess_k), prob: Some(0.05), b_eff_m: Some(0.025) },
     );
     let r_310 = evaluate(&make_input(vec![single_station(20.0e6, None)], 331.0e6, fad_310)).unwrap();
     let r_310_ref = evaluate(&make_input(vec![single_station(20.0e6, None)], 331.0e6, fad_310_ref)).unwrap();
@@ -160,7 +163,13 @@ fn ptb14_asme_ucs66_exemption_and_annex_9h_example_9_12_and_blanks() {
     // Combined T = -196.7084 MPa -> Delta T_0 = -19.671 K -> K_mat = 146.85 MPa*sqrt(m)
     let mut fad_912 = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.3 },
-        ToughnessInput::AsmeExemption { curve: Ucs66Curve::B, low_sulfur: true, assessment_temp_k: 277.594, prob: Some(0.5), b_eff_m: Some(0.0381) },
+        ToughnessInput::AsmeExemption {
+            curve: Ucs66Curve::B,
+            low_sulfur: true,
+            assessment_temp_k: Some(277.594),
+            prob: Some(0.5),
+            b_eff_m: Some(0.0381),
+        },
     );
     fad_912.sigma_ys = Some(330.948e6);
     fad_912.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: None });
@@ -182,7 +191,7 @@ fn ptb14_asme_ucs66_exemption_and_annex_9h_example_9_12_and_blanks() {
     // To match Example 9.12's sigma_msys = 262.001 MPa cap (-104.800 MPa), verify direct cap on sigma_ys = 262.001 MPa with MasterCurve T_0 = -8.3804 °C:
     let mut fad_912_mc = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.3 },
-        ToughnessInput::MasterCurve { t0_k: c_to_k(-8.3804), assessment_temp_k: 277.594, prob: Some(0.5), b_eff_m: Some(0.0381) },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(-8.3804), assessment_temp_k: Some(277.594), prob: Some(0.5), b_eff_m: Some(0.0381) },
     );
     fad_912_mc.sigma_ys = Some(262.001e6);
     fad_912_mc.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: None });
@@ -203,7 +212,7 @@ fn ptb14_asme_ucs66_exemption_and_annex_9h_example_9_12_and_blanks() {
     // Blanks (ASME PVP2025-151832): T_11 = -10.5 MPa -> Delta T_0 = -1.05 K (-1.1 °C rounded); T_11 >= 0 -> 0.0 K
     let mut fad_blanks = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.2 },
-        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: c_to_k(-40.0), prob: Some(0.05), b_eff_m: Some(0.025) },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: Some(c_to_k(-40.0)), prob: Some(0.05), b_eff_m: Some(0.025) },
     );
     fad_blanks.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: None });
     let r_blanks = evaluate(&make_input(vec![single_station(20.0e6, Some(-10.5e6))], 350.0e6, fad_blanks.clone())).unwrap();
@@ -259,6 +268,7 @@ fn annex_9i_analytical_front_averaging_and_9h_combination() {
             s_length: Some(0.0),
             rings: vec![RingSample { ring: 2, j: 1.0, k_i: Some(30.0e6), k_ii: None, k_iii: None, t_11: Some(-20.0e6), t_33: None }],
             interaction_stress_state: None,
+            temperature_k: None,
         },
         StationSample {
             domain_id: "cf_02".into(),
@@ -268,11 +278,12 @@ fn annex_9i_analytical_front_averaging_and_9h_combination() {
             s_length: Some(0.1),
             rings: vec![RingSample { ring: 2, j: 1.0, k_i: Some(30.0e6), k_ii: None, k_iii: None, t_11: Some(-5.0e6), t_33: None }],
             interaction_stress_state: None,
+            temperature_k: None,
         },
     ];
     let mut fad_u = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.2 },
-        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: c_to_k(-20.0), prob: Some(0.05), b_eff_m: Some(0.025) },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: Some(c_to_k(-20.0)), prob: Some(0.05), b_eff_m: Some(0.025) },
     );
     fad_u.station_selection = StationSelection::Annex9I;
     fad_u.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: None });
@@ -299,6 +310,7 @@ fn annex_9i_analytical_front_averaging_and_9h_combination() {
                 s_length: Some(u * total_l),
                 rings: vec![RingSample { ring: 2, j: 1.0, k_i: Some(k_i), k_ii: None, k_iii: None, t_11: None, t_33: None }],
                 interaction_stress_state: None,
+                temperature_k: None,
             }
         })
         .collect();
@@ -318,6 +330,7 @@ fn annex_9i_analytical_front_averaging_and_9h_combination() {
             s_length: Some(0.0),
             rings: vec![RingSample { ring: 2, j: 1.0, k_i: Some(-20.0e6), k_ii: None, k_iii: None, t_11: None, t_33: None }],
             interaction_stress_state: None,
+            temperature_k: None,
         },
         StationSample {
             domain_id: "cf_02".into(),
@@ -327,6 +340,7 @@ fn annex_9i_analytical_front_averaging_and_9h_combination() {
             s_length: Some(0.1),
             rings: vec![RingSample { ring: 2, j: 1.0, k_i: Some(20.0e6), k_ii: None, k_iii: None, t_11: None, t_33: None }],
             interaction_stress_state: None,
+            temperature_k: None,
         },
     ];
     let mut fad_comp = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.2 }, ToughnessInput::KMat { value: 100.0e6 });
@@ -344,7 +358,7 @@ fn euro_fracture_toughness_dataset_temperature_size_scaling_and_quantiles() {
     let eval_mc = |t_c: f64, prob: f64, b_eff_m: f64| -> ffs_part9::FfsReport {
         let mut fad = FadConfig::new(
             LrInput::DirectLoadRatio { l_r_full: 0.2 },
-            ToughnessInput::MasterCurve { t0_k, assessment_temp_k: c_to_k(t_c), prob: Some(prob), b_eff_m: Some(b_eff_m) },
+            ToughnessInput::MasterCurve { t0_k, assessment_temp_k: Some(c_to_k(t_c)), prob: Some(prob), b_eff_m: Some(b_eff_m) },
         );
         fad.upper_shelf_cap = Some(UpperShelfCap::Fixed { k_max_pa_sqrt_m: 1000.0e6 });
         evaluate(&make_input(vec![single_station(20.0e6, None)], 467.0e6, fad)).unwrap()
@@ -422,7 +436,7 @@ fn cvn_option_b_upper_shelf_eq_9f72_and_guards() {
             test_temp_k: c_to_k(t_cv_c),
             sigma_ys_pa: Some(sigma_ys),
             specimen_width_m: Some(0.010),
-            assessment_temp_k: c_to_k(-20.0),
+            assessment_temp_k: Some(c_to_k(-20.0)),
             prob: Some(0.05),
             b_eff_m: Some(0.025),
         },
@@ -438,7 +452,7 @@ fn cvn_option_b_upper_shelf_eq_9f72_and_guards() {
         ToughnessInput::CvnOptionC {
             t_28j_k: c_to_k(expected_t28j_c),
             cv_us_j: Some(cv_us),
-            assessment_temp_k: c_to_k(-20.0),
+            assessment_temp_k: Some(c_to_k(-20.0)),
             prob: Some(0.05),
             b_eff_m: Some(0.025),
         },
@@ -458,7 +472,7 @@ fn cvn_option_b_upper_shelf_eq_9f72_and_guards() {
             test_temp_k: c_to_k(0.0),
             sigma_ys_pa: Some(sigma_ys),
             specimen_width_m: None,
-            assessment_temp_k: c_to_k(0.0),
+            assessment_temp_k: Some(c_to_k(0.0)),
             prob: None,
             b_eff_m: None,
         },
@@ -474,7 +488,7 @@ fn cvn_option_b_upper_shelf_eq_9f72_and_guards() {
             test_temp_k: c_to_k(0.0),
             sigma_ys_pa: Some(sigma_ys),
             specimen_width_m: None,
-            assessment_temp_k: c_to_k(0.0),
+            assessment_temp_k: Some(c_to_k(0.0)),
             prob: None,
             b_eff_m: None,
         },
@@ -489,7 +503,7 @@ fn cvn_option_b_upper_shelf_eq_9f72_and_guards() {
             test_temp_k: c_to_k(0.0),
             sigma_ys_pa: Some(sigma_ys),
             specimen_width_m: None,
-            assessment_temp_k: c_to_k(0.0),
+            assessment_temp_k: Some(c_to_k(0.0)),
             prob: None,
             b_eff_m: None,
         },
@@ -509,7 +523,7 @@ fn option3_rejects_mixed_mode_and_constraint_and_plastic_collapse_with_secondary
 
     let mut fad_con = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.3 },
-        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: c_to_k(-20.0), prob: None, b_eff_m: None },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: Some(c_to_k(-20.0)), prob: None, b_eff_m: None },
     );
     fad_con.option = ffs_part9::FadOption::Option3;
     fad_con.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: None });
@@ -538,7 +552,7 @@ fn mat_mpt_sweep_master_curve_parity_annex9h_and_step1_load_scaling() {
 
     let fad = FadConfig::new(
         LrInput::ReferenceStress { sigma_ref_full: 200.0e6 },
-        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: c_to_k(0.0), prob: Some(0.05), b_eff_m: Some(0.025) },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: Some(c_to_k(0.0)), prob: Some(0.05), b_eff_m: Some(0.025) },
     );
     let mut fad_uts = fad.clone();
     fad_uts.sigma_uts = Some(550.0e6);
@@ -555,7 +569,8 @@ fn mat_mpt_sweep_master_curve_parity_annex9h_and_step1_load_scaling() {
     // Verify each swept point against single-point evaluate() and closed-form p_allow = lam * ref_pressure (< 0.5%).
     for pt in &report.points {
         let mut fad_pt = fad_uts.clone();
-        fad_pt.toughness = ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: pt.temp_k, prob: Some(0.05), b_eff_m: Some(0.025) };
+        fad_pt.toughness =
+            ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: Some(pt.temp_k), prob: Some(0.05), b_eff_m: Some(0.025) };
         let single = evaluate(&make_input(vec![single_station(45.0e6, Some(-105.0e6))], 400.0e6, fad_pt)).unwrap();
         let single_fad = single.fad.as_ref().unwrap();
         let single_v = single_fad.active_verdict.as_ref().unwrap();
@@ -616,7 +631,7 @@ fn mat_mpt_sweep_secondary_fracture_and_validation_guards() {
 
     let mut fad_sec = FadConfig::new(
         LrInput::DirectLoadRatio { l_r_full: 0.4 },
-        ToughnessInput::MasterCurve { t0_k: c_to_k(0.0), assessment_temp_k: c_to_k(0.0), prob: Some(0.05), b_eff_m: Some(0.025) },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(0.0), assessment_temp_k: Some(c_to_k(0.0)), prob: Some(0.05), b_eff_m: Some(0.025) },
     );
     fad_sec.sigma_uts = Some(550.0e6);
     fad_sec.secondary_override = Some(SecondaryOverride {
@@ -658,4 +673,40 @@ fn mat_mpt_sweep_secondary_fracture_and_validation_guards() {
     let mut cfg_bad_n = MatConfig::new(c_to_k(-50.0), c_to_k(50.0), fad_sec);
     cfg_bad_n.n_points = 1;
     assert_eq!(evaluate_mat(&input, &cfg_bad_n).unwrap_err().path, Some("mat_sweep/n_points"));
+}
+
+#[test]
+fn mat_mpt_sweep_forces_scalar_temp_source_over_station_field() {
+    use ffs_part9::{MatConfig, evaluate_mat};
+
+    let mut st = single_station(45.0e6, None);
+    st.temperature_k = Some(c_to_k(80.0));
+
+    let mut fad_scalar = FadConfig::new(
+        LrInput::ReferenceStress { sigma_ref_full: 200.0e6 },
+        ToughnessInput::MasterCurve { t0_k: c_to_k(-50.0), assessment_temp_k: None, prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad_scalar.sigma_uts = Some(550.0e6);
+    fad_scalar.temp_source = TempSource::Scalar;
+
+    let mut fad_sf = fad_scalar.clone();
+    fad_sf.temp_source = TempSource::StationField;
+
+    let input_scalar = make_input(vec![st.clone()], 400.0e6, fad_scalar.clone());
+    let input_sf = make_input(vec![st], 400.0e6, fad_sf.clone());
+
+    let mut cfg_scalar = MatConfig::new(c_to_k(-100.0), c_to_k(20.0), fad_scalar);
+    cfg_scalar.n_points = 7;
+    let mut cfg_sf = MatConfig::new(c_to_k(-100.0), c_to_k(20.0), fad_sf);
+    cfg_sf.n_points = 7;
+
+    let rep_scalar = evaluate_mat(&input_scalar, &cfg_scalar).unwrap();
+    let rep_sf = evaluate_mat(&input_sf, &cfg_sf).unwrap();
+
+    assert_eq!(rep_sf.mat_k, rep_scalar.mat_k);
+    assert!(rep_sf.points.last().unwrap().k_mat_pa_sqrt_m > rep_sf.points.first().unwrap().k_mat_pa_sqrt_m);
+    for (a, b) in rep_sf.points.iter().zip(rep_scalar.points.iter()) {
+        assert_eq!(a.k_mat_pa_sqrt_m.to_bits(), b.k_mat_pa_sqrt_m.to_bits());
+        assert_eq!(a.max_load_factor.map(f64::to_bits), b.max_load_factor.map(f64::to_bits));
+    }
 }

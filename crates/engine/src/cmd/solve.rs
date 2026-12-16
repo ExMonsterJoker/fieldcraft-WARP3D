@@ -33,7 +33,7 @@ pub const RUN: CommandSpec = CommandSpec {
 pub const STATIC: CommandSpec = CommandSpec {
     id: "solve.static",
     label: "Solve Static Step",
-    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: false} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result; `backend` defaults to `"native"` (or `"warp3d"` when `FIELDCRAFT_STRUCTURAL_BACKEND=warp3d`); `deck_path` applies with `"backend": "warp3d"`, and `crack_front` / `auto_crack_front` (default false under `"native"`, true under `"warp3d"`, auto-binding canonical `crack_front`/`crack_ring_*` sets when `crack_front` is omitted) evaluate 3D domain/interaction integrals (returning `"fracture"`)"#,
+    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: false, "heat_step"?: "Heat", "heat_frames"?: {"stride": 2} | {"indices": [0, 2]}, "crack_face_convection"?: false} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result; `backend` defaults to `"native"` (or `"warp3d"` when `FIELDCRAFT_STRUCTURAL_BACKEND=warp3d`); `deck_path` applies with `"backend": "warp3d"`, and `crack_front` / `auto_crack_front` (default false under `"native"`, true under `"warp3d"`, auto-binding canonical `crack_front`/`crack_ring_*` sets when `crack_front` is omitted) evaluate 3D domain/interaction integrals (returning `"fracture"`); with `crack_front`, `heat_step` names a solved heat-transfer step whose cached frames (selected by `heat_frames`: `stride` every Nth with the last, or `indices` named from zero, else every frame) drive the thermal fracture load, and `crack_face_convection` applies the step's convection loads on the crack faces; the heat options are refused on a coupled temperature–displacement step, which computes its own temperature field"#,
     form: Some(super::forms::SOLVE_STATIC),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -43,7 +43,7 @@ pub const STATIC: CommandSpec = CommandSpec {
 pub const NONLINEAR: CommandSpec = CommandSpec {
     id: "solve.nonlinear",
     label: "Solve Nonlinear Static Step",
-    params: r#"{"step": "Inflate", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_newton_iterations": 100000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: false} — solves a nonlinear static step (the only one when `step` is left out) in load increments with Newton–Raphson iterations and keeps the result in the session: the final displacements, reactions, Cauchy stresses and logarithmic strains (small strains without nonlinear geometry), the equivalent plastic strain of plastic materials (the largest in the summary), every increment's load factor, iterations and residuals (force, displacement and energy, relative to their tolerances' scales), and a frame per converged increment (its displacements, reactions and contact states, and its nodal stresses when the step's `output` requests stress, for results.frame), and with contact pairs (interaction.contact.pair: mortar contact by augmented Lagrangian, Coulomb friction by a return map) each contact's force, normal force, largest pressure, closed and slipping nodes, deepest penetration and augmentations (solve.probe gives each secondary node's pressure, gap and status, and with friction its shear traction and slip); `max_dofs` and `max_newton_iterations` may only be lowered (the latter over the whole step); `max_factor_entries`, `threads`, `backend`, `deck_path`, `crack_front`, and `auto_crack_front` as for solve.static"#,
+    params: r#"{"step": "Inflate", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_newton_iterations": 100000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: false, "heat_step"?: "Heat", "heat_frames"?: {"stride": 2} | {"indices": [0, 2]}, "crack_face_convection"?: false} — solves a nonlinear static step (the only one when `step` is left out) in load increments with Newton–Raphson iterations and keeps the result in the session: the final displacements, reactions, Cauchy stresses and logarithmic strains (small strains without nonlinear geometry), the equivalent plastic strain of plastic materials (the largest in the summary), every increment's load factor, iterations and residuals (force, displacement and energy, relative to their tolerances' scales), and a frame per converged increment (its displacements, reactions and contact states, and its nodal stresses when the step's `output` requests stress, for results.frame), and with contact pairs (interaction.contact.pair: mortar contact by augmented Lagrangian, Coulomb friction by a return map) each contact's force, normal force, largest pressure, closed and slipping nodes, deepest penetration and augmentations (solve.probe gives each secondary node's pressure, gap and status, and with friction its shear traction and slip); `max_dofs` and `max_newton_iterations` may only be lowered (the latter over the whole step); `max_factor_entries`, `threads`, `backend`, `deck_path`, `crack_front`, `auto_crack_front`, `heat_step`, `heat_frames`, and `crack_face_convection` as for solve.static"#,
     form: Some(super::forms::SOLVE_NONLINEAR),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -594,6 +594,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
     let backend = structural_backend(p)?;
     let deck_path = optional_deck_path(s, p, backend)?;
     let crack_front = optional_crack_front(s, p, backend)?;
+    let thermal_opts = parse_thermal_options(p)?;
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
     let thread_count = threads(s, p)?;
@@ -644,8 +645,18 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     if crack_front.is_some() {
-        let mut sol =
-            with_threads(thread_count, || crate::native_fracture::run_native_fracture(&s.model, &chosen, crack_front.as_ref(), first_pred, &limits))?;
+        let cached_heat = resolve_cached_heat(s, &thermal_opts)?;
+        let mut sol = with_threads(thread_count, || {
+            crate::native_fracture::run_native_fracture_with_thermal(
+                &s.model,
+                &chosen,
+                crack_front.as_ref(),
+                first_pred,
+                cached_heat,
+                &thermal_opts,
+                &limits,
+            )
+        })?;
         drop(predecessor);
         sol.static_result.warnings.extend(sol.warnings);
         let view_was_empty = s.results_view.is_none();
@@ -658,6 +669,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
             summary["fracture"] = json!(&sol.fracture);
         }
         s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_history(sol.history);
         s.store_fracture_results(
             chosen.clone(),
             sol.fracture,
@@ -763,10 +775,79 @@ pub(super) fn nonlinear_summary(r: &StaticResult, display: &DisplaySystem) -> Va
     })
 }
 
+fn parse_thermal_options(p: &Value) -> Result<crate::native_fracture::NativeThermalOptions> {
+    let heat_step = opt::<String>(p, "heat_step")?;
+    let crack_face_convection = opt::<bool>(p, "crack_face_convection")?.unwrap_or(false);
+    let (frame_stride, frame_indices) = match p.get("heat_frames") {
+        None | Some(Value::Null) => (None, None),
+        Some(Value::Object(obj)) => {
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "stride" | "indices") {
+                    return Err(EngineError::Params(format!("unknown `heat_frames` key `{k}` (expected `stride` or `indices`)")));
+                }
+            }
+            let stride = match obj.get("stride") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| EngineError::Params("`heat_frames.stride` must be a positive integer".into()))?;
+                    Some(usize::try_from(n).map_err(|_| EngineError::Params("`heat_frames.stride` is too large".into()))?)
+                }
+            };
+            let indices = match obj.get("indices") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        let n =
+                            v.as_u64().ok_or_else(|| EngineError::Params("`heat_frames.indices` entries must be non-negative integers".into()))?;
+                        out.push(usize::try_from(n).map_err(|_| EngineError::Params("`heat_frames.indices` entry is too large".into()))?);
+                    }
+                    Some(out)
+                }
+                Some(_) => return Err(EngineError::Params("`heat_frames.indices` must be an array of integers".into())),
+            };
+            (stride, indices)
+        }
+        Some(_) => return Err(EngineError::Params("`heat_frames` must be an object with `stride` or `indices`".into())),
+    };
+    Ok(crate::native_fracture::NativeThermalOptions { heat_step, frame_stride, frame_indices, crack_face_convection })
+}
+
+fn resolve_cached_heat<'a>(
+    s: &'a Session,
+    opts: &crate::native_fracture::NativeThermalOptions,
+) -> Result<Option<(&'a fieldcraft_solver::HeatResult, bool)>> {
+    if opts.heat_step.is_none() && opts.frame_stride.is_none() && opts.frame_indices.is_none() {
+        return Ok(None);
+    }
+    let heat_step_name = match opts.heat_step.as_deref() {
+        Some(name) => {
+            let st = s.model.step(name).ok_or_else(|| EngineError::Params(format!("heat step `{name}` does not exist")))?;
+            if !matches!(st.procedure, fieldcraft_model::Procedure::HeatTransfer { .. }) {
+                return Err(EngineError::Params(format!("step `{name}` is not a HeatTransfer step")));
+            }
+            name.to_string()
+        }
+        None => s.model.select_step(None, |p| matches!(p, fieldcraft_model::Procedure::HeatTransfer { .. }), "heat transfer")?.name.clone(),
+    };
+    let Some(res) = s.result(&heat_step_name) else {
+        return Err(EngineError::Params(format!("no cached HeatResult for step `{heat_step_name}`; run `solve.heat` first")));
+    };
+    let StepResult::Implicit(ImplicitResult::Heat(heat_res)) = res.as_ref() else {
+        return Err(EngineError::Params(format!("cached result for `{heat_step_name}` is not a HeatResult")));
+    };
+    let hash_current = s
+        .result_inputs
+        .get(&heat_step_name)
+        .is_some_and(|stored| fieldcraft_io::results::definition_hash(&s.model, &heat_step_name, &s.sources) == Some(*stored));
+    Ok(Some((heat_res, hash_current)))
+}
+
 fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     let backend = structural_backend(p)?;
     let deck_path = optional_deck_path(s, p, backend)?;
     let crack_front = optional_crack_front(s, p, backend)?;
+    let thermal_opts = parse_thermal_options(p)?;
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
     let thread_count = threads(s, p)?;
@@ -792,9 +873,31 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let _ = deck_path;
     if crack_front.is_some() {
-        let step_name = s.model.select_step(step.as_deref(), |p| matches!(p, Procedure::Static {}), "static")?.name.clone();
-        let mut sol =
-            with_threads(thread_count, || crate::native_fracture::run_native_fracture(&s.model, &step_name, crack_front.as_ref(), None, &limits))?;
+        let step_def = s.model.select_step(
+            step.as_deref(),
+            |p| matches!(p, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {}),
+            "static or coupled temperature–displacement",
+        )?;
+        let step_name = step_def.name.clone();
+        if matches!(step_def.procedure, Procedure::CoupledTemperatureDisplacement {})
+            && (thermal_opts.heat_step.is_some() || thermal_opts.frame_stride.is_some() || thermal_opts.frame_indices.is_some())
+        {
+            return Err(EngineError::Params(
+                "CoupledTemperatureDisplacement computes its own temperature field; omit `heat_step`/`heat_frames` or switch to `Static`/`NonlinearStatic`".into(),
+            ));
+        }
+        let cached_heat = resolve_cached_heat(s, &thermal_opts)?;
+        let mut sol = with_threads(thread_count, || {
+            crate::native_fracture::run_native_fracture_with_thermal(
+                &s.model,
+                &step_name,
+                crack_front.as_ref(),
+                None,
+                cached_heat,
+                &thermal_opts,
+                &limits,
+            )
+        })?;
         sol.static_result.warnings.extend(sol.warnings);
         let view_was_empty = s.results_view.is_none();
         let mut summary = static_summary(&sol.static_result, s.units());
@@ -803,6 +906,7 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
             summary["fracture"] = json!(&sol.fracture);
         }
         s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_history(sol.history);
         s.store_fracture_results(
             step_name.clone(),
             sol.fracture,
@@ -6893,5 +6997,78 @@ pub(crate) mod tests {
         let reply = s.execute("solve.run", &json!({"auto_crack_front": true})).unwrap();
         assert_eq!(reply["steps"].as_array().unwrap().len(), 1, "{reply}");
         assert!(s.fracture_results("Coupled").is_none());
+    }
+
+    #[test]
+    fn solve_static_coupled_temperature_displacement_rejects_heat_step_with_crack_front() {
+        let mut s = Session::default();
+        for (id, xyz) in [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [1.0, 1.0, 0.0]),
+            (4, [0.0, 1.0, 0.0]),
+            (5, [0.0, 0.0, 1.0]),
+            (6, [1.0, 0.0, 1.0]),
+            (7, [1.0, 1.0, 1.0]),
+            (8, [0.0, 1.0, 1.0]),
+        ] {
+            s.model.set_node(id, xyz).unwrap();
+        }
+        s.model.set_element(1, fieldcraft_model::ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        s.model.add_set("all", fieldcraft_model::Set { elements: vec![1], ..Default::default() }).unwrap();
+        s.model.add_set("crack_front", fieldcraft_model::Set { nodes: vec![1, 2], ..Default::default() }).unwrap();
+        s.model.add_set("fix_nodes", fieldcraft_model::Set { nodes: vec![1, 2, 3, 4], ..Default::default() }).unwrap();
+        s.model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }),
+                    thermal: Some(fieldcraft_model::Thermal {
+                        conductivity: Some(fieldcraft_model::Directional::Isotropic(50.0)),
+                        expansion: Some(fieldcraft_model::Directional::Isotropic(1.2e-5)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        s.model
+            .add_section(
+                "solid",
+                fieldcraft_model::Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        s.model
+            .add_boundary_condition("fix", fieldcraft_model::BoundaryCondition::Fixed { target: fieldcraft_model::Target::Set("fix_nodes".into()) })
+            .unwrap();
+        s.model
+            .add_boundary_condition(
+                "t_fix",
+                fieldcraft_model::BoundaryCondition::Temperature { target: fieldcraft_model::Target::Set("fix_nodes".into()), value: 100.0 },
+            )
+            .unwrap();
+        let mut step = fieldcraft_model::Step::new("Coupled", fieldcraft_model::Procedure::CoupledTemperatureDisplacement {});
+        step.boundary_conditions.insert("fix".into());
+        step.boundary_conditions.insert("t_fix".into());
+        s.model.add_step(step, None).unwrap();
+
+        let err = s
+            .execute(
+                "solve.static",
+                &json!({
+                    "step": "Coupled",
+                    "backend": "native",
+                    "crack_front": {"set": "crack_front", "rings": 2},
+                    "heat_step": "Heat"
+                }),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("CoupledTemperatureDisplacement computes its own temperature field"), "unexpected error: {err}");
     }
 }

@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, pos2, vec2};
 use fieldcraft_engine::ffs::{
     EvaluatedStep, FadOption, FadPoint, FadSummary, FfsMaterialDefaults, FfsReport, KrSource, LimitingMode, MatPointStatus, MatReport,
-    ReactionComponent, RingSample, SecondaryMode, SecondaryScaling, SpreadStatus, StationProfile, StepStationPoint, StressState, Ucs66Curve,
+    ReactionComponent, RingSample, SecondaryMode, SecondaryScaling, SpreadStatus, StationProfile, StepStationPoint, StressState, TempSource,
+    Ucs66Curve,
 };
 use fieldcraft_engine::results::{DomainIntegralResult, Quantity};
 use fieldcraft_model::DisplaySystem;
@@ -427,6 +428,7 @@ pub struct FfsState {
 
     pub ucs_curve: Ucs66Curve,
     pub low_sulfur: bool,
+    pub temp_source: TempSource,
     pub assessment_temp_si: Option<f64>,
     pub cvn_j: Option<f64>,
     pub test_temp_si: Option<f64>,
@@ -508,6 +510,7 @@ impl Default for FfsState {
             poisson: None,
             ucs_curve: Ucs66Curve::B,
             low_sulfur: false,
+            temp_source: TempSource::Scalar,
             assessment_temp_si: Some(293.15),
             cvn_j: None,
             test_temp_si: Some(273.15), // unit-factors: default UI seed temperature (0 °C in K)
@@ -712,6 +715,13 @@ impl FfsState {
             }
         }
 
+        fad.insert(
+            "temp_source".into(),
+            json!(match self.temp_source {
+                TempSource::Scalar => "scalar",
+                TempSource::StationField => "station_field",
+            }),
+        );
         fad.insert("toughness_mode".into(), json!(self.toughness_mode.as_str()));
         match self.toughness_mode {
             ToughnessModeChoice::KMat => match self.k_mat_si.map(|v| v * k_scale).filter(|v| v.is_finite()) {
@@ -738,11 +748,13 @@ impl FfsState {
                     }),
                 );
                 fad.insert("low_sulfur".into(), json!(self.low_sulfur));
-                match express_opt(Quantity::Temperature, self.assessment_temp_si) {
-                    Some(v) => {
-                        fad.insert("assessment_temp".into(), json!(v));
+                if self.temp_source == TempSource::Scalar {
+                    match express_opt(Quantity::Temperature, self.assessment_temp_si) {
+                        Some(v) => {
+                            fad.insert("assessment_temp".into(), json!(v));
+                        }
+                        None => incomplete = true,
                     }
-                    None => incomplete = true,
                 }
             }
             ToughnessModeChoice::CvnOptionB => {
@@ -758,11 +770,13 @@ impl FfsState {
                     }
                     None => incomplete = true,
                 }
-                match express_opt(Quantity::Temperature, self.assessment_temp_si) {
-                    Some(v) => {
-                        fad.insert("assessment_temp".into(), json!(v));
+                if self.temp_source == TempSource::Scalar {
+                    match express_opt(Quantity::Temperature, self.assessment_temp_si) {
+                        Some(v) => {
+                            fad.insert("assessment_temp".into(), json!(v));
+                        }
+                        None => incomplete = true,
                     }
-                    None => incomplete = true,
                 }
                 if let Some(v) = express_opt(Quantity::Pressure, self.cvn_sigma_ys_si) {
                     fad.insert("cvn_sigma_ys".into(), json!(v));
@@ -778,11 +792,13 @@ impl FfsState {
                     }
                     None => incomplete = true,
                 }
-                match express_opt(Quantity::Temperature, self.assessment_temp_si) {
-                    Some(v) => {
-                        fad.insert("assessment_temp".into(), json!(v));
+                if self.temp_source == TempSource::Scalar {
+                    match express_opt(Quantity::Temperature, self.assessment_temp_si) {
+                        Some(v) => {
+                            fad.insert("assessment_temp".into(), json!(v));
+                        }
+                        None => incomplete = true,
                     }
-                    None => incomplete = true,
                 }
                 if let Some(v) = self.cv_us_j.filter(|x| x.is_finite()) {
                     fad.insert("cv_us".into(), json!(v));
@@ -795,11 +811,13 @@ impl FfsState {
                     }
                     None => incomplete = true,
                 }
-                match express_opt(Quantity::Temperature, self.assessment_temp_si) {
-                    Some(v) => {
-                        fad.insert("assessment_temp".into(), json!(v));
+                if self.temp_source == TempSource::Scalar {
+                    match express_opt(Quantity::Temperature, self.assessment_temp_si) {
+                        Some(v) => {
+                            fad.insert("assessment_temp".into(), json!(v));
+                        }
+                        None => incomplete = true,
                     }
-                    None => incomplete = true,
                 }
             }
         }
@@ -2432,6 +2450,17 @@ fn draw_fad_inputs(
         ui,
         |ui| {
             egui::Grid::new("fc_ffs_adv_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+                ui.label(RichText::new("Temp source").small().color(t.text_dim));
+                let ts_label = match state.temp_source {
+                    TempSource::Scalar => "Scalar",
+                    TempSource::StationField => "Station field",
+                };
+                egui::ComboBox::from_id_salt("fc_ffs_temp_source").selected_text(ts_label).width(168.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.temp_source, TempSource::Scalar, "Scalar");
+                    ui.selectable_value(&mut state.temp_source, TempSource::StationField, "Station field");
+                });
+                ui.end_row();
+
                 ui.label(RichText::new("K_r source").small().color(t.text_dim));
                 if state.fad_option == FadOption::Option3 {
                     ui.add_enabled_ui(false, |ui| {
@@ -2719,7 +2748,7 @@ fn draw_fad_chart_pane(
 
     let Some(fad) = report.fad.as_ref() else { return };
     let (_, k_unit) = k_scale_and_unit(units);
-    draw_fad_chart(ui, state, report, fad, &k_unit, chart_height, t, clicked_station, sync_frame);
+    draw_fad_chart(ui, state, report, fad, units, &k_unit, chart_height, t, clicked_station, sync_frame);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2728,6 +2757,7 @@ fn draw_fad_chart(
     state: &mut FfsState,
     report: &FfsReport,
     fad: &FadSummary,
+    units: &DisplaySystem,
     k_unit: &str,
     chart_height: f32,
     t: &Tokens,
@@ -2932,6 +2962,25 @@ fn draw_fad_chart(
             let kj_r = v.epfm_k_j_ratio.map_or_else(|| "—".to_string(), number);
             let j_r = v.epfm_j_ratio.map_or_else(|| "—".to_string(), number);
             ui.label(RichText::new(format!("Separate EPFM ratios: K_J / K_mat = {kj_r} · J / J_mat = {j_r}")).small().color(t.text_dim));
+        }
+        if v.assessment_temp_k.is_some() || v.k_mat.is_some() || v.sigma_ys.is_some() {
+            let t_unit = units.symbol(Quantity::Temperature);
+            let p_unit = units.symbol(Quantity::Pressure);
+            let (k_scale, _) = k_scale_and_unit(units);
+            let t_str = v
+                .assessment_temp_k
+                .and_then(|tk| units.express(Quantity::Temperature, tk).ok())
+                .map_or_else(|| "—".to_string(), |tv| with_unit(number(tv), Some(t_unit)));
+            let km_str =
+                v.k_mat.map(|km| km * k_scale).filter(|x| x.is_finite()).map_or_else(|| "—".to_string(), |km| with_unit(number(km), Some(k_unit)));
+            let ys_str = v
+                .sigma_ys
+                .and_then(|ys| units.express(Quantity::Pressure, ys).ok())
+                .map_or_else(|| "—".to_string(), |ys| with_unit(number(ys), Some(p_unit)));
+            let resp = ui.label(RichText::new(format!("T_assess = {t_str} · K_mat = {km_str} · σ_ys = {ys_str}")).small().color(t.text_dim));
+            if let Some(tk) = v.assessment_temp_k {
+                resp.on_hover_text(format!("Assessment temperature: {tk:.2} K"));
+            }
         }
     }
 }

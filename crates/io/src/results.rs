@@ -77,6 +77,56 @@ const FLUID_FV_KIND: u8 = 8;
 /// The kind code of a driven electromagnetic result.
 const DRIVEN_KIND: u8 = 9;
 
+/// Optional JSON sidecar holding per-frame, per-station fracture histories (`FORMAT_VERSION >= 7`).
+pub const FRACTURE_PART: &str = "fracture.json";
+/// Size cap on `fracture.json` (`64 MiB`).
+pub const MAX_FRACTURE_PART_BYTES: u64 = 64 << 20;
+
+/// Per-step fracture history wrapping `fracture_engine::DomainIntegralResult` without modifying
+/// the upstream `WARP3D-RUST` type.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StepFractureHistory {
+    pub step: String,
+    pub frames: Vec<FrameFractureRecord>,
+}
+
+/// One frame (steady state or transient time step) of crack-front domain integral results.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FrameFractureRecord {
+    pub frame_index: usize,
+    pub time_s: Option<f64>,
+    pub stations: Vec<StationFractureRecord>,
+}
+
+/// One crack-front station's domain integral result and local temperature at a frame.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StationFractureRecord {
+    pub domain_id: String,
+    pub temperature_k: Option<f64>,
+    pub domain: fracture_engine::DomainIntegralResult,
+}
+
+/// Encode `StepFractureHistory` entries to JSON, enforcing [`MAX_FRACTURE_PART_BYTES`].
+pub fn encode_fracture_history(histories: &[StepFractureHistory]) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(histories).map_err(|e| Error::Invalid(format!("`{FRACTURE_PART}`: {e}")))?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_FRACTURE_PART_BYTES {
+        return Err(Error::Limit(format!(
+            "`{FRACTURE_PART}` is {} bytes (at most {MAX_FRACTURE_PART_BYTES} bytes); decimate frames via heat_frames",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Decode `StepFractureHistory` entries from `fracture.json`.
+pub fn decode_fracture_history(bytes: &[u8]) -> Result<Vec<StepFractureHistory>> {
+    if bytes.len() as u64 > MAX_FRACTURE_PART_BYTES {
+        return Err(Error::Limit(format!("`{FRACTURE_PART}` exceeds {MAX_FRACTURE_PART_BYTES} bytes")));
+    }
+    serde_json::from_slice(bytes).map_err(|e| Error::Invalid(format!("`{FRACTURE_PART}`: {e}")))
+}
+
 /// The version number in a results magic (`MCRSLTnn`), when it has one.
 fn version(magic: &[u8]) -> Option<u32> {
     magic.strip_prefix(b"MCRSLT").and_then(|v| std::str::from_utf8(v).ok()).and_then(|v| v.parse().ok())

@@ -56,6 +56,8 @@ pub struct StationSample {
     pub rings: Vec<RingSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction_stress_state: Option<StressState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_k: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +66,8 @@ pub struct IncrementSample {
     #[serde(rename = "warp_step")]
     pub increment: usize,
     pub frame_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_s: Option<f64>,
     /// Matched converged solver increment ordinal (stored separately on `FadPoint`).
     pub converged_increment: usize,
     pub load_factor: f64,
@@ -114,6 +118,8 @@ pub struct MaterialInput {
     pub young: Option<f64>,
     pub poisson: Option<f64>,
     pub sigma_ys: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_ys_curve: Option<Vec<[f64; 2]>>,
     pub sigma_uts: Option<f64>,
     pub has_plasticity: bool,
     pub model_curve: Option<StressStrainCurve>,

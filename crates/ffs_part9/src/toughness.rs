@@ -93,8 +93,8 @@ pub enum ToughnessInput {
         curve: Ucs66Curve,
         #[serde(default)]
         low_sulfur: bool,
-        #[serde(rename = "assessment_temp")]
-        assessment_temp_k: f64,
+        #[serde(default, rename = "assessment_temp")]
+        assessment_temp_k: Option<f64>,
         #[serde(default, rename = "toughness_prob")]
         prob: Option<f64>,
         #[serde(default, rename = "b_eff")]
@@ -109,8 +109,8 @@ pub enum ToughnessInput {
         sigma_ys_pa: Option<f64>,
         #[serde(default, rename = "specimen_width")]
         specimen_width_m: Option<f64>,
-        #[serde(rename = "assessment_temp")]
-        assessment_temp_k: f64,
+        #[serde(default, rename = "assessment_temp")]
+        assessment_temp_k: Option<f64>,
         #[serde(default, rename = "toughness_prob")]
         prob: Option<f64>,
         #[serde(default, rename = "b_eff")]
@@ -121,8 +121,8 @@ pub enum ToughnessInput {
         t_28j_k: f64,
         #[serde(default, rename = "cv_us")]
         cv_us_j: Option<f64>,
-        #[serde(rename = "assessment_temp")]
-        assessment_temp_k: f64,
+        #[serde(default, rename = "assessment_temp")]
+        assessment_temp_k: Option<f64>,
         #[serde(default, rename = "toughness_prob")]
         prob: Option<f64>,
         #[serde(default, rename = "b_eff")]
@@ -131,8 +131,8 @@ pub enum ToughnessInput {
     MasterCurve {
         #[serde(rename = "t_0")]
         t0_k: f64,
-        #[serde(rename = "assessment_temp")]
-        assessment_temp_k: f64,
+        #[serde(default, rename = "assessment_temp")]
+        assessment_temp_k: Option<f64>,
         #[serde(default, rename = "toughness_prob")]
         prob: Option<f64>,
         #[serde(default, rename = "b_eff")]
@@ -143,6 +143,32 @@ pub enum ToughnessInput {
 impl ToughnessInput {
     pub(crate) fn is_annex_9f(&self) -> bool {
         !matches!(self, ToughnessInput::KMat { .. } | ToughnessInput::JIc { .. })
+    }
+
+    pub fn assessment_temp_k(&self) -> Option<f64> {
+        match self {
+            Self::KMat { .. } | Self::JIc { .. } => None,
+            Self::AsmeExemption { assessment_temp_k, .. }
+            | Self::CvnOptionB { assessment_temp_k, .. }
+            | Self::CvnOptionC { assessment_temp_k, .. }
+            | Self::MasterCurve { assessment_temp_k, .. } => *assessment_temp_k,
+        }
+    }
+
+    pub fn with_assessment_temp_k(self, temp_k: f64) -> Self {
+        match self {
+            Self::AsmeExemption { curve, low_sulfur, prob, b_eff_m, .. } => {
+                Self::AsmeExemption { curve, low_sulfur, assessment_temp_k: Some(temp_k), prob, b_eff_m }
+            }
+            Self::CvnOptionB { cvn_j, test_temp_k, sigma_ys_pa, specimen_width_m, prob, b_eff_m, .. } => {
+                Self::CvnOptionB { cvn_j, test_temp_k, sigma_ys_pa, specimen_width_m, assessment_temp_k: Some(temp_k), prob, b_eff_m }
+            }
+            Self::CvnOptionC { t_28j_k, cv_us_j, prob, b_eff_m, .. } => {
+                Self::CvnOptionC { t_28j_k, cv_us_j, assessment_temp_k: Some(temp_k), prob, b_eff_m }
+            }
+            Self::MasterCurve { t0_k, prob, b_eff_m, .. } => Self::MasterCurve { t0_k, assessment_temp_k: Some(temp_k), prob, b_eff_m },
+            other => other,
+        }
     }
 }
 
@@ -258,7 +284,9 @@ pub(crate) fn validate_toughness_static(
             }
         }
         ToughnessInput::AsmeExemption { assessment_temp_k, prob, b_eff_m, .. } => {
-            validate_temp_k(assessment_temp_k, "fad/assessment_temp", &mut dummy_below_73k)?;
+            if let Some(t) = assessment_temp_k {
+                validate_temp_k(t, "fad/assessment_temp", &mut dummy_below_73k)?;
+            }
             validate_prob_and_beff(prob, b_eff_m)?;
         }
         ToughnessInput::CvnOptionB { cvn_j, test_temp_k, sigma_ys_pa, specimen_width_m, assessment_temp_k, prob, b_eff_m } => {
@@ -271,7 +299,9 @@ pub(crate) fn validate_toughness_static(
                 return Err(FfsError::param("fad/cv_us", "`use_energy` must be > 28.0 J for `cvn_option_b`"));
             }
             validate_temp_k(test_temp_k, "fad/test_temp", &mut dummy_below_73k)?;
-            validate_temp_k(assessment_temp_k, "fad/assessment_temp", &mut dummy_below_73k)?;
+            if let Some(t) = assessment_temp_k {
+                validate_temp_k(t, "fad/assessment_temp", &mut dummy_below_73k)?;
+            }
             if let Some(ys) = sigma_ys_pa
                 && (!ys.is_finite() || ys <= 0.0)
             {
@@ -286,7 +316,9 @@ pub(crate) fn validate_toughness_static(
         }
         ToughnessInput::CvnOptionC { t_28j_k, cv_us_j, assessment_temp_k, prob, b_eff_m } => {
             validate_temp_k(t_28j_k, "fad/t_28j", &mut dummy_below_73k)?;
-            validate_temp_k(assessment_temp_k, "fad/assessment_temp", &mut dummy_below_73k)?;
+            if let Some(t) = assessment_temp_k {
+                validate_temp_k(t, "fad/assessment_temp", &mut dummy_below_73k)?;
+            }
             if let Some(cv) = cv_us_j {
                 if !cv.is_finite() || cv <= 0.0 {
                     return Err(FfsError::param("fad/cv_us", "`cv_us` must be a positive finite energy in Joules"));
@@ -298,7 +330,9 @@ pub(crate) fn validate_toughness_static(
         }
         ToughnessInput::MasterCurve { t0_k, assessment_temp_k, prob, b_eff_m } => {
             validate_temp_k(t0_k, "fad/t_0", &mut dummy_below_73k)?;
-            validate_temp_k(assessment_temp_k, "fad/assessment_temp", &mut dummy_below_73k)?;
+            if let Some(t) = assessment_temp_k {
+                validate_temp_k(t, "fad/assessment_temp", &mut dummy_below_73k)?;
+            }
             validate_prob_and_beff(prob, b_eff_m)?;
         }
     }
@@ -320,6 +354,8 @@ pub(crate) fn resolve_annex_9f_t0_k(
     };
     match toughness {
         ToughnessInput::AsmeExemption { curve, low_sulfur, assessment_temp_k, prob, b_eff_m } => {
+            let assessment_temp_k = assessment_temp_k
+                .ok_or_else(|| FfsError::param("fad/assessment_temp", "`assessment_temp` is required when `temp_source` is `scalar`"))?;
             validate_temp_k(assessment_temp_k, "fad/assessment_temp", below_73k)?;
             let (p, b) = validate_prob_and_beff(prob, b_eff_m)?;
             let c_t0_c = ucs66_c_t0_celsius(curve, low_sulfur);
@@ -328,6 +364,8 @@ pub(crate) fn resolve_annex_9f_t0_k(
             Ok((c_to_k(t0_c), assessment_temp_k, p, b, true))
         }
         ToughnessInput::CvnOptionB { cvn_j, test_temp_k, sigma_ys_pa: cvn_ys, specimen_width_m, assessment_temp_k, prob, b_eff_m } => {
+            let assessment_temp_k = assessment_temp_k
+                .ok_or_else(|| FfsError::param("fad/assessment_temp", "`assessment_temp` is required when `temp_source` is `scalar`"))?;
             validate_temp_k(test_temp_k, "fad/test_temp", below_73k)?;
             validate_temp_k(assessment_temp_k, "fad/assessment_temp", below_73k)?;
             let (p, b) = validate_prob_and_beff(prob, b_eff_m)?;
@@ -368,6 +406,8 @@ pub(crate) fn resolve_annex_9f_t0_k(
             Ok((c_to_k(t0_c), assessment_temp_k, p, b, true))
         }
         ToughnessInput::CvnOptionC { t_28j_k, cv_us_j, assessment_temp_k, prob, b_eff_m } => {
+            let assessment_temp_k = assessment_temp_k
+                .ok_or_else(|| FfsError::param("fad/assessment_temp", "`assessment_temp` is required when `temp_source` is `scalar`"))?;
             validate_temp_k(t_28j_k, "fad/t_28j", below_73k)?;
             validate_temp_k(assessment_temp_k, "fad/assessment_temp", below_73k)?;
             let (p, b) = validate_prob_and_beff(prob, b_eff_m)?;
@@ -384,6 +424,8 @@ pub(crate) fn resolve_annex_9f_t0_k(
             Ok((c_to_k(t0_c), assessment_temp_k, p, b, true))
         }
         ToughnessInput::MasterCurve { t0_k, assessment_temp_k, prob, b_eff_m } => {
+            let assessment_temp_k = assessment_temp_k
+                .ok_or_else(|| FfsError::param("fad/assessment_temp", "`assessment_temp` is required when `temp_source` is `scalar`"))?;
             validate_temp_k(t0_k, "fad/t_0", below_73k)?;
             validate_temp_k(assessment_temp_k, "fad/assessment_temp", below_73k)?;
             let (p, b) = validate_prob_and_beff(prob, b_eff_m)?;
