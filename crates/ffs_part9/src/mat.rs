@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::fad::{
-    FadConfig, FadOption, FrontDiagFlags, FrontEvalContext, KrSource, LimitingMode, LrInput, StationSelection, evaluate_front_state,
+    FadConfig, FadOption, FrontDiagFlags, FrontEvalContext, KrSource, LimitingMode, LrInput, StationSelection, TempSource, evaluate_front_state,
     raw_k_for_station,
 };
 use crate::input::{FfsAssessmentInput, MAX_RING_EXCLUSION, RingExclusion};
@@ -467,6 +467,7 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
     let mut mat_k: Option<f64> = None;
 
     let mut fad_t = fad.clone();
+    fad_t.temp_source = TempSource::Scalar;
     fad_t.toughness =
         with_assessment_temp(fad.toughness, config.t_min_k).ok_or_else(|| FfsError::param("fad/toughness_mode", "unsupported toughness"))?;
     let base_toughness = resolve_toughness_full(fad_t.toughness, fad_t.upper_shelf_cap, None, young, poisson, sigma_ys)?;

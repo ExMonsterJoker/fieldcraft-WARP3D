@@ -230,7 +230,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
                 fdata.domains_truncated,
                 &req,
                 Some(ElasticReference { domains: &elastic_fdata.domains, load_scale }),
-                s.fracture_history(&step),
+                s.fracture_history(&step_name),
             )
         } else {
             if fad_cfg.elastic_load_scale.is_some() {
@@ -244,7 +244,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
                 fdata.domains_truncated,
                 &req,
                 None,
-                s.fracture_history(&step),
+                s.fracture_history(&step_name),
             )
         }
     } else {
@@ -256,7 +256,7 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             fdata.domains_truncated,
             &req,
             None,
-            s.fracture_history(&step),
+            s.fracture_history(&step_name),
         )
     }
     .map_err(|e| match e.path {
@@ -675,7 +675,7 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
             let mut pts = Vec::with_capacity(arr.len());
             for item in arr {
                 let Some(pair) = item.as_array() else {
-                    return Err(EngineError::param("fad/sigma_ys_curve", ProblemKind::NotAnArray));
+                    return Err(EngineError::param("fad/sigma_ys_curve", ProblemKind::NotAVector { len: 2 }));
                 };
                 if pair.len() != 2 {
                     return Err(EngineError::invalid("fad/sigma_ys_curve", "each point must be [temperature_k, sigma_ys_pa]"));
@@ -686,7 +686,7 @@ pub(super) fn parse_fad_config(v: Option<&Value>) -> Result<Option<FadConfig>> {
             }
             Some(pts)
         }
-        Some(_) => return Err(EngineError::param("fad/sigma_ys_curve", ProblemKind::NotAnArray)),
+        Some(_) => return Err(EngineError::param("fad/sigma_ys_curve", ProblemKind::TooManyRows { max: 256 })),
     };
 
     let mut fad = FadConfig::new(lr_input, toughness);
@@ -1503,6 +1503,8 @@ pub(super) mod tests {
             "l_r_max",
             "young",
             "poisson",
+            "temp_source",
+            "sigma_ys_curve",
             "unknown_key",
         ];
         for key in nested_keys {

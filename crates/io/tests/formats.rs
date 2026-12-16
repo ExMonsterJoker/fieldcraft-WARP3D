@@ -5,7 +5,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use fieldcraft_io::migrate::{self, Parts};
-use fieldcraft_io::{FORMAT, FORMAT_VERSION, ModelFile, format_of, read_versioned, write};
+use fieldcraft_io::{FORMAT_VERSION, ModelFile, format_of, read_versioned, write};
 use serde_json::{Value, json};
 
 /// A fixture: the program that wrote it (its folder), the file, and what that program's own

@@ -2748,7 +2748,7 @@ fn draw_fad_chart_pane(
 
     let Some(fad) = report.fad.as_ref() else { return };
     let (_, k_unit) = k_scale_and_unit(units);
-    draw_fad_chart(ui, state, report, fad, &k_unit, chart_height, t, clicked_station, sync_frame);
+    draw_fad_chart(ui, state, report, fad, units, &k_unit, chart_height, t, clicked_station, sync_frame);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2757,6 +2757,7 @@ fn draw_fad_chart(
     state: &mut FfsState,
     report: &FfsReport,
     fad: &FadSummary,
+    units: &DisplaySystem,
     k_unit: &str,
     chart_height: f32,
     t: &Tokens,

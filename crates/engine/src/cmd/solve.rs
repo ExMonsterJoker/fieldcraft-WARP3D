@@ -842,7 +842,7 @@ fn resolve_cached_heat<'a>(
     let hash_current = s
         .result_inputs
         .get(&heat_step_name)
-        .is_some_and(|stored| fieldcraft_io::results::definition_hash(&s.model, &heat_step_name, &s.sources).is_ok_and(|cur| *stored == cur));
+        .is_some_and(|stored| fieldcraft_io::results::definition_hash(&s.model, &heat_step_name, &s.sources) == Some(*stored));
     Ok(Some((heat_res, hash_current)))
 }
 

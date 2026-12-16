@@ -362,23 +362,21 @@ fn check_crack_face_convection_warning(
         if elem.nodes.iter().any(|n| endpoints.contains(n)) {
             front_elems.insert(eid);
         }
-        if let Some(faces) = fieldcraft_model::element_faces(elem.kind) {
-            for f in faces {
-                let nodes: Vec<u32> = f.iter().filter_map(|&idx| elem.nodes.get(idx).copied()).collect();
-                if nodes.len() >= 3 {
-                    let mut key_nodes = nodes.clone();
-                    key_nodes.sort_unstable();
-                    let key = [
-                        key_nodes[0],
-                        key_nodes[1],
-                        key_nodes[2],
-                        key_nodes.get(3).copied().unwrap_or(u32::MAX),
-                    ];
-                    let entry = face_counts.entry(key).or_insert_with(|| (0, Vec::new(), nodes));
-                    entry.0 += 1;
-                    if entry.0 == 1 {
-                        entry.1.push(eid);
-                    }
+        for f in elem.kind.faces() {
+            let nodes: Vec<u32> = f.iter().filter_map(|&idx| elem.nodes.get(idx).copied()).collect();
+            if nodes.len() >= 3 {
+                let mut key_nodes = nodes.clone();
+                key_nodes.sort_unstable();
+                let key = [
+                    key_nodes[0],
+                    key_nodes[1],
+                    key_nodes[2],
+                    key_nodes.get(3).copied().unwrap_or(u32::MAX),
+                ];
+                let entry = face_counts.entry(key).or_insert_with(|| (0, Vec::new(), nodes));
+                entry.0 += 1;
+                if entry.0 == 1 {
+                    entry.1.push(eid);
                 }
             }
         }
@@ -402,12 +400,8 @@ fn check_crack_face_convection_warning(
     let thermal_step = heat_step_name.and_then(|n| model.step(n)).unwrap_or(step);
     let mut touches = false;
     for bc_name in &thermal_step.boundary_conditions {
-        let Some(bc) = model.boundary_condition(bc_name) else { continue };
-        let target = match bc {
-            BoundaryCondition::Temperature { target, .. }
-            | BoundaryCondition::Convection { target, .. }
-            | BoundaryCondition::Radiation { target, .. } => target,
-            _ => continue,
+        let Some(BoundaryCondition::Temperature { target, .. }) = model.boundary_condition(bc_name) else {
+            continue;
         };
         if resolved.target_nodes(target).iter().any(|n| endpoints.contains(n) || crack_front_exterior_nodes.contains(n)) {
             touches = true;
@@ -417,11 +411,18 @@ fn check_crack_face_convection_warning(
     if !touches {
         for load_name in &thermal_step.loads {
             let Some(load) = model.load(load_name) else { continue };
-            let target = match load {
-                Load::SurfaceFlux { target, .. } => target,
+            let set_name = match load {
+                Load::SurfaceFlux { set, .. } | Load::Convection { set, .. } | Load::Radiation { set, .. } => set,
                 _ => continue,
             };
-            if resolved.target_nodes(target).iter().any(|n| endpoints.contains(n) || crack_front_exterior_nodes.contains(n)) {
+            let Some(rset) = resolved.sets.get(set_name) else { continue };
+            let hits_node = rset.nodes.iter().any(|n| endpoints.contains(n) || crack_front_exterior_nodes.contains(n))
+                || rset.faces.iter().any(|fc| {
+                    model
+                        .face_nodes(*fc)
+                        .is_some_and(|nodes| nodes.iter().any(|n| endpoints.contains(n) || crack_front_exterior_nodes.contains(n)))
+                });
+            if hits_node {
                 touches = true;
                 break;
             }
@@ -540,14 +541,14 @@ fn run_static_fracture(
             if let (Some(spec), Some(prep), Some(props)) = (crack, prepared.as_ref(), elem_props.as_ref()) {
                 let mut disp_by_node = BTreeMap::new();
                 for (slot, &label) in mesh.labels.iter().enumerate() {
-                    if let Ok(dofs) = fieldcraft_solver::system::translations(&mesh, slot) {
+                    if let (Ok(dx), Ok(dy), Ok(dz)) = (
+                        mesh.dof(slot, fieldcraft_fem::DofKind::Ux),
+                        mesh.dof(slot, fieldcraft_fem::DofKind::Uy),
+                        mesh.dof(slot, fieldcraft_fem::DofKind::Uz),
+                    ) {
                         disp_by_node.insert(
                             label,
-                            [
-                                u.get(dofs[0]).copied().unwrap_or(0.0),
-                                u.get(dofs[1]).copied().unwrap_or(0.0),
-                                u.get(dofs[2]).copied().unwrap_or(0.0),
-                            ],
+                            [u.get(dx).copied().unwrap_or(0.0), u.get(dy).copied().unwrap_or(0.0), u.get(dz).copied().unwrap_or(0.0)],
                         );
                     }
                 }
@@ -598,7 +599,7 @@ fn run_static_fracture(
             frame_records.push(FrameFractureRecord { frame_index: fi, time_s, stations });
             Ok(())
         })
-        .map_err(|e| cb_err.unwrap_or_else(|| EngineError::Solver(e)))?;
+        .map_err(|e| cb_err.unwrap_or(EngineError::Solver(e)))?;
 
         let chosen_k = peak_k.unwrap_or_else(|| frame_indices.len().saturating_sub(1));
         let static_result = solve_static_with_field(model, Some(&step.name), limits, Some(&frame_fields[chosen_k]))?;
@@ -805,7 +806,7 @@ fn run_nonlinear_fracture(
             predecessor,
             NonlinearOptions { initial: None, observer: None, thermal_frames: Some(tf), on_target_frame: Some(&mut on_target_frame) },
         )
-        .map_err(|e| cb_err.unwrap_or_else(|| EngineError::Solver(e)))?;
+        .map_err(|e| cb_err.unwrap_or(EngineError::Solver(e)))?;
         let static_result =
             chain.pop().ok_or_else(|| EngineError::Internal { command: "native_fracture".into(), message: "empty nonlinear chain".into() })?;
         return Ok(NativeFractureSolution {

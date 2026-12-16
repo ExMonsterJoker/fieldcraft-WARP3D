@@ -4380,6 +4380,9 @@ const FAD_CONFIG: &[Field] = &[
     flag("low_sulfur", "Low sulfur (≤ 0.01% S)")
         .def("false")
         .help("Use low-sulfur (≤ 0.01% S) UCS-66 correlation when true, or high-sulfur (> 0.01% S) when false."),
+    choice("temp_source", "Temperature source", &[("scalar", "Scalar (`assessment_temp`)"), ("station_field", "Crack-front station field")])
+        .def("\"scalar\"")
+        .help("Whether assessment temperature comes from scalar `assessment_temp` or per-station crack-front temperatures."),
     num("assessment_temp", "Assessment temperature", D::Temperature)
         .help("Component assessment temperature for Annex 9F transition toughness models (sub-zero °C/°F allowed; > 0 K)."),
     greater_than("cvn", "Charpy energy CVN", D::Joule, 0.0)

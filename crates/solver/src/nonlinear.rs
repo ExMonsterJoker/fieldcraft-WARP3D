@@ -3484,14 +3484,14 @@ mod tests {
         let mut model = Model::default();
         let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
         for (i, xyz) in coords.iter().enumerate() {
-            model.add_node((i + 1) as u32, *xyz).unwrap();
+            model.set_node((i + 1) as u32, *xyz).unwrap();
         }
-        model.add_element(1, ElementKind::Hex8, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        model.add_set("all", Set::Elements(vec![1])).unwrap();
-        model.add_set("x0", Set::Nodes(vec![1, 4, 5, 8])).unwrap();
-        model.add_set("y0", Set::Nodes(vec![1, 2, 5, 6])).unwrap();
-        model.add_set("z0", Set::Nodes(vec![1, 2, 3, 4])).unwrap();
-        model.add_set("n_all", Set::Nodes((1..=8).collect())).unwrap();
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("x0", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        model.add_set("y0", Set { nodes: vec![1, 2, 5, 6], ..Set::default() }).unwrap();
+        model.add_set("z0", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model.add_set("n_all", Set { nodes: (1..=8).collect(), ..Set::default() }).unwrap();
         model
             .add_material(
                 "Steel",
@@ -3503,10 +3503,10 @@ mod tests {
             )
             .unwrap();
         model.add_section("Solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Formulation::default(), reference_point: None }).unwrap();
-        model.add_initial_field("T0", InitialField::Temperature { target: Target::Set("n_all".into()), value: 400.0 }).unwrap();
-        model.add_boundary_condition("x0", BoundaryCondition::Displacement { target: Target::Set("x0".into()), components: [Some(0.0), None, None] }).unwrap();
-        model.add_boundary_condition("y0", BoundaryCondition::Displacement { target: Target::Set("y0".into()), components: [None, Some(0.0), None] }).unwrap();
-        model.add_boundary_condition("z0", BoundaryCondition::Displacement { target: Target::Set("z0".into()), components: [None, None, Some(0.0)] }).unwrap();
+        model.set_initial_field("T0", InitialField::Temperature { values: (1..=8).map(|n| (n, 400.0)).collect(), source: String::new() }).unwrap();
+        model.add_boundary_condition("x0", BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] }).unwrap();
+        model.add_boundary_condition("y0", BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] }).unwrap();
+        model.add_boundary_condition("z0", BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] }).unwrap();
         model.add_load("heat", Load::Temperature { target: Target::Set("n_all".into()), value: 500.0 }).unwrap();
 
         let mut s_lin = Step::new("Static", Procedure::Static {});
@@ -3537,13 +3537,13 @@ mod tests {
         let mut model = Model::default();
         let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
         for (i, xyz) in coords.iter().enumerate() {
-            model.add_node((i + 1) as u32, *xyz).unwrap();
+            model.set_node((i + 1) as u32, *xyz).unwrap();
         }
-        model.add_element(1, ElementKind::Hex8, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        model.add_set("all", Set::Elements(vec![1])).unwrap();
-        model.add_set("x0", Set::Nodes(vec![1, 4, 5, 8])).unwrap();
-        model.add_set("y0", Set::Nodes(vec![1, 2, 5, 6])).unwrap();
-        model.add_set("z0", Set::Nodes(vec![1, 2, 3, 4])).unwrap();
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        model.add_set("x0", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        model.add_set("y0", Set { nodes: vec![1, 2, 5, 6], ..Set::default() }).unwrap();
+        model.add_set("z0", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
         model
             .add_material(
                 "Steel",
@@ -3555,9 +3555,9 @@ mod tests {
             )
             .unwrap();
         model.add_section("Solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Formulation::default(), reference_point: None }).unwrap();
-        model.add_boundary_condition("x0", BoundaryCondition::Displacement { target: Target::Set("x0".into()), components: [Some(0.0), None, None] }).unwrap();
-        model.add_boundary_condition("y0", BoundaryCondition::Displacement { target: Target::Set("y0".into()), components: [None, Some(0.0), None] }).unwrap();
-        model.add_boundary_condition("z0", BoundaryCondition::Displacement { target: Target::Set("z0".into()), components: [None, None, Some(0.0)] }).unwrap();
+        model.add_boundary_condition("x0", BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] }).unwrap();
+        model.add_boundary_condition("y0", BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] }).unwrap();
+        model.add_boundary_condition("z0", BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] }).unwrap();
         let mut step = Step::new("Shock", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 0.4, max_increment: 0.4, ..NonlinearStatic::default() }));
         for bc in ["x0", "y0", "z0"] {
             step.boundary_conditions.insert(bc.into());
