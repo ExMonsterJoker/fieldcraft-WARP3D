@@ -102,7 +102,13 @@ fn solve_quarter_crack(
         eval_out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("Elastic"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("Elastic"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     eval_out.unwrap()
 }
 

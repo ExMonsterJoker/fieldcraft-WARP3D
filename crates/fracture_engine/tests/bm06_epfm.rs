@@ -119,7 +119,8 @@ fn solve_ct_steps(
         }
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("CT"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(&m, Some("CT"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() })
+        .unwrap();
     results
 }
 
@@ -224,7 +225,13 @@ fn solve_seb_steps(
         }
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("SEB"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("SEB"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     results
 }
 
@@ -412,7 +419,8 @@ fn bm06_mechanical_only_guard_on_active_plasticity() {
         }
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("CT"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(&m, Some("CT"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() })
+        .unwrap();
     assert!(checked);
 }
 
@@ -649,7 +657,13 @@ fn bm06_seb3d_nureg6317_sgc_parity() {
             results.push((lr_cur, out));
             Ok(())
         };
-        solve_nonlinear_with(&m, Some("S3D"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+        solve_nonlinear_with(
+            &m,
+            Some("S3D"),
+            &Limits::default(),
+            NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+        )
+        .unwrap();
 
         for gstep in &golden.steps {
             let lr_t = gstep.load_ratio;
@@ -811,7 +825,13 @@ fn bm06a_finite_strain_blunt_notch_ssy() {
             }
             Ok(())
         };
-        solve_nonlinear_with(&m, Some("SSY"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+        solve_nonlinear_with(
+            &m,
+            Some("SSY"),
+            &Limits::default(),
+            NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+        )
+        .unwrap();
         last.expect("Step 40 observed")
     };
 
@@ -1031,7 +1051,13 @@ fn solve_bm06b_pipe_steps(
         }
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("Pipe"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("Pipe"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     results
 }
 

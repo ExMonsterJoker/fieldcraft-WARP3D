@@ -1027,3 +1027,53 @@ model-off results unchanged, and Poiseuille and Taylor–Green converging like �
 | Annex 9I Linear Mode-I Front Averaging + Annex 9H | API 579-1 (2021) Eq. (9I.13)–(9I.14), Para. 9I.1.1 | `< 0.1%` parabolic analytical mean + conservative $\max(t_{11,\text{eff}})$ (curved-front `s_length` vs. parametric $\phi$ integration pending PTB-14 benchmark) |
 | Euro Fracture Toughness Dataset (`22NiMoCr37`, $N=757$ MML) | Heerens & Hellmann (2002) *EFM* 69(4):421–449; Wallin (2002) *EFM* 69(4):451–481 | `< 0.5%` on $K_0(T)$, `12.5–100 mm` size scaling, `5%/50%/95%` quantiles |
 | Annex 9J MAT / MPT Sweep (`results.ffs.mat`, PR A2) | API 579-1 (2021) Annex 9J | Internal parity (`< 0.5%`) with single-point `evaluate()`, closed-form $P_{\text{allow}} = \lambda_{\max} P_{\text{ref}}$, elastic Step-1 `NonlinearStatic` `active_load_factor` scaling, and Annex 9H $\Delta T_0$ MAT shift (`vv10_part9.rs`); `results.ffs.mat` is explicitly exempted from `tests/oracle/` because `crates/ffs_part9` is `Class::Standalone` and Annex 9J is a deterministic post-processing sweep verified directly in `vv10_part9.rs` alongside `cmd/ffs_mat.rs` unit, `field_at`, and `Preset::ALL` tests |
+
+## API 579-1 / ASME FFS-1 (2021) Annex 9D Weld Residual Stress & ASME V&V 10-2019 Gate (PR B3)
+
+### Transcribed API 579-1 (2021) Annex 9D Coefficients & Breakpoints
+
+Source: API 579-1 / ASME FFS-1 (2021), Annex 9D, pages 9D-4 through 9D-8 and Table 9D.1M (page 9D-24). All equations are evaluated in SI units internally, with mm-based code thresholds (`t_mm = t_m * 1000`, `q_dot_j_per_mm = q_dot_j_per_m / 1000`).
+
+1. **Effective Yield Strength (§9D.3.3, Eq. 9D.1):**
+   - Known actual yield: $\sigma_{ys}^r = \sigma_{ys,\text{actual}}$.
+   - Specified minimum yield: $\sigma_{ys}^r = \sigma_{ys} + 69\text{ MPa}$ ($69 \times 10^6\text{ Pa}$).
+2. **Post-Weld Heat Treatment (§9D.4.1(a), Eqs. 9D.3–9D.4):**
+   - Ferritic `Pwht`: uniform $\sigma_t = 0.2\,\sigma_{ys}^r$ (perpendicular to weld seam, Eq. 9D.3), $\sigma_p = 0.3\,\sigma_{ys}^r$ (parallel to weld seam, Eq. 9D.4), $\sigma_x = 0$.
+   - Austenitic `Pwht`: explicitly refused (ferritic PWHT reductions are unconservative for austenitic stainless steels).
+3. **Table 9D.1M Default Average Linear Heat Input (J/mm, excluding arc efficiency $\eta$):**
+
+| Welding Process | Ferritic Steels Average (J/mm) | Stainless Steel Average (J/mm) |
+|---|---|---|
+| SMAW | 1130 | 940 |
+| SAW | 1220 | 1080 |
+| GTAW | 500 | 500 |
+| GMAW | 390 | 390 |
+
+4. **Pipe Girth Weld — Perpendicular to Weld Seam (§9D.5.1, Eqs. 9D.7–9D.13):**
+   Let $u = x/t \in [0, 1]$ measured from the surface opposite the widest groove / last pass, and $\dot{q}/t$ in $\text{J/mm}^2$:
+   - High heat input ($\dot{q}/t > 120\text{ J/mm}^2$, ferritic & austenitic, Eq. 9D.7):
+     $\sigma_t(x) = \sigma_{ys}^r [1.00 - 0.22 u - 3.06 u^2 + 1.88 u^3]$.
+   - Medium heat input ($50 < \dot{q}/t \le 120\text{ J/mm}^2$, ferritic only, Eq. 9D.8):
+     $\sigma_t(x) = \sigma_{ys}^r [1.00 - 4.43 u + 13.53 u^2 - 16.93 u^3 + 7.03 u^4]$.
+   - Low heat input ($\dot{q}/t \le 50\text{ J/mm}^2$ ferritic; $\dot{q}/t \le 120\text{ J/mm}^2$ austenitic, Eq. 9D.9):
+     $\sigma_t(x) = \sigma_{ys}^r [1.00 - 6.80 u + 24.30 u^2 - 28.68 u^3 + 11.18 u^4]$.
+   - Attenuation with centerline distance $y$ (Eqs. 9D.10–9D.13), with mean radius $r = r_m = r_i + t/2$ (§9D.14 Nomenclature) and limit $L = 2\sqrt{rt}$:
+     - $0 \le y \le w$: unattenuated.
+     - $t > 9.525\text{ mm}$ ($L > 1.0w$ required): linear from $\sigma_t(x)$ at $y = w$ to $0$ at $y = 2\sqrt{rt}$.
+     - $t \le 9.525\text{ mm}$ ($L > 2.0w$ required): linear from $\sigma_t(x)$ at $y = w$ to $-0.5\,\sigma_t(x)$ at $y = 2w$, then linear to $0$ at $y = 2\sqrt{rt}$.
+5. **Pipe Girth Weld — Parallel to Weld Seam (§9D.5.2, Eqs. 9D.14–9D.21):**
+   - $\sigma_o^r = \sigma_{ys}^r$ (Eq. 9D.15).
+   - $\sigma_i^r = \sigma_{ys}^r$ for $t \le 15\text{ mm}$ (Eq. 9D.16); $\sigma_{ys}^r [1.0 - 0.0143(t^* - 15)]$ for $15 < t \le 85\text{ mm}$ with $t^* = t_{\text{mm}}$ (Eqs. 9D.17, 9D.19); $0$ for $t > 85\text{ mm}$ (Eq. 9D.18).
+   - $\sigma_p(x) = \sigma_i^r + (\sigma_o^r - \sigma_i^r)(x/t)$ (Eq. 9D.14), constant for $y \le w$, linearly decreasing to $0$ at $y = 1.5w$ (Eqs. 9D.20–9D.21).
+6. **Pipe Seam & Plate Butt Welds (§9D.6.1–9D.6.2, Eqs. 9D.22–9D.27):**
+   - Perpendicular to weld seam: $\sigma_t(x) = \sigma_{ys}^r [1.230 - 9.269 u + 17.641 u^2 - 8.660 u^3]$ (Eq. 9D.22), constant for $y \le w$, linearly decreasing to $0$ at $y = 2.0w$ (Eqs. 9D.23–9D.24).
+   - Parallel to weld seam: $\sigma_p(x) = \sigma_{ys}^r$ (Eq. 9D.25), constant for $y \le w$, linearly decreasing to $0$ at $y = 1.5w$ (Eqs. 9D.26–9D.27).
+
+### ASME V&V 10-2019 Verification & Validation Benchmarks
+
+| Benchmark / Dataset | Source Citation | Gate |
+|---|---|---|
+| Annex 9D Analytical & Quadrature Gate (`vv10_part9.rs`) | API 579-1 (2021) Annex 9D + `annex9d_2021_fixture.json` | `< 1e-9` relative match to frozen fixture; composite Gauss/Simpson quadrature matches exact polynomial integrals (`< 1e-10`) |
+| 3-Mesh `Hex20` Roache GCI (`vv10_wave_b_benchmarks.rs`) | Roache (1998) GCI, $r \ge 1.3$, $r_{\text{tube}} < R_{\text{front}}$ | $GCI_{\text{fine}} < 2\%$, $J_7/J_8$ ring spread $< 2\%$ across rings 2–5 |
+| ORNL PTSE-1 Thermal-Shock Benchmark | Bryan et al. (1985), *NUREG/CR-4106* (ORNL-6135), A533B Cl. 1 vessel ($r_i = 343\text{ mm}$, $t = 148\text{ mm}$, $a = 12.2\text{ mm}$) | Crack-tip $K_J(t)$ exceeds $K_{Ic}(T)$ within published cleavage initiation window |
+| Bouchard (2007) & NeT TG1 Weld Residual Benchmarks | Bouchard (2007) *IJPVP* 84(4):195–222; Smith et al. (2014) *IJPVP* 120–121:66–79 | Annex 9D bounding profiles conservatively envelop published measured residual stress profiles |

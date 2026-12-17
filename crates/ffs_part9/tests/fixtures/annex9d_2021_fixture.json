@@ -1,0 +1,226 @@
+{
+  "source": "API 579-1 / ASME FFS-1 (2021) Annex 9D (\u00a79D.3.3, \u00a79D.4.1, \u00a79D.5.1-9D.5.2, \u00a79D.6.1-9D.6.2, Table 9D.1M)",
+  "cases": [
+    {
+      "id": "girth_ferritic_high_heat_input",
+      "joint": "pipe_girth",
+      "material": "ferritic",
+      "heat_treatment": "as_welded",
+      "yield_strength_pa": 300000000.0,
+      "yield_is_actual": true,
+      "sigma_ys_r_pa": 300000000.0,
+      "inner_radius_m": 0.25,
+      "thickness_m": 0.008,
+      "weld_width_m": 0.01,
+      "heat_input_j_per_m": 1200000.0,
+      "samples": [
+        {
+          "x_m": 0.0,
+          "y_m": 0.0,
+          "sigma_t_pa": 300000000.0,
+          "sigma_p_pa": 300000000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.004,
+          "y_m": 0.005,
+          "sigma_t_pa": 108000000.0,
+          "sigma_p_pa": 300000000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.004,
+          "y_m": 0.015,
+          "sigma_t_pa": 27000000.0,
+          "sigma_p_pa": 0.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.008,
+          "y_m": 0.05,
+          "sigma_t_pa": 34342681.361022435,
+          "sigma_p_pa": 0.0,
+          "sigma_x_pa": 0.0
+        }
+      ]
+    },
+    {
+      "id": "girth_ferritic_medium_heat_input_min_yield",
+      "joint": "pipe_girth",
+      "material": "ferritic",
+      "heat_treatment": "as_welded",
+      "yield_strength_pa": 275000000.0,
+      "yield_is_actual": false,
+      "sigma_ys_r_pa": 344000000.0,
+      "inner_radius_m": 0.3,
+      "thickness_m": 0.02,
+      "weld_width_m": 0.016,
+      "heat_input_j_per_m": 1500000.0,
+      "samples": [
+        {
+          "x_m": 0.0,
+          "y_m": 0.0,
+          "sigma_t_pa": 344000000.0,
+          "sigma_p_pa": 319404000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.01,
+          "y_m": 0.01,
+          "sigma_t_pa": 168775000.0,
+          "sigma_p_pa": 331702000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.01,
+          "y_m": 0.02,
+          "sigma_t_pa": 164003306.13123748,
+          "sigma_p_pa": 165851000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.02,
+          "y_m": 0.08,
+          "sigma_t_pa": 37677614.51202023,
+          "sigma_p_pa": 0.0,
+          "sigma_x_pa": 0.0
+        }
+      ]
+    },
+    {
+      "id": "girth_austenitic_smaw_default_low_med",
+      "joint": "pipe_girth",
+      "material": "austenitic",
+      "heat_treatment": "as_welded",
+      "yield_strength_pa": 250000000.0,
+      "yield_is_actual": true,
+      "sigma_ys_r_pa": 250000000.0,
+      "inner_radius_m": 0.2,
+      "thickness_m": 0.025,
+      "weld_width_m": 0.018,
+      "table_9d_1m_process": "smaw",
+      "heat_input_j_per_m": 940000.0,
+      "samples": [
+        {
+          "x_m": 0.0,
+          "y_m": 0.0,
+          "sigma_t_pa": 250000000.0,
+          "sigma_p_pa": 214250000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.0125,
+          "y_m": 0.01,
+          "sigma_t_pa": 197187500.00000006,
+          "sigma_p_pa": 232125000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.025,
+          "y_m": 0.02,
+          "sigma_t_pa": 246086834.6226911,
+          "sigma_p_pa": 194444444.44444445,
+          "sigma_x_pa": 0.0
+        }
+      ]
+    },
+    {
+      "id": "girth_ferritic_pwht",
+      "joint": "pipe_girth",
+      "material": "ferritic",
+      "heat_treatment": "pwht",
+      "yield_strength_pa": 355000000.0,
+      "yield_is_actual": false,
+      "sigma_ys_r_pa": 424000000.0,
+      "inner_radius_m": 0.3,
+      "thickness_m": 0.025,
+      "weld_width_m": 0.015,
+      "heat_input_j_per_m": 1130000.0,
+      "samples": [
+        {
+          "x_m": 0.005,
+          "y_m": 0.0,
+          "sigma_p_pa": 127200000.0,
+          "sigma_t_pa": 84800000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.0125,
+          "y_m": 0.05,
+          "sigma_p_pa": 127200000.0,
+          "sigma_t_pa": 84800000.0,
+          "sigma_x_pa": 0.0
+        }
+      ]
+    },
+    {
+      "id": "seam_ferritic_as_welded",
+      "joint": "pipe_seam",
+      "material": "ferritic",
+      "heat_treatment": "as_welded",
+      "yield_strength_pa": 300000000.0,
+      "yield_is_actual": true,
+      "sigma_ys_r_pa": 300000000.0,
+      "inner_radius_m": 0.5,
+      "thickness_m": 0.055,
+      "weld_width_m": 0.02,
+      "samples": [
+        {
+          "x_m": 0.0,
+          "y_m": 0.0,
+          "sigma_t_pa": 369000000.0,
+          "sigma_p_pa": 300000000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.0275,
+          "y_m": 0.025,
+          "sigma_t_pa": -17268750.00000012,
+          "sigma_p_pa": 150000000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.055,
+          "y_m": 0.035,
+          "sigma_t_pa": 70649999.99999988,
+          "sigma_p_pa": 0.0,
+          "sigma_x_pa": 0.0
+        }
+      ]
+    },
+    {
+      "id": "plate_butt_ferritic_as_welded",
+      "joint": "plate_butt",
+      "material": "ferritic",
+      "heat_treatment": "as_welded",
+      "yield_strength_pa": 320000000.0,
+      "yield_is_actual": true,
+      "sigma_ys_r_pa": 320000000.0,
+      "thickness_m": 0.04,
+      "weld_width_m": 0.016,
+      "samples": [
+        {
+          "x_m": 0.0,
+          "y_m": 0.0,
+          "sigma_t_pa": 393600000.0,
+          "sigma_p_pa": 320000000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.02,
+          "y_m": 0.02,
+          "sigma_t_pa": -18420000.000000127,
+          "sigma_p_pa": 160000000.0,
+          "sigma_x_pa": 0.0
+        },
+        {
+          "x_m": 0.04,
+          "y_m": 0.03,
+          "sigma_t_pa": 37679999.99999993,
+          "sigma_p_pa": 0.0,
+          "sigma_x_pa": 0.0
+        }
+      ]
+    }
+  ]
+}

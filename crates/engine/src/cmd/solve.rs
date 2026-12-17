@@ -11,8 +11,8 @@ use fieldcraft_model::units::Quantity;
 use fieldcraft_model::{BoxFace, DisplaySystem, Procedure};
 use fieldcraft_parallel as parallel;
 use fieldcraft_solver::{
-    FrequencyOptions, HarmonicOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_cavity,
-    solve_frequency, solve_harmonic, solve_heat, solve_magnetostatic, solve_nonlinear_chain, solve_static,
+    FrequencyOptions, HarmonicOptions, Limits, Location, MassKind, NonlinearOptions, StaticResult, StepResult as ImplicitResult, solve_buckle,
+    solve_cavity, solve_frequency, solve_harmonic, solve_heat, solve_magnetostatic, solve_nonlinear_chain_with, solve_static,
 };
 use serde_json::{Value, json};
 
@@ -43,7 +43,7 @@ pub const STATIC: CommandSpec = CommandSpec {
 pub const NONLINEAR: CommandSpec = CommandSpec {
     id: "solve.nonlinear",
     label: "Solve Nonlinear Static Step",
-    params: r#"{"step": "Inflate", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_newton_iterations": 100000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: false, "heat_step"?: "Heat", "heat_frames"?: {"stride": 2} | {"indices": [0, 2]}, "crack_face_convection"?: false} — solves a nonlinear static step (the only one when `step` is left out) in load increments with Newton–Raphson iterations and keeps the result in the session: the final displacements, reactions, Cauchy stresses and logarithmic strains (small strains without nonlinear geometry), the equivalent plastic strain of plastic materials (the largest in the summary), every increment's load factor, iterations and residuals (force, displacement and energy, relative to their tolerances' scales), and a frame per converged increment (its displacements, reactions and contact states, and its nodal stresses when the step's `output` requests stress, for results.frame), and with contact pairs (interaction.contact.pair: mortar contact by augmented Lagrangian, Coulomb friction by a return map) each contact's force, normal force, largest pressure, closed and slipping nodes, deepest penetration and augmentations (solve.probe gives each secondary node's pressure, gap and status, and with friction its shear traction and slip); `max_dofs` and `max_newton_iterations` may only be lowered (the latter over the whole step); `max_factor_entries`, `threads`, `backend`, `deck_path`, `crack_front`, `auto_crack_front`, `heat_step`, `heat_frames`, and `crack_face_convection` as for solve.static"#,
+    params: r#"{"step": "Inflate", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_newton_iterations": 100000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "auto_crack_front"?: false, "heat_step"?: "Heat", "heat_frames"?: {"stride": 2} | {"indices": [0, 2]}, "crack_face_convection"?: false, "skip_step0_equilibrium"?: false} — solves a nonlinear static step (the only one when `step` is left out) in load increments with Newton–Raphson iterations and keeps the result in the session: the final displacements, reactions, Cauchy stresses and logarithmic strains (small strains without nonlinear geometry), the equivalent plastic strain of plastic materials (the largest in the summary), every increment's load factor, iterations and residuals (force, displacement and energy, relative to their tolerances' scales), and a frame per converged increment (its displacements, reactions and contact states, and its nodal stresses when the step's `output` requests stress, for results.frame), and with contact pairs (interaction.contact.pair: mortar contact by augmented Lagrangian, Coulomb friction by a return map) each contact's force, normal force, largest pressure, closed and slipping nodes, deepest penetration and augmentations (solve.probe gives each secondary node's pressure, gap and status, and with friction its shear traction and slip); `max_dofs` and `max_newton_iterations` may only be lowered (the latter over the whole step); `skip_step0_equilibrium: true` (native only) opts out of automatic Step-0 equilibrium when `InitialField::Stress` is already pre-equilibrated (emitting a warning); `max_factor_entries`, `threads`, `backend`, `deck_path`, `crack_front`, `auto_crack_front`, `heat_step`, `heat_frames`, and `crack_face_convection` as for solve.static"#,
     form: Some(super::forms::SOLVE_NONLINEAR),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -595,14 +595,18 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
     let deck_path = optional_deck_path(s, p, backend)?;
     let crack_front = optional_crack_front(s, p, backend)?;
     let thermal_opts = parse_thermal_options(p)?;
+    let skip_step0_equilibrium = opt::<bool>(p, "skip_step0_equilibrium")?.unwrap_or(false);
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
     let thread_count = threads(s, p)?;
     #[cfg(feature = "warp3d")]
     if backend == StructuralBackend::Warp3d {
+        if skip_step0_equilibrium {
+            return Err(EngineError::Params("`skip_step0_equilibrium` is only supported on the native solver backend".into()));
+        }
         let step_name = select_warp3d_step(&s.model, step.as_deref(), true)?.name.clone();
         let sol = run_warp3d_bridged(&s.model, &step_name, crack_front.as_ref(), thread_count, deck_path.as_deref(), s.warp3d_bin.as_deref())?;
-        let mut summary = nonlinear_summary(&sol.static_result, s.units());
+        let mut summary = nonlinear_summary(&sol.static_result, None, s.units());
         summary["backend"] = json!("warp3d");
         if !sol.fracture.is_empty() {
             summary["fracture"] = json!(&sol.fracture);
@@ -647,7 +651,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
     if crack_front.is_some() {
         let cached_heat = resolve_cached_heat(s, &thermal_opts)?;
         let mut sol = with_threads(thread_count, || {
-            crate::native_fracture::run_native_fracture_with_thermal(
+            crate::native_fracture::run_native_fracture_with_options(
                 &s.model,
                 &chosen,
                 crack_front.as_ref(),
@@ -655,6 +659,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
                 cached_heat,
                 &thermal_opts,
                 &crate::native_fracture::NativeSplitOptions::default(),
+                skip_step0_equilibrium,
                 &limits,
             )
         })?;
@@ -664,7 +669,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
         for anc in sol.ancestor_results {
             s.store_result(StepResult::Implicit(ImplicitResult::Static(anc)));
         }
-        let mut summary = nonlinear_summary(&sol.static_result, s.units());
+        let mut summary = nonlinear_summary(&sol.static_result, sol.step0_max_peeq, s.units());
         summary["backend"] = json!("native");
         if !sol.fracture.is_empty() {
             summary["fracture"] = json!(&sol.fracture);
@@ -686,7 +691,22 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(summary);
     }
     let model = &s.model;
-    let solved = with_threads(threads(s, p)?, || solve_nonlinear_chain(model, Some(chosen.as_str()), &limits, first_pred))?;
+    let mut step0_max_peeq: Option<f64> = None;
+    let solved = with_threads(threads(s, p)?, || {
+        let mut obs = |snap: &dyn fieldcraft_fem::snapshot::GaussPointSnapshot| -> fieldcraft_solver::Result<()> {
+            if snap.increment() == 0 {
+                step0_max_peeq = Some(crate::native_fracture::scan_max_peeq(model, snap)?);
+            }
+            Ok(())
+        };
+        solve_nonlinear_chain_with(
+            model,
+            Some(chosen.as_str()),
+            &limits,
+            first_pred,
+            NonlinearOptions { observer: Some(&mut obs), skip_step0_equilibrium, ..Default::default() },
+        )
+    })?;
     drop(predecessor);
     // The results view, when none is shown yet, follows the step asked for, not the first
     // ancestor stored.
@@ -695,40 +715,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
     let mut summary = Value::Null;
     for (idx, r) in solved.into_iter().enumerate() {
         if idx + 1 == total {
-            let history = r.nonlinear.as_ref();
-            summary = json!({
-                "step": r.step,
-                "dofs": r.stats.dofs,
-                "equations": r.stats.equations,
-                "factor_entries": r.stats.factor_entries,
-                "increments": history.map(|h| &h.increments),
-                "iterations": history.map(|h| h.iterations),
-                "frames": history.map(|h| h.load_factors()),
-                "load_factor": history.and_then(|h| h.frames.last()).map(|f| f.load_factor),
-                "critical_points": history.map(|h| &h.critical_points),
-                "contacts": r.contacts.iter().map(|c| json!({
-                    "name": c.name,
-                    "normal_force": c.normal_force,
-                    "force": c.force,
-                    "max_pressure": largest(c.nodes.iter().copied().zip(c.pressure.iter().copied())),
-                    "closed_nodes": c.closed(),
-                    "slipping_nodes": c.status.iter().filter(|s| **s == fieldcraft_solver::contact::Status::Slip).count(),
-                    "penetration": c.penetration,
-                    "augmentations": c.augmentations,
-                })).collect::<Vec<_>>(),
-                "max_displacement": largest(r.nodes.iter().zip(&r.displacement).map(|(l, u)| (*l, crate::results::magnitude(*u)))),
-                "max_von_mises": largest(r.nodes.iter().zip(&r.von_mises).map(|(l, v)| (*l, *v))),
-                "max_plastic_strain": largest(r.elements.iter().flat_map(|e| e.plastic_strain.iter().map(|v| (e.label, *v)))),
-                "applied_total": settled(r.applied_total, &r.reaction),
-                "reaction_total": settled(r.reaction_total, &r.reaction),
-                "reference_points": r.reference_points.iter().map(|p| json!({
-                    "name": p.name,
-                    "label": p.label,
-                    "displacement": p.displacement,
-                    "reaction": p.reaction,
-                })).collect::<Vec<_>>(),
-                "warnings": warnings_with(&r.warnings, &r.table_ranges, s.units(), "the step's heat conduction: "),
-            });
+            summary = nonlinear_summary(&r, step0_max_peeq, s.units());
         }
         s.store_result(StepResult::Implicit(ImplicitResult::Static(r)));
     }
@@ -739,13 +726,15 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(summary)
 }
 
-pub(super) fn nonlinear_summary(r: &StaticResult, display: &DisplaySystem) -> Value {
+pub(super) fn nonlinear_summary(r: &StaticResult, step0_max_peeq: Option<f64>, display: &DisplaySystem) -> Value {
     let history = r.nonlinear.as_ref();
     json!({
         "step": r.step,
         "dofs": r.stats.dofs,
         "equations": r.stats.equations,
         "factor_entries": r.stats.factor_entries,
+        "step0_residual_norm": history.and_then(|h| h.step0.as_ref()).and_then(|s0| s0.iterations.last()).map(|it| it.force),
+        "step0_max_peeq": if history.and_then(|h| h.step0.as_ref()).is_some() { step0_max_peeq } else { None },
         "increments": history.map(|h| &h.increments),
         "iterations": history.map(|h| h.iterations),
         "frames": history.map(|h| h.load_factors()),
@@ -855,6 +844,9 @@ fn parse_split_options(p: &Value) -> Result<crate::native_fracture::NativeSplitO
 }
 
 fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
+    if opt::<bool>(p, "skip_step0_equilibrium")?.unwrap_or(false) {
+        return Err(EngineError::Params("`skip_step0_equilibrium` is only supported on `NonlinearStatic` steps (`solve.nonlinear`)".into()));
+    }
     let backend = structural_backend(p)?;
     let deck_path = optional_deck_path(s, p, backend)?;
     let crack_front = optional_crack_front(s, p, backend)?;

@@ -1602,7 +1602,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
             )?;
         let step_name = sol.static_result.step.clone();
         let mut summary = if sol.static_result.nonlinear.is_some() {
-            super::solve::nonlinear_summary(&sol.static_result, s.units())
+            super::solve::nonlinear_summary(&sol.static_result, None, s.units())
         } else {
             super::solve::static_summary(&sol.static_result, s.units())
         };

@@ -109,7 +109,13 @@ fn solve_secp_thermal(fix: &CrackMeshFixture, include_j_therm: bool, check_guard
         out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("Thermal"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("Thermal"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     out.unwrap()
 }
 
@@ -187,7 +193,13 @@ fn solve_secp_bueckner_face(fix: &CrackMeshFixture) -> FractureStepResult {
         out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("Bueckner"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("Bueckner"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     out.unwrap()
 }
 
@@ -310,7 +322,13 @@ fn bm04_thick_cylinder_thermal_shock_path_independence_and_warp3d() {
         res_on = Some(dom_on.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("CylThermal"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("CylThermal"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
 
     let res_off = res_off.unwrap();
     let res_on = res_on.unwrap();
