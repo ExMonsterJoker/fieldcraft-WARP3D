@@ -180,7 +180,13 @@ fn bm02_slanted_through_crack_beta30_beta45() {
             eval_out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
             Ok(())
         };
-        solve_nonlinear_with(&m, Some("Elastic"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+        solve_nonlinear_with(
+            &m,
+            Some("Elastic"),
+            &Limits::default(),
+            NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+        )
+        .unwrap();
         let res = eval_out.unwrap();
 
         // Infinite-plate slanted crack: K_I = sigma * sqrt(pi*a) * cos^2(beta_crack_to_load)
@@ -317,7 +323,7 @@ fn bm02_inclined_curved_elliptical_crack_gosz_moran() {
         &m,
         Some("Elastic"),
         &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
-        NonlinearOptions { initial: None, observer: Some(&mut observer) },
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
     )
     .unwrap();
     let res = eval_out.unwrap();
@@ -424,7 +430,7 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
         &m,
         Some("Elastic"),
         &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
-        NonlinearOptions { initial: None, observer: Some(&mut observer) },
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
     )
     .unwrap();
     let res = eval_out.unwrap();
@@ -546,7 +552,7 @@ fn bm02_traction_loaded_curved_crack_walters2005() {
         &m_full,
         Some("Elastic"),
         &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
-        NonlinearOptions { initial: None, observer: Some(&mut obs_full) },
+        NonlinearOptions { initial: None, observer: Some(&mut obs_full), ..Default::default() },
     )
     .unwrap();
     let res_full = eval_full.unwrap();

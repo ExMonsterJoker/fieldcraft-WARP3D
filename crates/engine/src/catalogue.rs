@@ -708,7 +708,7 @@ pub static CATALOGUE: &[Capability] = &[
         Loads,
         "Loads",
         "Force, moment, pressure, traction, gravity or body force; hydrostatic pressure, bearing and remote loads; initial temperature and residual stress mapped from another analysis",
-        &["model.load.edit", "model.load.delete", "model.initial_field.map", "model.initial_field.delete"],
+        &["model.load.edit", "model.load.delete", "model.initial_field.map", "model.initial_field.weld_residual", "model.initial_field.delete"],
     ),
     ready_more(
         "model.fluid_domain.create",

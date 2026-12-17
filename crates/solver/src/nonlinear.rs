@@ -1709,6 +1709,8 @@ pub struct NonlinearOptions<'a> {
     pub observer: Option<StepObserver<'a>>,
     pub thermal_frames: Option<ThermalFieldFrames<'a>>,
     pub on_target_frame: Option<TargetFrameObserver<'a>>,
+    /// Skip the automatic Step-0 (`inc == 0`) equilibrium solve when `InitialField::Stress` is present.
+    pub skip_step0_equilibrium: bool,
 }
 
 struct SolverSnapshot<'a> {
@@ -2293,58 +2295,74 @@ fn solve_on(
     let mut observer = options.observer;
     let mut on_target_frame = options.on_target_frame;
     let mut state_start = NonlinearState { q: vec![0.0; neq], couplings: run.couplings_committed.clone() };
-    if has_initial_stress {
-        if undeformed.elem_inf_scale > 0.0 {
-            run.force_scale = undeformed.elem_inf_scale;
-        }
-        let mut step0_iters = Vec::new();
-        let r0 = run.residual(&undeformed, 0.0);
-        let f0 = run.force_measure(&r0);
-        let step0_last = if run.force_scale > 0.0 && f0 <= ROUND_OFF * settings.tolerances.force {
-            step0_iters.push(Iteration { force: f0, displacement: 0.0, energy: 0.0, line_search: 1.0, negative_pivots: 0, augmentation: 0 });
-            run.commit_increment(&state_start, 0.0, &undeformed);
-            undeformed
-        } else {
+    if has_initial_stress && prev_state.is_none() {
+        if options.skip_step0_equilibrium {
+            warnings.push(format!(
+                "step `{}`: skipped Step-0 equilibrium (`skip_step0_equilibrium: true`); un-equilibrated initial stresses are not resolved at zero external load",
+                step.name
+            ));
+            recorder.push(&run, &mut history, 0.0, &start_u, &run.couplings_committed, &undeformed, false, &mut warnings)?;
             drop(undeformed);
-            let mut augmentations = 0;
-            run.augmentation = 0;
-            let fatal = |f: Failure| match f {
-                Failure::Fatal(e) => e,
-                Failure::Cutback(m) => Error::NotConverged(format!("step `{}` Step-0 equilibrium: {m}", step.name)),
-            };
-            let c = run
-                .increment(&state_start, None, None, 0.0, 0.0, &mut step0_iters)
-                .and_then(|c| run.augment(c, &state_start, 0.0, 0.0, &mut step0_iters, &mut augmentations, &mut warnings))
-                .map_err(fatal)?;
-            if step0_iters.is_empty() {
-                let r_conv = run.residual(&c.evaluation, 0.0);
-                let f_conv = run.force_measure(&r_conv);
-                step0_iters.push(Iteration { force: f_conv, displacement: 0.0, energy: 0.0, line_search: 1.0, negative_pivots: 0, augmentation: 0 });
+        } else {
+            if undeformed.elem_inf_scale > 0.0 {
+                run.force_scale = undeformed.elem_inf_scale;
             }
-            state_start = c.state;
-            run.problem.couplings.sync_reduction(&state_start.couplings, &mut run.problem.red);
-            run.commit_increment(&state_start, 0.0, &c.evaluation);
-            c.evaluation
-        };
-        history.step0 = Some(Box::new(Increment {
-            number: 0,
-            load_factor: 0.0,
-            size: 0.0,
-            iterations: step0_iters,
-            converged: true,
-            cutback: None,
-            negative_pivots: 0,
-            augmentations: 0,
-        }));
-        run.force_scale = 0.0;
-        run.moment_scale = 0.0;
-        run.converged_scale = 0.0;
-        run.converged_moment = 0.0;
-        let u0_step = run.problem.expand_state(&state_start, 0.0);
-        recorder.push(&run, &mut history, 0.0, &u0_step, &state_start.couplings, &step0_last, false, &mut warnings)?;
-        if let Some(obs) = observer.as_mut() {
-            let snap = SolverSnapshot { mesh: &mesh, problem: &run.problem, u: &u0_step, committed: &run.committed, lambda: 0.0, increment: 0 };
-            obs(&snap)?;
+            let mut step0_iters = Vec::new();
+            let r0 = run.residual(&undeformed, 0.0);
+            let f0 = run.force_measure(&r0);
+            let step0_last = if run.force_scale > 0.0 && f0 <= ROUND_OFF * settings.tolerances.force {
+                step0_iters.push(Iteration { force: f0, displacement: 0.0, energy: 0.0, line_search: 1.0, negative_pivots: 0, augmentation: 0 });
+                run.commit_increment(&state_start, 0.0, &undeformed);
+                undeformed
+            } else {
+                drop(undeformed);
+                let mut augmentations = 0;
+                run.augmentation = 0;
+                let fatal = |f: Failure| match f {
+                    Failure::Fatal(e) => e,
+                    Failure::Cutback(m) => Error::NotConverged(format!("step `{}` Step-0 equilibrium: {m}", step.name)),
+                };
+                let c = run
+                    .increment(&state_start, None, None, 0.0, 0.0, &mut step0_iters)
+                    .and_then(|c| run.augment(c, &state_start, 0.0, 0.0, &mut step0_iters, &mut augmentations, &mut warnings))
+                    .map_err(fatal)?;
+                if step0_iters.is_empty() {
+                    let r_conv = run.residual(&c.evaluation, 0.0);
+                    let f_conv = run.force_measure(&r_conv);
+                    step0_iters.push(Iteration {
+                        force: f_conv,
+                        displacement: 0.0,
+                        energy: 0.0,
+                        line_search: 1.0,
+                        negative_pivots: 0,
+                        augmentation: 0,
+                    });
+                }
+                state_start = c.state;
+                run.problem.couplings.sync_reduction(&state_start.couplings, &mut run.problem.red);
+                run.commit_increment(&state_start, 0.0, &c.evaluation);
+                c.evaluation
+            };
+            history.step0 = Some(Box::new(Increment {
+                number: 0,
+                load_factor: 0.0,
+                size: 0.0,
+                iterations: step0_iters,
+                converged: true,
+                cutback: None,
+                negative_pivots: 0,
+                augmentations: 0,
+            }));
+            run.force_scale = 0.0;
+            run.moment_scale = 0.0;
+            run.converged_scale = 0.0;
+            run.converged_moment = 0.0;
+            let u0_step = run.problem.expand_state(&state_start, 0.0);
+            recorder.push(&run, &mut history, 0.0, &u0_step, &state_start.couplings, &step0_last, false, &mut warnings)?;
+            if let Some(obs) = observer.as_mut() {
+                let snap = SolverSnapshot { mesh: &mesh, problem: &run.problem, u: &u0_step, committed: &run.committed, lambda: 0.0, increment: 0 };
+                obs(&snap)?;
+            }
         }
     } else {
         recorder.push(&run, &mut history, 0.0, &start_u, &run.couplings_committed, &undeformed, false, &mut warnings)?;

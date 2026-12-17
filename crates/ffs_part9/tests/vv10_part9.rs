@@ -795,3 +795,173 @@ fn mat_mpt_sweep_forces_scalar_temp_source_over_station_field() {
         assert_eq!(a.max_load_factor.map(f64::to_bits), b.max_load_factor.map(f64::to_bits));
     }
 }
+
+#[test]
+fn annex9d_matches_2021_fixture_and_rules() {
+    use ffs_part9::{GrooveKind, HeatInputSpec, HeatTreatment, WeldJoint, WeldMaterial, WeldProcess, WeldSide, YieldInput, evaluate_annex9d};
+
+    let raw: serde_json::Value = serde_json::from_str(include_str!("fixtures/annex9d_2021_fixture.json")).unwrap();
+    let cases = raw["cases"].as_array().unwrap();
+    assert!(cases.len() >= 6);
+
+    for case in cases {
+        let id = case["id"].as_str().unwrap();
+        let material = match case["material"].as_str().unwrap() {
+            "ferritic" => WeldMaterial::Ferritic,
+            "austenitic" => WeldMaterial::Austenitic,
+            other => panic!("unexpected material {other}"),
+        };
+        let heat_treatment = match case["heat_treatment"].as_str().unwrap() {
+            "as_welded" => HeatTreatment::AsWelded,
+            "pwht" => HeatTreatment::Pwht,
+            other => panic!("unexpected ht {other}"),
+        };
+        let sy = case["yield_strength_pa"].as_f64().unwrap();
+        let yield_in = if case["yield_is_actual"].as_bool().unwrap() { YieldInput::Actual(sy) } else { YieldInput::MinimumSpecified(sy) };
+        let t = case["thickness_m"].as_f64().unwrap();
+        let w = case["weld_width_m"].as_f64().unwrap();
+
+        let joint = match case["joint"].as_str().unwrap() {
+            "pipe_girth" => {
+                let r = case["inner_radius_m"].as_f64().unwrap();
+                let hi = match case.get("table_9d_1m_process").and_then(|v| v.as_str()) {
+                    Some("smaw") => HeatInputSpec::Table9D1MDefault { process: WeldProcess::Smaw },
+                    Some("saw") => HeatInputSpec::Table9D1MDefault { process: WeldProcess::Saw },
+                    Some("gtaw") => HeatInputSpec::Table9D1MDefault { process: WeldProcess::Gtaw },
+                    Some("gmaw") => HeatInputSpec::Table9D1MDefault { process: WeldProcess::Gmaw },
+                    _ => HeatInputSpec::ExplicitJPerM(case["heat_input_j_per_m"].as_f64().unwrap()),
+                };
+                WeldJoint::PipeGirth {
+                    inner_radius_m: r,
+                    thickness_m: t,
+                    weld_width_m: w,
+                    groove: GrooveKind::SingleV,
+                    weld_side: WeldSide::X0AtInner,
+                    heat_input: hi,
+                }
+            }
+            "pipe_seam" => WeldJoint::PipeSeam {
+                inner_radius_m: case["inner_radius_m"].as_f64().unwrap(),
+                thickness_m: t,
+                weld_width_m: w,
+                groove: GrooveKind::SingleV,
+                weld_side: WeldSide::X0AtInner,
+            },
+            "plate_butt" => WeldJoint::PlateButt { thickness_m: t, weld_width_m: w, groove: GrooveKind::DoubleV, weld_side: WeldSide::X0AtBottom },
+            other => panic!("unexpected joint {other}"),
+        };
+
+        for smp in case["samples"].as_array().unwrap() {
+            let x = smp["x_m"].as_f64().unwrap();
+            let y = smp["y_m"].as_f64().unwrap();
+            let out = evaluate_annex9d(&joint, material, yield_in, heat_treatment, x, y).unwrap();
+            let exp_p = smp["sigma_p_pa"].as_f64().unwrap();
+            let exp_t = smp["sigma_t_pa"].as_f64().unwrap();
+            let exp_x = smp["sigma_x_pa"].as_f64().unwrap();
+            assert!((out.stress.parallel_pa - exp_p).abs() <= 1e-9 * exp_p.abs().max(1.0), "{id}: parallel mismatch");
+            assert!((out.stress.transverse_pa - exp_t).abs() <= 1e-9 * exp_t.abs().max(1.0), "{id}: transverse mismatch");
+            assert!((out.stress.through_wall_pa - exp_x).abs() <= 1e-9, "{id}: through-wall mismatch");
+        }
+    }
+}
+
+#[test]
+fn annex9d_hostile_inputs_and_pwht_refusals() {
+    use ffs_part9::{GrooveKind, HeatInputSpec, HeatTreatment, WeldJoint, WeldMaterial, WeldProcess, WeldSide, YieldInput, evaluate_annex9d};
+
+    let girth = WeldJoint::PipeGirth {
+        inner_radius_m: 0.25,
+        thickness_m: 0.020,
+        weld_width_m: 0.012,
+        groove: GrooveKind::SingleV,
+        weld_side: WeldSide::X0AtInner,
+        heat_input: HeatInputSpec::Table9D1MDefault { process: WeldProcess::Gtaw },
+    };
+
+    // Austenitic + PWHT must be refused.
+    assert!(evaluate_annex9d(&girth, WeldMaterial::Austenitic, YieldInput::Actual(250e6), HeatTreatment::Pwht, 0.01, 0.0).is_err());
+
+    // x_m slightly outside [0, t] within 1e-4*t clamps cleanly; beyond 1e-4*t fails.
+    assert!(evaluate_annex9d(&girth, WeldMaterial::Ferritic, YieldInput::Actual(300e6), HeatTreatment::AsWelded, -1e-6, 0.0).is_ok());
+    assert!(evaluate_annex9d(&girth, WeldMaterial::Ferritic, YieldInput::Actual(300e6), HeatTreatment::AsWelded, -1e-4, 0.0).is_err());
+
+    // Degenerate 2*sqrt(r_m*t) <= 1.0*w (t > 9.525 mm) and <= 2.0*w (t <= 9.525 mm) must be refused,
+    // where r_m = r_i + t/2 is the mean radius per §9D.14 Nomenclature.
+    let wide_thick = WeldJoint::PipeGirth {
+        inner_radius_m: 0.05,
+        thickness_m: 0.020,
+        weld_width_m: 0.080, // r_m = 0.06, 2*sqrt(0.06*0.02) = 0.0693 <= 0.080
+        groove: GrooveKind::SingleV,
+        weld_side: WeldSide::X0AtInner,
+        heat_input: HeatInputSpec::ExplicitJPerM(1.0e6),
+    };
+    assert!(evaluate_annex9d(&wide_thick, WeldMaterial::Ferritic, YieldInput::Actual(300e6), HeatTreatment::AsWelded, 0.01, 0.0).is_err());
+
+    // Between 2*sqrt(r_i*t) = 0.0632 and 2*sqrt(r_m*t) = 0.0693 must succeed because r = r_m.
+    let mean_radius_ok = WeldJoint::PipeGirth {
+        inner_radius_m: 0.05,
+        thickness_m: 0.020,
+        weld_width_m: 0.065,
+        groove: GrooveKind::SingleV,
+        weld_side: WeldSide::X0AtInner,
+        heat_input: HeatInputSpec::ExplicitJPerM(1.0e6),
+    };
+    assert!(evaluate_annex9d(&mean_radius_ok, WeldMaterial::Ferritic, YieldInput::Actual(300e6), HeatTreatment::AsWelded, 0.01, 0.0).is_ok());
+
+    let wide_thin = WeldJoint::PipeGirth {
+        inner_radius_m: 0.05,
+        thickness_m: 0.008,
+        weld_width_m: 0.025, // r_m = 0.054, 2*sqrt(0.054*0.008) = 0.0416 <= 2*0.025 = 0.050
+        groove: GrooveKind::SingleV,
+        weld_side: WeldSide::X0AtInner,
+        heat_input: HeatInputSpec::ExplicitJPerM(1.0e6),
+    };
+    assert!(evaluate_annex9d(&wide_thin, WeldMaterial::Ferritic, YieldInput::Actual(300e6), HeatTreatment::AsWelded, 0.004, 0.0).is_err());
+}
+
+#[test]
+fn annex9d_through_wall_quadrature_matches_analytical_integrals() {
+    use ffs_part9::{GrooveKind, HeatInputSpec, HeatTreatment, WeldJoint, WeldMaterial, WeldSide, YieldInput, evaluate_annex9d};
+
+    let sy = 320.0e6;
+    let t = 0.020;
+    let simpson = |f: &dyn Fn(f64) -> f64| -> f64 {
+        let n = 1000usize;
+        let h = t / (n as f64);
+        let mut sum = f(0.0) + f(t);
+        for i in 1..n {
+            let w = if i % 2 == 0 { 2.0 } else { 4.0 };
+            sum += w * f((i as f64) * h);
+        }
+        sum * h / 3.0
+    };
+
+    for (q_j_per_m, expected_norm) in [(3.0e6, 0.34), (1.5e6, 0.4685), (0.8e6, 0.766)] {
+        let joint = WeldJoint::PipeGirth {
+            inner_radius_m: 0.30,
+            thickness_m: t,
+            weld_width_m: 0.015,
+            groove: GrooveKind::SingleV,
+            weld_side: WeldSide::X0AtInner,
+            heat_input: HeatInputSpec::ExplicitJPerM(q_j_per_m),
+        };
+        let integral = simpson(&|x| {
+            evaluate_annex9d(&joint, WeldMaterial::Ferritic, YieldInput::Actual(sy), HeatTreatment::AsWelded, x, 0.0).unwrap().stress.transverse_pa
+        });
+        let expected = expected_norm * sy * t;
+        assert!((integral - expected).abs() < 1e-10 * sy * t, "q={q_j_per_m}: got {integral}, expected {expected}");
+    }
+
+    let seam = WeldJoint::PipeSeam {
+        inner_radius_m: 0.40,
+        thickness_m: t,
+        weld_width_m: 0.015,
+        groove: GrooveKind::SingleV,
+        weld_side: WeldSide::X0AtInner,
+    };
+    let seam_int = simpson(&|x| {
+        evaluate_annex9d(&seam, WeldMaterial::Ferritic, YieldInput::Actual(sy), HeatTreatment::AsWelded, x, 0.0).unwrap().stress.transverse_pa
+    });
+    let expected_seam = (1.230 - 9.269 / 2.0 + 17.641 / 3.0 - 8.660 / 4.0) * sy * t;
+    assert!((seam_int - expected_seam).abs() < 1e-10 * sy * t);
+}

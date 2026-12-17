@@ -58,6 +58,7 @@ pub struct NativeFractureSolution {
     pub step_numbers: Vec<usize>,
     pub domains_truncated: bool,
     pub step1_is_elastic: Option<bool>,
+    pub step0_max_peeq: Option<f64>,
     pub warnings: Vec<String>,
     pub history: Option<StepFractureHistory>,
 }
@@ -158,6 +159,22 @@ pub fn run_native_fracture_with_thermal(
     split: &NativeSplitOptions,
     limits: &Limits,
 ) -> Result<NativeFractureSolution> {
+    run_native_fracture_with_options(model, step, crack, predecessor, heat, thermal_opts, split, false, limits)
+}
+
+/// As [`run_native_fracture_with_thermal`], plus `skip_step0_equilibrium` for `NonlinearStatic`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_fracture_with_options(
+    model: &Model,
+    step: &str,
+    crack: Option<&CrackFrontSpec>,
+    predecessor: Option<&StaticResult>,
+    heat: Option<(&HeatResult, bool /* hash_current */)>,
+    thermal_opts: &NativeThermalOptions,
+    split: &NativeSplitOptions,
+    skip_step0_equilibrium: bool,
+    limits: &Limits,
+) -> Result<NativeFractureSolution> {
     if !split.split_primary_secondary && (!split.primary_override_bcs.is_empty() || split.thermal_as_primary) {
         return Err(EngineError::Params("`primary_override_bcs` and `thermal_as_primary` require `split_primary_secondary: true`".into()));
     }
@@ -177,6 +194,9 @@ pub fn run_native_fracture_with_thermal(
         if spec.interaction_integral == Some(false) {
             return Err(EngineError::Params("`split_primary_secondary: true` requires `interaction_integral: true` (cannot be `false`)".into()));
         }
+    }
+    if skip_step0_equilibrium && !matches!(orig_step.procedure, Procedure::NonlinearStatic(_)) {
+        return Err(EngineError::Params("`skip_step0_equilibrium` is only supported on `NonlinearStatic` steps".into()));
     }
     let resolved = model.resolve()?;
 
@@ -202,6 +222,7 @@ pub fn run_native_fracture_with_thermal(
                 predecessor,
                 heat,
                 thermal_opts,
+                skip_step0_equilibrium,
                 limits,
                 kinematics,
                 final_target_lambda,
@@ -746,6 +767,7 @@ fn run_static_fracture(
             step_numbers,
             domains_truncated: false,
             step1_is_elastic: Some(true),
+            step0_max_peeq: None,
             warnings,
             history,
         });
@@ -795,6 +817,7 @@ fn run_static_fracture(
         step_numbers: vec![1],
         domains_truncated: false,
         step1_is_elastic: Some(true),
+        step0_max_peeq: None,
         warnings,
         history,
     })
@@ -1098,9 +1121,21 @@ fn run_static_split_fracture(
         step_numbers,
         domains_truncated: false,
         step1_is_elastic: Some(true),
+        step0_max_peeq: None,
         warnings,
         history,
     })
+}
+
+pub(crate) fn scan_max_peeq(model: &Model, snap: &dyn GaussPointSnapshot) -> fieldcraft_solver::Result<f64> {
+    let mut max_peeq = 0.0_f64;
+    for &eid in model.elements().keys() {
+        let gps = snap.element_gauss_points(eid).map_err(fieldcraft_solver::Error::Fem)?;
+        for gp in gps {
+            max_peeq = max_peeq.max(gp.plastic_strain.abs());
+        }
+    }
+    Ok(max_peeq)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1112,13 +1147,13 @@ fn run_nonlinear_fracture(
     predecessor: Option<&StaticResult>,
     heat: Option<(&HeatResult, bool)>,
     thermal_opts: &NativeThermalOptions,
+    skip_step0_equilibrium: bool,
     limits: &Limits,
     kinematics: KinematicsMode,
     final_target_lambda: f64,
     is_chained: bool,
 ) -> Result<NativeFractureSolution> {
-    let mut prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, kinematics, true)?) } else { None };
-    let has_plastic_material = model.materials().values().any(|mat| mat.plastic.is_some());
+    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, kinematics, true)?) } else { None };
 
     let interaction_requested = crack.and_then(|c| c.interaction_integral).unwrap_or(false);
     let interaction_stress_state = crack.map(|c| c.interaction_stress_state.unwrap_or_default());
@@ -1129,6 +1164,7 @@ fn run_nonlinear_fracture(
     let mut step_numbers: Vec<usize> = Vec::new();
     let mut fracture: Vec<DomainIntegralResult> = Vec::new();
     let mut step1_is_elastic: Option<bool> = None;
+    let mut step0_max_peeq: Option<f64> = None;
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
 
@@ -1185,29 +1221,6 @@ fn run_nonlinear_fracture(
             let fi = frame_indices[k];
             let step_num = k + 1;
             step_numbers.push(step_num);
-            if k == 0
-                && let Some(prep) = prepared.as_mut()
-                && prep.has_initial_stress
-                && has_plastic_material
-            {
-                let baseline = match prep.domain.capture_baseline(snap) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        cb_err = Some(fracture_to_engine(e));
-                        return Err(fieldcraft_solver::Error::Internal("fracture_engine baseline capture failed".into()));
-                    }
-                };
-                prep.domain = match prep
-                    .domain
-                    .with_residual(ResidualFormulation::InitialStateJ7J8 { baseline: Some(baseline), omit_j7_j8_front_elems: false })
-                {
-                    Ok(d) => d,
-                    Err(e) => {
-                        cb_err = Some(fracture_to_engine(e));
-                        return Err(fieldcraft_solver::Error::Internal("fracture_engine residual update failed".into()));
-                    }
-                };
-            }
             let mut temp_by_node = BTreeMap::new();
             for (n_idx, &label) in mesh_labels.iter().enumerate() {
                 if let Some(&t) = temps.get(n_idx) {
@@ -1247,12 +1260,24 @@ fn run_nonlinear_fracture(
             frame_records.push(FrameFractureRecord { frame_index: fi, time_s: Some(time_s), load_factor: 1.0, stations, primary_reaction: None });
             Ok(())
         };
+        let mut step0_observer = |snap: &dyn GaussPointSnapshot| -> fieldcraft_solver::Result<()> {
+            if snap.increment() == 0 {
+                step0_max_peeq = Some(scan_max_peeq(model, snap)?);
+            }
+            Ok(())
+        };
         let mut chain = solve_nonlinear_chain_with(
             model,
             Some(&step.name),
             limits,
             predecessor,
-            NonlinearOptions { initial: None, observer: None, thermal_frames: Some(tf), on_target_frame: Some(&mut on_target_frame) },
+            NonlinearOptions {
+                initial: None,
+                observer: Some(&mut step0_observer),
+                thermal_frames: Some(tf),
+                on_target_frame: Some(&mut on_target_frame),
+                skip_step0_equilibrium,
+            },
         )
         .map_err(|e| cb_err.unwrap_or(EngineError::Solver(e)))?;
         let static_result =
@@ -1264,6 +1289,7 @@ fn run_nonlinear_fracture(
             step_numbers,
             domains_truncated: false,
             step1_is_elastic: None,
+            step0_max_peeq,
             warnings,
             history: Some(StepFractureHistory { step: step.name.clone(), frames: frame_records, split_provenance: None, primary_reaction: None }),
         });
@@ -1274,41 +1300,13 @@ fn run_nonlinear_fracture(
     let mut observer = |snap: &dyn GaussPointSnapshot| -> fieldcraft_solver::Result<()> {
         let inc = snap.increment();
         if inc == 0 {
-            if let Some(prep) = prepared.as_mut()
-                && prep.has_initial_stress
-                && has_plastic_material
-            {
-                let baseline = match prep.domain.capture_baseline(snap) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        observer_err = Some(fracture_to_engine(e));
-                        return Err(fieldcraft_solver::Error::Internal("fracture_engine baseline capture failed".into()));
-                    }
-                };
-                prep.domain = match prep
-                    .domain
-                    .with_residual(ResidualFormulation::InitialStateJ7J8 { baseline: Some(baseline), omit_j7_j8_front_elems: false })
-                {
-                    Ok(d) => d,
-                    Err(e) => {
-                        observer_err = Some(fracture_to_engine(e));
-                        return Err(fieldcraft_solver::Error::Internal("fracture_engine residual update failed".into()));
-                    }
-                };
-            }
+            step0_max_peeq = Some(scan_max_peeq(model, snap)?);
             return Ok(());
         }
         step_numbers.push(inc);
 
         if inc == 1 && !is_chained {
-            let mut max_peeq = 0.0_f64;
-            for &eid in model.elements().keys() {
-                let gps = snap.element_gauss_points(eid).map_err(fieldcraft_solver::Error::Fem)?;
-                for gp in gps {
-                    max_peeq = max_peeq.max(gp.plastic_strain.abs());
-                }
-            }
-            step1_is_elastic = Some(max_peeq <= STEP1_ELASTIC_PEEQ_TOL);
+            step1_is_elastic = Some(scan_max_peeq(model, snap)? <= STEP1_ELASTIC_PEEQ_TOL);
         }
 
         let Some(prep) = prepared.as_ref() else {
@@ -1348,7 +1346,7 @@ fn run_nonlinear_fracture(
         Some(&step.name),
         limits,
         predecessor,
-        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+        NonlinearOptions { initial: None, observer: Some(&mut observer), skip_step0_equilibrium, ..Default::default() },
     );
 
     if let Some(err) = observer_err {
@@ -1366,6 +1364,7 @@ fn run_nonlinear_fracture(
         step_numbers,
         domains_truncated: false,
         step1_is_elastic: if is_chained { None } else { step1_is_elastic },
+        step0_max_peeq,
         warnings,
         history: None,
     })

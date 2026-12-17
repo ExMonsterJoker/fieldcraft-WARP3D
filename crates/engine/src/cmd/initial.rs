@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use ffs_part9::{GrooveKind, HeatInputSpec, HeatTreatment, WeldJoint, WeldMaterial, WeldProcess, WeldSide, YieldInput, evaluate_annex9d};
 use fieldcraft_fem::transfer::Locator;
 use fieldcraft_io::roots::Access;
 use fieldcraft_model::{InitialField, Model};
@@ -43,6 +44,16 @@ pub const DELETE: CommandSpec = CommandSpec {
         s.model.remove_initial_field(name(p)?)?;
         Ok(Value::Null)
     },
+};
+
+pub const WELD_RESIDUAL: CommandSpec = CommandSpec {
+    id: "model.initial_field.weld_residual",
+    label: "Generate Weld Residual Stress",
+    params: r#"{"name": "WeldResidual", "joint_type": "pipe_girth" | "pipe_seam" | "plate_butt", "material": "ferritic" | "austenitic", "groove": "single_v" | "double_v", "heat_treatment": "as_welded" | "pwht", "yield_strength": 3.0e8, "yield_is_actual": true, "weld_side": "x0_at_inner" | "x0_at_outer" | "x0_at_bottom" | "x0_at_top", "heat_input": {"mode": "explicit", "j_per_m": 1.2e6} | {"mode": "table_9d_1m", "process": "smaw" | "saw" | "gtaw" | "gmaw"}, "set": "weld_zone"} — evaluates API 579-1 (2021) Annex 9D weld residual stress at target nodes, rotates into global [xx, yy, zz, xy, xz, yz] Voigt order, and writes InitialField::Stress"#,
+    form: Some(super::forms::INITIAL_FIELD_WELD_RESIDUAL),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Mesh],
+    run: weld_residual,
 };
 
 /// The default tolerance, as a fraction of the source's mean element size.
@@ -252,10 +263,247 @@ fn target_nodes(model: &Model, set: Option<&str>) -> Result<Vec<u32>> {
     Ok(nodes)
 }
 
+fn vec_norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn vec_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize_dir(key: &str, v: [f64; 3]) -> Result<[f64; 3]> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return Err(EngineError::invalid(key, "direction vector must be finite"));
+    }
+    let n = vec_norm(v);
+    if n <= 1.0e-12 {
+        return Err(EngineError::invalid(key, "direction vector must have non-zero length"));
+    }
+    Ok([v[0] / n, v[1] / n, v[2] / n])
+}
+
+fn finite_xyz(key: &str, v: [f64; 3]) -> Result<[f64; 3]> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return Err(EngineError::invalid(key, "coordinates must be finite"));
+    }
+    Ok(v)
+}
+
+fn finite_scalar(key: &str, v: f64) -> Result<f64> {
+    if !v.is_finite() {
+        return Err(EngineError::invalid(key, "must be finite"));
+    }
+    Ok(v)
+}
+
+fn parse_heat_input(p: &Value) -> Result<HeatInputSpec> {
+    let hi: Value = req(p, "heat_input")?;
+    let mode = hi.get("mode").and_then(Value::as_str).ok_or_else(|| EngineError::invalid("heat_input", "missing `mode`"))?;
+    match mode {
+        "explicit" => {
+            let j_per_m = hi
+                .get("j_per_m")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| EngineError::invalid("heat_input", "explicit mode requires numeric `j_per_m`"))?;
+            Ok(HeatInputSpec::ExplicitJPerM(j_per_m))
+        }
+        "table_9d_1m" => {
+            let proc_str =
+                hi.get("process").and_then(Value::as_str).ok_or_else(|| EngineError::invalid("heat_input", "table_9d_1m mode requires `process`"))?;
+            let process = match proc_str {
+                "smaw" => WeldProcess::Smaw,
+                "saw" => WeldProcess::Saw,
+                "gtaw" => WeldProcess::Gtaw,
+                "gmaw" => WeldProcess::Gmaw,
+                _ => {
+                    return Err(EngineError::invalid(
+                        "heat_input",
+                        format!("unsupported Table 9D.1M process `{proc_str}`; expected smaw, saw, gtaw, or gmaw"),
+                    ));
+                }
+            };
+            Ok(HeatInputSpec::Table9D1MDefault { process })
+        }
+        _ => Err(EngineError::invalid("heat_input", format!("unknown heat_input mode `{mode}`"))),
+    }
+}
+
+fn rotate_local_to_voigt(ep: [f64; 3], et: [f64; 3], ex: [f64; 3], sp: f64, st: f64, sx: f64) -> [f64; 6] {
+    let s = |i: usize, j: usize| sp * ep[i] * ep[j] + st * et[i] * et[j] + sx * ex[i] * ex[j];
+    [s(0, 0), s(1, 1), s(2, 2), s(0, 1), s(0, 2), s(1, 2)]
+}
+
+fn weld_residual(s: &mut Session, p: &Value) -> Result<Value> {
+    let field_name = name(p)?.to_string();
+    let set: Option<String> = opt(p, "set")?;
+    let joint_type: String = req(p, "joint_type")?;
+    let material = match req::<String>(p, "material")?.as_str() {
+        "ferritic" => WeldMaterial::Ferritic,
+        "austenitic" => WeldMaterial::Austenitic,
+        other => return Err(EngineError::invalid("material", format!("expected `ferritic` or `austenitic`, got `{other}`"))),
+    };
+    let groove = match req::<String>(p, "groove")?.as_str() {
+        "single_v" => GrooveKind::SingleV,
+        "double_v" => GrooveKind::DoubleV,
+        other => return Err(EngineError::invalid("groove", format!("expected `single_v` or `double_v`, got `{other}`"))),
+    };
+    let heat_treatment = match req::<String>(p, "heat_treatment")?.as_str() {
+        "as_welded" => HeatTreatment::AsWelded,
+        "pwht" => HeatTreatment::Pwht,
+        other => return Err(EngineError::invalid("heat_treatment", format!("expected `as_welded` or `pwht`, got `{other}`"))),
+    };
+    let yield_strength_pa: f64 = req(p, "yield_strength")?;
+    let yield_is_actual: bool = req(p, "yield_is_actual")?;
+    let yield_in = if yield_is_actual { YieldInput::Actual(yield_strength_pa) } else { YieldInput::MinimumSpecified(yield_strength_pa) };
+    let weld_side = match req::<String>(p, "weld_side")?.as_str() {
+        "x0_at_inner" => WeldSide::X0AtInner,
+        "x0_at_outer" => WeldSide::X0AtOuter,
+        "x0_at_bottom" => WeldSide::X0AtBottom,
+        "x0_at_top" => WeldSide::X0AtTop,
+        other => return Err(EngineError::invalid("weld_side", format!("invalid weld_side `{other}`"))),
+    };
+
+    enum Frame {
+        PipeGirth { axis_origin: [f64; 3], axis_dir: [f64; 3], weld_plane_offset: f64, inner_radius_m: f64, thickness_m: f64, weld_side: WeldSide },
+        PipeSeam { axis_origin: [f64; 3], axis_dir: [f64; 3], seam_unit: [f64; 3], inner_radius_m: f64, thickness_m: f64, weld_side: WeldSide },
+        PlateButt { origin: [f64; 3], ep: [f64; 3], et: [f64; 3], ex: [f64; 3], thickness_m: f64, weld_side: WeldSide },
+    }
+
+    let (joint, frame) = match joint_type.as_str() {
+        "pipe_girth" => {
+            let axis_origin = finite_xyz("axis_origin", req(p, "axis_origin")?)?;
+            let axis_dir = normalize_dir("axis_dir", req(p, "axis_dir")?)?;
+            let weld_plane_offset = finite_scalar("weld_plane_offset", req(p, "weld_plane_offset")?)?;
+            let inner_radius_m: f64 = req(p, "inner_radius")?;
+            let thickness_m: f64 = req(p, "thickness")?;
+            let weld_width_m: f64 = req(p, "weld_width")?;
+            let heat_input = parse_heat_input(p)?;
+            (
+                WeldJoint::PipeGirth { inner_radius_m, thickness_m, weld_width_m, groove, weld_side, heat_input },
+                Frame::PipeGirth { axis_origin, axis_dir, weld_plane_offset, inner_radius_m, thickness_m, weld_side },
+            )
+        }
+        "pipe_seam" => {
+            let axis_origin = finite_xyz("axis_origin", req(p, "axis_origin")?)?;
+            let axis_dir = normalize_dir("axis_dir", req(p, "axis_dir")?)?;
+            let seam_raw = finite_xyz("seam_dir", req(p, "seam_dir")?)?;
+            let proj_z = vec_dot(seam_raw, axis_dir);
+            let seam_perp = [seam_raw[0] - proj_z * axis_dir[0], seam_raw[1] - proj_z * axis_dir[1], seam_raw[2] - proj_z * axis_dir[2]];
+            let seam_unit = normalize_dir("seam_dir", seam_perp)
+                .map_err(|_| EngineError::invalid("seam_dir", "seam_dir must not be parallel to axis_dir or zero-length"))?;
+            let inner_radius_m: f64 = req(p, "inner_radius")?;
+            let thickness_m: f64 = req(p, "thickness")?;
+            let weld_width_m: f64 = req(p, "weld_width")?;
+            (
+                WeldJoint::PipeSeam { inner_radius_m, thickness_m, weld_width_m, groove, weld_side },
+                Frame::PipeSeam { axis_origin, axis_dir, seam_unit, inner_radius_m, thickness_m, weld_side },
+            )
+        }
+        "plate_butt" => {
+            let origin = finite_xyz("origin", req(p, "origin")?)?;
+            let ep = normalize_dir("weld_dir", req(p, "weld_dir")?)?;
+            let ex = normalize_dir("through_thickness_dir", req(p, "through_thickness_dir")?)?;
+            if vec_dot(ep, ex).abs() > 1.0e-6 {
+                return Err(EngineError::invalid("through_thickness_dir", "weld_dir and through_thickness_dir must be orthogonal"));
+            }
+            let et = normalize_dir("weld_dir", vec_cross(ex, ep))?;
+            let thickness_m: f64 = req(p, "thickness")?;
+            let weld_width_m: f64 = req(p, "weld_width")?;
+            (WeldJoint::PlateButt { thickness_m, weld_width_m, groove, weld_side }, Frame::PlateButt { origin, ep, et, ex, thickness_m, weld_side })
+        }
+        other => return Err(EngineError::invalid("joint_type", format!("expected `pipe_girth`, `pipe_seam`, or `plate_butt`, got `{other}`"))),
+    };
+
+    let targets = target_nodes(&s.model, set.as_deref())?;
+    let mut values = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let mut warned = std::collections::BTreeSet::new();
+
+    for (i, label) in targets.iter().enumerate() {
+        if i % CHECK_EVERY == 0 {
+            fieldcraft_model::progress::check()?;
+        }
+        let Some(pos) = s.model.node(*label).map(|n| n.xyz) else { continue };
+        let (x_m, y_m, ep, et, ex) = match &frame {
+            Frame::PipeGirth { axis_origin, axis_dir, weld_plane_offset, inner_radius_m, thickness_m, weld_side } => {
+                let d = [pos[0] - axis_origin[0], pos[1] - axis_origin[1], pos[2] - axis_origin[2]];
+                let z = vec_dot(d, *axis_dir);
+                let r_vec = [d[0] - z * axis_dir[0], d[1] - z * axis_dir[1], d[2] - z * axis_dir[2]];
+                let r = vec_norm(r_vec);
+                if r <= 1.0e-12 {
+                    return Err(EngineError::invalid("axis_origin", format!("node {label} lies on the pipe axis (r <= 1e-12 m)")));
+                }
+                let er = [r_vec[0] / r, r_vec[1] / r, r_vec[2] / r];
+                let etheta = vec_cross(*axis_dir, er);
+                let x = match weld_side {
+                    WeldSide::X0AtInner => r - *inner_radius_m,
+                    WeldSide::X0AtOuter => (*inner_radius_m + *thickness_m) - r,
+                    _ => return Err(EngineError::invalid("weld_side", "pipe_girth requires x0_at_inner or x0_at_outer")),
+                };
+                let y = (z - *weld_plane_offset).abs();
+                (x, y, etheta, *axis_dir, er)
+            }
+            Frame::PipeSeam { axis_origin, axis_dir, seam_unit, inner_radius_m, thickness_m, weld_side } => {
+                let d = [pos[0] - axis_origin[0], pos[1] - axis_origin[1], pos[2] - axis_origin[2]];
+                let z = vec_dot(d, *axis_dir);
+                let r_vec = [d[0] - z * axis_dir[0], d[1] - z * axis_dir[1], d[2] - z * axis_dir[2]];
+                let r = vec_norm(r_vec);
+                if r <= 1.0e-12 {
+                    return Err(EngineError::invalid("axis_origin", format!("node {label} lies on the pipe axis (r <= 1e-12 m)")));
+                }
+                let er = [r_vec[0] / r, r_vec[1] / r, r_vec[2] / r];
+                let etheta = vec_cross(*axis_dir, er);
+                let x = match weld_side {
+                    WeldSide::X0AtInner => r - *inner_radius_m,
+                    WeldSide::X0AtOuter => (*inner_radius_m + *thickness_m) - r,
+                    _ => return Err(EngineError::invalid("weld_side", "pipe_seam requires x0_at_inner or x0_at_outer")),
+                };
+                let rm = *inner_radius_m + 0.5 * *thickness_m;
+                let y = rm * vec_dot(er, *seam_unit).clamp(-1.0, 1.0).acos();
+                (x, y, *axis_dir, etheta, er)
+            }
+            Frame::PlateButt { origin, ep, et, ex, thickness_m, weld_side } => {
+                let d = [pos[0] - origin[0], pos[1] - origin[1], pos[2] - origin[2]];
+                let proj_x = vec_dot(d, *ex);
+                let x = match weld_side {
+                    WeldSide::X0AtBottom => proj_x,
+                    WeldSide::X0AtTop => *thickness_m - proj_x,
+                    _ => return Err(EngineError::invalid("weld_side", "plate_butt requires x0_at_bottom or x0_at_top")),
+                };
+                let y = vec_dot(d, *et).abs();
+                (x, y, *ep, *et, *ex)
+            }
+        };
+
+        let out = evaluate_annex9d(&joint, material, yield_in, heat_treatment, x_m, y_m).map_err(|e| EngineError::Params(e.to_string()))?;
+        for w in out.warnings {
+            if warned.insert(w.clone()) {
+                warnings.push(w);
+            }
+        }
+        values.insert(*label, rotate_local_to_voigt(ep, et, ex, out.stress.parallel_pa, out.stress.transverse_pa, out.stress.through_wall_pa));
+    }
+
+    let node_count = values.len();
+    let source = format!("annex9d:{joint_type}");
+    s.model.set_initial_field(&field_name, InitialField::Stress { values, source })?;
+    Ok(json!({
+        "name": field_name,
+        "node_count": node_count,
+        "warnings": warnings,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
+    use ffs_part9::{GrooveKind, HeatInputSpec, HeatTreatment, WeldJoint, WeldMaterial, WeldSide, YieldInput, evaluate_annex9d};
     use serde_json::json;
 
+    use super::{rotate_local_to_voigt, vec_cross, vec_dot};
     use crate::{Session, StepResult};
 
     const L: f64 = 0.4;
@@ -428,5 +676,299 @@ mod tests {
         assert!(s.model.initial_fields().is_empty());
         assert!(s.execute("model.initial_field.delete", &json!({"name": "F"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weld_residual_rotated_cylinder_and_hostile_inputs() {
+        let mut s = Session::default();
+        // Build a single hex8 element whose nodes lie on a cylinder tilted around X by 45 deg
+        // (axis_dir = [0, 1, 1]/sqrt(2)) at radius r = 0.205 m (inner_radius = 0.200, t = 0.010).
+        let k = std::f64::consts::FRAC_1_SQRT_2;
+        let coords = [
+            [0.200, 0.0, 0.0],
+            [0.210, 0.0, 0.0],
+            [0.210, 0.01 * k, 0.01 * k],
+            [0.200, 0.01 * k, 0.01 * k],
+            [0.0, 0.200 * k, -0.200 * k],
+            [0.0, 0.210 * k, -0.210 * k],
+            [0.0, 0.210 * k + 0.01 * k, -0.210 * k + 0.01 * k],
+            [0.0, 0.200 * k + 0.01 * k, -0.200 * k + 0.01 * k],
+        ];
+        s.run_script(&json!([
+            {"command": "model.units", "params": {"system": "m-kg-s-N-Pa"}},
+            {"command": "mesh.node.add", "params": {"label": 1, "xyz": coords[0]}},
+            {"command": "mesh.node.add", "params": {"label": 2, "xyz": coords[1]}},
+            {"command": "mesh.node.add", "params": {"label": 3, "xyz": coords[2]}},
+            {"command": "mesh.node.add", "params": {"label": 4, "xyz": coords[3]}},
+            {"command": "mesh.node.add", "params": {"label": 5, "xyz": coords[4]}},
+            {"command": "mesh.node.add", "params": {"label": 6, "xyz": coords[5]}},
+            {"command": "mesh.node.add", "params": {"label": 7, "xyz": coords[6]}},
+            {"command": "mesh.node.add", "params": {"label": 8, "xyz": coords[7]}},
+            {"command": "mesh.element.add", "params": {"label": 1, "kind": "hex8", "nodes": [1, 2, 3, 4, 5, 6, 7, 8]}},
+            {"command": "model.set.create", "params": {"name": "half", "nodes": [1, 2, 3, 4]}},
+        ]))
+        .unwrap();
+
+        let reply = s
+            .execute(
+                "model.initial_field.weld_residual",
+                &json!({
+                    "name": "GirthWRS",
+                    "joint_type": "pipe_girth",
+                    "material": "ferritic",
+                    "groove": "single_v",
+                    "heat_treatment": "as_welded",
+                    "yield_strength": 300.0e6,
+                    "yield_is_actual": true,
+                    "weld_side": "x0_at_inner",
+                    "heat_input": {"mode": "explicit", "j_per_m": 1.5e6},
+                    "axis_origin": [0.0, 0.0, 0.0],
+                    "axis_dir": [0.0, k, k],
+                    "weld_plane_offset": 0.0,
+                    "inner_radius": 0.200,
+                    "thickness": 0.010,
+                    "weld_width": 0.012
+                }),
+            )
+            .unwrap();
+        assert_eq!(reply["node_count"], 8);
+        let Some(fieldcraft_model::InitialField::Stress { values, source }) = s.model.initial_field("GirthWRS") else { panic!() };
+        assert_eq!(source, "annex9d:pipe_girth");
+        // Node 2 (at x=t) has er = [1, 0, 0], e_theta = [0, -k, k], e_z = [0, k, k] with sigma_t != sigma_p -> non-zero yz shear!
+        let s2 = values[&2];
+        assert!(s2[5].abs() > 1.0e6, "expected non-zero yz shear on rotated cylinder, got {s2:?}");
+        // Node 6 (at x=t) has er = [0, k, -k], e_theta = [-1, 0, 0], e_z = [0, k, k] -> non-zero yz from sigma_t!
+        let s6 = values[&6];
+        assert!(s6[5].abs() > 1.0e6, "expected non-zero yz shear at node 6, got {s6:?}");
+
+        // Set scoping: only 4 nodes populated.
+        let reply_set = s
+            .execute(
+                "model.initial_field.weld_residual",
+                &json!({
+                    "name": "GirthSet",
+                    "set": "half",
+                    "joint_type": "pipe_girth",
+                    "material": "ferritic",
+                    "groove": "single_v",
+                    "heat_treatment": "pwht",
+                    "yield_strength": 300.0e6,
+                    "yield_is_actual": true,
+                    "weld_side": "x0_at_inner",
+                    "heat_input": {"mode": "table_9d_1m", "process": "smaw"},
+                    "axis_origin": [0.0, 0.0, 0.0],
+                    "axis_dir": [0.0, k, k],
+                    "weld_plane_offset": 0.0,
+                    "inner_radius": 0.200,
+                    "thickness": 0.010,
+                    "weld_width": 0.012
+                }),
+            )
+            .unwrap();
+        assert_eq!(reply_set["node_count"], 4);
+
+        // Hostile inputs: austenitic + pwht, zero axis_dir, non-orthogonal plate vectors.
+        assert!(
+            s.execute(
+                "model.initial_field.weld_residual",
+                &json!({
+                    "name": "BadPwht",
+                    "joint_type": "pipe_girth",
+                    "material": "austenitic",
+                    "groove": "single_v",
+                    "heat_treatment": "pwht",
+                    "yield_strength": 300.0e6,
+                    "yield_is_actual": true,
+                    "weld_side": "x0_at_inner",
+                    "heat_input": {"mode": "table_9d_1m", "process": "gtaw"},
+                    "axis_origin": [0.0, 0.0, 0.0],
+                    "axis_dir": [0.0, k, k],
+                    "weld_plane_offset": 0.0,
+                    "inner_radius": 0.200,
+                    "thickness": 0.010,
+                    "weld_width": 0.012
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            s.execute(
+                "model.initial_field.weld_residual",
+                &json!({
+                    "name": "BadPlate",
+                    "joint_type": "plate_butt",
+                    "material": "ferritic",
+                    "groove": "double_v",
+                    "heat_treatment": "as_welded",
+                    "yield_strength": 300.0e6,
+                    "yield_is_actual": true,
+                    "weld_side": "x0_at_bottom",
+                    "origin": [0.0, 0.0, 0.0],
+                    "weld_dir": [1.0, 0.0, 0.0],
+                    "through_thickness_dir": [0.5, 0.0, 1.0],
+                    "thickness": 0.010,
+                    "weld_width": 0.012
+                }),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn weld_residual_arbitrary_3d_axis_exact_voigt_rotation() {
+        let mut s = Session::default();
+        // Cylinder axis tilted off all three coordinate axes: e_z = [1/3, 2/3, 2/3].
+        let axis_origin = [0.5, -0.25, 0.75];
+        let ez = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+        // Orthonormal radial basis vectors perpendicular to ez:
+        // u1 = [-2, 1, 0]/sqrt(5), u2 = ez x u1 = [-2, -4, 5]/(3*sqrt(5))
+        let s5 = 5.0_f64.sqrt();
+        let u1 = [-2.0 / s5, 1.0 / s5, 0.0];
+        let u2 = vec_cross(ez, u1);
+        let ri = 0.200;
+        let t = 0.020;
+        let w = 0.016;
+        let offset = 0.024;
+        let sy = 320.0e6;
+        let hi_j_per_m = 1.6e6;
+
+        let make_pt = |r: f64, theta: f64, z_axial: f64| -> [f64; 3] {
+            let (st, ct) = theta.sin_cos();
+            let er = [ct * u1[0] + st * u2[0], ct * u1[1] + st * u2[1], ct * u1[2] + st * u2[2]];
+            [axis_origin[0] + z_axial * ez[0] + r * er[0], axis_origin[1] + z_axial * ez[1] + r * er[1], axis_origin[2] + z_axial * ez[2] + r * er[2]]
+        };
+
+        // 8-node hex8 spanning two radii, two angles, two axial positions around the tilted cylinder.
+        let sample_specs = [
+            (ri, 0.35_f64, 0.024_f64),
+            (ri + t, 0.35, 0.024),
+            (ri + t, 0.45, 0.024),
+            (ri, 0.45, 0.024),
+            (ri, 0.35, 0.044),
+            (ri + t, 0.35, 0.044),
+            (ri + t, 0.45, 0.044),
+            (ri, 0.45, 0.044),
+        ];
+        s.execute("model.units", &json!({"system": "m-kg-s-N-Pa"})).unwrap();
+        for (idx, &(r, th, z)) in sample_specs.iter().enumerate() {
+            s.execute("mesh.node.add", &json!({"label": (idx + 1) as u32, "xyz": make_pt(r, th, z)})).unwrap();
+        }
+        s.execute("mesh.element.add", &json!({"label": 1, "kind": "hex8", "nodes": [1, 2, 3, 4, 5, 6, 7, 8]})).unwrap();
+
+        // 1. PipeGirth verification against exact Q * diag(sigma_p, sigma_t, 0) * Q^T
+        s.execute(
+            "model.initial_field.weld_residual",
+            &json!({
+                "name": "TiltedGirth",
+                "joint_type": "pipe_girth",
+                "material": "ferritic",
+                "groove": "single_v",
+                "heat_treatment": "as_welded",
+                "yield_strength": sy,
+                "yield_is_actual": true,
+                "weld_side": "x0_at_inner",
+                "heat_input": {"mode": "explicit", "j_per_m": hi_j_per_m},
+                "axis_origin": axis_origin,
+                "axis_dir": ez,
+                "weld_plane_offset": offset,
+                "inner_radius": ri,
+                "thickness": t,
+                "weld_width": w
+            }),
+        )
+        .unwrap();
+        let Some(fieldcraft_model::InitialField::Stress { values: girth_vals, .. }) = s.model.initial_field("TiltedGirth") else {
+            panic!("missing TiltedGirth");
+        };
+        let girth_joint = WeldJoint::PipeGirth {
+            inner_radius_m: ri,
+            thickness_m: t,
+            weld_width_m: w,
+            groove: GrooveKind::SingleV,
+            weld_side: WeldSide::X0AtInner,
+            heat_input: HeatInputSpec::ExplicitJPerM(hi_j_per_m),
+        };
+        for (idx, &(r, th, z)) in sample_specs.iter().enumerate() {
+            let lbl = (idx + 1) as u32;
+            let (st, ct) = th.sin_cos();
+            let er = [ct * u1[0] + st * u2[0], ct * u1[1] + st * u2[1], ct * u1[2] + st * u2[2]];
+            let etheta = vec_cross(ez, er);
+            let out =
+                evaluate_annex9d(&girth_joint, WeldMaterial::Ferritic, YieldInput::Actual(sy), HeatTreatment::AsWelded, r - ri, (z - offset).abs())
+                    .unwrap();
+            let expected = rotate_local_to_voigt(etheta, ez, er, out.stress.parallel_pa, out.stress.transverse_pa, out.stress.through_wall_pa);
+            let actual = girth_vals[&lbl];
+            for comp in 0..6 {
+                assert!(
+                    (actual[comp] - expected[comp]).abs() <= 1.0e-6 * sy,
+                    "TiltedGirth node {lbl} comp {comp}: actual={} vs expected={}",
+                    actual[comp],
+                    expected[comp]
+                );
+            }
+            if idx == 5 {
+                assert!(
+                    actual[3].abs() > 1.0e6 && actual[4].abs() > 1.0e6 && actual[5].abs() > 1.0e6,
+                    "expected all shear terms > 1 MPa: {actual:?}"
+                );
+            }
+        }
+
+        // 2. PipeSeam verification against exact Q * diag(sigma_p, sigma_t, 0) * Q^T
+        s.execute(
+            "model.initial_field.weld_residual",
+            &json!({
+                "name": "TiltedSeam",
+                "joint_type": "pipe_seam",
+                "material": "ferritic",
+                "groove": "double_v",
+                "heat_treatment": "as_welded",
+                "yield_strength": sy,
+                "yield_is_actual": true,
+                "weld_side": "x0_at_inner",
+                "axis_origin": axis_origin,
+                "axis_dir": ez,
+                "seam_dir": u1,
+                "inner_radius": ri,
+                "thickness": t,
+                "weld_width": 0.15
+            }),
+        )
+        .unwrap();
+        let Some(fieldcraft_model::InitialField::Stress { values: seam_vals, .. }) = s.model.initial_field("TiltedSeam") else {
+            panic!("missing TiltedSeam");
+        };
+        let seam_joint = WeldJoint::PipeSeam {
+            inner_radius_m: ri,
+            thickness_m: t,
+            weld_width_m: 0.15,
+            groove: GrooveKind::DoubleV,
+            weld_side: WeldSide::X0AtInner,
+        };
+        let rm = ri + 0.5 * t;
+        for (idx, &(r, th, _z)) in sample_specs.iter().enumerate() {
+            let lbl = (idx + 1) as u32;
+            let (st, ct) = th.sin_cos();
+            let er = [ct * u1[0] + st * u2[0], ct * u1[1] + st * u2[1], ct * u1[2] + st * u2[2]];
+            let etheta = vec_cross(ez, er);
+            let y_arc = rm * vec_dot(er, u1).clamp(-1.0, 1.0).acos();
+            let out = evaluate_annex9d(&seam_joint, WeldMaterial::Ferritic, YieldInput::Actual(sy), HeatTreatment::AsWelded, r - ri, y_arc).unwrap();
+            let expected = rotate_local_to_voigt(ez, etheta, er, out.stress.parallel_pa, out.stress.transverse_pa, out.stress.through_wall_pa);
+            let actual = seam_vals[&lbl];
+            for comp in 0..6 {
+                assert!(
+                    (actual[comp] - expected[comp]).abs() <= 1.0e-6 * sy,
+                    "TiltedSeam node {lbl} comp {comp}: actual={} vs expected={}",
+                    actual[comp],
+                    expected[comp]
+                );
+            }
+            if idx == 1 {
+                assert!(
+                    actual[3].abs() > 1.0e6 && actual[4].abs() > 1.0e6 && actual[5].abs() > 1.0e6,
+                    "expected all shear terms > 1 MPa: {actual:?}"
+                );
+            }
+        }
     }
 }

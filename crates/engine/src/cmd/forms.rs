@@ -3835,6 +3835,8 @@ const PRIMARY_OVERRIDE_BCS_FIELD: Field = references("primary_override_bcs", "Pr
     .help("Prescribed `Displacement` boundary conditions treated as primary loads instead of secondary in split mode; requires `split_primary_secondary: true`.");
 const THERMAL_AS_PRIMARY_FIELD: Field = flag("thermal_as_primary", "Thermal as primary")
     .help("Treat thermal strain loads as primary instead of secondary in split mode (default false); requires `split_primary_secondary: true`.");
+const SKIP_STEP0_EQUILIBRIUM_FIELD: Field = flag("skip_step0_equilibrium", "Skip Step-0 equilibrium")
+    .help("Opt out of automatic Step-0 equilibrium for pre-equilibrated InitialField::Stress in NonlinearStatic (emits a warning; default false).");
 
 #[cfg(feature = "warp3d")]
 pub const WARP3D_CHECK: &[Field] = &[
@@ -3876,6 +3878,7 @@ pub const SOLVE_NONLINEAR: &[Field] = &[
     HEAT_STEP_FIELD,
     HEAT_FRAMES_FIELD,
     CRACK_FACE_CONVECTION_FIELD,
+    SKIP_STEP0_EQUILIBRIUM_FIELD,
 ];
 pub const SOLVE_FREQUENCY: &[Field] = &[
     STEP,
@@ -4620,6 +4623,62 @@ pub const INITIAL_FIELD_MAP: &[Field] = &[
         .hint("a quarter of the source's element size"),
 ];
 pub const INITIAL_FIELD_DELETE: &[Field] = &[reference("name", "Initial field", C::InitialField).req().help("The initial field to remove, by name.")];
+pub const INITIAL_FIELD_WELD_RESIDUAL: &[Field] = &[
+    NAME,
+    reference("set", "Target set", C::Set).help("The nodes to evaluate; every solid node when empty.").hint("every solid node"),
+    choice("joint_type", "Joint type", &[("pipe_girth", "Pipe girth weld"), ("pipe_seam", "Pipe seam weld"), ("plate_butt", "Plate butt weld")])
+        .req()
+        .help("The welded joint geometry per API 579-1 Annex 9D."),
+    choice("material", "Material", &[("ferritic", "Ferritic steel"), ("austenitic", "Austenitic stainless steel")])
+        .req()
+        .help("The weld and parent material class."),
+    choice("groove", "Weld groove", &[("single_v", "Single-V"), ("double_v", "Double-V")]).req().help("The weld groove preparation geometry."),
+    choice("heat_treatment", "Heat treatment", &[("as_welded", "As-welded"), ("pwht", "PWHT (ferritic only)")])
+        .req()
+        .help("As-welded or post-weld heat treated condition."),
+    positive("yield_strength", "Yield strength", D::Stress).req().help("The material yield strength in the active stress unit."),
+    flag("yield_is_actual", "Actual yield strength").req().help("True for actual measured yield strength; false for minimum specified."),
+    choice(
+        "weld_side",
+        "x=0 reference surface",
+        &[
+            ("x0_at_inner", "Inner surface (pipe)"),
+            ("x0_at_outer", "Outer surface (pipe)"),
+            ("x0_at_bottom", "Bottom surface (plate)"),
+            ("x0_at_top", "Top surface (plate)"),
+        ],
+    )
+    .req()
+    .help("The surface where the through-wall coordinate x equals zero."),
+    positive("thickness", "Wall thickness", D::Length).req().help("The pipe wall or plate thickness."),
+    positive("weld_width", "Weld width", D::Length).req().help("The weld crown width."),
+    positive("inner_radius", "Pipe inner radius", D::Length).help("The pipe inner radius (required for pipe girth and pipe seam welds)."),
+    xyz("axis_origin", "Pipe axis origin", D::Length).help("A point on the pipe centerline axis."),
+    xyz("axis_dir", "Pipe axis direction", D::None).help("The pipe centerline axis direction vector."),
+    num("weld_plane_offset", "Girth weld plane offset", D::Length)
+        .help("The axial offset of the girth weld plane along the pipe axis from axis_origin."),
+    xyz("seam_dir", "Pipe seam direction", D::None).help("The radial direction from the pipe axis toward the longitudinal seam."),
+    xyz("origin", "Plate origin", D::Length).help("The origin point on the plate weld centerline."),
+    xyz("weld_dir", "Plate weld direction", D::None).help("The unit direction along the plate weld."),
+    xyz("through_thickness_dir", "Plate through-thickness direction", D::None)
+        .help("The plate through-thickness direction from x=0 toward x=thickness."),
+    tagged(
+        "heat_input",
+        "Heat input (pipe girth)",
+        "mode",
+        &[
+            variant("explicit", "Explicit J/m", &[positive("j_per_m", "Heat input", D::None).req().help("The weld heat input in raw J/m.")]),
+            variant(
+                "table_9d_1m",
+                "Table 9D.1M default",
+                &[choice("process", "Process", &[("smaw", "SMAW"), ("saw", "SAW"), ("gtaw", "GTAW"), ("gmaw", "GMAW")])
+                    .req()
+                    .help("The welding process used to look up the Table 9D.1M default heat input.")],
+            ),
+        ],
+    )
+    .help("The weld heat input specification for pipe girth welds."),
+];
 
 const DRIVEN_STEP: Field =
     reference("step", "Step", C::SolvedStep).help("The solved driven step; the driven step shown when empty.").hint("the step shown");

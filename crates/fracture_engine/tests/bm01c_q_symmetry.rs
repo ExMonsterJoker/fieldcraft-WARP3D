@@ -471,8 +471,13 @@ fn solve_and_eval_many(
         }
         Ok(())
     };
-    let _ = solve_nonlinear_with(&mesh.model, Some("load"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) })
-        .unwrap();
+    let _ = solve_nonlinear_with(
+        &mesh.model,
+        Some("load"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     results
 }
 

@@ -3,12 +3,18 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
+pub mod annex9d;
 pub mod fad;
 pub mod input;
 pub mod mat;
 pub mod profile;
 pub mod report;
 pub mod toughness;
+
+pub use annex9d::{
+    Annex9dOutput, GrooveKind, HeatInputSpec, HeatTreatment, LocalWeldStress, WeldJoint, WeldMaterial, WeldProcess, WeldSide, YieldInput,
+    evaluate_annex9d,
+};
 
 pub use fad::curves::{FAD_CURVE_POINTS, Option2Evaluator, evaluate_fad_curve, table_9_3_xi, validate_table_points};
 pub use fad::{

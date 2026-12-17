@@ -149,8 +149,13 @@ fn solve_secp_residual(fix: &CrackMeshFixture, prof: SecpProfile, use_eigenstrai
         }
         Ok(())
     };
-    let res = solve_nonlinear_with(&m, Some("Step0"), &Limits::default(), NonlinearOptions { initial: Some(&init), observer: Some(&mut observer) })
-        .unwrap();
+    let res = solve_nonlinear_with(
+        &m,
+        Some("Step0"),
+        &Limits::default(),
+        NonlinearOptions { initial: Some(&init), observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     let step0 = res.nonlinear.as_ref().unwrap().step0.as_ref().unwrap();
     assert!(step0.iterations.last().unwrap().force < 1.0e-8, "Step-0 residual norm must be < 1e-8, got {}", step0.iterations.last().unwrap().force);
     out.unwrap()
@@ -210,7 +215,13 @@ fn solve_secp_face_pressure(fix: &CrackMeshFixture, prof: SecpProfile) -> Fractu
         out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("Face"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("Face"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     out.unwrap()
 }
 
@@ -354,7 +365,13 @@ fn bm05_secp_residual_p2_and_cosine_step0_and_superposition() {
         }
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("Combined"), &Limits::default(), NonlinearOptions { initial: Some(&init), observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("Combined"),
+        &Limits::default(),
+        NonlinearOptions { initial: Some(&init), observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
 
     // Pure mechanical tension K_I at a/W=0.2, sigma=50 MPa: Y_uni(0.2)=1.3673
     let k_mech_exact = 50.0 * 1.3673 * (PI * a).sqrt();
@@ -481,9 +498,13 @@ fn bm05_butt_weld_surface_crack_gadallah_superposition() {
             out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
             Ok(())
         };
-        let res =
-            solve_nonlinear_with(&m, Some("Weld"), &Limits::default(), NonlinearOptions { initial: init.as_ref(), observer: Some(&mut observer) })
-                .unwrap();
+        let res = solve_nonlinear_with(
+            &m,
+            Some("Weld"),
+            &Limits::default(),
+            NonlinearOptions { initial: init.as_ref(), observer: Some(&mut observer), ..Default::default() },
+        )
+        .unwrap();
         if mode == 0 {
             let step0 = res.nonlinear.as_ref().unwrap().step0.as_ref().unwrap();
             assert!(step0.iterations.last().unwrap().force < 1.0e-8);
@@ -640,7 +661,13 @@ fn bm05b_nonproportional_cosine_epfm_history() {
         Ok(())
     };
 
-    solve_nonlinear_with(&m, Some("BM05b"), &Limits::default(), NonlinearOptions { initial: Some(&init), observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("BM05b"),
+        &Limits::default(),
+        NonlinearOptions { initial: Some(&init), observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
 
     assert!(saw_step0_yield, "Step 0 residual field must induce crack-tip yielding");
     assert!(max_spread_off > 30.0, "BM-05b omitting J_init must diverge > 30%, got {max_spread_off:.2}%");

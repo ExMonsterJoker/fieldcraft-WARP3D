@@ -303,6 +303,7 @@ pub static ALL: &[CommandSpec] = &[
     define::AMPLITUDE_DELETE,
     initial::MAP,
     initial::DELETE,
+    initial::WELD_RESIDUAL,
     define::FLUID_DOMAIN_CREATE,
     define::FLUID_DOMAIN_EDIT,
     define::FLUID_DOMAIN_DELETE,

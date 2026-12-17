@@ -141,7 +141,13 @@ fn solve_surface_crack(fixture: &CrackMeshFixture, s_t: f64, s_b: f64, max_ring:
         eval_out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("Elastic"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("Elastic"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     eval_out.unwrap()
 }
 

@@ -139,7 +139,7 @@ fn solve_embedded_crack(
         &m,
         Some("Elastic"),
         &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
-        NonlinearOptions { initial: None, observer: Some(&mut observer) },
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
     )
     .unwrap();
     eval_out.unwrap()
@@ -446,7 +446,7 @@ fn solve_full_3d_remote_stress(fixture: &CrackMeshFixture, poisson: f64, curvatu
         &m,
         Some("Elastic"),
         &Limits { max_factor_entries: 750_000_000, ..Limits::default() },
-        NonlinearOptions { initial: None, observer: Some(&mut observer) },
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
     )
     .unwrap();
     eval_out.unwrap()

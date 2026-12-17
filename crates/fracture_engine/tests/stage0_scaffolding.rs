@@ -304,7 +304,12 @@ fn end_to_end_solver_with_consistent_face_tractions_and_cache() {
         Ok(())
     };
 
-    let _res =
-        solve_nonlinear_with(&m, Some("Step1"), &Limits::default(), NonlinearOptions { initial: None, observer: Some(&mut observer) }).unwrap();
+    let _res = solve_nonlinear_with(
+        &m,
+        Some("Step1"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     assert_eq!(observed_steps, 1);
 }

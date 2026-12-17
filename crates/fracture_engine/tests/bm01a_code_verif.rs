@@ -1964,7 +1964,9 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
         eigenstrain: None,
     };
 
-    let ref_res = solve_nonlinear_with(&m, Some("Step1"), &Limits::default(), NonlinearOptions { initial: Some(&init), observer: None }).unwrap();
+    let ref_res =
+        solve_nonlinear_with(&m, Some("Step1"), &Limits::default(), NonlinearOptions { initial: Some(&init), observer: None, ..Default::default() })
+            .unwrap();
 
     let ctx = FieldCraftContext::from_model(&m, "Step1", &[], true).unwrap();
     let dom = PreparedDomain::new(
@@ -2013,6 +2015,7 @@ fn bm01a_step32_multistep_j2_observer_and_residual_guards() {
                 }
                 Ok(())
             }),
+            ..Default::default()
         },
     )
     .unwrap();

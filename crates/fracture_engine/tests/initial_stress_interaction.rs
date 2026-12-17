@@ -141,8 +141,13 @@ fn solve_slanted_mixed_mode(
         out = Some(domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
     };
-    let res = solve_nonlinear_with(&m, Some("Step0"), &Limits::default(), NonlinearOptions { initial: Some(&init), observer: Some(&mut observer) })
-        .unwrap();
+    let res = solve_nonlinear_with(
+        &m,
+        Some("Step0"),
+        &Limits::default(),
+        NonlinearOptions { initial: Some(&init), observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
     if let Some(step0) = res.nonlinear.as_ref().and_then(|n| n.step0.as_ref()) {
         assert!(step0.iterations.last().unwrap().force < 1.0e-8);
     }
@@ -226,7 +231,13 @@ fn tier1_free_body_uniform_initial_stress_zero_identity() {
         }
         Ok(())
     };
-    solve_nonlinear_with(&m, Some("FreeBody"), &Limits::default(), NonlinearOptions { initial: Some(&init), observer: Some(&mut observer) }).unwrap();
+    solve_nonlinear_with(
+        &m,
+        Some("FreeBody"),
+        &Limits::default(),
+        NonlinearOptions { initial: Some(&init), observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
 
     let res = out.unwrap();
     let InteractionOutcome::Computed(int_res) = &res.stations[0].interaction else {
@@ -477,8 +488,13 @@ fn tier1_combined_initial_stress_thermal_face_pressure_superposition() {
             out_repeat = Some(r2);
             Ok(())
         };
-        solve_nonlinear_with(&m, Some("Combined"), &Limits::default(), NonlinearOptions { initial: init.as_ref(), observer: Some(&mut observer) })
-            .unwrap();
+        solve_nonlinear_with(
+            &m,
+            Some("Combined"),
+            &Limits::default(),
+            NonlinearOptions { initial: init.as_ref(), observer: Some(&mut observer), ..Default::default() },
+        )
+        .unwrap();
         let a = out.unwrap();
         let b = out_repeat.unwrap();
         if let (InteractionOutcome::Computed(ia), InteractionOutcome::Computed(ib)) = (&a.stations[0].interaction, &b.stations[0].interaction) {
