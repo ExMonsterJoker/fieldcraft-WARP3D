@@ -13,14 +13,14 @@ pub mod toughness;
 pub use fad::curves::{FAD_CURVE_POINTS, Option2Evaluator, evaluate_fad_curve, table_9_3_xi, validate_table_points};
 pub use fad::{
     FadConfig, FadOption, FadPoint, FadSummary, KrSource, LimitingMode, LrInput, MethodAPsf, Option2Curve, ReactionComponent, SecondaryMode,
-    SecondaryOverride, SecondaryScaling, StationSelection, TempSource, reserve_factor,
+    SecondaryOverride, SecondaryPhiConfig, SecondaryScaling, SecondarySource, StationSelection, TempSource, reserve_factor,
 };
 pub use input::{
     DrivingForceSeries, ElasticPairing, FfsAssessmentInput, IncrementSample, KinematicsMode, MAX_RING_EXCLUSION, MaterialInput, RingExclusion,
     RingSample, StationSample, StressState, StressStrainCurve,
 };
 pub use mat::{MatConfig, MatPoint, MatPointStatus, MatReport, eval_sigma_ys_curve, evaluate_mat};
-pub use profile::{EvaluatedStep, SpreadStatus, StationProfile, StepStationPoint, build_station_profiles};
+pub use profile::{EvaluatedStep, SplitMode1, SpreadStatus, StationProfile, StepStationPoint, build_station_profiles};
 pub use report::{
     DiagnosticSeverity, FfsDiagnostic, FfsError, FfsMaterialDefaults, FfsReport, MAX_DIAGNOSTICS, MAX_SAMPLE_IDS, finalize_diagnostics,
 };

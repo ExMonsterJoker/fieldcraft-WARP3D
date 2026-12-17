@@ -80,7 +80,19 @@ fn to_series(
             rings: d
                 .rings
                 .iter()
-                .map(|r| RingSample { ring: r.ring, j: r.j, k_i: r.k_i, k_ii: r.k_ii, k_iii: r.k_iii, t_11: r.t_11, t_33: r.t_33 })
+                .map(|r| RingSample {
+                    ring: r.ring,
+                    j: r.j,
+                    k_i: r.k_i,
+                    k_ii: r.k_ii,
+                    k_iii: r.k_iii,
+                    t_11: r.t_11,
+                    t_33: r.t_33,
+                    k_i_primary: None,
+                    k_i_secondary: None,
+                    t_11_primary: None,
+                    t_11_secondary: None,
+                })
                 .collect(),
             interaction_stress_state: d.interaction_stress_state.map(|s| match s {
                 InteractionStressState::PlaneStrain => StressState::PlaneStrain,
@@ -135,6 +147,7 @@ fn to_series(
         completed_steps: history.map(|h| h.increments.len()),
         reaction_truncated: false,
         reaction_bc_has_mpc: false,
+        has_unsplit_secondary: false,
     }
 }
 

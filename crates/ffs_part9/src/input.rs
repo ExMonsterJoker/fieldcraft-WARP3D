@@ -44,6 +44,14 @@ pub struct RingSample {
     pub k_iii: Option<f64>,
     pub t_11: Option<f64>,
     pub t_33: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_i_primary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_i_secondary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_11_primary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_11_secondary: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,6 +98,8 @@ pub struct DrivingForceSeries {
     pub completed_steps: Option<usize>,
     pub reaction_truncated: bool,
     pub reaction_bc_has_mpc: bool,
+    #[serde(default)]
+    pub has_unsplit_secondary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -707,6 +707,319 @@ where
     Ok(())
 }
 
+/// One frame's primary (`F_P`) and secondary (`F_SR`) nodal load vectors for [`solve_static_split_batch`].
+pub struct SplitBatchFrame<'a> {
+    pub f_p: &'a [f64],
+    pub f_sr: &'a [f64],
+    /// Optional externally supplied nodal temperature field (in `mesh.labels` order, kelvin),
+    /// e.g. from a cached transient `HeatResult` frame.
+    pub external_field: Option<&'a [Option<f64>]>,
+}
+
+/// Partitioned prescribed displacements and per-frame load vectors for [`solve_static_split_batch`].
+pub struct SplitBatchSpec<'a> {
+    /// Primary prescribed displacements per DOF (`mesh.dofs()`).
+    pub u_p_p: &'a [f64],
+    /// Secondary prescribed displacements per DOF (`mesh.dofs()`).
+    pub u_p_sr: &'a [f64],
+    /// When `true`, coupled or step-level temperature loads (`external_field == None`) enter `F_P`
+    /// instead of `F_SR`.
+    pub thermal_as_primary: bool,
+    pub frames: &'a [SplitBatchFrame<'a>],
+}
+
+/// Result of [`solve_static_split_batch`]: full-model [`StaticResult`] on the winning peak frame
+/// plus sparse primary-only translational reactions (`R_P = K u_P - f_P`) keyed by node label.
+pub struct SplitBatchOutput {
+    pub static_result: StaticResult,
+    /// Length `1` when `F_P` is constant across frames (`1 + N` mode) or `N` when `F_P` varies
+    /// per frame (`N + 1` mode).
+    pub primary_reactions: Vec<Vec<(u32, [f64; 3])>>,
+}
+
+fn coupled_temperature_field(
+    model: &Model,
+    resolved: &Resolved,
+    step: &Step,
+    limits: &Limits,
+    mesh: &Mesh,
+    warnings: &mut Vec<String>,
+    table_ranges: &mut Vec<fieldcraft_model::TableRange>,
+) -> Result<Vec<Option<f64>>> {
+    let field = crate::heat::temperatures_at(model, resolved, step, limits, &mesh.labels, warnings, table_ranges)?;
+    let missing: Vec<u32> = mesh
+        .elements
+        .iter()
+        .flat_map(|e| e.nodes.iter().copied())
+        .chain(mesh.trusses.iter().flat_map(|t| t.nodes.iter().copied()))
+        .filter(|&n| !field.get(n).copied().flatten().is_some_and(f64::is_finite))
+        .filter_map(|n| mesh.labels.get(n).copied())
+        .collect::<std::collections::BTreeSet<u32>>()
+        .into_iter()
+        .take(8)
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::Invalid(format!("step `{}`: missing or non-finite nodal temperature(s) for node(s) {:?}", step.name, missing)));
+    }
+    Ok(field)
+}
+
+fn sparse_translational_reactions(red: &Reduction, k: &Csr, mesh: &Mesh, u: &[f64], f: &[f64]) -> Vec<(u32, [f64; 3])> {
+    let reactions = red.reactions(k, u, f);
+    let (reaction, _, _) = split(&reactions, mesh);
+    mesh.labels.iter().copied().zip(reaction).filter(|(_, r)| r.iter().any(|&v| v != 0.0)).collect()
+}
+
+/// Factor `K_ff` once and solve `1 + N` (or `N + 1`) primary/secondary linear RHSs for `Static` or
+/// `CoupledTemperatureDisplacement` steps, returning [`SplitBatchOutput`] without a second
+/// factorization.
+///
+/// `on_frame(frame_idx, u_total, u_p, u_sr, frame_r_p, frame_field)` returns `is_new_peak: bool`;
+/// only the winning peak frame is retained to construct [`StaticResult`] after the loop.
+pub fn solve_static_split_batch<F>(
+    model: &Model,
+    step: Option<&str>,
+    limits: &Limits,
+    spec: &SplitBatchSpec<'_>,
+    mut on_frame: F,
+) -> Result<SplitBatchOutput>
+where
+    F: FnMut(usize, &[f64], &[f64], &[f64], &[(u32, [f64; 3])], Option<&[Option<f64>]>) -> Result<bool>,
+{
+    fieldcraft_model::progress::check()?;
+    let resolved = model.resolve()?;
+    let step = model.select_step(
+        step,
+        |p| matches!(p, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {}),
+        "static or coupled temperature–displacement",
+    )?;
+    crate::system::refuse_contact_in_step(model, step, "linear static")?;
+    if spec.frames.is_empty() {
+        return Err(Error::Invalid(format!("step `{}`: split batch requires at least one frame", step.name)));
+    }
+    if spec.frames.len() > 1 {
+        ensure_constant_elasticity(model, step)?;
+    }
+    if matches!(step.procedure, Procedure::CoupledTemperatureDisplacement {}) && spec.frames.iter().any(|fr| fr.external_field.is_some()) {
+        return Err(Error::Invalid(format!("step `{}`: CoupledTemperatureDisplacement cannot take an external temperature field", step.name)));
+    }
+    let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
+    let ndofs = mesh.dofs();
+    if spec.u_p_p.len() != ndofs || spec.u_p_sr.len() != ndofs {
+        return Err(Error::Invalid(format!(
+            "step `{}`: prescribed displacement partition lengths ({}, {}) do not match mesh DOF count {ndofs}",
+            step.name,
+            spec.u_p_p.len(),
+            spec.u_p_sr.len()
+        )));
+    }
+    if spec.u_p_p.iter().chain(spec.u_p_sr).any(|v| !v.is_finite()) {
+        return Err(Error::Invalid(format!("step `{}`: prescribed displacement partitions must be finite", step.name)));
+    }
+    for (i, fr) in spec.frames.iter().enumerate() {
+        if fr.f_p.len() != ndofs || fr.f_sr.len() != ndofs {
+            return Err(Error::Invalid(format!(
+                "step `{}`: split batch frame {i} load lengths ({}, {}) do not match mesh DOF count {ndofs}",
+                step.name,
+                fr.f_p.len(),
+                fr.f_sr.len()
+            )));
+        }
+        if let Some(ext) = fr.external_field
+            && ext.len() != mesh.labels.len()
+        {
+            return Err(Error::Invalid(format!(
+                "step `{}`: external temperature field length {} does not match mesh node count {}",
+                step.name,
+                ext.len(),
+                mesh.labels.len()
+            )));
+        }
+    }
+
+    let mut warnings: Vec<String> = resolved.warnings.iter().map(ToString::to_string).chain(mesh.warnings.iter().cloned()).collect();
+    warnings.extend(inelastic_warnings(model));
+    let mut table_ranges = Vec::new();
+    let internal_field = if matches!(step.procedure, Procedure::CoupledTemperatureDisplacement {}) {
+        Some(coupled_temperature_field(model, &resolved, step, limits, &mesh, &mut warnings, &mut table_ranges)?)
+    } else if spec.frames.iter().any(|fr| fr.external_field.is_none()) {
+        temperature_loads(model, &resolved, &mesh, step)?
+    } else {
+        None
+    };
+
+    let any_field = internal_field.is_some() || spec.frames.iter().any(|fr| fr.external_field.is_some());
+    let thermal_active = any_field || model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Temperature { .. }));
+    validate_thermal_references(model, step, thermal_active, &mut warnings)?;
+    let initial = InitialState::new(model, &mesh, step, &mut warnings)?;
+    if any_field && !mesh.structural.is_empty() {
+        warnings.push("shells and beams take no thermal strain yet; the temperatures strain the solid, 2D and truss elements only".into());
+    }
+
+    let setup = Setup { model, resolved: &resolved, mesh: &mesh, step };
+    let (graph, order) = pattern(&mesh);
+    ignored_dashpots(&mesh, &mut warnings);
+    let mut red = reduction(&setup, true, &order, budget(limits, &mesh, &graph, 1), &mut warnings)?;
+    if red.has_constant_motion() {
+        return Err(Error::Invalid(format!(
+            "step `{}`: dual-RHS primary/secondary splitting does not support inhomogeneous MPC/support offsets (`constant_motion != 0`)",
+            step.name
+        )));
+    }
+    if red.neq() == 0 {
+        return Err(Error::Invalid("every degree of freedom is prescribed; there is nothing to solve".into()));
+    }
+    /// Relative/absolute tolerance for verifying `u_p_p + u_p_sr == prescribed_values`.
+    const SPLIT_SUM_TOL: f64 = 1e-12; // unit-factors: numerical superposition tolerance, not a unit conversion
+    for d in 0..ndofs {
+        let sum = spec.u_p_p[d] + spec.u_p_sr[d];
+        let expected = red.prescribed_values()[d];
+        if (sum - expected).abs() > SPLIT_SUM_TOL * (1.0 + expected.abs()) {
+            return Err(Error::Invalid(format!(
+                "step `{}`: prescribed displacement split mismatch on {}: {} + {} != {}",
+                step.name,
+                mesh.describe_dof(d),
+                spec.u_p_p[d],
+                spec.u_p_sr[d],
+                expected
+            )));
+        }
+    }
+
+    let u_p_total = red.prescribed_values().to_vec();
+    let k = assemble(&mesh, &graph, None)?.k;
+    let [kff] = red.reduce([&k])?;
+    let chol = factor_raw(&kff, limits).map_err(|e| factor_error(e, &mesh, &red))?;
+    drop(kff);
+
+    red.set_values(spec.u_p_p)?;
+    let ku_p_p = red.prescribed_ku(&k);
+    red.set_values(spec.u_p_sr)?;
+    let ku_p_sr = red.prescribed_ku(&k);
+
+    let mut internal_thermal_f: Option<Vec<f64>> = None;
+    if let Some(ref fld) = internal_field
+        && spec.frames.iter().any(|fr| fr.external_field.is_none())
+    {
+        let mut tf = vec![0.0; ndofs];
+        add_thermal_loads(&mut tf, &mesh, fld, &initial.temperature)?;
+        internal_thermal_f = Some(tf);
+    }
+
+    let frame_f_p = |fr_idx: usize| -> std::borrow::Cow<'_, [f64]> {
+        let fr = &spec.frames[fr_idx];
+        if fr.external_field.is_none()
+            && spec.thermal_as_primary
+            && let Some(ref tf) = internal_thermal_f
+        {
+            std::borrow::Cow::Owned(fr.f_p.iter().zip(tf).map(|(a, b)| a + b).collect())
+        } else {
+            std::borrow::Cow::Borrowed(fr.f_p)
+        }
+    };
+    let frame_f_sr = |fr_idx: usize| -> std::borrow::Cow<'_, [f64]> {
+        let fr = &spec.frames[fr_idx];
+        if fr.external_field.is_none()
+            && !spec.thermal_as_primary
+            && let Some(ref tf) = internal_thermal_f
+        {
+            std::borrow::Cow::Owned(fr.f_sr.iter().zip(tf).map(|(a, b)| a + b).collect())
+        } else {
+            std::borrow::Cow::Borrowed(fr.f_sr)
+        }
+    };
+    let frame_field = |fr_idx: usize| -> Option<&[Option<f64>]> { spec.frames[fr_idx].external_field.or(internal_field.as_deref()) };
+
+    let solve_one = |red: &Reduction, f: &[f64], ku_p: &[f64]| -> Result<Vec<f64>> {
+        fieldcraft_model::progress::check()?;
+        let mut q = red.rhs_with_ku(f, ku_p);
+        chol.solve(&mut q)?;
+        let u = red.expand(&q, true);
+        if u.iter().any(|x| !x.is_finite()) {
+            return Err(Error::Singular("the solution is not finite; the model is ill-conditioned".into()));
+        }
+        Ok(u)
+    };
+
+    let n_frames = spec.frames.len();
+    let f_p_constant = n_frames <= 1 || {
+        let f0 = frame_f_p(0);
+        (1..n_frames).all(|k_idx| frame_f_p(k_idx).as_ref() == f0.as_ref())
+    };
+    let f_sr_constant = n_frames > 1 && {
+        let f0 = frame_f_sr(0);
+        (1..n_frames).all(|k_idx| frame_f_sr(k_idx).as_ref() == f0.as_ref())
+    };
+
+    let mut primary_reactions: Vec<Vec<(u32, [f64; 3])>> = Vec::with_capacity(if f_p_constant { 1 } else { n_frames });
+    let mut peak: Option<(Vec<f64>, Vec<f64>, Option<Vec<Option<f64>>>)> = None;
+
+    if f_p_constant {
+        let f_p_0 = frame_f_p(0);
+        red.set_values(spec.u_p_p)?;
+        let u_p_const = solve_one(&red, f_p_0.as_ref(), &ku_p_p)?;
+        let r_p_const = sparse_translational_reactions(&red, &k, &mesh, &u_p_const, f_p_0.as_ref());
+        primary_reactions.push(r_p_const);
+
+        red.set_values(spec.u_p_sr)?;
+        for k_idx in 0..n_frames {
+            let f_sr_k = frame_f_sr(k_idx);
+            let u_sr = solve_one(&red, f_sr_k.as_ref(), &ku_p_sr)?;
+            let u_total: Vec<f64> = u_p_const.iter().zip(&u_sr).map(|(a, b)| a + b).collect();
+            let fld = frame_field(k_idx);
+            let is_new_peak = on_frame(k_idx, &u_total, &u_p_const, &u_sr, &primary_reactions[0], fld)?;
+            if is_new_peak || (k_idx + 1 == n_frames && peak.is_none()) {
+                let f_total: Vec<f64> = f_p_0.iter().zip(f_sr_k.iter()).map(|(a, b)| a + b).collect();
+                peak = Some((u_total, f_total, fld.map(ToOwned::to_owned)));
+            }
+        }
+    } else if f_sr_constant {
+        let f_sr_0 = frame_f_sr(0);
+        // `red` already holds `spec.u_p_sr` from computing `ku_p_sr`.
+        let u_sr_const = solve_one(&red, f_sr_0.as_ref(), &ku_p_sr)?;
+
+        red.set_values(spec.u_p_p)?;
+        for k_idx in 0..n_frames {
+            let f_p_k = frame_f_p(k_idx);
+            let u_p = solve_one(&red, f_p_k.as_ref(), &ku_p_p)?;
+            let r_p = sparse_translational_reactions(&red, &k, &mesh, &u_p, f_p_k.as_ref());
+            let u_total: Vec<f64> = u_p.iter().zip(&u_sr_const).map(|(a, b)| a + b).collect();
+            let fld = frame_field(k_idx);
+            let is_new_peak = on_frame(k_idx, &u_total, &u_p, &u_sr_const, &r_p, fld)?;
+            primary_reactions.push(r_p);
+            if is_new_peak || (k_idx + 1 == n_frames && peak.is_none()) {
+                let f_total: Vec<f64> = f_p_k.iter().zip(f_sr_0.iter()).map(|(a, b)| a + b).collect();
+                peak = Some((u_total, f_total, fld.map(ToOwned::to_owned)));
+            }
+        }
+    } else {
+        for k_idx in 0..n_frames {
+            let f_p_k = frame_f_p(k_idx);
+            let f_sr_k = frame_f_sr(k_idx);
+            red.set_values(spec.u_p_p)?;
+            let u_p = solve_one(&red, f_p_k.as_ref(), &ku_p_p)?;
+            let r_p = sparse_translational_reactions(&red, &k, &mesh, &u_p, f_p_k.as_ref());
+            red.set_values(spec.u_p_sr)?;
+            let u_sr = solve_one(&red, f_sr_k.as_ref(), &ku_p_sr)?;
+            let u_total: Vec<f64> = u_p.iter().zip(&u_sr).map(|(a, b)| a + b).collect();
+            let fld = frame_field(k_idx);
+            let is_new_peak = on_frame(k_idx, &u_total, &u_p, &u_sr, &r_p, fld)?;
+            primary_reactions.push(r_p);
+            if is_new_peak || (k_idx + 1 == n_frames && peak.is_none()) {
+                let f_total: Vec<f64> = f_p_k.iter().zip(f_sr_k.iter()).map(|(a, b)| a + b).collect();
+                peak = Some((u_total, f_total, fld.map(ToOwned::to_owned)));
+            }
+        }
+    }
+
+    let (u_peak, f_peak, field_peak) = peak.ok_or_else(|| Error::Internal("split batch produced no peak frame".into()))?;
+    red.set_values(&u_p_total)?;
+    let temperature_peak = field_peak.as_ref().map(|fld| fld.iter().map(|t| t.unwrap_or(f64::NAN)).collect());
+    let static_result =
+        build_static_result(&setup, &initial, field_peak, temperature_peak, &red, &k, chol.entries(), &f_peak, &u_peak, warnings, table_ranges)?;
+    Ok(SplitBatchOutput { static_result, primary_reactions })
+}
+
 fn ensure_constant_elasticity(model: &Model, step: &Step) -> Result<()> {
     // `TemperatureDependent` currently models thermal/fluid tables (conductivity, specific heat,
     // density, viscosity); guard here if elasticity tables are added in the future.
@@ -826,8 +1139,26 @@ fn static_on_with_field(setup: &Setup<'_>, limits: &Limits, external_field: Opti
     if u.iter().any(|x| !x.is_finite()) {
         return Err(Error::Singular("the solution is not finite; the model is ill-conditioned".into()));
     }
-    let (displacement, rotation, point_motion) = split(&u, mesh);
-    let reactions = red.reactions(&k, &u, &f);
+    build_static_result(setup, &initial, field, temperature, &red, &k, chol.entries(), &f, &u, warnings, table_ranges)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_static_result(
+    setup: &Setup<'_>,
+    initial: &InitialState,
+    field: Option<Vec<Option<f64>>>,
+    temperature: Option<Vec<f64>>,
+    red: &Reduction,
+    k: &Csr,
+    factor_entries: usize,
+    f: &[f64],
+    u: &[f64],
+    mut warnings: Vec<String>,
+    table_ranges: Vec<fieldcraft_model::TableRange>,
+) -> Result<StaticResult> {
+    let (model, resolved, mesh, step) = (setup.model, setup.resolved, setup.mesh, setup.step);
+    let (displacement, rotation, point_motion) = split(u, mesh);
+    let reactions = red.reactions(k, u, f);
     let (reaction, reaction_moment, point_reaction) = split(&reactions, mesh);
     let (mut applied_total, mut reaction_total) = ([0.0; 3], [0.0; 3]);
     for (dof, (fv, rv)) in f.iter().zip(&reactions).enumerate() {
@@ -854,7 +1185,7 @@ fn static_on_with_field(setup: &Setup<'_>, limits: &Limits, external_field: Opti
         let ue: Vec<[f64; 3]> = e.nodes.iter().map(|n| displacement.get(*n).copied().unwrap_or_default()).collect();
         let thermal = field.as_deref().and_then(|t| e.thermal_strain(t, &initial.temperature));
         let sigma0 = e.initial_stress(&initial.stress);
-        let reference = e.reference_motion(&mesh.layout, &u)?;
+        let reference = e.reference_motion(&mesh.layout, u)?;
         let points = kernel.stresses_from(&e.d, &ue, &reference, thermal.as_ref(), sigma0.as_deref()).map_err(|err| Error::element(e.label, err))?;
         Ok((points, kernel.ty(), kernel.rule()))
     });
@@ -944,7 +1275,7 @@ fn static_on_with_field(setup: &Setup<'_>, limits: &Limits, external_field: Opti
     let in_balance = |v: &[f64; 3]| if mesh.twist { [v[0], v[1], 0.0] } else { *v };
     let scale =
         crate::system::balance_scale(&in_balance(&applied_total), &in_balance(&reaction_total), &reaction.iter().map(in_balance).collect::<Vec<_>>());
-    let ground = mesh.discrete.ground_force(&u, mesh);
+    let ground = mesh.discrete.ground_force(u, mesh);
     let imbalance = (0..directions).map(|c| (applied_total[c] + reaction_total[c] + ground[c]).abs()).fold(0.0, f64::max);
     if scale > 0.0 && imbalance > crate::system::BALANCE_TOLERANCE * scale {
         warnings.push(format!("loads and reactions differ by {imbalance:.3e} (relative {:.1e})", imbalance / scale));
@@ -969,7 +1300,7 @@ fn static_on_with_field(setup: &Setup<'_>, limits: &Limits, external_field: Opti
         }
     }
     let thermal_state = if field.is_some() || initial.temperature.iter().any(Option::is_some) {
-        Some(Box::new(StaticThermalState { field, initial_temperature: initial.temperature }))
+        Some(Box::new(StaticThermalState { field, initial_temperature: initial.temperature.clone() }))
     } else {
         None
     };
@@ -988,7 +1319,7 @@ fn static_on_with_field(setup: &Setup<'_>, limits: &Limits, external_field: Opti
         reference_points,
         applied_total,
         reaction_total,
-        stats: Stats { dofs: mesh.dofs(), equations: red.neq(), factor_entries: chol.entries(), lanczos_vectors: 0 },
+        stats: Stats { dofs: mesh.dofs(), equations: red.neq(), factor_entries, lanczos_vectors: 0 },
         warnings,
         table_ranges,
         temperature,
@@ -1817,5 +2148,355 @@ mod tests {
                 assert!((batch_u[dofs[k]] - expected[k]).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn solve_static_split_batch_superposition_and_guards() {
+        use fieldcraft_model::{Coupling, CouplingKind, Distribution, Dofs, ReferencePoint};
+
+        let build_cube_model = |with_coupled_heat: bool, with_cyl_nz: bool| {
+            let mut model = Model::default();
+            let coords = [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ];
+            for (i, xyz) in coords.iter().enumerate() {
+                model.set_node((i + 1) as u32, *xyz).unwrap();
+            }
+            model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+            model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+            model.add_set("x0", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+            model.add_set("y0", Set { nodes: vec![1, 2, 5, 6], ..Set::default() }).unwrap();
+            model.add_set("z0", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+            model.add_set("z1", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
+            model
+                .add_material(
+                    "Steel",
+                    Material {
+                        elastic: Some(Elastic::Isotropic { young: 200e9, poisson: 0.3 }),
+                        thermal: Some(Thermal {
+                            conductivity: Some(Directional::Isotropic(45.0)),
+                            expansion: Some(Directional::Isotropic(1.2e-5)),
+                            reference_temperature: 293.15,
+                            ..Thermal::default()
+                        }),
+                        ..Material::default()
+                    },
+                )
+                .unwrap();
+            model
+                .add_section(
+                    "Solid",
+                    Section {
+                        set: "all".into(),
+                        material: "Steel".into(),
+                        kind: SectionKind::Solid {},
+                        formulation: Formulation::default(),
+                        reference_point: None,
+                    },
+                )
+                .unwrap();
+            model
+                .add_boundary_condition(
+                    "x0",
+                    BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+                )
+                .unwrap();
+            model
+                .add_boundary_condition(
+                    "y0",
+                    BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+                )
+                .unwrap();
+            model
+                .add_boundary_condition(
+                    "z0",
+                    BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+                )
+                .unwrap();
+            model
+                .add_boundary_condition(
+                    "z1_disp",
+                    BoundaryCondition::Displacement { target: Target::Set("z1".into()), values: [None, None, Some(1.0e-4), None, None, None] },
+                )
+                .unwrap();
+            model.add_reference_point("rp_top", ReferencePoint { xyz: [0.5, 0.5, 1.0], label: 9 }).unwrap();
+            model
+                .add_coupling(
+                    "top_link",
+                    Coupling { reference_point: "rp_top".into(), set: "z1".into(), kind: CouplingKind::Kinematic, dofs: Dofs::from_bits(0b111) },
+                )
+                .unwrap();
+            model
+                .add_load(
+                    "fz",
+                    Load::Force { target: Target::ReferencePoint("rp_top".into()), vector: [0.0, 0.0, 1.0e6], distribution: Distribution::default() },
+                )
+                .unwrap();
+
+            if with_coupled_heat {
+                model.add_boundary_condition("t_bot", BoundaryCondition::Temperature { target: Target::Set("z0".into()), value: 293.15 }).unwrap();
+                model.add_load("heat_src", Load::HeatSource { set: "all".into(), power: 1.0e4 }).unwrap();
+                let mut step = Step::new("Coupled", Procedure::CoupledTemperatureDisplacement {});
+                for bc in ["x0", "y0", "z0", "z1_disp", "t_bot"] {
+                    step.boundary_conditions.insert(bc.into());
+                }
+                step.loads.insert("fz".into());
+                step.loads.insert("heat_src".into());
+                model.add_step(step, None).unwrap();
+            } else {
+                let mut step = Step::new("Static", Procedure::Static {});
+                for bc in ["x0", "y0", "z0", "z1_disp"] {
+                    step.boundary_conditions.insert(bc.into());
+                }
+                if with_cyl_nz {
+                    model
+                        .add_boundary_condition(
+                            "cyl_nz",
+                            BoundaryCondition::Cylindrical {
+                                target: Target::Set("z1".into()),
+                                origin: [0.0, 0.0, 0.0],
+                                axis: [0.0, 0.0, 1.0],
+                                radial: Some(1.0e-4),
+                                axial: None,
+                                tangential: None,
+                            },
+                        )
+                        .unwrap();
+                    step.boundary_conditions.insert("cyl_nz".into());
+                }
+                step.loads.insert("fz".into());
+                model.add_step(step, None).unwrap();
+            }
+            model
+        };
+
+        // 1) Static with nonzero prescribed displacement + kinematic coupling + thermal frames (1+N and N+1).
+        let model = build_cube_model(false, false);
+        let resolved = model.resolve().unwrap();
+        let step = model.step("Static").unwrap();
+        let mesh = Mesh::new(&model, &resolved, Limits::default().max_dofs).unwrap();
+        let mut warn = Vec::new();
+        let red = reduction_for_step(&model, &resolved, &mesh, step, &Limits::default(), &mut warn).unwrap();
+        let f_p = loads(&model, &resolved, &mesh, step, &red.active).unwrap();
+        let field1 = vec![Some(393.15); mesh.labels.len()];
+        let field2 = vec![Some(493.15); mesh.labels.len()];
+        let mut f_sr1 = vec![0.0; mesh.dofs()];
+        let mut f_sr2 = vec![0.0; mesh.dofs()];
+        add_thermal_loads(&mut f_sr1, &mesh, &field1, &[]).unwrap();
+        add_thermal_loads(&mut f_sr2, &mesh, &field2, &[]).unwrap();
+
+        let u_p_p = vec![0.0; mesh.dofs()];
+        let u_p_sr = red.prescribed_values().to_vec();
+        let frames = [
+            SplitBatchFrame { f_p: &f_p, f_sr: &f_sr1, external_field: Some(&field1) },
+            SplitBatchFrame { f_p: &f_p, f_sr: &f_sr2, external_field: Some(&field2) },
+        ];
+        let spec = SplitBatchSpec { u_p_p: &u_p_p, u_p_sr: &u_p_sr, thermal_as_primary: false, frames: &frames };
+        let mut seen = Vec::new();
+        let out = solve_static_split_batch(&model, Some("Static"), &Limits::default(), &spec, |k, u_tot, u_p, u_sr, r_p, _| {
+            for ((&ut, &up), &us) in u_tot.iter().zip(u_p).zip(u_sr) {
+                assert!((ut - (up + us)).abs() <= 1e-13 * (1.0 + ut.abs()));
+            }
+            assert!(!r_p.is_empty());
+            seen.push((k, u_tot.to_vec(), u_p.to_vec(), u_sr.to_vec()));
+            Ok(k == 1)
+        })
+        .unwrap();
+        assert_eq!(out.primary_reactions.len(), 1);
+        let ref_f2 = solve_static_with_field(&model, Some("Static"), &Limits::default(), Some(&field2)).unwrap();
+        for (i, &exp) in ref_f2.displacement.iter().enumerate() {
+            assert!((out.static_result.displacement[i][2] - exp[2]).abs() < 1e-12);
+            let dofs = crate::system::translations(&mesh, i).unwrap();
+            assert!((seen[1].1[dofs[2]] - exp[2]).abs() < 1e-12);
+        }
+        let ref_scale = ref_f2.reaction_total.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+        for c in 0..3 {
+            assert!(
+                (out.static_result.reaction_total[c] - ref_f2.reaction_total[c]).abs() <= 1e-10 * ref_scale,
+                "reaction_total[{c}] mismatch: {} vs {}",
+                out.static_result.reaction_total[c],
+                ref_f2.reaction_total[c]
+            );
+        }
+
+        // N+1 mode (`thermal_as_primary: true` with varying F_P).
+        let f_p_t1: Vec<f64> = f_p.iter().zip(&f_sr1).map(|(a, b)| a + b).collect();
+        let f_p_t2: Vec<f64> = f_p.iter().zip(&f_sr2).map(|(a, b)| a + b).collect();
+        let f_zero = vec![0.0; mesh.dofs()];
+        let frames_n1 = [
+            SplitBatchFrame { f_p: &f_p_t1, f_sr: &f_zero, external_field: Some(&field1) },
+            SplitBatchFrame { f_p: &f_p_t2, f_sr: &f_zero, external_field: Some(&field2) },
+        ];
+        let spec_n1 = SplitBatchSpec { u_p_p: &u_p_p, u_p_sr: &u_p_sr, thermal_as_primary: true, frames: &frames_n1 };
+        let out_n1 = solve_static_split_batch(&model, Some("Static"), &Limits::default(), &spec_n1, |k, u_tot, u_p, u_sr, _, _| {
+            for ((&ut, &up), &us) in u_tot.iter().zip(u_p).zip(u_sr) {
+                assert!((ut - (up + us)).abs() <= 1e-13 * (1.0 + ut.abs()));
+            }
+            Ok(k == 1)
+        })
+        .unwrap();
+        assert_eq!(out_n1.primary_reactions.len(), 2);
+        for (i, &exp) in ref_f2.displacement.iter().enumerate() {
+            assert!((out_n1.static_result.displacement[i][2] - exp[2]).abs() < 1e-12);
+        }
+        for c in 0..3 {
+            assert!(
+                (out_n1.static_result.reaction_total[c] - ref_f2.reaction_total[c]).abs() <= 1e-10 * ref_scale,
+                "n+1 reaction_total[{c}] mismatch: {} vs {}",
+                out_n1.static_result.reaction_total[c],
+                ref_f2.reaction_total[c]
+            );
+        }
+
+        // 2) CoupledTemperatureDisplacement split.
+        let c_model = build_cube_model(true, false);
+        let c_resolved = c_model.resolve().unwrap();
+        let c_step = c_model.step("Coupled").unwrap();
+        let c_mesh = Mesh::new(&c_model, &c_resolved, Limits::default().max_dofs).unwrap();
+        let mut c_warn = Vec::new();
+        let c_red = reduction_for_step(&c_model, &c_resolved, &c_mesh, c_step, &Limits::default(), &mut c_warn).unwrap();
+        let c_f_p = loads(&c_model, &c_resolved, &c_mesh, c_step, &c_red.active).unwrap();
+        let c_f_sr = vec![0.0; c_mesh.dofs()];
+        let c_u_p_p = vec![0.0; c_mesh.dofs()];
+        let c_u_p_sr = c_red.prescribed_values().to_vec();
+        let c_frames = [SplitBatchFrame { f_p: &c_f_p, f_sr: &c_f_sr, external_field: None }];
+        let c_spec = SplitBatchSpec { u_p_p: &c_u_p_p, u_p_sr: &c_u_p_sr, thermal_as_primary: false, frames: &c_frames };
+        let c_out = solve_static_split_batch(&c_model, Some("Coupled"), &Limits::default(), &c_spec, |_, u_tot, u_p, u_sr, _, fld| {
+            assert!(fld.is_some());
+            for ((&ut, &up), &us) in u_tot.iter().zip(u_p).zip(u_sr) {
+                assert!((ut - (up + us)).abs() <= 1e-13 * (1.0 + ut.abs()));
+            }
+            Ok(true)
+        })
+        .unwrap();
+        let c_ref = solve_static(&c_model, Some("Coupled"), &Limits::default()).unwrap();
+        for (i, &exp) in c_ref.displacement.iter().enumerate() {
+            assert!((c_out.static_result.displacement[i][2] - exp[2]).abs() < 1e-12);
+        }
+        let c_ref_scale = c_ref.reaction_total.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+        for c in 0..3 {
+            assert!(
+                (c_out.static_result.reaction_total[c] - c_ref.reaction_total[c]).abs() <= 1e-10 * c_ref_scale,
+                "coupled reaction_total[{c}] mismatch: {} vs {}",
+                c_out.static_result.reaction_total[c],
+                c_ref.reaction_total[c]
+            );
+        }
+
+        // 3) constant_motion != 0 refusal (cylindrical support with nonzero radial value).
+        let mut cyl_model = Model::default();
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        for (i, xyz) in coords.iter().enumerate() {
+            cyl_model.set_node((i + 1) as u32, *xyz).unwrap();
+        }
+        cyl_model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        cyl_model.add_set("all", Set { elements: vec![1], ..Set::default() }).unwrap();
+        cyl_model.add_set("x0", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        cyl_model.add_set("y0", Set { nodes: vec![1, 2, 5, 6], ..Set::default() }).unwrap();
+        cyl_model.add_set("z0", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        cyl_model.add_set("n7", Set { nodes: vec![7], ..Set::default() }).unwrap();
+        cyl_model
+            .add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 200e9, poisson: 0.3 }), ..Material::default() })
+            .unwrap();
+        cyl_model
+            .add_section(
+                "Solid",
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        cyl_model
+            .add_boundary_condition(
+                "x0",
+                BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        cyl_model
+            .add_boundary_condition(
+                "y0",
+                BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        cyl_model
+            .add_boundary_condition(
+                "z0",
+                BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        cyl_model
+            .add_boundary_condition(
+                "cyl_nz",
+                BoundaryCondition::Cylindrical {
+                    target: Target::Set("n7".into()),
+                    origin: [0.0, 0.0, 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    radial: Some(1.0e-4),
+                    axial: None,
+                    tangential: None,
+                },
+            )
+            .unwrap();
+        let mut cyl_step = Step::new("Static", Procedure::Static {});
+        for bc in ["x0", "y0", "z0", "cyl_nz"] {
+            cyl_step.boundary_conditions.insert(bc.into());
+        }
+        cyl_model.add_step(cyl_step, None).unwrap();
+        let cyl_ndofs = 24;
+        let cyl_zero = vec![0.0; cyl_ndofs];
+        let cyl_frames = [SplitBatchFrame { f_p: &cyl_zero, f_sr: &cyl_zero, external_field: None }];
+        let cyl_spec = SplitBatchSpec { u_p_p: &cyl_zero, u_p_sr: &cyl_zero, thermal_as_primary: false, frames: &cyl_frames };
+        let err_cm = solve_static_split_batch(&cyl_model, Some("Static"), &Limits::default(), &cyl_spec, |_, _, _, _, _, _| Ok(true))
+            .err()
+            .expect("constant_motion != 0 must fail");
+        assert!(err_cm.to_string().contains("constant_motion"), "unexpected error: {err_cm}");
+
+        // 4) Dropped constraint violation when splitting coupled prescribed BCs inconsistently.
+        let mut drop_model = build_cube_model(false, false);
+        drop_model
+            .add_boundary_condition(
+                "rp_disp",
+                BoundaryCondition::Displacement {
+                    target: Target::ReferencePoint("rp_top".into()),
+                    values: [None, None, Some(1.0e-4), None, None, None],
+                },
+            )
+            .unwrap();
+        let mut drop_step = Step::new("DropStatic", Procedure::Static {});
+        for bc in ["x0", "y0", "z0", "z1_disp", "rp_disp"] {
+            drop_step.boundary_conditions.insert(bc.into());
+        }
+        drop_model.add_step(drop_step, None).unwrap();
+        let d_res = drop_model.resolve().unwrap();
+        let d_mesh = Mesh::new(&drop_model, &d_res, Limits::default().max_dofs).unwrap();
+        let mut d_warn = Vec::new();
+        let d_red =
+            reduction_for_step(&drop_model, &d_res, &d_mesh, drop_model.step("DropStatic").unwrap(), &Limits::default(), &mut d_warn).unwrap();
+        let mut bad_p = vec![0.0; d_mesh.dofs()];
+        let mut bad_sr = d_red.prescribed_values().to_vec();
+        let rp_idx = d_mesh.point("rp_top").unwrap();
+        let rp_slot = d_mesh.layout.point_slot(rp_idx);
+        let rp_uz = d_mesh.dof(rp_slot, DofKind::Uz).unwrap();
+        bad_p[rp_uz] = bad_sr[rp_uz];
+        bad_sr[rp_uz] = 0.0;
+        let d_f = vec![0.0; d_mesh.dofs()];
+        let d_frames = [SplitBatchFrame { f_p: &d_f, f_sr: &d_f, external_field: None }];
+        let d_spec = SplitBatchSpec { u_p_p: &bad_p, u_p_sr: &bad_sr, thermal_as_primary: false, frames: &d_frames };
+        let err_drop = solve_static_split_batch(&drop_model, Some("DropStatic"), &Limits::default(), &d_spec, |_, _, _, _, _, _| Ok(true))
+            .err()
+            .expect("broken dropped coupling across partitions must fail");
+        assert!(err_drop.to_string().contains("contradicts"), "unexpected error: {err_drop}");
     }
 }

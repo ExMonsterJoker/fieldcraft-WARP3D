@@ -10,7 +10,19 @@ fn sample_rings(rings: &[(usize, f64)], k_is: Option<&[f64]>) -> Vec<RingSample>
     rings
         .iter()
         .enumerate()
-        .map(|(i, &(ring, j))| RingSample { ring, j, k_i: k_is.and_then(|ks| ks.get(i).copied()), k_ii: None, k_iii: None, t_11: None, t_33: None })
+        .map(|(i, &(ring, j))| RingSample {
+            ring,
+            j,
+            k_i: k_is.and_then(|ks| ks.get(i).copied()),
+            k_ii: None,
+            k_iii: None,
+            t_11: None,
+            t_33: None,
+            k_i_primary: None,
+            k_i_secondary: None,
+            t_11_primary: None,
+            t_11_secondary: None,
+        })
         .collect()
 }
 
@@ -62,6 +74,7 @@ fn single_step_series(step_name: &str, stations: Vec<StationSample>) -> DrivingF
         completed_steps: Some(1),
         reaction_truncated: false,
         reaction_bc_has_mpc: false,
+        has_unsplit_secondary: false,
     }
 }
 
@@ -348,6 +361,7 @@ fn sparse_steps_frame_truncation_reaction_ratio_and_epfm_guard() {
         completed_steps: Some(3),
         reaction_truncated: true,
         reaction_bc_has_mpc: true,
+        has_unsplit_secondary: false,
     };
 
     let fad_cfg = FadConfig {
@@ -452,6 +466,7 @@ fn ffs_report_rings_step_history_evaluated_steps_and_domain_id_precedence() {
         completed_steps: Some(3),
         reaction_truncated: false,
         reaction_bc_has_mpc: false,
+        has_unsplit_secondary: false,
     };
 
     let rep = evaluate(&FfsAssessmentInput {
@@ -573,6 +588,7 @@ fn api579_option3_equivalence_mode_a_mode_b_guards_and_envelope() {
         completed_steps: Some(3),
         reaction_truncated: false,
         reaction_bc_has_mpc: false,
+        has_unsplit_secondary: false,
     };
 
     let base_opt3_fad = |toughness: ToughnessInput, lr_full: f64, l_r_max: Option<f64>| FadConfig {
@@ -632,7 +648,19 @@ fn finite_strain_auto_kr_source_rejects_and_kj_plane_strain_succeeds() {
         focus_node: None,
         s_norm: 0.0,
         s_length: None,
-        rings: vec![RingSample { ring: 2, j: 1.5e4, k_i: None, k_ii: None, k_iii: None, t_11: None, t_33: None }],
+        rings: vec![RingSample {
+            ring: 2,
+            j: 1.5e4,
+            k_i: None,
+            k_ii: None,
+            k_iii: None,
+            t_11: None,
+            t_33: None,
+            k_i_primary: None,
+            k_i_secondary: None,
+            t_11_primary: None,
+            t_11_secondary: None,
+        }],
         interaction_stress_state: None,
         temperature_k: None,
     };
@@ -975,4 +1003,315 @@ fn cold_shock_sigma_ys_above_uts_clamps_sigma_flow_for_curve_and_station_field()
     })
     .unwrap_err();
     assert_eq!(err.path, Some("fad/sigma_uts"));
+}
+
+#[test]
+fn split_rings_exclusion_secondary_phi_precedence_annex9i_9h_and_guards() {
+    use ffs_part9::{MatConfig, SecondaryPhiConfig, SecondarySource, StationSelection, evaluate_mat};
+
+    let make_split_ring = |ring: usize, kp: f64, ksr: f64, t11p: f64, t11sr: f64| RingSample {
+        ring,
+        j: (kp + ksr) * (kp + ksr) * (1.0 - 0.09) / 210.0e9,
+        k_i: Some(kp + ksr),
+        k_ii: None,
+        k_iii: None,
+        t_11: Some(t11p + t11sr),
+        t_33: None,
+        k_i_primary: Some(kp),
+        k_i_secondary: Some(ksr),
+        t_11_primary: Some(t11p),
+        t_11_secondary: Some(t11sr),
+    };
+
+    // 1. Ring-exclusion consistency: Auto drops ring 1; Count{count:2} drops rings 1 and 2.
+    let st_rings = StationSample {
+        domain_id: "cf_0001".to_string(),
+        front_nodes: vec![1, 2],
+        focus_node: Some(1),
+        s_norm: 0.0,
+        s_length: Some(0.0),
+        rings: vec![
+            make_split_ring(1, 100.0e6, 50.0e6, -10.0e6, -20.0e6),
+            make_split_ring(2, 20.0e6, 10.0e6, -5.0e6, -15.0e6),
+            make_split_ring(3, 24.0e6, 14.0e6, -7.0e6, -25.0e6),
+        ],
+        interaction_stress_state: None,
+        temperature_k: None,
+    };
+    let series_rings = single_step_series("Split", vec![st_rings.clone()]);
+    let mat = default_material(None);
+    let (profs_auto, _, _, diags_auto) = build_station_profiles(&series_rings, &mat, RingExclusion::Auto, None);
+    assert!(diags_auto.is_empty());
+    let sp_auto = profs_auto[0].split.expect("split auto");
+    assert!((sp_auto.k_i_primary - 22.0e6).abs() < 1e-6);
+    assert!((sp_auto.k_i_secondary - 12.0e6).abs() < 1e-6);
+    assert!((profs_auto[0].k_i_mean.unwrap() - (sp_auto.k_i_primary + sp_auto.k_i_secondary)).abs() < 1e-6);
+    assert!((profs_auto[0].t_11_mean.unwrap() - (sp_auto.t_11_primary + sp_auto.t_11_secondary)).abs() < 1e-6);
+
+    let (profs_c2, _, _, _) = build_station_profiles(&series_rings, &mat, RingExclusion::Count { count: 2 }, None);
+    let sp_c2 = profs_c2[0].split.expect("split count 2");
+    assert!((sp_c2.k_i_primary - 24.0e6).abs() < 1e-6);
+    assert!((sp_c2.k_i_secondary - 14.0e6).abs() < 1e-6);
+
+    // Partial split ring data triggers ffs.split_rings.partial warning and sets split = None.
+    let mut st_partial = st_rings.clone();
+    st_partial.rings[2].k_i_secondary = None;
+    let (profs_partial, _, _, diags_partial) =
+        build_station_profiles(&single_step_series("SplitPartial", vec![st_partial]), &mat, RingExclusion::Auto, None);
+    assert!(profs_partial[0].split.is_none());
+    assert!(diags_partial.iter().any(|d| d.code == "ffs.split_rings.partial"));
+
+    // 2. SecondaryPhiConfig error when K_I^SR > 0 without flaw_size or sigma_ref_sr.
+    let mut fad_base = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.4 }, ToughnessInput::KMat { value: 100.0e6 });
+    let err_missing_phi = evaluate(&FfsAssessmentInput {
+        series: series_rings.clone(),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_base.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err_missing_phi.path, Some("fad/secondary_phi"));
+
+    // Validation rejects <= 0 / non-finite flaw_size_m and sigma_ref_sr.
+    fad_base.secondary_phi = Some(SecondaryPhiConfig { flaw_size_m: Some(0.0), plane_strain: true, sigma_ref_sr: None });
+    assert_eq!(fad_base.validate().unwrap_err().path, Some("fad/secondary_phi/flaw_size"));
+    fad_base.secondary_phi = Some(SecondaryPhiConfig { flaw_size_m: None, plane_strain: true, sigma_ref_sr: Some(-10.0) });
+    assert_eq!(fad_base.validate().unwrap_err().path, Some("fad/secondary_phi/sigma_ref_sr"));
+
+    // 3. Exact Eqs. 9.12-9.14 with flaw_size_m vs sigma_ref_sr surrogate vs SecondaryOverride precedence.
+    fad_base.secondary_phi = Some(SecondaryPhiConfig { flaw_size_m: Some(0.015), plane_strain: true, sigma_ref_sr: None });
+    let rep_flaw = evaluate(&FfsAssessmentInput {
+        series: series_rings.clone(),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_base.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    let fad_flaw = rep_flaw.fad.as_ref().unwrap();
+    assert_eq!(fad_flaw.secondary_source, SecondarySource::AutoSplit);
+    let v_flaw = fad_flaw.active_verdict.as_ref().unwrap();
+    assert!(v_flaw.phi_factor.unwrap() > 1.0);
+    assert!((v_flaw.k_r_primary.unwrap() - 22.0e6 / 100.0e6).abs() < 1e-12);
+
+    let mut fad_surr = fad_base.clone();
+    fad_surr.secondary_phi = Some(SecondaryPhiConfig { flaw_size_m: None, plane_strain: true, sigma_ref_sr: Some(120.0e6) });
+    let rep_surr = evaluate(&FfsAssessmentInput {
+        series: series_rings.clone(),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_surr.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep_surr.diagnostics.iter().any(|d| d.code == "ffs.secondary_phi.sigma_ref_surrogate"));
+    assert!(rep_surr.fad.as_ref().unwrap().active_verdict.as_ref().unwrap().phi_factor.unwrap() > 1.0);
+
+    // SecondaryOverride takes precedence over StationProfile.split.
+    let mut fad_override = fad_base.clone();
+    fad_override.secondary_override = Some(SecondaryOverride {
+        mode: SecondaryMode::Additive,
+        scaling: SecondaryScaling::Constant,
+        k_i_sr: 5.0e6,
+        sigma_ref_sr: 50.0e6,
+        t_11_sr: None,
+        flaw_size_m: Some(0.015),
+        plane_strain: true,
+    });
+    let rep_ov = evaluate(&FfsAssessmentInput {
+        series: series_rings.clone(),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_override),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert_eq!(rep_ov.fad.as_ref().unwrap().secondary_source, SecondarySource::ManualOverride);
+
+    // 4. Negative / zero K_I^SR clamps Phi = 1.0 without requiring flaw_size_m.
+    let st_neg_sr = StationSample {
+        domain_id: "cf_0001".to_string(),
+        front_nodes: vec![1],
+        focus_node: Some(1),
+        s_norm: 0.0,
+        s_length: Some(0.0),
+        rings: vec![make_split_ring(2, 25.0e6, -8.0e6, -10.0e6, -5.0e6)],
+        interaction_stress_state: None,
+        temperature_k: None,
+    };
+    let mut fad_no_phi = FadConfig::new(LrInput::DirectLoadRatio { l_r_full: 0.4 }, ToughnessInput::KMat { value: 100.0e6 });
+    let rep_neg_sr = evaluate(&FfsAssessmentInput {
+        series: single_step_series("NegSR", vec![st_neg_sr]),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_no_phi.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    assert!(rep_neg_sr.diagnostics.iter().any(|d| d.code == "ffs.secondary_phi.clamped_nonpositive"));
+    let v_neg = rep_neg_sr.fad.as_ref().unwrap().active_verdict.as_ref().unwrap();
+    assert!((v_neg.phi_factor.unwrap() - 1.0).abs() < 1e-12);
+    assert!((v_neg.k_r_secondary.unwrap() - 0.0).abs() < 1e-12);
+
+    // 5. mixed_mode: true refused on split profiles.
+    fad_no_phi.mixed_mode = true;
+    let err_mm = evaluate(&FfsAssessmentInput {
+        series: series_rings.clone(),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_no_phi),
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err_mm.path, Some("fad/mixed_mode"));
+
+    // 6. Annex 9I averages k_i_primary and k_i_secondary separately + Annex 9H clamps t_11_secondary at -0.4 * sigma_ys.
+    let st_9i_1 = StationSample {
+        domain_id: "cf_01".to_string(),
+        front_nodes: vec![1],
+        focus_node: Some(1),
+        s_norm: 0.0,
+        s_length: Some(0.0),
+        rings: vec![make_split_ring(2, 10.0e6, 4.0e6, -20.0e6, -300.0e6)],
+        interaction_stress_state: None,
+        temperature_k: None,
+    };
+    let st_9i_2 = StationSample {
+        domain_id: "cf_02".to_string(),
+        front_nodes: vec![2],
+        focus_node: Some(2),
+        s_norm: 1.0,
+        s_length: Some(0.1),
+        rings: vec![make_split_ring(2, 30.0e6, 12.0e6, -20.0e6, -300.0e6)],
+        interaction_stress_state: None,
+        temperature_k: None,
+    };
+    let mut fad_9i = FadConfig::new(
+        LrInput::DirectLoadRatio { l_r_full: 0.3 },
+        ToughnessInput::MasterCurve { t0_k: 223.15, assessment_temp_k: Some(253.15), prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad_9i.station_selection = StationSelection::Annex9I;
+    fad_9i.secondary_phi = Some(SecondaryPhiConfig { flaw_size_m: Some(0.01), plane_strain: true, sigma_ref_sr: None });
+    fad_9i.constraint = Some(ConstraintConfig::Api579Annex9H { delta_t0_min_k: None });
+    let rep_9i = evaluate(&FfsAssessmentInput {
+        series: single_step_series("Split9I", vec![st_9i_1, st_9i_2]),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_9i),
+        elastic_pairing: None,
+    })
+    .unwrap();
+    let v_9i = rep_9i.fad.as_ref().unwrap().active_verdict.as_ref().unwrap();
+    // Separate averages: k_p_bar = 20 MPa*sqrt(m), k_sr_bar = 8 MPa*sqrt(m)
+    assert!((v_9i.k_r_primary.unwrap() * v_9i.k_mat.unwrap() - 20.0e6).abs() < 1e-3);
+    // T11_sr = -300 MPa clamped to -0.4 * 400 MPa = -160 MPa; total T11_eff = -20 - 160 = -180 MPa -> Delta T0 = -18.0 K
+    assert!((v_9i.delta_t0_k.unwrap() - (-18.0)).abs() < 1e-12);
+
+    // 7. NonlinearStatic with unsplit/split secondary refuses Option 1/2 unless SecondaryOverride is provided.
+    let mut nl_series = series_rings.clone();
+    nl_series.is_nonlinear = true;
+    nl_series.has_unsplit_secondary = true;
+    let err_nl = evaluate(&FfsAssessmentInput {
+        series: nl_series,
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_base.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err_nl.path, Some("fad/option"));
+
+    // 8. LrInput::ReactionRatio refused when has_unsplit_secondary == true (linear vs nonlinear message, plus evaluate_mat).
+    let mut unsplit_sec_series = single_step_series("UnsplitSec", vec![sample_station("cf_0001", vec![1], &[(2, 5.0e3)], Some(&[25.0e6]))]);
+    unsplit_sec_series.has_unsplit_secondary = true;
+    let fad_rr = FadConfig::new(
+        LrInput::ReactionRatio { bc_set: "fix".into(), component: ReactionComponent::Z, limit_load: 100.0e3 },
+        ToughnessInput::KMat { value: 100.0e6 },
+    );
+    let err_rr = evaluate(&FfsAssessmentInput {
+        series: unsplit_sec_series.clone(),
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_rr.clone()),
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err_rr.path, Some("fad/lr_mode"));
+    assert!(err_rr.message.contains("split_primary_secondary: true"), "unexpected message: {}", err_rr.message);
+
+    let mut unsplit_nl_series = unsplit_sec_series.clone();
+    unsplit_nl_series.is_nonlinear = true;
+    let err_rr_nl = evaluate(&FfsAssessmentInput {
+        series: unsplit_nl_series,
+        material: mat.clone(),
+        ring_exclusion: RingExclusion::Auto,
+        domain_id: None,
+        fad: Some(fad_rr),
+        elastic_pairing: None,
+    })
+    .unwrap_err();
+    assert_eq!(err_rr_nl.path, Some("fad/lr_mode"));
+    assert!(err_rr_nl.message.contains("not supported on nonlinear steps"), "unexpected message: {}", err_rr_nl.message);
+    assert!(!err_rr_nl.message.contains("re-solve with `split_primary_secondary: true`"), "unexpected hint: {}", err_rr_nl.message);
+
+    // 9. evaluate_mat rejects zero primary K_I^P even when K_I^SR > 0 (`ffs.mat.no_primary_load`)
+    // and mirrors the has_unsplit_secondary guard for LrInput::ReactionRatio.
+    let st_zero_p = StationSample {
+        domain_id: "cf_0001".to_string(),
+        front_nodes: vec![1],
+        focus_node: Some(1),
+        s_norm: 0.0,
+        s_length: Some(0.0),
+        rings: vec![make_split_ring(2, 0.0, 20.0e6, 0.0, 0.0)],
+        interaction_stress_state: None,
+        temperature_k: None,
+    };
+    let mut fad_mat = FadConfig::new(
+        LrInput::DirectLoadRatio { l_r_full: 0.0 },
+        ToughnessInput::MasterCurve { t0_k: 250.0, assessment_temp_k: None, prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    fad_mat.secondary_phi = Some(SecondaryPhiConfig { flaw_size_m: Some(0.01), plane_strain: true, sigma_ref_sr: None });
+    let mat_cfg = MatConfig::new(220.0, 280.0, fad_mat.clone());
+    let err_mat_zero_p = evaluate_mat(
+        &FfsAssessmentInput {
+            series: single_step_series("ZeroPrimary", vec![st_zero_p]),
+            material: mat.clone(),
+            ring_exclusion: RingExclusion::Auto,
+            domain_id: None,
+            fad: Some(fad_mat),
+            elastic_pairing: None,
+        },
+        &mat_cfg,
+    )
+    .unwrap_err();
+    assert!(err_mat_zero_p.to_string().contains("ffs.mat.no_primary_load"));
+
+    let fad_mat_rr = FadConfig::new(
+        LrInput::ReactionRatio { bc_set: "fix".into(), component: ReactionComponent::Z, limit_load: 100.0e3 },
+        ToughnessInput::MasterCurve { t0_k: 250.0, assessment_temp_k: None, prob: Some(0.05), b_eff_m: Some(0.025) },
+    );
+    let err_mat_rr = evaluate_mat(
+        &FfsAssessmentInput {
+            series: unsplit_sec_series,
+            material: mat.clone(),
+            ring_exclusion: RingExclusion::Auto,
+            domain_id: None,
+            fad: Some(fad_mat_rr.clone()),
+            elastic_pairing: None,
+        },
+        &MatConfig::new(220.0, 280.0, fad_mat_rr),
+    )
+    .unwrap_err();
+    assert_eq!(err_mat_rr.path, Some("fad/lr_mode"));
+    assert!(err_mat_rr.message.contains("split_primary_secondary: true"), "unexpected message: {}", err_mat_rr.message);
 }

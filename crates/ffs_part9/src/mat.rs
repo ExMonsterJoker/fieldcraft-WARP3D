@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::fad::{
-    FadConfig, FadOption, FrontDiagFlags, FrontEvalContext, KrSource, LimitingMode, LrInput, StationSelection, TempSource, evaluate_front_state,
-    raw_k_for_station,
+    FadConfig, FadOption, FrontDiagFlags, FrontEvalContext, KrSource, LimitingMode, LrInput, StationSelection, TempSource, emit_front_flags,
+    evaluate_front_state, raw_k_for_station,
 };
 use crate::input::{FfsAssessmentInput, MAX_RING_EXCLUSION, RingExclusion};
 use crate::profile::{PreparedStation, aggregate_profiles};
@@ -84,78 +84,6 @@ pub struct MatReport {
 
 fn with_assessment_temp(toughness: ToughnessInput, temp_k: f64) -> Option<ToughnessInput> {
     toughness.is_annex_9f().then(|| toughness.with_assessment_temp_k(temp_k))
-}
-
-fn emit_front_flags(flags: FrontDiagFlags, all_profiles: &[crate::profile::StationProfile], diags: &mut Vec<FfsDiagnostic>) {
-    if flags.negative_k_sr_clamped {
-        push_diag(
-            diags,
-            DiagnosticSeverity::Info,
-            "ffs.secondary.negative_k_clamped",
-            "negative secondary stress intensity K_I^SR < 0 clamped to 0.0 per API 579-1 Para. 9.4.3.2 Step 9 (Phi = 1.0)",
-        );
-    }
-    if flags.nonzero_shear {
-        push_diag(
-            diags,
-            DiagnosticSeverity::Info,
-            "ffs.mixed_mode.nonzero_shear",
-            "nonzero Mode-II/Mode-III shear stress intensity included in coplanar mixed-mode K_eff",
-        );
-    }
-    if flags.ignored_t11_sr {
-        push_diag(
-            diags,
-            DiagnosticSeverity::Info,
-            "ffs.annex9h.t11_sr_ignored_partitioned",
-            "`secondary_override.t_11_sr` ignored under `partitioned` mode (FEA total `t_11_mean` used directly)",
-        );
-    }
-    if let Some(idx) = flags.annex9i_governing_t11_profile_idx
-        && let Some(prof) = all_profiles.get(idx)
-    {
-        push_diag(
-            diags,
-            DiagnosticSeverity::Info,
-            "ffs.annex9h.annex9i_governing_t11",
-            format!(
-                "Annex 9I + Annex 9H selected conservative governing T-stress from `{}` (t_11_mean = {:.4e} Pa)",
-                prof.domain_id, flags.annex9i_governing_t11_val
-            ),
-        );
-    }
-    if flags.below_73k {
-        push_diag(
-            diags,
-            DiagnosticSeverity::Warning,
-            "ffs.temperature.below_73k",
-            "temperature below 73.15 K (-200 °C) is outside standard ferritic correlation range",
-        );
-    }
-    if flags.outside_e1921_window {
-        push_diag(
-            diags,
-            DiagnosticSeverity::Warning,
-            "ffs.master_curve.outside_e1921_window",
-            "assessment temperature is outside ASTM E1921 Master Curve window (T - T_0 outside [-50 K, +50 K])",
-        );
-    }
-    if flags.phi0_lr_sr_fallback {
-        push_diag(
-            diags,
-            DiagnosticSeverity::Info,
-            "ffs.secondary.phi0_lr_sr_fallback",
-            "secondary_override.flaw_size omitted; using 1/f_Opt1(L_r^SR) surrogate for Phi_0 instead of Eq. (9.12)-(9.14)",
-        );
-    }
-    if flags.sigma_ys_exceeds_uts {
-        push_diag(
-            diags,
-            DiagnosticSeverity::Warning,
-            "ffs.sigma_ys_exceeds_uts",
-            "cold-shock sigma_ys(T) exceeds sigma_uts; clamping sigma_flow = max(sigma_ys(T), (sigma_ys(T) + sigma_uts)/2) so L_r_max >= 1.0",
-        );
-    }
 }
 
 /// Evaluate an API 579-1 (2021) Annex 9J Minimum Allowable Temperature (MAT) and
@@ -242,6 +170,9 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
         return Err(FfsError::param("fad/option", "MAT/MPT sweep requires `option1` (API 579-1 Annex 9J Level 2)"));
     }
     fad.validate()?;
+    if matches!(fad.lr_input, LrInput::ReactionRatio { .. }) && input.series.has_unsplit_secondary {
+        return Err(FfsError::param("fad/lr_mode", crate::fad::reaction_ratio_unsplit_error(input.series.is_nonlinear)));
+    }
     if !matches!(fad.lr_input, LrInput::ReferenceStress { .. } | LrInput::DirectLoadRatio { .. }) {
         return Err(FfsError::param("fad/lr_mode", "MAT/MPT sweep supports `reference_stress` or `direct_load_ratio` only"));
     }
@@ -444,12 +375,14 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
         {
             continue;
         }
-        let (_, raw_k) = raw_k_for_station(st, i, &base_ctx);
-        if let Some(k_val) = raw_k.filter(|v| v.is_finite()) {
-            let k_p = match fad.secondary_override {
-                Some(sec) if sec.mode == crate::fad::SecondaryMode::Partitioned => k_val - sec.k_i_sr,
-                _ => k_val,
-            };
+        let k_p_opt = match (fad.secondary_override, st.split) {
+            (Some(sec), _) if sec.mode == crate::fad::SecondaryMode::Partitioned => {
+                raw_k_for_station(st, i, &base_ctx).1.filter(|v| v.is_finite()).map(|k_val| k_val - sec.k_i_sr)
+            }
+            (None, Some(split)) => Some(split.k_i_primary).filter(|v| v.is_finite()),
+            _ => raw_k_for_station(st, i, &base_ctx).1.filter(|v| v.is_finite()),
+        };
+        if let Some(k_p) = k_p_opt {
             max_primary_k = max_primary_k.max(k_p);
         }
         if fad.mixed_mode {
@@ -519,7 +452,7 @@ pub fn evaluate_mat(input: &FfsAssessmentInput, config: &MatConfig) -> Result<Ma
         let status = match max_load_factor {
             None => {
                 // Distinguish zero-load secondary fracture (unacceptable at lambda = 0) from solver failure.
-                if fad.secondary_override.is_some() && !res.acceptable && res.limiting_mode == LimitingMode::Fracture {
+                if (fad.secondary_override.is_some() || res.flags.used_auto_split) && !res.acceptable && res.limiting_mode == LimitingMode::Fracture {
                     MatPointStatus::SecondaryFractureAtZeroLoad
                 } else {
                     MatPointStatus::DidNotConverge

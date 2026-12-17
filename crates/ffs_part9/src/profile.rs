@@ -15,6 +15,15 @@ pub enum SpreadStatus {
     Unverified, // kept_rings < 2 || |j_mean| <= MIN_J_DENOM || non-finite
 }
 
+/// Ring-averaged Mode-I primary/secondary driving forces on a [`StationProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SplitMode1 {
+    pub k_i_primary: f64,
+    pub k_i_secondary: f64,
+    pub t_11_primary: f64,
+    pub t_11_secondary: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StationProfile {
     pub domain_id: String,
@@ -48,6 +57,8 @@ pub struct StationProfile {
     pub time_s: Option<f64>,
     #[serde(default)]
     pub rings: Vec<RingSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SplitMode1>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,6 +215,8 @@ pub fn build_station_profiles(
     let mut insufficient_extra = 0usize;
     let mut nonpositive_j_ids = Vec::new();
     let mut nonpositive_j_extra = 0usize;
+    let mut partial_split_ids = Vec::new();
+    let mut partial_split_extra = 0usize;
     let push_bounded = |ids: &mut Vec<String>, extra: &mut usize, id: &str| {
         if ids.len() < MAX_SAMPLE_IDS {
             ids.push(id.to_string());
@@ -236,6 +249,7 @@ pub fn build_station_profiles(
                 k_j_plane_stress,
                 t_11_mean,
                 t_33_mean,
+                split,
             ) = if sorted_rings.is_empty() {
                 push_bounded(&mut insufficient_ids, &mut insufficient_extra, &st.domain_id);
                 (
@@ -247,6 +261,7 @@ pub fn build_station_profiles(
                     f64::NAN,
                     f64::NAN,
                     SpreadStatus::Unverified,
+                    None,
                     None,
                     None,
                     None,
@@ -316,6 +331,41 @@ pub fn build_station_profiles(
                 let t_11_mean = kept_ring_mean(&kept_refs, |r| r.t_11);
                 let t_33_mean = kept_ring_mean(&kept_refs, |r| r.t_33);
 
+                let any_split = kept_refs
+                    .iter()
+                    .any(|r| r.k_i_primary.is_some() || r.k_i_secondary.is_some() || r.t_11_primary.is_some() || r.t_11_secondary.is_some());
+                let all_split_finite = !kept_refs.is_empty()
+                    && kept_refs.iter().all(|r| {
+                        r.k_i_primary.is_some_and(f64::is_finite)
+                            && r.k_i_secondary.is_some_and(f64::is_finite)
+                            && r.t_11_primary.is_some_and(f64::is_finite)
+                            && r.t_11_secondary.is_some_and(f64::is_finite)
+                    });
+                let split = if all_split_finite {
+                    let n = kept_refs.len() as f64;
+                    let mut kp_sum = 0.0;
+                    let mut ksr_sum = 0.0;
+                    let mut t11p_sum = 0.0;
+                    let mut t11sr_sum = 0.0;
+                    for r in &kept_refs {
+                        kp_sum += r.k_i_primary.unwrap_or(0.0);
+                        ksr_sum += r.k_i_secondary.unwrap_or(0.0);
+                        t11p_sum += r.t_11_primary.unwrap_or(0.0);
+                        t11sr_sum += r.t_11_secondary.unwrap_or(0.0);
+                    }
+                    Some(SplitMode1 {
+                        k_i_primary: kp_sum / n,
+                        k_i_secondary: ksr_sum / n,
+                        t_11_primary: t11p_sum / n,
+                        t_11_secondary: t11sr_sum / n,
+                    })
+                } else {
+                    if any_split {
+                        push_bounded(&mut partial_split_ids, &mut partial_split_extra, &st.domain_id);
+                    }
+                    None
+                };
+
                 let (k_j_pstrn, k_j_pstrs) = if let Some((e, nu)) = elastic
                     && j_mean.is_finite()
                 {
@@ -349,6 +399,7 @@ pub fn build_station_profiles(
                     k_j_pstrs,
                     t_11_mean,
                     t_33_mean,
+                    split,
                 )
             };
 
@@ -379,6 +430,7 @@ pub fn build_station_profiles(
                 temperature_k: st.temperature_k,
                 time_s: inc.time_s,
                 rings: sorted_rings,
+                split,
             });
         }
     }
@@ -413,6 +465,14 @@ pub fn build_station_profiles(
             ),
         );
     }
+    if !partial_split_ids.is_empty() {
+        push_diag(
+            &mut diags,
+            DiagnosticSeverity::Warning,
+            "ffs.split_rings.partial",
+            format!("incomplete primary/secondary split ring data ignored on: {}", sample_ids_with_extra(&partial_split_ids, partial_split_extra)),
+        );
+    }
 
     let max_ring_spread = profiles.iter().map(|p| p.ring_spread).filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
     let worst_spread_status = profiles.iter().map(|p| p.spread_status).max_by_key(|&s| spread_rank(s)).unwrap_or(SpreadStatus::Unverified);
@@ -433,6 +493,7 @@ pub(crate) struct PreparedStation {
     pub k_j_plane_stress: Option<f64>,
     pub t_11_mean: Option<f64>,
     pub temperature_k: Option<f64>,
+    pub split: Option<SplitMode1>,
 }
 
 #[allow(dead_code)] // Fields used by PR A2 mat.rs.
@@ -484,6 +545,7 @@ pub(crate) fn aggregate_profiles(
                     k_j_plane_stress: p.k_j_plane_stress,
                     t_11_mean: p.t_11_mean,
                     temperature_k: p.temperature_k,
+                    split: p.split,
                 });
             }
             profile_cursor += 1;

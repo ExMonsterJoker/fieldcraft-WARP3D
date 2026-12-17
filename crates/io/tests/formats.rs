@@ -784,12 +784,17 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
     // With non-empty fracture histories, writer bumps to fieldcraft/7 and round-trips fracture.json.
     let histories = vec![StepFractureHistory {
         step: "Load".into(),
+        split_provenance: None,
+        primary_reaction: None,
         frames: vec![FrameFractureRecord {
             frame_index: 0,
             time_s: Some(12.5),
+            load_factor: 1.0,
+            primary_reaction: None,
             stations: vec![StationFractureRecord {
                 domain_id: "cf_0001".into(),
                 temperature_k: Some(250.0),
+                split_rings: None,
                 domain: DomainIntegralResult {
                     domain_id: "cf_0001".into(),
                     step: 1,
@@ -847,4 +852,50 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
     let forged = zip.finish().unwrap().into_inner();
     let err = read_versioned(&forged).unwrap_err();
     assert!(matches!(err, fieldcraft_io::Error::Invalid(ref m) if m.contains(FRACTURE_PART)), "unexpected error: {err}");
+}
+
+#[test]
+fn format7_fracture_json_backward_compat_and_split_round_trip() {
+    use fieldcraft_io::results::{
+        FrameFractureRecord, SplitProvenance, SplitRingSample, StationFractureRecord, StepFractureHistory, decode_fracture_history,
+        encode_fracture_history,
+    };
+
+    // Pre-PR B2 format-7 JSON payload without `split_provenance`, `primary_reaction`, `load_factor`, or `split_rings`.
+    let legacy_json = br#"[{"step":"Load","frames":[{"frame_index":0,"time_s":1.5,"stations":[{"domain_id":"cf_0001","temperature_k":300.0,"domain":{"domain_id":"cf_0001","step":1,"front_nodes":[1,2],"s_position":0.0,"normal":[0.0,1.0,0.0],"tangent":[0.0,0.0,1.0],"advance":[1.0,0.0,0.0],"area_aq":1e-4,"rings":[],"j_mean":100.0,"j_min":100.0,"j_max":100.0,"ring_spread":0.0,"j_total":100.0,"k_j_plane_strain":null,"k_j_plane_stress":null,"k_i_mean":null,"k_ii_mean":null,"k_iii_mean":null,"t_11_mean":null,"t_33_mean":null,"interaction_stress_state":null}}]}]}]"#;
+    let decoded_legacy = decode_fracture_history(legacy_json).unwrap();
+    assert_eq!(decoded_legacy.len(), 1);
+    assert!(decoded_legacy[0].split_provenance.is_none());
+    assert!(decoded_legacy[0].primary_reaction.is_none());
+    assert_eq!(decoded_legacy[0].frames[0].load_factor, 1.0);
+    assert!(decoded_legacy[0].frames[0].primary_reaction.is_none());
+    assert!(decoded_legacy[0].frames[0].stations[0].split_rings.is_none());
+
+    // Split payload round-trips cleanly.
+    let split_histories = vec![StepFractureHistory {
+        step: "ThermalShock".into(),
+        split_provenance: Some(SplitProvenance { primary_override_bcs: vec!["disp_p".into()], thermal_as_primary: false }),
+        primary_reaction: Some(vec![(1, [0.0, 0.0, -5000.0]), (2, [100.0, 0.0, -5000.0])]),
+        frames: vec![FrameFractureRecord {
+            frame_index: 2,
+            time_s: Some(30.0),
+            load_factor: 0.75,
+            primary_reaction: None,
+            stations: vec![StationFractureRecord {
+                domain_id: "cf_0001".into(),
+                temperature_k: Some(350.0),
+                split_rings: Some(vec![SplitRingSample {
+                    ring: 2,
+                    k_i_primary: 12.0e6,
+                    k_i_secondary: 8.0e6,
+                    t_11_primary: -10.0e6,
+                    t_11_secondary: -30.0e6,
+                }]),
+                domain: decoded_legacy[0].frames[0].stations[0].domain.clone(),
+            }],
+        }],
+    }];
+    let encoded = encode_fracture_history(&split_histories).unwrap();
+    let round_trip = decode_fracture_history(&encoded).unwrap();
+    assert_eq!(round_trip, split_histories);
 }

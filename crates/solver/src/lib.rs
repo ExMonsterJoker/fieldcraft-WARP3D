@@ -56,8 +56,9 @@ pub mod system;
 pub mod tie;
 
 pub use analysis::{
-    ElementStress, FrequencyOptions, FrequencyResult, Location, MassKind, Mode, PointResult, StaticResult, StaticThermalState, Stats, StepResult,
-    solve_frequency, solve_static, solve_static_batch_rhs, solve_static_with_field,
+    ElementStress, FrequencyOptions, FrequencyResult, Location, MassKind, Mode, PointResult, SplitBatchFrame, SplitBatchOutput, SplitBatchSpec,
+    StaticResult, StaticThermalState, Stats, StepResult, solve_frequency, solve_static, solve_static_batch_rhs, solve_static_split_batch,
+    solve_static_with_field,
 };
 pub use buckle::{Buckling, BucklingResult, solve_buckle};
 pub use cavity::{CavityMode, CavityResult, solve_cavity};
