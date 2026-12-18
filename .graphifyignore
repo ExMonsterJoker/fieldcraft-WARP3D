@@ -3,6 +3,14 @@ crates/fracture_engine/tests/fixtures/**
 crates/fracture_engine/examples/generate_*_fixtures.rs
 worktrees/**
 
+# Unrelated upstream physics domains (CFD / OpenFOAM / EM / radiation)
+crates/fv/
+crates/engine/src/fv/
+crates/engine/src/cmd/openfoam*
+crates/solver/src/excitation.rs
+crates/solver/src/radiation.rs
+crates/solver/src/cavity.rs
+
 # Build outputs, caches, and lockfiles
 target/
 graphify-out/
@@ -14,10 +22,17 @@ flake.nix
 crates/fcm/
 crates/explicit/
 
+# Web frontend, build tooling, docs, scripts, fixtures
+apps/fieldcraft-web/
+
 # Tests, fixtures, and benchmarks
 crates/testkit/
 **/benches/
 tests/
+benches/
+examples/
+fixtures/
+testdata/
 
 # Docs, assets, packaging, scripts, and auxiliary tooling
 docs/
@@ -37,3 +52,8 @@ xtask/
 *.svg
 *.pdf
 *.wgsl
+
+# Integration tests (high symbol count, low architectural signal)
+crates/*/tests/
+!crates/engine/tests/vv10_wave_b_benchmarks.rs
+!crates/engine/tests/annex9d_step0.rs
