@@ -16,7 +16,7 @@ products are run, no documentation text is copied). Status: **done**, **started*
 | 4 | An API that is not a bundled scripting runtime | Version breakage, slow scripts, geometry picked by position | JSON commands over CLI, control channel and MCP |
 | 5 | Located diagnostics | Generic error messages | Errors name the element, face or keyword; `mesh.quality` lists failing elements |
 | 6 | Lossless deck round trip | Unsupported keywords dropped on import | Deck readers keep unknown keywords and write them back (M9) |
-| 7 | Safe, diffable model files | Binary model databases that corrupt or lock to a version | `.fieldcraft`: text, line-diffable definition and journal, checksummed binary mesh, versioned format tag, atomic saves with backup, autosave (M3, done) |
+| 7 | Safe, diffable model files | Binary model databases that corrupt or lock to a version | `.fc`: text, line-diffable definition and journal, checksummed binary mesh, versioned format tag, atomic saves with backup, autosave (M3, done) |
 | 8 | Geometry checked before meshing | Slivers and tiny faces fail late | Surface preparation reports defects with their location (M1) |
 | 9 | No size caps, any solver | Node limits in learning editions; one solver per tool | Free, open source, three deck formats |
 | 10 | Clear step history | Loads and BCs propagate between steps implicitly | An explicit step × load/BC table (M3) |
@@ -29,7 +29,7 @@ products are run, no documentation text is copied). Status: **done**, **started*
 | Geometry | Triangle mesh import as surfaces (3MF with face tags, STL, OBJ, PLY, glTF) | M1 | | done |
 | Geometry | Weld, closed/manifold/orientation and self-intersection checks, feature edges | M1 | yes | started |
 | Geometry | Partitions and datums as SolidCraft features (split body/face, construction planes) | M5 | yes | planned |
-| Geometry | Midsurface extraction for shells | M8 | | planned |
+| Geometry | Midsurface extraction for shells | M8 | | done (flat, drafted and cylindrical walls: `geometry.midsurface`) |
 | Mesh | Size field: global, per face and edge seeds, bias, curvature and proximity refinement | M2 | yes | planned |
 | Mesh | Free tet meshing (tet4, tet10 with mid-side nodes on the geometry) | M2 | | started |
 | Mesh | Quality metrics, certified validity, verify per set | M1–M2 | yes | done (metrics, gate) |
@@ -70,7 +70,7 @@ products are run, no documentation text is copied). Status: **done**, **started*
 | Results | Readers for public result formats (Nastran OP2, LS-DYNA d3plot, Abaqus `.fil`) | M9 | | planned |
 | Results | Mesh convergence studies | M9 | | planned |
 | App | Desktop viewport, model tree, commands, control channel | continuous | | done |
-| App | Undo/redo on the command journal, autosave, `.fieldcraft` file | M3 | | done |
+| App | Undo/redo on the command journal, autosave, `.fc` file | M3 | | done |
 | App | MCP server, browser build | continuous | | planned |
 
 ## Deck notes for the writers

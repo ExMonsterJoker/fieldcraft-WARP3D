@@ -8,10 +8,11 @@ use egui::{RichText, vec2};
 use serde_json::{Map, Value};
 
 use crate::browser::{self, Def};
+use crate::describe::sig3;
 use crate::results::{components, count, number, with_unit};
 use crate::theme::Tokens;
 use crate::{ModelApp, Tab};
-use fieldcraft_engine::results::Quantity;
+use fieldcraft_engine::results::{Quantity, with_unit as titled};
 use fieldcraft_model::DisplaySystem;
 use solidcraft_ui_kit as kit;
 use solidcraft_ui_kit::BackingTooltipExt as _;
@@ -27,8 +28,12 @@ pub struct Reply {
 }
 
 /// The solvers whose reply is a step's summary ([`solve_summary`]).
-const SOLVES: [&str; 8] =
-    ["solve.static", "solve.nonlinear", "solve.heat", "solve.frequency", "solve.buckle", "solve.explicit", "solve.implicit_dynamic", "results.read"];
+const SOLVES: [&str; 9] =
+    ["solve.static", GRID_SOLVE, "solve.nonlinear", "solve.heat", "solve.frequency", "solve.buckle", "solve.explicit", "solve.implicit_dynamic", "results.read"];
+
+/// The solve with no mesh. Its summary says where its peaks are, what it was solved on and, in
+/// its warnings, what the solver did other than what was asked.
+pub(crate) const GRID_SOLVE: &str = "solve.static.grid";
 
 /// Commands whose reply never offers "Run again": clearing meshes fails on the bodies it just cleared.
 pub const NO_RERUN: [&str; 1] = ["mesh.clear"];
@@ -50,101 +55,121 @@ fn unit(q: Quantity, units: Option<&DisplaySystem>) -> Option<String> {
     units.and_then(|d| fieldcraft_engine::results::unit_of(q, d))
 }
 
-/// One line saying what `command` answered: the reply's own `summary`, a sentence for the
-/// commands with a well-known reply, otherwise its top-level numbers and words. Never JSON.
-pub fn summary(command: &str, v: &Value) -> String {
-    summary_in(command, v, None)
+/// One line saying what `command` answered, in `units`: the sentence its reply makes
+/// ([`known`]), else where its details are. Never JSON, never its keys.
+pub fn summary_in(command: &str, v: &Value, units: &DisplaySystem) -> String {
+    known(command, v, units).unwrap_or_else(|| if is_rich(v) { "Details in the panel" } else { "Nothing to report" }.to_string())
 }
 
-/// [`summary`] with the numbers' units in `units`.
-pub fn summary_in(command: &str, v: &Value, units: Option<&DisplaySystem>) -> String {
+/// [`summary_in`] in the default units.
+pub fn summary(command: &str, v: &Value) -> String {
+    summary_in(command, v, &DisplaySystem::default())
+}
+
+/// The sentence `command`'s reply makes: a file or history sentence, a command's own
+/// ([`crate::message`]), the reply's `summary`, a solve's, a well-known query's, else the
+/// sentence its well-known keys make. `None` when it says nothing well known.
+pub fn known(command: &str, v: &Value, units: &DisplaySystem) -> Option<String> {
+    if let Some(line) = sentence(command, v).or_else(|| crate::message::own(command, v)) {
+        return Some(one_line(&line));
+    }
     if let Some(s) = v.get("summary").and_then(Value::as_str) {
-        return one_line(s);
+        return Some(one_line(s));
     }
     if SOLVES.contains(&command) {
-        return one_line(&solve_line(v, units));
+        return Some(one_line(&solve_line(v, Some(units))));
     }
     let count = |key: &str| v.get(key).map_or(0, |x| x.as_array().map(Vec::len).or_else(|| x.as_object().map(Map::len)).unwrap_or(0));
     let line = match command {
         "model.check" | "warp3d.check" => {
             let (e, w) = (v["errors"].as_u64().unwrap_or(0), v["warnings"].as_u64().unwrap_or(0));
-            if e + w == 0 { "ready to solve, no issues".to_string() } else { format!("{}, {}", plural(e, "error"), plural(w, "warning")) }
+            Some(if e + w == 0 { "ready to solve, no issues".to_string() } else { format!("{}, {}", plural(e, "error"), plural(w, "warning")) })
         }
-        "model.activity" => format!(
+        "model.activity" => Some(format!(
             "{}, {}, {}",
             plural(count("steps") as u64, "step"),
             plural(count("boundary_conditions") as u64, "boundary condition"),
             plural(count("loads") as u64, "load")
-        ),
+        )),
         "geometry.features" => {
             let bodies = v["bodies"].as_array().map(Vec::as_slice).unwrap_or_default();
             let n: usize = bodies.iter().map(|b| b["features"].as_array().map_or(0, Vec::len)).sum();
-            format!(
+            Some(format!(
                 "{} building {}",
                 plural(n as u64, "feature"),
                 if bodies.len() == 1 { "1 body".to_string() } else { format!("{} bodies", bodies.len()) }
-            )
+            ))
         }
-        "geometry.bodies" => match v.as_array().map(Vec::len) {
-            Some(0) => "no bodies (open a design first)".to_string(),
-            Some(n) => plural(n as u64, "body").replace("bodys", "bodies"),
-            None => scalars(v),
-        },
+        "geometry.bodies" => v.as_array().map(Vec::len).map(|n| match n {
+            0 => "no bodies (open a design first)".to_string(),
+            1 => "1 body".to_string(),
+            n => format!("{n} bodies"),
+        }),
         "model.info" => {
             let elements: u64 = v["elements"].as_object().into_iter().flatten().filter_map(|(_, n)| n.as_u64()).sum();
-            format!(
+            Some(format!(
                 "{}, {}, units {}",
                 plural(v["nodes"].as_u64().unwrap_or(0), "node"),
                 plural(elements, "element"),
                 v["display_units"].as_str().unwrap_or("—")
-            )
+            ))
         }
-        "deck.read" => deck_read_summary(v),
+        "deck.read" => Some(deck_read_summary(v)),
         "interaction.contact.find" => {
-            format!("{} among {}", plural(count("touching") as u64, "touching pair"), plural(v["parts"].as_u64().unwrap_or(0), "part"))
+            Some(format!("{} among {}", plural(count("touching") as u64, "touching pair"), plural(v["parts"].as_u64().unwrap_or(0), "part")))
         }
-        "results.reactions" => match serde_json::from_value::<Vec<f64>>(v["total"]["force"].clone()) {
-            Ok(f) => format!("total reaction force ({})", with_unit(components(&f, 0.0), unit(Quantity::Force, units).as_deref())),
-            Err(_) => scalars(v),
-        },
-        "results.ffs" => {
-            if let Some(path) = v.get("path").and_then(Value::as_str) {
-                let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
-                format!("wrote {} to {}", plural(rows, "row"), crate::files::file_name(path))
+        "results.reactions" => serde_json::from_value::<Vec<f64>>(v["total"]["force"].clone())
+            .ok()
+            .map(|f| format!("total reaction force ({})", with_unit(components(&f, 0.0), unit(Quantity::Force, Some(units)).as_deref()))),
+        "results.ffs" => Some(if let Some(path) = v.get("path").and_then(Value::as_str) {
+            let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
+            format!("wrote {} to {}", plural(rows, "row"), crate::files::file_name(path))
+        } else {
+            let step = v.get("step").and_then(Value::as_str).unwrap_or("step");
+            let stations = count("active_profiles") as u64;
+            if let Some(verdict) = v.get("fad").and_then(|f| f.get("active_verdict")).filter(|x| !x.is_null()) {
+                let ok = if verdict["acceptable"].as_bool() == Some(true) { "acceptable" } else { "unacceptable" };
+                let rf = verdict["reserve_factor"].as_f64().map_or_else(|| "—".to_string(), number);
+                format!("{step}: {}, FAD {ok} (RF {rf})", plural(stations, "station"))
             } else {
-                let step = v.get("step").and_then(Value::as_str).unwrap_or("step");
-                let stations = count("active_profiles") as u64;
-                if let Some(verdict) = v.get("fad").and_then(|f| f.get("active_verdict")).filter(|x| !x.is_null()) {
-                    let ok = if verdict["acceptable"].as_bool() == Some(true) { "acceptable" } else { "unacceptable" };
-                    let rf = verdict["reserve_factor"].as_f64().map_or_else(|| "—".to_string(), number);
-                    format!("{step}: {}, FAD {ok} (RF {rf})", plural(stations, "station"))
-                } else {
-                    let spread = v.get("max_ring_spread").and_then(Value::as_f64).map_or_else(|| "—".to_string(), |s| format!("{:.1}%", s * 100.0));
-                    format!("{step}: {}, max spread {spread}", plural(stations, "station"))
-                }
+                let spread = v.get("max_ring_spread").and_then(Value::as_f64).map_or_else(|| "—".to_string(), |s| format!("{:.1}%", s * 100.0));
+                format!("{step}: {}, max spread {spread}", plural(stations, "station"))
             }
-        }
-        "results.ffs.mat" => {
-            if let Some(path) = v.get("path").and_then(Value::as_str) {
-                let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
-                format!("wrote {} to {}", plural(rows, "row"), crate::files::file_name(path))
-            } else {
-                let step = v.get("step").and_then(Value::as_str).unwrap_or("step");
-                let pts = count("points") as u64;
-                let mat = v
-                    .get("mat")
-                    .and_then(Value::as_f64)
-                    .map_or_else(|| "none".to_string(), |t| with_unit(number(t), unit(Quantity::Temperature, units).as_deref()));
-                format!("{step}: MAT {mat} ({})", plural(pts, "point"))
-            }
-        }
-        _ => scalars(v),
+        }),
+        "results.ffs.mat" => Some(if let Some(path) = v.get("path").and_then(Value::as_str) {
+            let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(0);
+            format!("wrote {} to {}", plural(rows, "row"), crate::files::file_name(path))
+        } else {
+            let step = v.get("step").and_then(Value::as_str).unwrap_or("step");
+            let pts = count("points") as u64;
+            let mat = v
+                .get("mat")
+                .and_then(Value::as_f64)
+                .map_or_else(|| "none".to_string(), |t| with_unit(number(t), unit(Quantity::Temperature, Some(units)).as_deref()));
+            format!("{step}: MAT {mat} ({})", plural(pts, "point"))
+        }),
+        _ => None,
     };
-    if line.is_empty() { "done".into() } else { one_line(&line) }
+    line.or_else(|| crate::message::general(v, units)).map(|l| one_line(&l))
+}
+
+/// The line a command run from the window leaves, in `units`: what it shows now, else the
+/// sentence its reply makes, else the definition it added, changed or deleted, then its
+/// warnings; a reply that says none of these points to the `panel` its details open in, or says
+/// the command is done.
+pub fn line(command: &str, label: &str, params: &Value, v: &Value, units: &DisplaySystem, panel: bool) -> String {
+    let line = displayed(command, params, v, units)
+        .or_else(|| known(command, v, units))
+        .or_else(|| definition(command, params))
+        .unwrap_or_else(|| if panel { "Details in the panel".to_string() } else { format!("{label} done") });
+    match crate::message::warnings(v) {
+        Some(w) if !line.contains(&w) => one_line(&format!("{line} — {w}")),
+        _ => line,
+    }
 }
 
 /// The sentence a file or history command finishes with, in place of its reply's fields: "Saved
-/// box.fieldcraft (with results)", "Wrote box.k (LS-DYNA, mm-t-s-N-MPa)", "Undid Octree Hex
+/// box.fc (with results)", "Wrote box.k (LS-DYNA, mm-t-s-N-MPa)", "Undid Octree Hex
 /// Mesh". `None` for other commands.
 pub fn sentence(command: &str, v: &Value) -> Option<String> {
     let file = || v.get("path").and_then(Value::as_str).map(crate::files::file_name);
@@ -182,13 +207,13 @@ fn forces_sentence(v: &Value) -> Option<String> {
     Some(format!("Forces averaged from t = {}{rule} on {walls} wall{plural}", with_unit(number(from), unit)))
 }
 
-/// The status line after `command` changed the model or the display, written for the person
-/// rather than from the command's label: "Showing Load deformed ×2", "Mode 2: 1637 Hz", "Added
-/// load Push". Commands without a sentence of their own say "<label> done".
-pub fn done(command: &str, label: &str, params: &Value, v: &Value) -> String {
+/// What the results display shows after `command`, written for the person rather than from the
+/// command's label: "Showing Load deformed ×2", "Mode 2: 1637 Hz", "Solved Load". `None` for
+/// commands that change no display.
+fn displayed(command: &str, params: &Value, v: &Value, units: &DisplaySystem) -> Option<String> {
     let view = v.get("view").filter(|x| x.is_object());
     let step = view.and_then(|x| x["step"].as_str()).unwrap_or("the step");
-    let line = match command {
+    match command {
         "results.deformed" if view.is_some_and(|x| x["deformed"] == false) => Some(format!("Showing {step} undeformed")),
         "results.deformed" => {
             let scale = view.and_then(|x| x["scale"].as_f64()).map(|f| format!(" ×{}", crate::describe::quantity(f))).unwrap_or_default();
@@ -206,7 +231,9 @@ pub fn done(command: &str, label: &str, params: &Value, v: &Value) -> String {
                 .and_then(|m| m.iter().find(|m| m["mode"].as_u64() == Some(mode)))
                 .and_then(|m| m["frequency"].as_f64());
             Some(match hz {
-                Some(hz) => format!("Mode {mode}: {} Hz", crate::describe::quantity(hz)),
+                Some(hz) => {
+                    format!("Mode {mode}: {}", frequency_in(hz, Some(units)))
+                }
                 None => format!("Showing mode {mode} of {step}"),
             })
         }
@@ -271,26 +298,21 @@ pub fn done(command: &str, label: &str, params: &Value, v: &Value) -> String {
         "edit.undo" | "edit.redo" | "edit.journal.step" => sentence(command, v),
         c if c.starts_with("solve.") => Some(format!("Solved {step}", step = params["step"].as_str().unwrap_or("the step"))),
         _ => None,
-    };
-    if let Some(line) = line {
-        return line;
     }
-    // A definition added, changed or deleted, by its kind and name.
-    let name = params.get("name").and_then(Value::as_str);
-    let def = Def::ALL
+}
+
+/// A definition added, changed or deleted, by its kind and name: "Added load Push".
+fn definition(command: &str, params: &Value) -> Option<String> {
+    let name = params.get("name").and_then(Value::as_str)?;
+    let (kind, verb) = Def::ALL
         .into_iter()
-        .find_map(|kind| ["create", "edit", "delete"].into_iter().find(|verb| kind.command(verb) == command).map(|verb| (kind, verb)));
-    match (def, name) {
-        (Some((kind, verb)), Some(name)) => {
-            let did = match verb {
-                "create" => "Added",
-                "edit" => "Changed",
-                _ => "Deleted",
-            };
-            format!("{did} {} {name}", kind.label().to_lowercase())
-        }
-        _ => format!("{label} done"),
-    }
+        .find_map(|kind| ["create", "edit", "delete"].into_iter().find(|verb| kind.command(verb) == command).map(|verb| (kind, verb)))?;
+    let did = match verb {
+        "create" => "Added",
+        "edit" => "Changed",
+        _ => "Deleted",
+    };
+    Some(format!("{did} {} {name}", kind.label().to_lowercase()))
 }
 
 /// Whether the reply says more than its summary line, so it is worth the panel.
@@ -306,40 +328,10 @@ fn plural(n: u64, word: &str) -> String {
     if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
 }
 
-/// A scalar as short text.
-fn scalar(v: &Value) -> Option<String> {
-    match v {
-        Value::Bool(b) => Some(if *b { "yes" } else { "no" }.into()),
-        Value::Number(n) => Some(
-            n.as_u64().map(|u| u.to_string()).or_else(|| n.as_i64().map(|i| i.to_string())).unwrap_or_else(|| number(n.as_f64().unwrap_or(f64::NAN))),
-        ),
-        Value::String(s) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-/// The top-level scalars as `key value` pairs (lists as their length).
-fn scalars(v: &Value) -> String {
-    match v {
-        Value::Object(m) => {
-            let parts: Vec<String> = m
-                .iter()
-                .filter_map(|(k, x)| match x {
-                    Value::Array(a) => Some(format!("{} {}", k.replace('_', " "), a.len())),
-                    _ => scalar(x).map(|s| format!("{} {s}", k.replace('_', " "))),
-                })
-                .collect();
-            parts.join(", ")
-        }
-        Value::Array(a) => plural(a.len() as u64, "item"),
-        other => scalar(other).unwrap_or_default(),
-    }
-}
-
 /// `s` on one line of at most [`MAX_LINE`] characters.
 fn one_line(s: &str) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.chars().count() > MAX_LINE { format!("{}…", s.chars().take(MAX_LINE).collect::<String>()) } else { s }
+    crate::elide::words(&s, MAX_LINE).into_owned()
 }
 
 /// What a click in the panel asks for, done after drawing.
@@ -389,7 +381,7 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             acts.push(Act::Rerun);
         }
         ui.add_space(4.0);
-        kit::status_line(ui, &summary_in(&reply.command, &reply.value, Some(app.session.units())), kit::StatusTone::Dim);
+        kit::status_line(ui, &summary_in(&reply.command, &reply.value, app.session.units()), kit::StatusTone::Dim);
         ui.add_space(4.0);
         let units = Some(app.session.units());
         match reply.command.as_str() {
@@ -456,10 +448,16 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 value(ui, t, egui::Id::unique("fc_deck_read"), &filtered, 0);
             }
             "model.check" | "warp3d.check" => diagnostics(app, ui, &reply.value, &mut acts),
-            c if SOLVES.contains(&c) => solve_summary(ui, t, &reply.value, units),
+            c if SOLVES.contains(&c) => {
+                // Only a solve on a grid names faces.
+                let words = if c == GRID_SOLVE { app.face_words() } else { std::sync::Arc::default() };
+                let face = |body: &str, face: &str| words.get(&(body.to_string(), face.to_string())).cloned().unwrap_or_else(|| face.to_string());
+                solve_summary(ui, t, &reply.value, units, &face);
+            }
             "model.activity" => activity(ui, t, &reply.value),
             "geometry.bodies" => bodies(ui, t, &reply.value, app.session.units(), &mut acts),
             "mesh.quality" => quality(ui, t, &reply.value, app.session.units(), &mut acts),
+            "mesh.check.duplicates" => duplicates(ui, t, &reply.value),
             "model.fluid_region.check" => fluid_check(ui, t, &reply.value),
             "geometry.defeature.propose" => defeature_list(ui, t, &reply.value, app.session.units(), &mut acts),
             "geometry.features" => {
@@ -636,7 +634,7 @@ fn defeature_list(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: &DisplaySyste
                     _ => "",
                 };
                 row.cell(|ui| kit::text(ui, &format!("{}{method}", c["category"].as_str().unwrap_or_default()), kit::Text::Cell));
-                let size = format!("{} {}", crate::describe::quantity(sig(c["size"].as_f64().unwrap_or(0.0))), geometry_unit(units, Q::Length));
+                let size = format!("{} {}", crate::describe::quantity(sig3(c["size"].as_f64().unwrap_or(0.0))), geometry_unit(units, Q::Length));
                 row.cell(|ui| kit::text(ui, &size, kit::Text::Cell));
             });
         }
@@ -842,7 +840,7 @@ fn quality_rows(v: &Value, units: &DisplaySystem) -> Vec<(&'static str, String, 
     if undetermined > 0 {
         rows.push(("Undetermined", count(undetermined), false));
     }
-    let measure = |x: f64, q: Q| format!("{} {}", crate::describe::quantity(sig(x)), units.symbol(q));
+    let measure = |x: f64, q: Q| format!("{} {}", crate::describe::quantity(sig3(x)), units.symbol(q));
     if let Some(vol) = v.get("volume").and_then(Value::as_f64).filter(|x| *x > 0.0) {
         rows.push(("Volume", measure(vol, Q::Volume), false));
     }
@@ -1049,7 +1047,7 @@ fn bodies(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: &DisplaySystem, acts:
         let corner = |k: usize| -> Option<[f64; 3]> { serde_json::from_value(b["bbox"][k].clone()).ok() };
         let size = corner(0)
             .zip(corner(1))
-            .map(|(lo, hi)| format!("{} × {} × {} {length}", q(sig(hi[0] - lo[0])), q(sig(hi[1] - lo[1])), q(sig(hi[2] - lo[2]))));
+            .map(|(lo, hi)| format!("{} × {} × {} {length}", q(sig3(hi[0] - lo[0])), q(sig3(hi[1] - lo[1])), q(sig3(hi[2] - lo[2]))));
         let id = egui::Id::unique(("fc_reply_body", i));
         if kit::text_button(ui, name, true).backing_on_hover_text("Pick this body in the viewport").clicked() {
             acts.push(Act::Pick(pick(name, fieldcraft_model::Entity::Body)));
@@ -1058,10 +1056,10 @@ fn bodies(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: &DisplaySystem, acts:
             kit::row(ui, k, |ui| kit::text(ui, &text, kit::Text::Cell));
         };
         if let Some(v) = b["volume"].as_f64() {
-            row(ui, "Volume", format!("{} {volume}", q(sig(v))));
+            row(ui, "Volume", format!("{} {volume}", q(sig3(v))));
         }
         if let Some(a) = b["area"].as_f64() {
-            row(ui, "Area", format!("{} {area}", q(sig(a))));
+            row(ui, "Area", format!("{} {area}", q(sig3(a))));
         }
         row(ui, "Faces, edges", format!("{}, {}", faces.len(), edges.len()));
         if let Some(size) = size {
@@ -1109,21 +1107,12 @@ fn body_list(
                     acts.push(Act::Pick(fieldcraft_model::GeometryRef { body: body.to_string(), entity }));
                 }
                 if let Some(l) = length {
-                    ui.label(RichText::new(format!("{} {length_unit}", crate::describe::quantity(sig(l)))).color(t.text_dim));
+                    ui.label(RichText::new(format!("{} {length_unit}", crate::describe::quantity(sig3(l)))).color(t.text_dim));
                 }
             });
         }
         more_than(ui, t, items.len(), MAX_ENTITIES);
     });
-}
-
-/// `v` to 3 significant figures.
-fn sig(v: f64) -> f64 {
-    if v == 0.0 || !v.is_finite() {
-        return v;
-    }
-    let scale = 10f64.powi(2 - v.abs().log10().floor() as i32);
-    (v * scale).round() / scale
 }
 
 fn more_than(ui: &mut egui::Ui, t: &Tokens, n: usize, max: usize) {
@@ -1183,7 +1172,7 @@ fn solve_line(v: &Value, units: Option<&DisplaySystem>) -> String {
     }
     if let Some(m) = v["modes"].as_array().and_then(|m| m.first()) {
         if let Some(f) = m["frequency"].as_f64() {
-            parts.push(format!("mode 1 at {} Hz", number(f)));
+            parts.push(format!("mode 1 at {}", frequency_in(f, units)));
         } else if let Some(l) = m["load_factor"].as_f64() {
             parts.push(format!("first load factor {}", number(l)));
         }
@@ -1206,12 +1195,23 @@ enum Row {
 
 /// A solve's summary: the step's peaks and totals with their units first, round-off as 0, rows
 /// that do not apply left out (a steady step's end time), counts with thousands separators;
-/// lists (modes, contacts) as tables, and the solver's internals folded under Details.
-fn solve_summary(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: Option<&DisplaySystem>) {
+/// lists (modes, contacts) as tables, and the solver's internals folded under Details. A solve
+/// on a grid ([`GRID_SOLVE`]) says where its peaks are (`face` words a face of a body), what it
+/// was solved on, and lists its bodies, bonds and reactions ([`grid_tables`]).
+fn solve_summary(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: Option<&DisplaySystem>, face: &dyn Fn(&str, &str) -> String) {
     let Some(m) = v.as_object() else { return value(ui, t, egui::Id::unique("fc_reply_solve"), v, 0) };
     let steady = m.get("frames").and_then(Value::as_u64).is_some_and(|n| n <= 1);
-    let rows: [(&str, &str, Row); 18] = [
+    // A grid solve of several bodies lists what is each body's own under `parts`, and names a
+    // face with its body.
+    let several = m.contains_key("parts");
+    let place = |body: &str, name: &str| {
+        let word = face(body, name);
+        if several { format!("{word} of {body}") } else { word }
+    };
+    let rows: [(&str, &str, Row); 29] = [
         ("step", "Step", Row::Text),
+        ("body", "Body", Row::Text),
+        ("material", "Material", Row::Text),
         ("max_displacement", "Max |U|", Row::Peak(Quantity::Length)),
         ("max_von_mises", "Max Mises", Row::Peak(Quantity::Pressure)),
         ("max_temperature", "Max T", Row::Peak(Quantity::Temperature)),
@@ -1229,6 +1229,17 @@ fn solve_summary(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: Option<&Displa
         ("dofs", "Degrees of freedom", Row::Count),
         ("elements", "Elements", Row::Count),
         ("frames", "Frames", Row::Count),
+        // A solve on a grid: what it was solved on, and the body's volume as the cells hold it
+        // beside the volume its surface encloses.
+        ("cell_size", "Cell size", Row::Number(Quantity::Length)),
+        ("degree", "Degree", Row::Count),
+        ("refine", "Refinement levels", Row::Count),
+        ("adapt", "Adaptive rounds", Row::Count),
+        ("unknowns", "Unknowns", Row::Count),
+        ("solved_by", "Solved by", Row::Text),
+        ("volume", "Volume in the cells", Row::Number(Quantity::Volume)),
+        ("surface_volume", "Volume of the body", Row::Number(Quantity::Volume)),
+        ("strain_energy", "Strain energy", Row::Number(Quantity::Energy)),
     ];
     let mut shown: Vec<&str> = Vec::new();
     {
@@ -1254,10 +1265,20 @@ fn solve_summary(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: Option<&Displa
             if let Some(text) = text {
                 kit::row(ui, label, |ui| kit::text(ui, &text, kit::Text::Cell));
             }
+            if matches!(row, Row::Peak(_)) {
+                // A face's name can be long: a value row wraps.
+                for (label, text) in peak_place(x, *key == "max_von_mises", units, &place) {
+                    kit::value_row(ui, label, &text);
+                }
+            }
         }
     }
     // Heat removed is the supplied flow with the other sign: one row says it.
     shown.push("heat_removed");
+    // One body is named in its row, several in their table.
+    if m.contains_key("body") || several {
+        shown.push("bodies");
+    }
     if let Some(modes) = m.get("modes").and_then(Value::as_array).filter(|a| !a.is_empty()) {
         shown.push("modes");
         kit::section_count(ui, "fc_reply_solve_modes", "Modes", true, Some(modes.len()), |ui| {
@@ -1280,6 +1301,7 @@ fn solve_summary(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: Option<&Displa
     if let Some(domains) = m.get("fracture").and_then(Value::as_array).filter(|a| !a.is_empty()) {
         fracture_summary(ui, t, domains, m, units);
     }
+    grid_tables(ui, t, m, units, &place, &mut shown);
     if let Some(w) = m.get("warnings").and_then(Value::as_array) {
         shown.push("warnings");
         for (i, x) in w.iter().enumerate() {
@@ -1449,18 +1471,155 @@ fn fracture_domain_details(
         });
 }
 
+/// Where the peak `x` of a solve on a grid is, in rows under its own: the point, the face it is
+/// on (`place` words a face of a body) and, under a stress (`stress`), how much of its cell holds
+/// material: the stress of a cell that holds little is the least accurate. A mesh solve's peak is
+/// at a node, which its row names, and has none of these.
+fn peak_place(x: &Value, stress: bool, units: Option<&DisplaySystem>, place: &dyn Fn(&str, &str) -> String) -> Vec<(&'static str, String)> {
+    let Some(at) = x.get("at").and_then(|at| serde_json::from_value::<Vec<f64>>(at.clone()).ok()) else { return Vec::new() };
+    let mut rows = vec![("at", with_unit(components(&at, 0.0), unit(Quantity::Length, units).as_deref()))];
+    if let (Some(body), Some(name)) = (x["body"].as_str(), x["face"].as_str()) {
+        rows.push(("on", place(body, name)));
+    }
+    if stress && let Some(fraction) = x["fraction"].as_f64() {
+        rows.push(("cell filled", format!("{} %", number(100.0 * fraction))));
+    }
+    rows
+}
+
+/// A list of the reply as a counted section `title` that holds a table: a row of each of its
+/// first [`MAX_ROWS`] items, and how many more there are.
+fn list_table(ui: &mut egui::Ui, t: &Tokens, id: &str, title: &str, headings: &[&str], list: &[Value], row: impl Fn(&Value) -> Vec<String>) {
+    kit::section_count(ui, id, title, true, Some(list.len()), |ui| {
+        let rows: Vec<Vec<String>> = list.iter().take(MAX_ROWS).map(row).collect();
+        text_table(ui, id, headings, &rows);
+        more(ui, t, list.len());
+    });
+}
+
+/// The lists of a solve on a grid, each a table: the bodies with what each was solved on (of
+/// several: one body's are rows of the summary), the bonds that hold them to each other with the
+/// area each joins, and the force every supported face carries (`place` words a face of a body).
+/// What `parts` holds beyond its table (each body's cells, volumes and fallbacks) stays under
+/// Details.
+fn grid_tables(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    m: &Map<String, Value>,
+    units: Option<&DisplaySystem>,
+    place: &dyn Fn(&str, &str) -> String,
+    shown: &mut Vec<&str>,
+) {
+    let list = |key: &str| m.get(key).and_then(Value::as_array).filter(|a| !a.is_empty());
+    let text = |x: &Value| x.as_str().unwrap_or_default().to_string();
+    let real = |x: &Value| x.as_f64().map_or("—".into(), number);
+    let heading = |text: &str, q: Quantity| titled(text, unit(q, units).as_deref());
+    if let Some(parts) = list("parts") {
+        let size = heading("Cell size", Quantity::Length);
+        list_table(ui, t, "fc_reply_solve_bodies", "Bodies", &["Body", "Material", &size, "Unknowns"], parts, |x| {
+            vec![text(&x["body"]), text(&x["material"]), real(&x["cell_size"]), x["unknowns"].as_u64().map_or("—".into(), count)]
+        });
+    }
+    if let Some(bonds) = list("bonds") {
+        shown.push("bonds");
+        let area = heading("Area joined", Quantity::Area);
+        list_table(ui, t, "fc_reply_solve_bonds", "Bonds", &["Bond", &area], bonds, |x| vec![text(&x["name"]), real(&x["area"])]);
+    }
+    // Every reaction of a grid solve names the face that carries it.
+    if let Some(reactions) = list("reactions").filter(|a| a.iter().all(|x| x["face"].is_string())) {
+        shown.push("reactions");
+        // Round-off is read against the largest force of them all: a face that only slides
+        // carries what rounding leaves of the others.
+        let forces = |x: &Value| serde_json::from_value::<Vec<f64>>(x["force"].clone()).ok();
+        let largest = reactions.iter().filter_map(forces).flatten().map(f64::abs).filter(|c| c.is_finite()).fold(0.0, f64::max);
+        let force = heading("Force", Quantity::Force);
+        list_table(ui, t, "fc_reply_solve_reactions", "Reactions", &["Face", &force], reactions, |x| {
+            let on = place(x["body"].as_str().unwrap_or_default(), x["face"].as_str().unwrap_or_default());
+            vec![on, forces(x).map_or("—".into(), |f| components(&f, largest))]
+        });
+    }
+}
+
 /// Any reply: objects as labelled rows, lists of objects as tables, nested parts folded.
+/// Check Duplicates' counts, in this order, with their words; a count the reply adds after
+/// these follows by its key.
+const DUPLICATE_COUNTS: [(&str, &str); 4] =
+    [("coincident", "Coincident nodes"), ("duplicate_elements", "Duplicate elements"), ("cracks", "Crack faces"), ("free_edges", "Free edges")];
+
+/// Check Duplicates' report: every count, zero as 0, the free faces and the tolerance, then
+/// each list found, one finding a line (a coincident pair and how far apart, on one line).
+fn duplicates(ui: &mut egui::Ui, t: &Tokens, v: &Value) {
+    let unit = v.pointer("/units/length").and_then(Value::as_str);
+    let length = |x: f64| match unit {
+        Some(u) => format!("{} {u}", crate::describe::quantity(sig3(x))),
+        None => crate::describe::quantity(sig3(x)),
+    };
+    let counts = v.get("counts").and_then(Value::as_object);
+    let known = |k: &str| DUPLICATE_COUNTS.iter().find(|(key, _)| *key == k).map(|(_, label)| (*label).to_string());
+    let mut keys: Vec<String> = DUPLICATE_COUNTS.iter().map(|(k, _)| (*k).to_string()).collect();
+    keys.extend(counts.into_iter().flat_map(|c| c.keys()).filter(|k| known(k).is_none()).cloned());
+    for key in &keys {
+        let n = counts.and_then(|c| c.get(key)).and_then(Value::as_u64).unwrap_or(0);
+        let label = known(key).unwrap_or_else(|| key_label(key));
+        kit::row(ui, &label, |ui| kit::text(ui, &n.to_string(), kit::Text::Cell));
+    }
+    if let Some(n) = v.get("free_faces").and_then(Value::as_u64) {
+        kit::row(ui, "Free faces", |ui| kit::text(ui, &n.to_string(), kit::Text::Cell));
+    }
+    let tolerance = v.get("tolerance").and_then(Value::as_f64);
+    if let Some(tol) = tolerance {
+        kit::row(ui, "Tolerance", |ui| kit::text(ui, &length(tol), kit::Text::Cell));
+    }
+    let id = egui::Id::unique("fc_duplicates");
+    for key in &keys {
+        let Some(list) = v.get(key.as_str()).and_then(Value::as_array).filter(|l| !l.is_empty()) else { continue };
+        let total = counts.and_then(|c| c.get(key)).and_then(Value::as_u64).unwrap_or(list.len() as u64);
+        let title = format!("{} ({total})", known(key).unwrap_or_else(|| key_label(key)));
+        kit::section(ui, id.with(key), &title, true, |ui| {
+            for item in list.iter().take(MAX_ROWS) {
+                kit::text(ui, &finding(key, item, &length, tolerance.unwrap_or(0.0)), kit::Text::Cell);
+            }
+            more(ui, t, list.len());
+        });
+    }
+}
+
+/// One finding of Check Duplicates' list `key` on one line: "3001 and 38, 0 mm apart" (a
+/// coincident pair, the distance in `length`, 0 below the check's `tolerance`, where positions
+/// cannot be told apart), "12, 13" (labels), "element 7, face 2".
+fn finding(key: &str, item: &Value, length: &dyn Fn(f64) -> String, tolerance: f64) -> String {
+    match (key, item) {
+        ("coincident", Value::Array(p)) if p.len() == 3 => {
+            let at = |i: usize| p.get(i).and_then(scalar).unwrap_or_default();
+            let apart = p.get(2).and_then(Value::as_f64).unwrap_or(0.0);
+            format!("{} and {}, {} apart", at(0), at(1), length(if apart < tolerance { 0.0 } else { apart }))
+        }
+        (_, Value::Array(labels)) => labels.iter().filter_map(scalar).collect::<Vec<_>>().join(", "),
+        (_, Value::Object(o)) => {
+            o.iter().map(|(k, x)| format!("{} {}", k.replace('_', " "), scalar(x).unwrap_or_default())).collect::<Vec<_>>().join(", ")
+        }
+        (_, other) => scalar(other).unwrap_or_default(),
+    }
+}
+
+/// A reply key as a row label, in sentence case: `shell_free_edges` → "Shell free edges".
+fn key_label(key: &str) -> String {
+    let words = key.replace('_', " ");
+    let mut chars = words.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
 fn value(ui: &mut egui::Ui, t: &Tokens, id: egui::Id, v: &Value, depth: usize) {
     match v {
         Value::Object(m) => {
             for (k, x) in m.iter().filter(|(k, x)| k.as_str() != "summary" && inline(x).is_some()) {
                 let text = inline(x).unwrap_or_default();
-                kit::row(ui, &k.replace('_', " "), |ui| kit::text(ui, &text, kit::Text::Cell));
+                kit::row(ui, &key_label(k), |ui| kit::text(ui, &text, kit::Text::Cell));
             }
             for (k, x) in m.iter().filter(|(_, x)| inline(x).is_none()) {
                 let title = match x {
-                    Value::Array(a) => format!("{} ({})", k.replace('_', " "), a.len()),
-                    _ => k.replace('_', " "),
+                    Value::Array(a) => format!("{} ({})", key_label(k), a.len()),
+                    _ => key_label(k),
                 };
                 kit::section(ui, id.with(k), &title, depth == 0, |ui| {
                     value(ui, t, id.with(k), x, depth + 1);
@@ -1477,6 +1636,18 @@ fn value(ui: &mut egui::Ui, t: &Tokens, id: egui::Id, v: &Value, depth: usize) {
         other => {
             ui.add(egui::Label::new(inline(other).unwrap_or_else(|| crate::context::value_text(other))).wrap());
         }
+    }
+}
+
+/// A scalar as one cell's text: yes or no, a whole or rounded number, or the string.
+fn scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::Bool(b) => Some(if *b { "yes" } else { "no" }.into()),
+        Value::Number(n) => Some(
+            n.as_u64().map(|u| u.to_string()).or_else(|| n.as_i64().map(|i| i.to_string())).unwrap_or_else(|| number(n.as_f64().unwrap_or(f64::NAN))),
+        ),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
     }
 }
 
@@ -1537,6 +1708,18 @@ fn more(ui: &mut egui::Ui, t: &Tokens, n: usize) {
     }
 }
 
+/// A frequency given in the reply's display units, shown as the system shows frequencies
+/// ([`crate::results::frequency_text`], an `auto` unit included). A reply without a system gives
+/// SI, so hertz.
+fn frequency_in(value: f64, units: Option<&DisplaySystem>) -> String {
+    use fieldcraft_model::units::Quantity;
+    let Some(d) = units else { return format!("{} Hz", crate::describe::quantity(value)) };
+    match d.to_si(Quantity::Frequency, value) {
+        Ok(hz) => crate::results::frequency_text(hz, d),
+        Err(_) => format!("{} {}", crate::describe::quantity(value), d.symbol(Quantity::Frequency)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1581,15 +1764,20 @@ mod tests {
         assert_eq!(sentence("edit.undo", &json!({"undone": "mesh.hex.octree", "undo": 0, "redo": 1})).as_deref(), Some("Undid Octree Hex Mesh"));
         assert_eq!(sentence("edit.redo", &json!({"redone": "mesh.hex.octree", "undo": 1, "redo": 0})).as_deref(), Some("Redid Octree Hex Mesh"));
         assert_eq!(
-            done(
+            line(
                 "results.view.save",
                 "Save View",
                 &json!({}),
-                &json!({"step": "Flow", "vorticity_range": 3.0, "bound": 45.2, "units": {"strain_rate": "1/s"}})
+                &json!({"step": "Flow", "vorticity_range": 3.0, "bound": 45.2, "units": {"strain_rate": "1/s"}}),
+                &DisplaySystem::default(),
+                false
             ),
             "Saved ±3 U/D = ±45.2 1/s into Flow"
         );
-        assert_eq!(done("edit.undo", "Undo", &json!({}), &json!({"undone": "mesh.hex.octree"})), "Undid Octree Hex Mesh");
+        assert_eq!(
+            line("edit.undo", "Undo", &json!({}), &json!({"undone": "mesh.hex.octree"}), &DisplaySystem::default(), false),
+            "Undid Octree Hex Mesh"
+        );
         assert_eq!(sentence("model.info", &json!({})), None);
     }
 
@@ -1690,7 +1878,7 @@ mod tests {
         let units = DisplaySystem::default();
         let rows = quality_rows(&json!({"measured": 3125, "valid": 3125, "volume": 9552.3, "area": 0.0}), &units);
         let text: Vec<(&str, &str)> = rows.iter().map(|(k, v, _)| (*k, v.as_str())).collect();
-        assert_eq!(text, [("Elements", "3,125"), ("Valid", "3,125"), ("Invalid", "0"), ("Volume", "9\u{2009}550 mm³")]);
+        assert_eq!(text, [("Elements", "3,125"), ("Valid", "3,125"), ("Invalid", "0"), ("Volume", "9,550 mm³")]);
     }
 
     /// A3-5: a reply's key/value rows share one value column, sized to its longest key.
@@ -1708,10 +1896,33 @@ mod tests {
             out.textures_delta.clear();
         }
         let left = |row: &str| solidcraft_ui_registry::rect_of(&format!("dialog:control:{row}")).map(|r| r.left());
-        let first = left("nodes").expect("the nodes row");
-        for row in ["elements", "boundary conditions", "steps"] {
+        let first = left("Nodes").expect("the nodes row");
+        for row in ["Elements", "Boundary conditions", "Steps"] {
             assert_eq!(left(row), Some(first), "{row}'s value starts elsewhere");
         }
+    }
+
+    /// Check Duplicates shows every count, zero as 0, and a coincident pair on one line.
+    #[test]
+    fn duplicates_show_every_count_and_a_pair_a_line() {
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        let value = json!({"tolerance": 5.385e-5, "coincident": [[3001, 38, 0.0]], "duplicate_elements": [], "free_faces": 1432, "cracks": [],
+            "free_edges": [], "counts": {"coincident": 20, "duplicate_elements": 0, "cracks": 0, "free_edges": 0}, "units": {"length": "mm"}});
+        app.reply =
+            Some(Reply { command: "mesh.check.duplicates".into(), label: "Check Duplicates".into(), params: json!({}), value, can_rerun: true });
+        let t = Tokens::get(false);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui, &t));
+        out.textures_delta.clear();
+        for row in ["Coincident nodes", "Duplicate elements", "Crack faces", "Free edges", "Free faces", "Tolerance"] {
+            assert!(solidcraft_ui_registry::rect_of(&format!("dialog:control:{row}")).is_some(), "{row}");
+        }
+        let mm = |x: f64| format!("{} mm", crate::describe::quantity(sig3(x)));
+        assert_eq!(finding("coincident", &json!([3001, 38, 0.0]), &mm, 5.39e-5), "3001 and 38, 0 mm apart");
+        assert_eq!(finding("coincident", &json!([3100, 1950, 1.78e-15]), &mm, 5.39e-5), "3100 and 1950, 0 mm apart");
+        assert_eq!(finding("free_edges", &json!([4, 9]), &mm, 5.39e-5), "4, 9");
+        assert_eq!(finding("cracks", &json!({"element": 7, "face": 2}), &mm, 5.39e-5), "element 7, face 2");
+        assert_eq!(key_label("shell_free_edges"), "Shell free edges");
     }
 
     /// A3-18: "Run again" is the kit's ordinary button, as tall and as rounded as the others,
@@ -1739,15 +1950,134 @@ mod tests {
         assert_eq!(summary("model.activity", &activity), "1 step, 1 boundary condition, 0 loads");
         assert_eq!(summary("geometry.bodies", &json!([])), "no bodies (open a design first)");
         assert_eq!(summary("geometry.bodies", &json!([{}, {}])), "2 bodies");
-        assert_eq!(summary("mesh.info", &json!({"dofs": 945, "modes": [1, 2], "x": {"y": 1}})), "dofs 945, modes 2");
+        assert_eq!(summary("mesh.info", &json!({"dofs": 945, "modes": [1, 2], "x": {"y": 1}})), "Details in the panel");
         let solved = json!({"dofs": 115665, "max_displacement": {"node": 17, "value": 0.0506333}, "max_von_mises": {"node": 3, "value": 1368.07}});
         assert_eq!(
-            summary_in("solve.static", &solved, Some(&DisplaySystem::new(fieldcraft_model::units::Preset::MmTonneS))),
+            summary_in("solve.static", &solved, &DisplaySystem::new(fieldcraft_model::units::Preset::MmTonneS)),
             "max |U| 0.05063 mm, max Mises 1,368 MPa, 115,665 DOFs"
         );
         assert_eq!(summary("any", &json!({"summary": "a\nb"})), "a b");
-        assert_eq!(summary("any", &json!({})), "done");
-        assert!(summary("any", &json!({"s": "x".repeat(500)})).chars().count() <= MAX_LINE + 1);
+        assert_eq!(summary("any", &json!({})), "Nothing to report");
+        assert!(summary("any", &json!({"summary": "x".repeat(500)})).chars().count() <= MAX_LINE + 1);
+    }
+
+    /// A grid solve's peak says where it is: the point, the face it is on, and under a stress how full its cell is.
+    #[test]
+    fn a_grid_solves_peak_says_where_it_is() {
+        let mm = DisplaySystem::new(fieldcraft_model::units::Preset::MmTonneS);
+        let peak = json!({"value": 213.4, "at": [12.5, 1e-14, 40.0], "body": "Bracket", "face": "F3:side", "fraction": 0.3725});
+        let place = |body: &str, face: &str| format!("{face} of {body}");
+        // Round-off in a coordinate is 0; a stress says how much of its cell holds material.
+        let rows = |stress| peak_place(&peak, stress, Some(&mm), &place);
+        let (at, on) = (("at", "12.50, 0, 40.00 mm".to_string()), ("on", "F3:side of Bracket".to_string()));
+        assert_eq!(rows(true), [at.clone(), on.clone(), ("cell filled", "37.25 %".into())]);
+        assert_eq!(rows(false), [at, on]);
+        // A mesh solve's peak is at a node: its row names it, and no row follows.
+        assert!(peak_place(&json!({"node": 17, "value": 0.05}), true, Some(&mm), &place).is_empty());
+    }
+
+    /// The reply shown in a panel high enough for all of it: every text it draws.
+    fn shown_texts(app: &mut ModelApp) -> Vec<String> {
+        let t = Tokens::get(false);
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.allocate_ui(vec2(320.0, 2000.0), |ui| show(app, ui, &t));
+            });
+            out.textures_delta.clear();
+            texts = crate::components::test_support::texts(&out.shapes.into_iter().map(|c| c.shape).collect::<Vec<_>>());
+        }
+        texts
+    }
+
+    /// A grid solve run from its form opens its summary beside the result, read from its reply.
+    #[test]
+    fn a_grid_solve_from_its_form_shows_its_summary() {
+        let mut app = ModelApp::new(crate::results::tests::hanging_block());
+        app.open_form(GRID_SOLVE, json!({"cell_size": 5, "degree": 2, "max_dofs": 4000}));
+        app.submit_dialog();
+        assert_eq!(app.reply.as_ref().map(|r| r.command.as_str()), Some(GRID_SOLVE), "the summary is open");
+        let ctx = egui::Context::default();
+        // In the window the result is on show, and the summary's card is above the results card. The cards
+        // take the heights of what they drew over a few frames; the summary's card gets what the results
+        // card leaves of the column, which in a window this high is room for its first rows.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0));
+        for _ in 0..8 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.ui(ui));
+            out.textures_delta.clear();
+        }
+        assert_eq!(app.ui.workspace, fieldcraft_engine::catalogue::Workspace::Results);
+        let card = app.layout.get("context:reply").copied().expect("the summary's card is open");
+        let row = solidcraft_ui_registry::rect_of("dialog:control:Material").expect("the summary is drawn in the window");
+        assert!(card.contains_rect(row), "{row:?} in {card:?}");
+        // Every row reads a key the command's reply has.
+        shown_texts(&mut app);
+        let rows = ["Step", "Body", "Material", "Max |U|", "Max Mises", "at", "on", "cell filled", "Applied force", "Reaction force"];
+        let grid = ["Cell size", "Degree", "Refinement levels", "Adaptive rounds", "Unknowns", "Solved by"];
+        let held = ["Volume in the cells", "Volume of the body", "Strain energy"];
+        for row in rows.iter().chain(&grid).chain(&held) {
+            assert!(solidcraft_ui_registry::rect_of(&format!("dialog:control:{row}")).is_some(), "{row}");
+        }
+        let drawn: Vec<String> = solidcraft_ui_registry::rects("").into_iter().map(|(name, _)| name).collect();
+        assert!(drawn.iter().any(|name| name.contains("fc_reply_solve_reactions")), "{drawn:?}");
+    }
+
+    /// A grid solve of several bodies lists them, their bonds and the reactions by body.
+    #[test]
+    fn a_grid_solve_of_several_bodies_lists_them_and_their_bonds() {
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        let value = json!({
+            "step": "Load",
+            "bodies": ["Base", "Cap"],
+            "unknowns": 66495,
+            "parts": [
+                {"body": "Base", "material": "Steel", "cell_size": 11.4, "unknowns": 7068},
+                {"body": "Cap", "material": "Bronze", "cell_size": 2.3, "unknowns": 59427},
+            ],
+            "bonds": [{"name": "Base-Cap", "area": 187.4}],
+            "reactions": [{"body": "Base", "face": "F1:bottom", "force": [-200.0, 0.0, 500.0]}],
+            "warnings": [],
+        });
+        app.reply =
+            Some(Reply { command: GRID_SOLVE.into(), label: "Solve Static Step on a Grid".into(), params: json!({}), value, can_rerun: false });
+        let texts = shown_texts(&mut app);
+        let drawn: Vec<String> = solidcraft_ui_registry::rects("").into_iter().map(|(name, _)| name).collect();
+        for table in ["fc_reply_solve_bodies", "fc_reply_solve_bonds", "fc_reply_solve_reactions"] {
+            assert!(drawn.iter().any(|name| name.contains(table)), "{table} is not drawn: {drawn:?}");
+        }
+        // Of several bodies a face is named with its body: no design is open, so by its own name.
+        assert!(texts.iter().any(|text| text == "F1:bottom of Base"), "{texts:?}");
+        // The names are in the Bodies table, and no row repeats them.
+        assert!(solidcraft_ui_registry::rect_of("dialog:control:Body").is_none(), "{drawn:?}");
+    }
+
+    /// A change of the default units closes a kept summary, whose numbers are in the units before, and reads a live reply again.
+    #[test]
+    fn a_kept_reply_follows_a_change_of_the_default_units() {
+        use fieldcraft_model::units::{DisplaySystem, Preset};
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        let kept = |command: &str| Reply {
+            command: command.into(),
+            label: String::new(),
+            params: json!({}),
+            value: json!({"kept": true}),
+            can_rerun: false,
+        };
+        let other =
+            |app: &ModelApp| Preset::ALL.into_iter().map(DisplaySystem::new).find(|units| units != app.session.units()).expect("another preset");
+        app.reply = Some(kept(GRID_SOLVE));
+        // The units it is shown in already: nothing changes, and it stays.
+        app.set_default_units(app.session.units().clone());
+        assert_eq!(app.reply, Some(kept(GRID_SOLVE)));
+        app.set_default_units(other(&app));
+        assert_eq!(app.reply, None, "a summary kept with the labels of other units");
+        // A reply that reads the model is read again, so its numbers are in the new units.
+        assert!(LIVE.contains(&"model.check"));
+        app.reply = Some(kept("model.check"));
+        app.set_default_units(other(&app));
+        let read = app.reply.as_ref().map(|r| (r.command.as_str(), r.value.get("kept").is_some()));
+        assert_eq!(read, Some(("model.check", false)), "the check was not read again");
     }
 
     #[test]
@@ -1805,9 +2135,8 @@ mod tests {
     #[test]
     fn solve_summary_and_results_panel_render_fracture_without_truncation() {
         assert!(SOLVES.contains(&"results.read"));
-        assert_eq!(done("results.read", "Read External Results", &json!({}), &json!({"step": "Pull"})), "Read WARP3D results for Pull");
-
         let mm = DisplaySystem::new(fieldcraft_model::units::Preset::MmTonneS);
+        assert_eq!(line("results.read", "Read External Results", &json!({}), &json!({"step": "Pull"}), &mm, false), "Read WARP3D results for Pull");
         let dir = std::env::temp_dir().join(format!("fieldcraft-ui-fracture-reply-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1888,7 +2217,7 @@ mod tests {
         app.run("results.read", json!({"format": "warp3d", "path": dir.to_string_lossy(), "step": "Pull"})).unwrap();
         let r = app.reply.clone().expect("results.read preserves app.reply");
         assert_eq!(r.command, "results.read");
-        assert!(summary_in("results.read", &r.value, Some(&mm)).contains("max |U|"));
+        assert!(summary_in("results.read", &r.value, &mm).contains("max |U|"));
 
         // 2. Render reply::show (interaction_integral: true case with K_I and T_11).
         let ctx = egui::Context::default();
@@ -1977,9 +2306,10 @@ mod tests {
         out_expanded.textures_delta.clear();
         let mut exp_texts = Vec::new();
         collect_texts(&out_expanded.shapes, &mut exp_texts);
-        assert!(exp_texts.iter().any(|s| s == "format") && !exp_texts.iter().any(|s| s == "fracture"), "{exp_texts:?}");
+        assert!(exp_texts.iter().any(|s| s == "Format") && !exp_texts.iter().any(|s| s.eq_ignore_ascii_case("fracture")), "{exp_texts:?}");
 
         // 3. Render results_panel::controls with the stored SI fracture results.
+        app.ui.workspace = crate::Workspace::Results;
         let plot = app.plot().expect("static plot available");
         let mut rp_out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
             crate::results_panel::controls(&mut app, &plot, ui, &t);
@@ -2013,7 +2343,7 @@ mod tests {
             }]
         });
         let mut kj_out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
-            solve_summary(ui, &t, &kj_only, Some(&mm));
+            solve_summary(ui, &t, &kj_only, Some(&mm), &|_, f| f.to_string());
         });
         kj_out.textures_delta.clear();
         let mut kj_texts = Vec::new();
@@ -2041,7 +2371,7 @@ mod tests {
             }]
         });
         let mut no_k_out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
-            solve_summary(ui, &t, &no_k, Some(&mm));
+            solve_summary(ui, &t, &no_k, Some(&mm), &|_, f| f.to_string());
         });
         no_k_out.textures_delta.clear();
         let mut no_k_texts = Vec::new();
@@ -2079,6 +2409,7 @@ mod tests {
             label: "Read Solver Deck".into(),
             params: json!({"format": "warp3d", "path": "bracket.inp"}),
             value: deck_val,
+            can_rerun: false,
         });
         let ctx = egui::Context::default();
         let t = Tokens::get(false);
@@ -2091,7 +2422,7 @@ mod tests {
         collect_texts(&out.shapes, &mut texts);
         assert!(texts.iter().any(|s| s == "!") && texts.iter().any(|s| s.contains("in-lbf-s-psi")), "expected amber warning row in {texts:?}");
         assert!(!texts.iter().any(|s| s == "warnings"), "warnings should not duplicate in table: {texts:?}");
-        assert!(texts.iter().any(|s| s == "units source"), "{texts:?}");
+        assert!(texts.iter().any(|s| s == "Units source"), "{texts:?}");
         assert!(!texts.iter().any(|s| s.contains("Create Step")), "loadless WARP3D deck must not add Create Step banner: {texts:?}");
 
         // Explicit loads == 0 must also stay banner-free, and Abaqus decks with loads must stay unchanged.
@@ -2110,6 +2441,7 @@ mod tests {
                     "unknown": [],
                     "unknown_count": 0
                 }),
+                can_rerun: false,
             });
             let mut other_out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
                 show(&mut app, ui, &t);
@@ -2128,6 +2460,7 @@ mod tests {
             command: "deck.read".into(),
             label: "Read Solver Deck".into(),
             params: json!({"format": "warp3d", "path": "bracket.inp"}),
+            can_rerun: false,
             value: json!({
                 "format": "warp3d",
                 "path": "bracket.inp",
@@ -2207,6 +2540,7 @@ mod tests {
             label: "Read Solver Deck".into(),
             params: json!({"format": "warp3d"}),
             value: json!({"format": "warp3d", "nodes": 1, "elements": {}, "boundary_conditions": 1, "loads": 0, "warnings": [], "unknown": [], "unknown_count": 0}),
+            can_rerun: false,
         });
         let mut therm_out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| show(&mut app, ui, &t));
         therm_out.textures_delta.clear();
@@ -2264,6 +2598,7 @@ mod tests {
                 "diagnostics": [{"severity": "error", "code": "warp3d.test", "subject": "model", "message": "Sample error"}],
                 "truncated": 7
             }),
+            can_rerun: false,
         });
         let mut chk_out = ctx.run_ui(egui::RawInput { time: Some(3.0), screen_rect: screen, ..Default::default() }, |ui| show(&mut app, ui, &t));
         chk_out.textures_delta.clear();
@@ -2277,6 +2612,7 @@ mod tests {
             label: "Check WARP3D Model".into(),
             params: json!({}),
             value: json!({"ready": true, "errors": 0, "warnings": 0, "diagnostics": [], "truncated": 0}),
+            can_rerun: false,
         });
         let mut ready_out = ctx.run_ui(egui::RawInput { time: Some(4.0), screen_rect: screen, ..Default::default() }, |ui| show(&mut app, ui, &t));
         ready_out.textures_delta.clear();
@@ -2346,7 +2682,7 @@ mod tests {
         );
         assert_eq!(
             summary("deck.read", &pc_mut),
-            "4 nodes, 1 element, units m-kg-s-N-Pa, 0 pre-freeze unread keywords, 2 post-compute solves skipped, 1 post-compute mutat…"
+            "4 nodes, 1 element, units m-kg-s-N-Pa, 0 pre-freeze unread keywords, 2 post-compute solves skipped, 1 post-compute…"
         );
 
         let ctx = egui::Context::default();
@@ -2357,7 +2693,7 @@ mod tests {
         // even when steps() is non-empty.
         let mut app = ModelApp::new(fieldcraft_engine::Session::default());
         app.session.model.add_step(fieldcraft_model::Step::new("S1", fieldcraft_model::Procedure::Static {}), None).unwrap();
-        app.reply = Some(Reply { command: "deck.read".into(), label: "Read Deck".into(), params: json!({}), value: pc_mut });
+        app.reply = Some(Reply { command: "deck.read".into(), label: "Read Deck".into(), params: json!({}), value: pc_mut, can_rerun: false });
         let mut out_mut = ctx.run_ui(egui::RawInput { time: Some(1.0), screen_rect: screen, ..Default::default() }, |ui| show(&mut app, ui, &t));
         out_mut.textures_delta.clear();
         let mut texts_mut = Vec::new();
@@ -2371,6 +2707,7 @@ mod tests {
             command: "deck.read".into(),
             label: "Read Deck".into(),
             params: json!({}),
+            can_rerun: false,
             value: json!({
                 "format": "warp3d",
                 "path": "test87.inp",

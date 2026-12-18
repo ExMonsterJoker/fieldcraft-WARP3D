@@ -232,7 +232,7 @@ fn tier0_uniform_plate_surface_preflight_and_deck() {
             Elastic::Isotropic { young: E_API579A, poisson: NU_API579A },
             Plastic::Bilinear { yield_stress: 1.0, hardening_modulus: 1.0, hardening: fieldcraft_model::Hardening::Isotropic },
             BoundaryCondition::Symmetry { target: Target::Set("sym_midplane".into()), plane: fieldcraft_model::Symmetry::X },
-            Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
         );
     }
 }

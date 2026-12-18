@@ -3446,7 +3446,9 @@ mod tests {
         // and FAD Curve… toggles fad independently.
         let mut rp_out = ctx.run_ui(
             egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 800.0))), ..Default::default() },
-            |ui| crate::results_panel::body(&mut app, ui, &t),
+            |ui| {
+                crate::results_panel::body(&mut app, ui, &t);
+            },
         );
         rp_out.textures_delta.clear();
         let mut rp_texts = Vec::new();
@@ -3464,7 +3466,9 @@ mod tests {
                 ],
                 ..Default::default()
             },
-            |ui| crate::results_panel::body(&mut app, ui, &t),
+            |ui| {
+                crate::results_panel::body(&mut app, ui, &t);
+            },
         );
         rp_click.textures_delta.clear();
         assert!(app.ui.show_ffs);
@@ -3482,7 +3486,9 @@ mod tests {
                 ],
                 ..Default::default()
             },
-            |ui| crate::results_panel::body(&mut app, ui, &t),
+            |ui| {
+                crate::results_panel::body(&mut app, ui, &t);
+            },
         );
         fad_click.textures_delta.clear();
         assert!(app.ui.show_fad);
@@ -3587,9 +3593,9 @@ mod tests {
         let status = app.status.as_ref().unwrap().text.clone();
         assert!(!status.contains('\n') && status.chars().count() <= 200 && !status.contains("{\""));
 
-        let s_line = crate::reply::summary_in("results.ffs", &ffs_val, Some(app.session.units()));
+        let s_line = crate::reply::summary_in("results.ffs", &ffs_val, app.session.units());
         assert!(!s_line.contains('\n') && s_line.chars().count() <= 200);
-        let d_line = crate::reply::done("results.ffs", "Fitness-for-Service (FAD)", &json!({}), &ffs_val);
+        let d_line = crate::reply::line("results.ffs", "Fitness-for-Service (FAD)", &json!({}), &ffs_val, app.session.units(), true);
         assert!(!d_line.contains('\n') && d_line.chars().count() <= 200);
 
         // Switching to a non-fracture step preserves FfsState inputs while showing the empty state.

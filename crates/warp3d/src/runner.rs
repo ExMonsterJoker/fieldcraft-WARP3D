@@ -825,7 +825,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model
@@ -1166,7 +1166,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model

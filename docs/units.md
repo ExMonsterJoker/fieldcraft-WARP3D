@@ -27,6 +27,12 @@ Every other quantity's unit follows from the preset (`Quantity` lists them; ener
 mm-t-s, J for SI, …). Angles are radians in every preset; an override such as
 `{"preset": "mm-t-s-N-MPa", "overrides": {"angle": "deg", "energy": "J"}}` changes one quantity.
 
+Frequency also takes `auto` (`"overrides": {"frequency": "auto"}`): each value is shown with the
+largest of Hz, kHz, MHz, GHz and THz that keeps it at one or more (a 1637 Hz mode reads 1.637 kHz, a
+waveguide's 10 GHz reads 10 GHz), in the results panel, the status line and reply text alike. Values
+shown together share one unit, the one the largest takes (a plot's axis, a table's column). A bare
+frequency is typed in Hz, and a command's reply gives frequencies in Hz, so scripts read one unit.
+
 Electrical conductivity (`electrical_conductivity`, L⁻³ M⁻¹ T³ I², the one quantity with an electric
 current; a conductor's `conductivity`, copper ≈ 5.8e7 S/m) is in S/m in all five presets: none has a
 current base unit, nothing electrical enters a deck, and a bare number has always meant S/m, so
@@ -85,7 +91,7 @@ confirmation.
 - **Solver decks**: written in one consistent system (`deck.write {units}`, default the display
   preset), stated in the header; Nastran gets `PARAM,WTMASS,1.0`, LS-DYNA `*CONTROL_UNITS`.
   Written in a model's old system, a deck is byte-identical to before apart from the unit lines.
-- **Files**: `.fieldcraft` format 3 stores SI (see below).
+- **Files**: model files of format 3 and later store SI (see below).
 - **SolidCraft's own text** (a feature's rebuild error, the kernel's boolean diagnostics, a
   feature's stored `definition`) is passed on as SolidCraft wrote it, in the design's units, and
   marked as SolidCraft's (`SolidCraft: …`).

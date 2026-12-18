@@ -94,14 +94,20 @@ pub struct Prepared {
     pub flow_error: Option<Arc<str>>,
 }
 
-/// A mode's value as the results show it: its frequency, or a buckling mode's load factor.
-pub fn mode_value(buckling: bool, eigenvalue: f64, frequency: f64, units: &fieldcraft_model::DisplaySystem) -> String {
-    use fieldcraft_engine::results::{Quantity, shown, unit_of};
-    if buckling {
-        format!("λ = {}", number(eigenvalue))
-    } else {
-        with_unit(number(shown(Quantity::Frequency, frequency, units)), unit_of(Quantity::Frequency, units).as_deref())
+/// An SI frequency as `units` shows it: in the system's frequency unit, or with an `auto` one the
+/// prefix that suits the value (1.637 kHz rather than 1637 Hz).
+pub fn frequency_text(hz: f64, units: &fieldcraft_model::DisplaySystem) -> String {
+    use fieldcraft_engine::results::Quantity;
+    match units.shown(Quantity::Frequency, hz) {
+        Ok((v, unit)) => with_unit(number(v), Some(unit.symbol())),
+        Err(_) => with_unit(number(f64::NAN), Some(units.symbol(Quantity::Frequency))),
     }
+}
+
+/// A mode's value as the results show it: its frequency ([`frequency_text`]), or a buckling
+/// mode's load factor.
+pub fn mode_value(buckling: bool, eigenvalue: f64, frequency: f64, units: &fieldcraft_model::DisplaySystem) -> String {
+    if buckling { format!("λ = {}", number(eigenvalue)) } else { frequency_text(frequency, units) }
 }
 
 impl Plot {
@@ -127,14 +133,13 @@ impl Plot {
         }
     }
 
-    /// A harmonic step's frequency shown (in the display units), its frame and the number of
+    /// A harmonic step's frequency shown ([`frequency_text`]), its frame and the number of
     /// frequencies.
-    pub fn frequency(&self) -> Option<(usize, f64, usize)> {
+    pub fn frequency(&self) -> Option<(usize, String, usize)> {
         let Kind::Harmonic(h) = self.result.kind() else { return None };
         let n = h.frames.len();
         let k = self.pick.frame.unwrap_or(n.checked_sub(1)?);
-        let f = h.frames.get(k)?.frequency;
-        Some((k, fieldcraft_engine::results::shown(fieldcraft_engine::results::Quantity::Frequency, f, &self.units), n))
+        Some((k, frequency_text(h.frames.get(k)?.frequency, &self.units), n))
     }
 
     /// An explicit or transient heat step's frame shown, its time in the display units (a nonlinear static step's:
@@ -206,9 +211,10 @@ pub fn shown(session: &Session) -> Option<(&ResultsView, &Arc<StepResult>, bool)
     Some((view, result, current))
 }
 
-/// Whether the Results panel has content: a native plot, a visible imported result or a running fluid solve's monitor.
+/// Whether the Results panel has content: in the Results workspace ([`crate::ModelApp::results_drawn`]), a native plot,
+/// a visible imported result or a running fluid solve's monitor.
 pub fn panel_active(app: &crate::ModelApp) -> bool {
-    shown(&app.session).is_some() || fieldcraft_engine::external_view::visible(&app.session).is_some() || crate::monitor::active(app)
+    app.results_drawn() && (shown(&app.session).is_some() || app.external_drawn().is_some() || crate::monitor::active(app))
 }
 
 /// The animation frame shown at time `now` (seconds), when something in the plot animates.
@@ -334,7 +340,7 @@ fn all_frames_range(session: &Session, result: &Arc<StepResult>, field: Field, p
 /// The part of the session's results plot that depends on what is drawn (`pick`), not on the
 /// animation's deformation multiplier: the deformation scale and the contour values.
 pub fn prepare(session: &Session, base: &DisplayMesh, pick: Pick, bodies: &[&str]) -> Option<Prepared> {
-    let (view, result, _) = shown(session).filter(|(_, r, _)| r.drawn_in(session))?;
+    let (view, result, current) = shown(session).filter(|(_, r, _)| r.drawn_in(session))?;
     // A grid solve's result is on the surface it was sampled on, not on the model's mesh.
     let own = result.own_display(base, bodies, |b| session.shows(fieldcraft_engine::ItemKind::Body, b));
     let base = own.as_ref().unwrap_or(base);
@@ -356,6 +362,10 @@ pub fn prepare(session: &Session, base: &DisplayMesh, pick: Pick, bodies: &[&str
     let units = session.units();
     let mut unavailable = false;
     let contour = view.contour.and_then(|field| {
+        if field == Field::SafetyFactor && !current {
+            unavailable = true;
+            return None;
+        }
         let mut values = match field_values(&session.model, result, field, pick) {
             Ok(values) => values,
             Err(_) => {
@@ -373,11 +383,15 @@ pub fn prepare(session: &Session, base: &DisplayMesh, pick: Pick, bodies: &[&str
                 *v = f64::NAN;
             }
         }
-        let (min, max) = range(result.nodes(), &values)?;
+        let (min, max) = if field == Field::SafetyFactor {
+            fieldcraft_engine::results::safety_factor_plot_range(result.nodes(), &values)?
+        } else {
+            range(result.nodes(), &values)?
+        };
         let shown = |v: Option<f64>| v.map(|v| field.shown(result, v, units));
         // Keep one colour scale throughout a proportional animation. Rescaling each frame
         // to its current extremes would make a growing stress field look constant again.
-        let (lo, hi) = if view.animate && !field.is_thermal() && amplitude(result, Some(0)).is_some() {
+        let (lo, hi) = if view.animate && !field.is_thermal() && field != Field::SafetyFactor && amplitude(result, Some(0)).is_some() {
             if result.kind().modal().is_some() && !matches!(field, Field::Displacement | Field::VonMises) {
                 let peak = min.1.abs().max(max.1.abs());
                 (-peak, peak)
@@ -403,7 +417,14 @@ pub fn prepare(session: &Session, base: &DisplayMesh, pick: Pick, bodies: &[&str
             _ => (lo, hi),
         };
         let bands = Bands::clamped(lo, hi, shown(view.range_min), shown(view.range_max), view.bands);
-        let bands = if field.is_signed() { bands.centred() } else { bands };
+        let mut bands = if field.is_signed() { bands.centred() } else { bands };
+        let (min, max) = if field == Field::SafetyFactor {
+            let extrema = fieldcraft_engine::results::safety_factor_extrema(result.nodes(), &values).unwrap_or((min, max));
+            fieldcraft_engine::results::safety_factor_plot_values(&mut values, &mut bands);
+            extrema
+        } else {
+            (min, max)
+        };
         let wall = layer.and_then(|l| l.beyond(bands.min, bands.max));
         Some(Arc::new(Contour { field, bands, min, max, values, wall }))
     });
@@ -427,7 +448,8 @@ pub fn plot(session: &Session, base: &DisplayMesh, bodies: &[&str], frame: Optio
     let pick = pick(view, result, frame);
     let amplitude = amplitude(result, frame);
     let contour = prepared.contour.as_ref().map(|c| {
-        let Some(factor) = amplitude.filter(|_| !c.field.is_thermal()) else { return c.clone() };
+        // A safety factor assesses the solved load, not the illustrative deformation swing.
+        let Some(factor) = amplitude.filter(|_| !c.field.is_thermal() && c.field != Field::SafetyFactor) else { return c.clone() };
         // A magnitude remains nonnegative when a mode swings through its negative shape.
         let factor = if matches!(c.field, Field::Displacement | Field::VonMises) { factor.abs() } else { factor };
         if factor == 1.0 {
@@ -552,7 +574,7 @@ pub fn number(v: f64) -> String {
     }
     let (sign, digits) = text.strip_prefix('-').map_or(("", text.as_str()), |d| ("-", d));
     let (whole, fraction) = digits.split_once('.').map_or((digits, None), |(w, f)| (w, Some(f)));
-    let grouped = grouped(whole);
+    let grouped = fieldcraft_engine::grouped(whole);
     match fraction {
         Some(f) => format!("{sign}{grouped}.{f}"),
         None => format!("{sign}{grouped}"),
@@ -572,19 +594,7 @@ pub fn number_in(v: f64, scale: f64) -> String {
 
 /// A count with thousands separators: `221,850,309`.
 pub fn count(n: u64) -> String {
-    grouped(&n.to_string())
-}
-
-/// Digits with a comma between each group of three from the right.
-fn grouped(digits: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    fieldcraft_engine::grouped(&n.to_string())
 }
 
 /// A number with its unit: `0.1048 mm` (the number alone without one).
@@ -620,7 +630,7 @@ pub(crate) mod tests {
     /// The sample cantilever, solved (static step `Load`, frequency step `Modes`).
     pub(crate) fn solved_cantilever() -> Session {
         let mut s = Session::default();
-        s.run_script(&fieldcraft_engine::sample::cantilever()).unwrap();
+        s.run_script(&fieldcraft_engine::sample::cantilever_mesh()).unwrap();
         s.execute("solve.static", &json!({})).unwrap();
         s.execute("solve.frequency", &json!({})).unwrap();
         s
@@ -787,10 +797,8 @@ pub(crate) mod tests {
         assert!(hidden.lines.iter().all(|l| l.color != rgb(t.mesh_edge)), "no element edges");
     }
 
-    /// A grid solve's result is drawn on the surface it was sampled on, not on the model's mesh
-    /// (here none): a 20 × 10 × 10 mm block hanging from its end in gravity, solved on a grid.
-    #[test]
-    fn a_grid_result_is_drawn_on_its_own_surface() {
+    /// A 20 × 10 × 10 mm block of the open design, hanging from its end in gravity, with no mesh.
+    pub(crate) fn hanging_block() -> Session {
         let recipe = r#"{"commands": [
             {"command": "sketch.create", "params": {"plane": "XY", "name": "Profile"}},
             {"command": "sketch.line", "params": {"points": [[0, 0], [20, 0], [20, 10], [0, 10]], "closed": true}},
@@ -818,6 +826,13 @@ pub(crate) mod tests {
             {"command": "model.step.create", "params": {"name": "Hang", "procedure": {"type": "static"}, "boundary_conditions": ["Clamp"], "loads": ["Weight"]}},
         ]))
         .unwrap();
+        s
+    }
+
+    /// A grid solve's result is drawn on the surface it was sampled on, not on the model's mesh.
+    #[test]
+    fn a_grid_result_is_drawn_on_its_own_surface() {
+        let mut s = hanging_block();
         s.execute("solve.static.grid", &json!({"cell_size": 5, "degree": 2, "max_dofs": 4000})).unwrap();
         s.execute("results.contour", &json!({"step": "Hang", "field": "von_mises"})).unwrap();
         s.execute("results.deformed", &json!({"show": false})).unwrap();
@@ -969,6 +984,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn factor_of_safety_does_not_change_with_deformation_animation() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "cantilever"})).unwrap();
+        s.execute("model.material.strength", &json!({"name": "Steel", "yield": "235 MPa"})).unwrap();
+        s.execute("solve.static", &json!({"step": "Load"})).unwrap();
+        s.execute("results.contour", &json!({"step": "Load", "field": "safety_factor"})).unwrap();
+        s.execute("results.animate", &json!({})).unwrap();
+        let base = DisplayMesh::from_model(&s.model);
+        let a = plot_at(&s, &base, Some(0)).unwrap().contour.unwrap();
+        let b = plot_at(&s, &base, Some(FRAMES / 2)).unwrap().contour.unwrap();
+        assert_eq!(a.min, b.min);
+        assert_eq!(a.max, b.max);
+        assert_eq!(a.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn modes_swing_and_static_steps_grow_when_animated() {
         let mut s = solved_cantilever();
         s.execute("results.modes", &json!({"mode": 1})).unwrap();
@@ -1004,7 +1035,7 @@ pub(crate) mod tests {
     #[test]
     fn a_buckling_mode_swings_and_is_listed_by_its_load_factor() {
         let mut s = Session::default();
-        s.run_script(&fieldcraft_engine::sample::cantilever()).unwrap();
+        s.run_script(&fieldcraft_engine::sample::cantilever_mesh()).unwrap();
         s.run_script(&json!([
             {"command": "model.section.edit", "params": {"name": "Beam", "set": "beam", "material": "Steel", "kind": {"type": "solid"}, "formulation": {}}},
             {"command": "model.load.create", "params": {"name": "Squeeze", "type": "force", "target": {"set": "tip"}, "vector": [-1000, 0, 0]}},
@@ -1093,5 +1124,26 @@ pub(crate) mod tests {
         assert_eq!(number_in(0.5, 1000.0), "0.5000");
         assert_eq!(components(&[9.497e-17, -3.463e-14, -0.2415], 0.0), "0, 0, -0.2415");
         assert_eq!(with_unit(number(0.1048), Some("mm")), "0.1048 mm");
+    }
+}
+
+#[cfg(test)]
+mod frequency_tests {
+    use super::frequency_text;
+    use fieldcraft_engine::results::Quantity;
+    use fieldcraft_model::DisplaySystem;
+    use fieldcraft_model::units::{AUTO, Preset};
+
+    #[test]
+    fn a_frequency_follows_the_display_unit_auto_included() {
+        // A fixed unit is kept whatever the value: kHz in mm-kg-ms, so 0.5 Hz is 0.0005 kHz.
+        let khz = DisplaySystem::new(Preset::MmKgMs);
+        assert_eq!(frequency_text(0.5, &khz), format!("{} kHz", super::number(0.0005)));
+        assert_eq!(frequency_text(1637.0, &DisplaySystem::default()), format!("{} Hz", super::number(1637.0)));
+        // Auto takes the prefix each value reaches one in.
+        let auto = khz.with_override(Quantity::Frequency, AUTO).unwrap();
+        for (hz, value, unit) in [(0.5, 0.5, "Hz"), (1637.0, 1.637, "kHz"), (2.9e8, 290.0, "MHz"), (1.6e9, 1.6, "GHz"), (2.5e12, 2.5, "THz")] {
+            assert_eq!(frequency_text(hz, &auto), format!("{} {unit}", super::number(value)), "{hz}");
+        }
     }
 }

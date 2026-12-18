@@ -23,7 +23,7 @@ use fieldcraft_engine::autosave::{self, Autosaver};
 use fieldcraft_engine::{Session, crash, logfile};
 use fieldcraft_ui_egui::{FilePicker, ModelApp, Services};
 
-const USAGE: &str = "usage: fieldcraft [--sample [NAME]] [--control PORT] [FILE…]  (NAME: a sample, docs/examples.md; FILE: .fieldcraft, a SolidCraft design, a CAD file (STEP, IGES, FreeCAD, Rhino), a triangle mesh (3MF, STL, OBJ, PLY, glTF) or .msh)";
+const USAGE: &str = "usage: fieldcraft [--sample [NAME]] [--control PORT] [FILE…]  (NAME: a sample, docs/examples.md; FILE: a .fc (or .fieldcraft) model, a SolidCraft design, a CAD file (STEP, IGES, FreeCAD, Rhino), a triangle mesh (3MF, STL, OBJ, PLY, glTF) or .msh)";
 const DEPTH_BITS: u8 = 24;
 /// The window draws its own caption buttons where the OS ones would sit apart from the app bar.
 const CUSTOM_TITLEBAR: bool = !cfg!(target_os = "macos");
@@ -457,6 +457,8 @@ fn creator(args: Args, crashed: Vec<crash::Summary>, samples: u16) -> eframe::Ap
         // Ordinary solver failures are recorded beside the crash reports (docs/crash-reports.md).
         session.solver_diagnostics = crash::enabled().then(crash::default_dir).flatten();
         let mut app = ModelApp::new(session).with_services(services(cc));
+        // The workspace mode is asked once on a person's first start, never under automation.
+        app.ask_workspace_mode = args.control.is_none();
         // Anonymous usage: asked once, recorded only when the user agreed (docs/privacy.md).
         let usage = match usage::host(args.control.is_some()) {
             Some(host) => {

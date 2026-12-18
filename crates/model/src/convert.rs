@@ -25,6 +25,7 @@ impl Quantities for Material {
         // Relative permittivity and permeability are dimensionless.
         let Material {
             elastic,
+            strength,
             hyperelastic,
             electromagnetic,
             density,
@@ -44,6 +45,12 @@ impl Quantities for Material {
                 each(shear, Q::Pressure, f);
             }
             None => {}
+        }
+        if let Some(Strength { yield_strength, ultimate }) = strength {
+            f(Q::Pressure, yield_strength);
+            if let Some(ultimate) = ultimate {
+                f(Q::Pressure, ultimate);
+            }
         }
         match hyperelastic {
             Some(Hyperelastic::NeoHookean {}) | None => {}
@@ -794,6 +801,7 @@ impl Model {
             contacts,
             ties,
             bonds,
+            cyclic_symmetries,
             masses,
             springs,
             connectors,
@@ -811,12 +819,14 @@ impl Model {
             seeds,
             size_controls,
             size_growth: _,
+            global_size,
             relaxations,
             mesh_plans,
             face_merges: _,
             stitches,
             face_splits: _,
             defeatures: _,
+            midsurfaces,
             instances,
         } = self;
         for n in nodes.values_mut() {
@@ -838,6 +848,12 @@ impl Model {
                 f(Q::Length, t);
             }
         }
+        for c in cyclic_symmetries.values_mut() {
+            each(&mut c.axis_origin, Q::Length, f);
+            if let Some(t) = &mut c.tolerance {
+                f(Q::Length, t);
+            }
+        }
         masses.values_mut().for_each(|x| x.quantities(f));
         springs.values_mut().for_each(|x| x.quantities(f));
         connectors.values_mut().for_each(|x| x.quantities(f));
@@ -856,10 +872,16 @@ impl Model {
         datums.values_mut().for_each(|x| x.quantities(f));
         seeds.iter_mut().for_each(|x| x.quantities(f));
         size_controls.values_mut().for_each(|x| x.quantities(f));
+        if let Some(g) = global_size {
+            f(Q::Length, g);
+        }
         relaxations.values_mut().for_each(|x| x.quantities(f));
         mesh_plans.values_mut().for_each(|x| x.quantities(f));
         for s in stitches {
             f(Q::Length, &mut s.tolerance);
+        }
+        for m in midsurfaces {
+            f(Q::Length, &mut m.max_thickness);
         }
         for inst in instances {
             f(Q::Length, &mut inst.transform[3]);
@@ -943,6 +965,7 @@ impl Model {
         keep_map(&self.contacts, &c.contacts, &b.contacts, &mut out.contacts);
         keep_map(&self.ties, &c.ties, &b.ties, &mut out.ties);
         keep_map(&self.bonds, &c.bonds, &b.bonds, &mut out.bonds);
+        keep_map(&self.cyclic_symmetries, &c.cyclic_symmetries, &b.cyclic_symmetries, &mut out.cyclic_symmetries);
         keep_map(&self.masses, &c.masses, &b.masses, &mut out.masses);
         keep_map(&self.springs, &c.springs, &b.springs, &mut out.springs);
         keep_map(&self.connectors, &c.connectors, &b.connectors, &mut out.connectors);
@@ -959,6 +982,7 @@ impl Model {
         keep_map(&self.relaxations, &c.relaxations, &b.relaxations, &mut out.relaxations);
         keep_map(&self.mesh_plans, &c.mesh_plans, &b.mesh_plans, &mut out.mesh_plans);
         keep_list(&self.stitches, &c.stitches, &b.stitches, &mut out.stitches);
+        keep_list(&self.midsurfaces, &c.midsurfaces, &b.midsurfaces, &mut out.midsurfaces);
         keep_by_id(&self.instances, &c.instances, &b.instances, &mut out.instances, |inst| inst.id.as_str());
         Ok(out)
     }

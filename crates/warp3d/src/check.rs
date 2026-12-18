@@ -1470,7 +1470,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();
@@ -1537,7 +1537,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();
@@ -1619,7 +1619,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("sym_y", BoundaryCondition::Symmetry { target: Target::Set("ligament".into()), plane: Symmetry::Y }).unwrap();
@@ -1683,7 +1683,7 @@ mod tests {
         model
             .add_section(
                 "unused_sec",
-                Section { set: "empty_elems".into(), material: "UnusedPlastic".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "empty_elems".into(), material: "UnusedPlastic".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
 
@@ -1766,6 +1766,7 @@ mod tests {
                 material: "BadMat".into(),
                 kind: SectionKind::Shell { thickness: 0.01, offset: 0.0, points: 5 },
                 formulation: Default::default(),
+                reference_point: None,
             },
         )
         .unwrap();
@@ -1799,6 +1800,7 @@ mod tests {
                         material: "Steel".into(),
                         kind: SectionKind::Solid {},
                         formulation: fieldcraft_model::Formulation { incompatible_modes: true, ..Default::default() },
+                        reference_point: None,
                     },
                 )
                 .unwrap();
@@ -1869,7 +1871,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();
@@ -1964,7 +1966,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();
@@ -2105,7 +2107,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix_canon".into()) }).unwrap();

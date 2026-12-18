@@ -73,7 +73,7 @@ fieldcraft-cli mcp --automation-read-root /work/bracket --automation-write-root 
 The two flags keep the agent to the folders you give it:
 
 - Every file a command reads must lie inside the **read root**: `open`, `file.open`,
-  `geometry.open`, `geometry.import.mesh`, the design and meshes a `.fieldcraft` file opens
+  `geometry.open`, `geometry.import.mesh`, the design and meshes a `.fc` file opens
   again, `file.recovery.list` and `file.recover` with a `dir`.
 - Every file a command writes must lie inside the **write root**: `save`, `file.save` and
   `file.save_as` (also a save to the model's own file), `write_deck` and `deck.write`,
@@ -152,7 +152,7 @@ The wire format follows the [MCP prompt specification](https://modelcontextproto
 | `batch` | `commands: [{command, params}]` | Run steps in order, stop at the first error; the reply has every result and the failing step (`failed.index`, `failed.command`, `failed.error`). Steps before it stay applied (`undo` takes them back). |
 | `inspect_model` | — | `model.info` (counts, units, definitions), `model.activity` (the step table) and `geometry.bodies` (bodies with measures, persistent face names, which sets name as `{body, face}`, and persistent edge names `<face>\|<face>` with lengths, which sets name as `{body, edge}`). |
 | `check_model` | — | `model.check`: errors and warnings, each naming its item, and `progress`: the setup checklist with the next stage and its command. |
-| `open` | `path`, `model?` | By extension, the kinds follow SolidCraft's format table (`fieldcraft_geometry::formats`): `.fieldcraft` (`file.open`); a SolidCraft design, STEP and IGES, and FreeCAD and Rhino in native builds (`geometry.open`); a triangle mesh (3MF, STL, OBJ, PLY, glTF; `geometry.import.mesh`); and `.msh` (`mesh.import.orphan`). For a design, `model` is `keep` (default: the mesh and definitions stay, as a reopen after an edit wants) or `new` (a new model with the design); the reply's `related` is false when the design has none of the bodies the model refers to, and `stale` lists the mesh bodies and sets that no longer resolve. |
+| `open` | `path`, `model?` | By extension, the kinds follow SolidCraft's format table (`fieldcraft_geometry::formats`): `.fc` and `.fieldcraft` (`file.open`); a SolidCraft design, STEP and IGES, and FreeCAD and Rhino in native builds (`geometry.open`); a triangle mesh (3MF, STL, OBJ, PLY, glTF; `geometry.import.mesh`); and `.msh` (`mesh.import.orphan`). For a design, `model` is `keep` (default: the mesh and definitions stay, as a reopen after an edit wants) or `new` (a new model with the design); the reply's `related` is false when the design has none of the bodies the model refers to, and `stale` lists the mesh bodies and sets that no longer resolve. |
 | `save` | `path?` | `file.save`: to `path` or the model's own file. |
 | `write_deck` | `format` (abaqus, nastran, lsdyna), `path`, `steps?` | `deck.write`. |
 | `mesh` | `method`, `params?` | Runs the mesher (`tet`: `mesh.tet.generate`; `hex`, `hex_sweep`, `hex_mapped`, `hex_blocks`: the structured hex meshers; `hex_extrude`: `mesh.hex.extrude`, layers from a section up to a target surface; `cells`: `mesh.cells`, a partitioned part cell by cell; `mirror`: `mesh.mirror`, a meshed half reflected across a plane; `block`: `mesh.block`; `planar`: `mesh.planar`) and replies with its result, `model.info` and `mesh.quality`. |
@@ -185,8 +185,8 @@ and `mesh` (each one's parameters: `list_commands`):
    is a piece of. The partition is part of the model: saving and opening it, or opening the
    design again after an edit, cuts the design again. `inspect_model` lists the cells.
 3. `mesh` with method `hex` on an extruded cell needs no further cuts: its cross-section is cut
-   into mappable blocks inside the mesher (O-grids round holes, triangle primitives at fillets,
-   four-sided blocks), so a symmetric part takes one datum. Or `mesh` with method `hex`, `hex_sweep`, `hex_mapped` or `tet` on one cell (`{"body":
+   meshed inside the mesher by the quadrilateral shell mesher (mapped, submapped, O-gridded or
+   paved regions), so a symmetric part takes one datum. Or `mesh` with method `hex`, `hex_sweep`, `hex_mapped` or `tet` on one cell (`{"body":
    "Part/b"}`), or method `cells` for all cells with a method each (`{"methods": {"Part/a":
    "tet"}, "default": "auto"}`): cells whose faces match on a partition are merged, others are
    tied (the reply lists each interface).

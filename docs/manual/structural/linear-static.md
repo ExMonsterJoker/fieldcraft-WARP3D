@@ -87,7 +87,7 @@ temperature–displacement steps start from them; other procedures leave them ou
   released into deformation; a self-equilibrated σ₀ held by the supports moves nothing.
 
 `model.initial_field.map` fills a field from a solved step (a heat transfer step's frame or a
-coupled step's temperatures, a static step's stresses) of this model or of another `.fieldcraft`
+coupled step's temperatures, a static step's stresses) of this model or of another `.fc`
 file on another mesh. `fieldcraft_fem::transfer::Locator` finds the source's solid element
 holding each target node by a bucket grid and Newton's method on the isoparametric map, and
 interpolates by that element's shape functions (consistent interpolation; de Boer, van Zuijlen &
@@ -129,6 +129,26 @@ plain average over the elements sharing the node; a shell contributes its top su
 its normal points to). The von Mises stress is that of the averaged tensor.
 
 ![The linear static pipeline](../../media/manual/linear-static-1.svg)
+
+## Factor of safety
+
+For a solved static mesh, the dimensionless yield safety factor is the explicitly supplied
+material yield strength divided by the recovered nodal von Mises stress. At a node shared by
+different materials, the smallest incident yield strength is used with that averaged stress.
+A zero stress gives an infinite factor. The report includes the minimum factor and node label;
+an infinite maximum is reported as "infinity" and drawn above the finite legend range.
+
+```json
+{"command": "results.contour", "params": {"step": "Load", "field": "safety_factor", "range": {"max": 10}}}
+```
+
+Assign yield strengths using `model.material.strength` before solving; missing strengths are
+reported by material name. Stale results must be solved again. Nonlinear static frames retaining
+stress use the initial specified yield strength, not the current hardening stress. A linear
+static deformation animation keeps the safety factor of the solved load unchanged. This is a
+von Mises yield check for ductile materials, not a failure, fatigue, buckling, or ultimate-load
+prediction. The factor reflects nodal stress averaging and is sensitive to mesh and stress
+recovery; it is not a design certification.
 
 ## Algorithm
 

@@ -350,7 +350,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("sym_y", BoundaryCondition::Symmetry { target: Target::Set("ligament".into()), plane: Symmetry::Y }).unwrap();
@@ -457,7 +457,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         let step = Step::new("Load", Procedure::Static {});
@@ -550,7 +550,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         let step = Step::new("Load", Procedure::Static {});
@@ -626,7 +626,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         let step = Step::new("Load", Procedure::Static {});

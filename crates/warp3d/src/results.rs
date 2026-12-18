@@ -2404,7 +2404,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all_elems".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all_elems".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();
@@ -2549,7 +2549,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_step(Step::new("Load", Procedure::Static {}), None).unwrap();
@@ -2604,7 +2604,7 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();
@@ -2933,7 +2933,7 @@ Domain: d1 (interaction integral, step 2)
         model
             .add_section(
                 "Solid",
-                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("Clamp", BoundaryCondition::Fixed { target: Target::Set("Fix".into()) }).unwrap();
@@ -2992,7 +2992,7 @@ Domain: d1 (interaction integral, step 2)
         model
             .add_section(
                 "Solid",
-                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("Clamp", BoundaryCondition::Fixed { target: Target::Set("Fix".into()) }).unwrap();
@@ -3107,7 +3107,7 @@ domain id: cf_0001
         model
             .add_section(
                 "Solid",
-                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("Clamp", BoundaryCondition::Fixed { target: Target::Set("Fix".into()) }).unwrap();
@@ -3220,7 +3220,7 @@ domain id: cf_0001
         model
             .add_section(
                 "Solid",
-                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+                Section { set: "All".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
             )
             .unwrap();
         model.add_boundary_condition("Clamp", BoundaryCondition::Fixed { target: Target::Set("Fix".into()) }).unwrap();

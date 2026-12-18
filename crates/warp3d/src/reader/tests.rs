@@ -36,7 +36,7 @@ fn hex8_cantilever_model() -> Model {
     model.add_set("fix", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
     model.add_set("tip", Set { nodes: vec![2, 3, 6, 7], ..Set::default() }).unwrap();
     model
-        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() })
+        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None })
         .unwrap();
     model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();
     model.add_load("pull", Load::Force { target: Target::Set("tip".into()), vector: [1000.0, 0.0, 0.0], distribution: Default::default() }).unwrap();
@@ -157,13 +157,13 @@ fn roundtrip_hex20_tet4_tet10_bilinear_and_table_mises() {
     model
         .add_section(
             "sec1",
-            Section { set: "s_hex20".into(), material: "BiMat".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            Section { set: "s_hex20".into(), material: "BiMat".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
         )
         .unwrap();
     model
         .add_section(
             "sec2",
-            Section { set: "s_tets".into(), material: "TabMat".into(), kind: SectionKind::Solid {}, formulation: Default::default() },
+            Section { set: "s_tets".into(), material: "TabMat".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
         )
         .unwrap();
     model.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("fix".into()) }).unwrap();

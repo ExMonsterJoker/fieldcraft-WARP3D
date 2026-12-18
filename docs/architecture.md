@@ -35,7 +35,7 @@ crates in strictly lower layers.
 | L3 | `fieldcraft-fcm-step` | The grid step without a session: bodies given as their tagged surfaces, held to each other by the model's bonds, and the model's one static step, solved by `fieldcraft-fcm` and sampled on the surfaces. What `solve.static.grid` and SolidCraft's stress check both run. | started |
 | L3 | `fieldcraft-fsi` | Fluid–structure coupling between the L2 solvers (later). | planned |
 | L4 | `fieldcraft-doc` | The document: geometry, mesh, model, results, history. | planned |
-| L5 | `fieldcraft-io` | `.fieldcraft` files (docs/formats/fieldcraft.md): text model definition, binary mesh, geometry references with content hashes, the journal; atomic saves; autosave storage for crash recovery; read and write roots that confine an automation client's file access (`roots`). Bytes in, bytes out; the file system only in `fs`, `recovery` and `roots` (in the browser, files kept in memory: `memory`). Result files later. | started |
+| L5 | `fieldcraft-io` | `.fc` model files (docs/formats/fieldcraft.md): text model definition, binary mesh, geometry references with content hashes, the journal; atomic saves; autosave storage for crash recovery; read and write roots that confine an automation client's file access (`roots`). Bytes in, bytes out; the file system only in `fs`, `recovery` and `roots` (in the browser, files kept in memory: `memory`). Result files later. | started |
 | L6 | `fieldcraft-engine` | Commands (`CommandSpec`), `Session::execute` with rollback and the panic guard, scripts; every file a command names checked against the session's roots (`Session::file_access`); headless pictures of the session (`view`: model, geometry, deformed shape and contours on the CPU rasterizer). | started |
 | L7 | `fieldcraft-gpu` | The viewport's GPU pipelines (lit faces, wide lines, MSAA, depth) without a window toolkit, the adapter policy (`FIELDCRAFT_GPU`: hardware GPU, software GPU, CPU rasterizer) and offscreen pictures (`fieldcraft-cli snapshot`). The window draws through the same pipelines. The compute-device registry (`compute`): one device per adapter and feature set, shared by every solver that asks, opened with the most storage buffers per compute stage any solver has asked for (at least WebGPU's default; a larger request reopens it), each device keeping its compiled kernels. `fieldcraft-lbm-gpu`, `fieldcraft-mesh-gpu` and `fieldcraft-fv-gpu` open their devices through it. | started |
 | L7 | `fieldcraft-lbm-gpu` | The lattice Boltzmann solver's GPU backend: the CPU scheme's step (TRT or regularized collision with Guo forcing, the per-link wall rules, Zou–He boundaries and convective outlets, momentum exchange, and the temperature lattice with its wall conditions, buoyancy and heat exchange, and the conducting solids with their implicit interface links) as wgpu compute shaders, driven through `lbm`'s `Backend` trait from the flow the CPU prepared; single precision, one population buffer streamed in place (the AA pattern, `docs/manual/fluid/gpu.md`), deterministic per device, checked against the CPU within its tests' tolerances; opt-in per solve (`solve.fluid` with `backend: "gpu"`). Opens its device with `gpu`'s adapter policy. | started |
@@ -68,7 +68,7 @@ A native open runs on the same background job as opening a SolidCraft design.
 
 `solidcraft-*` come from https://github.com/tangency-labs/solidcraft (formerly
 bherbruck/solidcraft, which redirects there), pinned in the workspace `Cargo.toml` by
-`tag = "v0.57.0"` (SolidCraft's release, which contains the relicence 615a4adc1f) on every SolidCraft git line: the `solidcraft-*` and `solidcore-*` crates
+`tag = "v0.65.0"` (SolidCraft's release, which contains the relicence 615a4adc1f) on every SolidCraft git line: the `solidcraft-*` and `solidcore-*` crates
 and the patches. They must all name the same commit, so they resolve to one; `Cargo.lock` records
 it. A bare commit needs an explicit owner exception, recorded beside the
 pin. The pin lines and the comments there name the tag, so a repin changes them together
@@ -97,7 +97,7 @@ reads up to 27, SolidCraft 0.17 and 0.18 save 28; the pin after 0.40.1 reads up 
 SolidCraft 0.41.0 saves, and 0.42.0 saves 57; SolidCraft 0.50.0 saves 69, and the post-0.50.0 pin
 reads up to 70 and dropped `.solvecraft` from `solidcraft_io::DESIGN_EXTS`; the v0.54.0 pin read up
 to 77, which SolidCraft 0.54.0 saves, so it opened the designs of 0.51 and 0.52 that #1198 found
-refused; the v0.57.0 pin reads up to 81, which SolidCraft 0.57.0 saves).
+refused; the v0.57.0 pin read up to 81, which SolidCraft 0.57.0 saves, and the v0.65.0 pin reads up to 92, which SolidCraft 0.65.0 saves).
 
 A newer pin can also name the same geometry otherwise: SolidCraft 0.16 names the pieces of a
 split face from their history (`F9:face:4` became `F9:section`), so a model saved before names
@@ -192,10 +192,11 @@ Three checks keep the pin current:
    (`fieldcraft-mesh::size`) sets interior sizes and edge divisions, with even counts per loop.
    Mapped and swept hex build on these face meshes (`fieldcraft-mesh::hex`, `mesh.hex.generate`):
    the B-rep topology is recovered from the face-tagged surface; a body is extruded (straight
-   multi-level sweep: the levels' outlines imprinted into one cross-section, cut automatically
-   into blocks (holes apart, O-grids, cuts from concave corners and fillets chosen by the quality
-   of the blocks they leave), regions mapped, triangle primitives, O-gridded or free-meshed, then
-   stacked), revolved (the same in a rotating
+   multi-level sweep: the levels' outlines imprinted into one cross-section, its regions cut
+   into blocks by the quadrilateral mesher's block rules (`shell::blocks`) before interval
+   assignment, each region meshed by the quadrilateral shell mesher on the curve counts interval
+   assignment gives, its curves held (mapped, submapped, ringed, butterflied or paved as the
+   shell mesher plans it), then stacked), revolved (the same in a rotating
    frame), swept one-to-one through rings of linking faces (least-squares affine layers, Roca and
    Sarrate 2010), or mapped as a logical cube (Gordon and Thiel 1982); interval assignment
    couples the counts of shared curves. Nodes on analytic faces (`Shape::face_surfaces`) are
@@ -222,6 +223,13 @@ Three checks keep the pin current:
    measures the finished mesh (`shell::shell_quality`): quad and triangle counts, the spreads of
    corner angle, scaled Jacobian, warp and η, the share of regular interior vertices (d4) and
    the size efficiency τ, which the shell corpus freezes (Test corpus).
+   A thin-walled solid becomes such a midsurface model with `geometry.midsurface`
+   (`fieldcraft-geometry::midsurface`): SolidCraft pairs the faces of its walls and builds the
+   surfaces halfway between them, joined where walls meet; FieldCraft names each after its wall's
+   two faces (`mid:<a>&<b>`), puts them in the solid's place and reports each wall's thickness.
+   The model keeps the walls by persistent face names, and the surfaces are built again whenever
+   the design is opened, after the defeatures and partitions and before the face merges and
+   splits.
    `shell::field` computes a cross (4-RoSy) orientation field over the whole finished mesh, across
    faces and bodies, for the aligned quad meshers to come (#1353): extrinsic smoothing (Jakob et
    al. 2015) on a multiresolution hierarchy, curve tangents as hard constraints, colour phases
@@ -781,7 +789,7 @@ journal replays as a script. Each journalled command is also an undo step (the s
 `edit.redo` puts it back, so the journal always rebuilds the current model. History is bounded by
 step count and by an estimate of the memory the kept states hold (oldest steps go first).
 Commands of kind `Session` (`file.*`, `edit.*`) are never journalled. `file.save` and `file.open`
-write and read `.fieldcraft` files; the desktop app autosaves unsaved work for `file.recover`.
+write and read `.fc` files; the desktop app autosaves unsaved work for `file.recover`.
 
 Each command lists what it cannot run without (`requires`: an open design, geometry, a mesh, a
 material, a step, a result, …; `crates/engine/src/requirement.rs`), next to its id. A requirement

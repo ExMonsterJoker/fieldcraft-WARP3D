@@ -342,7 +342,7 @@ fn build_uniform_sneddon_model(m: usize, domain_ratio: f64) -> (Model, Vec<f64>)
     model.add_set("crack_front", Set { nodes: front, ..Set::default() }).unwrap();
     model.add_set("crack_faces", Set { faces: crack_faces, ..Set::default() }).unwrap();
     model
-        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() })
+        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None })
         .unwrap();
     model.add_boundary_condition("bc_z", BoundaryCondition::Symmetry { target: Target::Set("sym_z".into()), plane: Symmetry::Z }).unwrap();
     model.add_boundary_condition("bc_x", BoundaryCondition::Symmetry { target: Target::Set("sym_x".into()), plane: Symmetry::X }).unwrap();
@@ -455,7 +455,7 @@ fn live_tier1_runner_forced_cutback_calibration() {
     model.add_set("fix_z", Set { nodes: vec![1], ..Set::default() }).unwrap();
     model.add_set("tip", Set { nodes: vec![2, 3, 6, 7], ..Set::default() }).unwrap();
     model
-        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default() })
+        .add_section("solid", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None })
         .unwrap();
     model
         .add_boundary_condition(

@@ -15,6 +15,7 @@ fieldcraft-mesh = { workspace = true }
 fieldcraft-solver = { workspace = true }
 fracture_engine = { workspace = true }
 fieldcraft-explicit = { workspace = true }
+fieldcraft-fem = { workspace = true }
 fieldcraft-lbm = { workspace = true }
 # The finite-volume fluid result, kept in `results.bin` (kind 8).
 fieldcraft-fv = { workspace = true }

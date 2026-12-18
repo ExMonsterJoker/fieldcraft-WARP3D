@@ -131,7 +131,7 @@ pub(crate) fn stale(model: &Model, design: &fieldcraft_geometry::Design) -> Vec<
         .iter()
         .filter(|g| matches!(g.entity, fieldcraft_model::geometry::Entity::Body))
         .map(|g| g.body.as_str())
-        .filter(|b| design.body(b).is_none() && super::names::partition_source(design, b).is_some())
+        .filter(|b| design.body(b).is_none() && design.cell_source(b).is_some())
         .filter_map(|b| {
             let n = model.body_elements(b).len();
             (n > 0).then(|| (b.to_string(), n))
@@ -144,11 +144,11 @@ pub type Targets = fn(&Session, &Value) -> Result<Vec<String>>;
 
 /// Every command that fills bodies with a mesh and replaces theirs, with the bodies it fills.
 pub static MESHERS: &[(&str, Targets)] = &[
-    ("mesh.tet.generate", body_or_all),
-    ("mesh.hex.generate", body_or_all),
-    ("mesh.hex.sweep", body_or_all),
-    ("mesh.hex.mapped", body_or_all),
-    ("mesh.hex.octree", body_or_all),
+    ("mesh.tet.generate", super::hex::targets),
+    ("mesh.hex.generate", super::hex::targets),
+    ("mesh.hex.sweep", super::hex::targets),
+    ("mesh.hex.mapped", super::hex::targets),
+    ("mesh.hex.octree", super::hex::targets),
     ("mesh.hex.blocks", listed_or_all),
     ("mesh.hex.project", body_or_all),
     ("mesh.cells", listed_or_all),
@@ -193,6 +193,17 @@ fn family(k: ElementKind) -> Option<u8> {
     }
 }
 
+/// What a body's solid elements are, in a word: "tet", "hex", else "volume"; `None` without any.
+fn volume_word(kinds: impl IntoIterator<Item = ElementKind>) -> Option<&'static str> {
+    let families: BTreeSet<Option<u8>> = kinds.into_iter().filter(|k| k.dimension() == 3).map(family).collect();
+    match families.into_iter().collect::<Vec<_>>().as_slice() {
+        [] => None,
+        [Some(0)] => Some("tet"),
+        [Some(1)] => Some("hex"),
+        _ => Some("volume"),
+    }
+}
+
 /// The solid element type `command` makes with `params`, when it makes one type.
 fn made_kind(command: &str, params: &Value) -> Option<ElementKind> {
     match command {
@@ -215,6 +226,11 @@ pub struct Replacement {
     /// What else goes with the old mesh: sets that list its labels, solved results.
     pub warnings: Vec<String>,
 }
+
+/// Bodies the question names one by one; more are counted.
+const NAMED_BODIES: usize = 10;
+/// Sets the warning about labels names one by one; more are counted.
+const NAMED_SETS: usize = 10;
 
 /// What `command` with `params` would replace: `None` when it is not a mesher, its parameters
 /// do not name bodies, or none of its bodies has a mesh.
@@ -240,6 +256,7 @@ pub fn replacement(s: &Session, command: &str, params: &Value) -> Option<Replace
     let bodies = targets(s, params).ok()?;
     let mut meshed = Vec::new();
     let mut removed = BodyMesh::default();
+    let mut all: BTreeMap<ElementKind, usize> = BTreeMap::new();
     for body in bodies.iter().collect::<BTreeSet<_>>() {
         let mesh = s.model.body_mesh(body);
         if mesh.elements.is_empty() {
@@ -248,18 +265,39 @@ pub fn replacement(s: &Session, command: &str, params: &Value) -> Option<Replace
         let mut counts: BTreeMap<ElementKind, usize> = BTreeMap::new();
         for e in mesh.elements.iter().filter_map(|l| s.model.element(*l)) {
             *counts.entry(e.kind).or_default() += 1;
+            *all.entry(e.kind).or_default() += 1;
         }
         let kinds: Vec<String> = ElementKind::ALL.iter().filter_map(|k| counts.get(k).map(|n| format!("{} {}", thousands(*n), k.name()))).collect();
-        meshed.push((body.as_str(), kinds.join(", ")));
+        meshed.push((body.as_str(), kinds.join(", "), volume_word(counts.keys().copied())));
         removed.elements.extend(mesh.elements);
         removed.nodes.extend(mesh.nodes);
     }
+    // A surface mesh over a solid's volume mesh is easy to make by mistake: the question says so.
+    let surface = command == super::shell::SHELL.id;
     let question = match meshed.as_slice() {
         [] => return None,
-        [(body, counts)] => format!("{body} already has a mesh ({counts}). Replace it?"),
+        [(body, counts, Some(volume))] if surface => format!("{body} has a {volume} mesh ({counts}). Replace it with a surface mesh?"),
+        [(body, counts, _)] => format!("{body} already has a mesh ({counts}). Replace it?"),
+        many if many.len() <= NAMED_BODIES => {
+            let list: Vec<String> = many.iter().map(|(body, counts, _)| format!("{body} ({counts})")).collect();
+            if surface && many.iter().all(|(.., volume)| volume.is_some()) {
+                format!("{} have volume meshes. Replace them with surface meshes?", list.join(", "))
+            } else {
+                format!("{} already have meshes. Replace them?", list.join(", "))
+            }
+        }
+        // Many bodies: how many and their elements in all, then the first few by name, so the
+        // question stays a few lines long whatever the assembly (#1481).
         many => {
-            let list: Vec<String> = many.iter().map(|(body, counts)| format!("{body} ({counts})")).collect();
-            format!("{} already have meshes. Replace them?", list.join(", "))
+            let total: Vec<String> = ElementKind::ALL.iter().filter_map(|k| all.get(k).map(|n| format!("{} {}", thousands(*n), k.name()))).collect();
+            let named: Vec<&str> = many.iter().take(NAMED_BODIES).map(|(body, ..)| *body).collect();
+            format!(
+                "{} bodies already have meshes ({} in all): {} and {} more. Replace them?",
+                many.len(),
+                total.join(", "),
+                named.join(", "),
+                many.len() - named.len()
+            )
         }
     };
     let mut warnings = Vec::new();
@@ -273,7 +311,9 @@ pub fn replacement(s: &Session, command: &str, params: &Value) -> Option<Replace
     }
     let stale = s.model.sets_using(&removed);
     if !stale.is_empty() {
-        warnings.push(format!("Sets that list its nodes or elements by label ({}) will name labels of the old mesh.", stale.join(", ")));
+        let named: Vec<&str> = stale.iter().take(NAMED_SETS).map(String::as_str).collect();
+        let more = if stale.len() > named.len() { format!(" and {} more", stale.len() - named.len()) } else { String::new() };
+        warnings.push(format!("Sets that list its nodes or elements by label ({}{more}) will name labels of the old mesh.", named.join(", ")));
     }
     let results: Vec<&str> = s.solved_steps().collect();
     if !results.is_empty() {
@@ -284,7 +324,12 @@ pub fn replacement(s: &Session, command: &str, params: &Value) -> Option<Replace
 
 /// `n` with thousands separators: 7274 → "7,274".
 pub fn thousands(n: usize) -> String {
-    let digits = n.to_string();
+    grouped(&n.to_string())
+}
+
+/// A run of digits with a comma between each group of three from the right: the one thousands
+/// rule of every count and quantity shown ("4,768 mm²", "7,274 hex20").
+pub fn grouped(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
@@ -309,6 +354,7 @@ mod tests {
         assert_eq!(thousands(7274), "7,274");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000_000), "1,000,000");
+        assert_eq!(grouped("4768"), "4,768");
     }
 
     /// A 20 × 10 × 10 box split at x = 10, opened as `Box.1` (x < 10) and `Box.2`.
@@ -322,6 +368,24 @@ mod tests {
         let mut s = Session::default();
         s.execute("geometry.open", &json!({"path": path})).unwrap();
         (dir, s)
+    }
+
+    /// A surface mesh over a body's volume mesh asks in those words; over a surface mesh, as any
+    /// other replacement.
+    #[test]
+    fn a_surface_mesh_over_a_volume_mesh_says_so() {
+        let (_dir, mut s) = two_boxes();
+        s.execute("mesh.hex.generate", &json!({"body": "Box.1", "size": 5})).unwrap();
+        let hexes = thousands(s.model.body_elements("Box.1").len());
+        let r = replacement(&s, "mesh.shell", &json!({"body": "Box.1", "kind": "quad4"})).unwrap();
+        assert_eq!(r.question, format!("Box.1 has a hex mesh ({hexes} hex8). Replace it with a surface mesh?"));
+        s.execute("mesh.tet.generate", &json!({"body": "Box.2", "size": 5})).unwrap();
+        let both = replacement(&s, "mesh.shell", &json!({})).unwrap();
+        assert!(both.question.ends_with(" have volume meshes. Replace them with surface meshes?"), "{both:?}");
+        s.execute("mesh.shell", &json!({"body": "Box.1", "size": 5})).unwrap();
+        let again = replacement(&s, "mesh.shell", &json!({"body": "Box.1"})).unwrap();
+        assert!(again.question.starts_with("Box.1 already has a mesh (") && again.question.ends_with("). Replace it?"), "{again:?}");
+        assert_eq!(volume_word([ElementKind::Tet4, ElementKind::Hex8, ElementKind::Tri3]), Some("volume"));
     }
 
     /// Remeshing without the order would turn tet10 into tet4: the question says so (#343).
@@ -453,6 +517,27 @@ mod tests {
         let (_dir2, s2) = two_boxes();
         assert_eq!(replacement(&s2, "mesh.tet.generate", &json!({"body": "Box.1"})), None);
         assert_eq!(replacement(&s, "mesh.block", &json!({"body": "Box.1"})), None, "not a mesher");
+    }
+
+    /// Remeshing a large assembly asks a question a few lines long, not one naming every body
+    /// (#1481).
+    #[test]
+    fn many_meshed_bodies_are_counted_not_listed() {
+        let mut s = Session::default();
+        let corners = |x: usize| json!([[x, 0, 0], [x + 1, 0, 0], [x + 1, 1, 0], [x, 1, 0], [x, 0, 1], [x + 1, 0, 1], [x + 1, 1, 1], [x, 1, 1]]);
+        let mut script = Vec::new();
+        for i in 0..25 {
+            script.push(json!({"command": "mesh.block", "params": {"body": format!("Part{i:02}"), "kind": "hex8", "corners": corners(2 * i), "divisions": [1, 1, 1]}}));
+            script.push(json!({"command": "model.set.create", "params": {"name": format!("by_label{i:02}"), "elements": [i + 1]}}));
+        }
+        s.run_script(&Value::Array(script)).unwrap();
+        let bodies: Vec<String> = (0..25).map(|i| format!("Part{i:02}")).collect();
+        let asked = replacement(&s, "mesh.cells", &json!({"bodies": bodies})).unwrap();
+        assert_eq!(
+            asked.question,
+            "25 bodies already have meshes (25 hex8 in all): Part00, Part01, Part02, Part03, Part04, Part05, Part06, Part07, Part08, Part09 and 15 more. Replace them?"
+        );
+        assert!(asked.warnings.iter().any(|w| w.contains("by_label09 and 15 more)")), "{asked:?}");
     }
 
     #[test]

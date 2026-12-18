@@ -159,7 +159,9 @@ fn v5_to_v6(parts: &mut Parts) -> Result<()> {
     set_format(parts, 6)
 }
 
-/// Format 6 → 7: no-op on `model.json`; format 7 permits the optional `fracture.json` part.
+/// Format 6 → 7. The results move from `results.bin` into the packed `results/` entries with the
+/// manifest's aggregate, and format 7 also permits the optional `fracture.json` part. A format 6
+/// file keeps its `results.bin` (read as it was written), so only the tag changes here.
 fn v6_to_v7(parts: &mut Parts) -> Result<()> {
     set_format(parts, 7)
 }
@@ -263,6 +265,15 @@ mod tests {
         let mut expected = p.clone();
         expected.manifest["format"] = json!("fieldcraft/6");
         step(&mut p, 5).unwrap();
+        assert_eq!(p, expected);
+    }
+
+    #[test]
+    fn v6_to_v7_changes_only_the_tag() {
+        let mut p = parts("fieldcraft/6");
+        let mut expected = p.clone();
+        expected.manifest["format"] = json!("fieldcraft/7");
+        step(&mut p, 6).unwrap();
         assert_eq!(p, expected);
     }
 

@@ -240,7 +240,7 @@ fn legend_layout(plot: &Plot, painter: &egui::Painter, view: Rect, rect: Rect, a
         }
     }
     if let Some((_, f, _)) = plot.frequency() {
-        step.push_str(&format!(", {}", with_unit(number(f), unit_of(Quantity::Frequency, &plot.units).as_deref())));
+        step.push_str(&format!(", {f}"));
     }
     if let Some(a) = plot.amplitude {
         let what = if plot.result.kind().modal().is_some() { "Mode amplitude" } else { "Proportional load" };
@@ -576,14 +576,14 @@ impl ProbeCard {
 }
 
 /// Results panel body inside the hosted card: vertical scroll area with shared card padding.
-pub(crate) fn body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
+/// Returns the height its rows need (the card sizes to it; past the room they scroll).
+pub(crate) fn body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) -> f32 {
     if crate::monitor::active(app) {
-        crate::monitor::body(app, ui, t);
-        return;
+        return crate::monitor::body(app, ui, t);
     }
     let plot = app.plot();
-    if plot.is_none() && fieldcraft_engine::external_view::visible(&app.session).is_none() {
-        return;
+    if plot.is_none() && app.external_drawn().is_none() {
+        return 0.0;
     }
     // A finished fluid solve says how it stopped above its results.
     let stopped = plot.as_ref().and_then(|p| match p.result.kind() {
@@ -591,7 +591,7 @@ pub(crate) fn body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
         _ => None,
     });
     let k = solidcraft_theme::Tokens::get();
-    egui::ScrollArea::vertical().id_salt("fc_results_scroll").min_scrolled_height(0.0).auto_shrink([false, false]).show(ui, |ui| {
+    let scroll = egui::ScrollArea::vertical().id_salt("fc_results_scroll").min_scrolled_height(0.0).auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(crate::context::panel_body_margin(&k)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = k.form_gap_y;
             if let Some((reason, steps)) = &stopped {
@@ -603,6 +603,7 @@ pub(crate) fn body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     });
+    scroll.content_size.y
 }
 
 /// The results controls (the Results card): step, contour field,
@@ -682,12 +683,19 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
     } else if shows_deformation(plot) {
         deformation_rows(plot, ui, &mut run);
     }
-    kit::row(ui, "Show", |ui| {
-        if plot.contour.is_some() {
-            kit::checkbox(ui, "Max/Min", &mut app.ui.result_extremes).backing_on_hover_text("Mark the nodes of the largest and smallest value");
-        }
-        kit::checkbox(ui, "Loads & BCs", &mut app.ui.result_symbols).backing_on_hover_text("The symbols of the step's boundary conditions and loads");
-    });
+    // Each switch only while the plot has what it marks.
+    let loads = crate::browser::group_len(&app.session.model, "loads") > 0;
+    if plot.contour.is_some() || loads {
+        kit::row(ui, "Show", |ui| {
+            if plot.contour.is_some() {
+                kit::checkbox(ui, "Max/Min", &mut app.ui.result_extremes).backing_on_hover_text("Mark the nodes of the largest and smallest value");
+            }
+            if loads {
+                kit::checkbox(ui, "Loads & BCs", &mut app.ui.result_symbols)
+                    .backing_on_hover_text("The symbols of the step's boundary conditions and loads");
+            }
+        });
+    }
     if let Kind::Explicit(e) = plot.result.kind() {
         kit::divider(ui, "fc_results_explicit");
         explicit(ui, e, plot, t, &mut run);
@@ -764,7 +772,7 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
                 run.push(("results.frame", json!({"frame": frame})));
             }
         });
-        kit::status_line(ui, &format!("f = {}", with_unit(number(f), unit_of(Quantity::Frequency, &plot.units).as_deref())), kit::StatusTone::Dim);
+        kit::status_line(ui, &format!("f = {f}"), kit::StatusTone::Dim);
     } else if let Kind::Heat(h) = plot.result.kind() {
         kit::divider(ui, "fc_results_heat");
         heat_flows(ui, &fieldcraft_engine::results::heat_flows(h, &plot.units), &plot.units);
@@ -1166,6 +1174,39 @@ impl Axes {
     }
 }
 
+/// Grid lines a plot aims for along each axis.
+const GRID_LINES: usize = 5;
+/// Most grid lines drawn along one axis, however the range is (a plot never draws a flood).
+const MAX_GRID_LINES: usize = 32;
+
+/// Round values (1, 2 or 5 times a power of ten) across `lo..=hi`, about `target` of them and at
+/// most [`MAX_GRID_LINES`]; none for an empty or non-finite range.
+pub fn grid_ticks(lo: f64, hi: f64, target: usize) -> Vec<f64> {
+    let span = hi - lo;
+    if target == 0 || !(span.is_finite() && span > 0.0) {
+        return Vec::new();
+    }
+    let raw = span / target as f64;
+    let magnitude = 10f64.powf(raw.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * magnitude).find(|s| *s >= raw).unwrap_or(10.0 * magnitude);
+    if !(step.is_finite() && step > 0.0) {
+        return Vec::new();
+    }
+    let first = (lo / step).ceil();
+    let mut out = Vec::new();
+    for k in 0..MAX_GRID_LINES {
+        let v = (first + k as f64) * step;
+        if !(v <= hi) {
+            break;
+        }
+        // Rounding at a large offset can put the first value a little below `lo`.
+        if v >= lo {
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// A line plot the panel's width: the lines (at most [`MAX_PLOT_POINTS`] points each), the
 /// value range left (spanning 0, with a 0 line when it crosses it), the x range under it named
 /// `x_name` with `x_unit`, and a cursor at x `cursor`. The response senses clicks and drags.
@@ -1191,6 +1232,16 @@ pub(crate) fn line_plot(
     let lo = finite().map(|p| p.1).fold(0.0, f64::min);
     let hi = if hi > lo { hi } else { lo + 1.0 };
     let axes = Axes { rect, x0, x1, lo, hi };
+    // The grid: round values across and up the plot, under the curves.
+    let grid = t.border.gamma_multiply(0.5);
+    for x in grid_ticks(x0, x1, GRID_LINES) {
+        let px = axes.at(x, lo).x;
+        painter.line_segment([pos2(px, rect.top()), pos2(px, rect.bottom())], Stroke::new(1.0, grid));
+    }
+    for y in grid_ticks(lo, hi, GRID_LINES) {
+        let py = axes.at(x0, y).y;
+        painter.line_segment([pos2(rect.left(), py), pos2(rect.right(), py)], Stroke::new(1.0, grid));
+    }
     let small = FontId::proportional(k.font_micro);
     let scale = hi.abs().max(lo.abs());
     painter.text(pos2(rect.left() - 4.0, rect.top()), Align2::RIGHT_TOP, number_in(hi, scale), small.clone(), t.text_dim);
@@ -1411,7 +1462,8 @@ fn xy_section(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens, ru
     };
     let x_unit = match axis {
         "time" => unit_of(Quantity::Time, &plot.units),
-        "frequency" => unit_of(Quantity::Frequency, &plot.units),
+        // The unit the xy reply settled an `auto` frequency to.
+        "frequency" => unit_of(Quantity::Frequency, &fieldcraft_engine::results::plot_units(&plot.result, &plot.units)),
         "displacement" => unit_of(Quantity::Length, &plot.units),
         _ => None,
     };
@@ -2093,6 +2145,45 @@ mod tests {
         assert!(right("Deformed").is_some(), "the deformed shape has its own toggle");
     }
 
+    /// The Loads & BCs switch shows only while the model has loads or boundary conditions to mark:
+    /// a free-free modal solve has none.
+    #[test]
+    fn the_loads_switch_needs_loads() {
+        let texts = |app: &mut ModelApp| {
+            let plot = app.plot().unwrap();
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, true);
+            let t = Tokens::get(true);
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.allocate_ui(vec2(320.0, 2000.0), |ui| controls(app, &plot, ui, &t));
+                });
+                out.textures_delta.clear();
+                seen = crate::components::test_support::texts(&out.shapes.into_iter().map(|c| c.shape).collect::<Vec<_>>());
+            }
+            seen
+        };
+        let mut loaded = ModelApp::new(fieldcraft_engine::Session::default());
+        loaded.run("file.sample", json!({"name": "cantilever"})).unwrap();
+        loaded.run("solve.run", json!({})).unwrap();
+        assert!(texts(&mut loaded).iter().any(|t| t == "Loads & BCs"), "a model with loads offers the switch");
+        let mut free = ModelApp::new(fieldcraft_engine::Session::default());
+        free.run("file.sample", json!({"name": "cantilever"})).unwrap();
+        for (command, name) in [
+            ("model.step.delete", "Load"),
+            ("model.step.delete", "Modes"),
+            ("model.load.delete", "Push"),
+            ("model.boundary_condition.delete", "Clamp"),
+        ] {
+            free.run(command, json!({"name": name})).unwrap();
+        }
+        free.run("model.step.create", json!({"name": "Free", "procedure": {"type": "frequency", "modes": 6}})).unwrap();
+        free.run("solve.frequency", json!({})).unwrap();
+        assert_eq!(crate::browser::group_len(&free.session.model, "loads"), 0);
+        assert!(!texts(&mut free).iter().any(|t| t == "Loads & BCs"), "nothing to mark, no switch");
+    }
+
     /// The Results rows fill the body the card gives them, on both sides: the card's body margin
     /// insets them as it does every card's rows (`context::tests::the_right_side_is_floating_cards`
     /// checks they line up with the form's).
@@ -2195,5 +2286,34 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "use the kit's rows, tables, fields, dividers, buttons and theme tokens: {bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::grid_ticks;
+
+    #[test]
+    fn grid_lines_are_round_values_inside_the_range() {
+        assert_eq!(grid_ticks(0.0, 10.0, 5), vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0]);
+        assert_eq!(grid_ticks(-3.0, 3.0, 5), vec![-2.0, 0.0, 2.0]);
+        let big = grid_ticks(1.6e8, 2.9e8, 5);
+        assert!(!big.is_empty() && big.iter().all(|v| *v >= 1.6e8 && *v <= 2.9e8), "{big:?}");
+        assert!(big.windows(2).all(|w| (w[1] - w[0] - (big[1] - big[0])).abs() < 1.0));
+    }
+
+    #[test]
+    fn ticks_stay_inside_a_range_at_a_large_offset() {
+        let (lo, hi) = (1e15 + 0.125, 1e15 + 0.625);
+        assert!(grid_ticks(lo, hi, 5).iter().all(|v| *v >= lo && *v <= hi));
+    }
+
+    #[test]
+    fn empty_or_hostile_ranges_draw_no_grid() {
+        for (lo, hi) in [(1.0, 1.0), (2.0, 1.0), (f64::NAN, 1.0), (0.0, f64::INFINITY), (0.0, f64::MAX)] {
+            assert!(grid_ticks(lo, hi, 5).len() <= super::MAX_GRID_LINES, "{lo}..{hi}");
+        }
+        assert!(grid_ticks(0.0, 1.0, 0).is_empty());
+        assert!(grid_ticks(1.0, 1.0, 5).is_empty());
     }
 }
