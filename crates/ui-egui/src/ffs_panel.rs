@@ -24,10 +24,10 @@ use crate::theme::Tokens;
 const PLOT_HEIGHT: f32 = 148.0;
 const FAD_HEIGHT: f32 = 168.0;
 const FAD_MAX_HEIGHT: f32 = 360.0;
-const AXIS_LEFT: f32 = 54.0;
-const AXIS_BOTTOM: f32 = 20.0;
-const AXIS_TOP: f32 = 8.0;
-const AXIS_RIGHT: f32 = 10.0;
+pub(crate) const AXIS_LEFT: f32 = 54.0;
+pub(crate) const AXIS_BOTTOM: f32 = 20.0;
+pub(crate) const AXIS_TOP: f32 = 8.0;
+pub(crate) const AXIS_RIGHT: f32 = 10.0;
 const FAD_WIDE_SPLIT_MIN_WIDTH: f32 = 540.0;
 const HIT_RADIUS_PX: f32 = 12.0;
 
@@ -1046,7 +1046,7 @@ impl ModelApp {
     }
 }
 
-fn k_scale_and_unit(units: &DisplaySystem) -> (f64, String) {
+pub(crate) fn k_scale_and_unit(units: &DisplaySystem) -> (f64, String) {
     fieldcraft_engine::units::stress_sqrt_length_scale(fieldcraft_engine::units::si(), units)
 }
 
@@ -1283,50 +1283,76 @@ fn prepare_and_evaluate_mat(app: &mut ModelApp, plot: &Plot, state: &mut FfsStat
     (session_export_params, mat_incomplete)
 }
 
-fn draw_jump_banner(ui: &mut egui::Ui, report: &FfsReport, t: &Tokens, sync_frame: &mut Option<usize>) {
+fn measured_label_width(ui: &egui::Ui, sample: &str) -> f32 {
+    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    ui.painter().layout_no_wrap(sample.to_string(), font_id, Color32::WHITE).size().x.ceil() + 2.0
+}
+
+fn draw_frame_status_bar(ui: &mut egui::Ui, report: &FfsReport, t: &Tokens, sync_frame: &mut Option<usize>) {
     let eval_frames: Vec<&EvaluatedStep> = report.evaluated_steps.iter().filter(|e| e.frame_index.is_some()).collect();
-    if !report.active_profiles.is_empty() || eval_frames.is_empty() {
-        return;
-    }
-    let cur_frame = report.active_frame.unwrap_or(0);
-    let nearest = eval_frames.iter().copied().min_by(|a, b| {
-        let da = a.frame_index.unwrap_or(0).abs_diff(cur_frame);
-        let db = b.frame_index.unwrap_or(0).abs_diff(cur_frame);
-        da.cmp(&db).then_with(|| b.frame_index.unwrap_or(0).cmp(&a.frame_index.unwrap_or(0)))
-    });
-    let prev_eval = eval_frames.iter().rev().copied().find(|e| e.frame_index.is_some_and(|f| f < cur_frame));
-    let next_eval = eval_frames.iter().copied().find(|e| e.frame_index.is_some_and(|f| f > cur_frame));
+    let row_h = ui.spacing().interact_size.y;
     egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.border)).corner_radius(3.0).inner_margin(egui::Margin::symmetric(8, 4)).show(
         ui,
         |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let frame_desc = report.active_frame.map_or_else(|| "this state".into(), |f| format!("frame {f}"));
-                ui.label(
-                    RichText::new(format!("No fracture domains evaluated on {frame_desc} (λ = {}).", number(report.active_load_factor)))
-                        .small()
-                        .color(t.warm),
-                );
-                if let Some(n) = nearest
-                    && let Some(fi) = n.frame_index
-                    && ui.small_button(format!("Jump to Inc {} (λ = {})", n.increment, number(n.load_factor))).clicked()
-                {
-                    *sync_frame = Some(fi);
-                }
-                if let Some(p) = prev_eval
-                    && nearest.is_none_or(|n| n.frame_index != p.frame_index)
-                    && let Some(fi) = p.frame_index
-                    && ui.small_button(format!("◀ Inc {}", p.increment)).clicked()
-                {
-                    *sync_frame = Some(fi);
-                }
-                if let Some(nx) = next_eval
-                    && nearest.is_none_or(|n| n.frame_index != nx.frame_index)
-                    && let Some(fi) = nx.frame_index
-                    && ui.small_button(format!("Inc {} ▶", nx.increment)).clicked()
-                {
-                    *sync_frame = Some(fi);
-                }
-            });
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(row_h);
+            ui.set_max_height(row_h);
+            if report.active_profiles.is_empty() && !eval_frames.is_empty() {
+                let cur_frame = report.active_frame.unwrap_or(0);
+                let nearest = eval_frames.iter().copied().min_by(|a, b| {
+                    let da = a.frame_index.unwrap_or(0).abs_diff(cur_frame);
+                    let db = b.frame_index.unwrap_or(0).abs_diff(cur_frame);
+                    da.cmp(&db).then_with(|| b.frame_index.unwrap_or(0).cmp(&a.frame_index.unwrap_or(0)))
+                });
+                let prev_eval = eval_frames.iter().rev().copied().find(|e| e.frame_index.is_some_and(|f| f < cur_frame));
+                let next_eval = eval_frames.iter().copied().find(|e| e.frame_index.is_some_and(|f| f > cur_frame));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(n) = nearest
+                        && let Some(fi) = n.frame_index
+                        && ui.small_button(format!("Jump to Inc {} (λ = {})", n.increment, number(n.load_factor))).clicked()
+                    {
+                        *sync_frame = Some(fi);
+                    }
+                    if let Some(p) = prev_eval
+                        && nearest.is_none_or(|n| n.frame_index != p.frame_index)
+                        && let Some(fi) = p.frame_index
+                        && ui.small_button(format!("◀ Inc {}", p.increment)).clicked()
+                    {
+                        *sync_frame = Some(fi);
+                    }
+                    if let Some(nx) = next_eval
+                        && nearest.is_none_or(|n| n.frame_index != nx.frame_index)
+                        && let Some(fi) = nx.frame_index
+                        && ui.small_button(format!("Inc {} ▶", nx.increment)).clicked()
+                    {
+                        *sync_frame = Some(fi);
+                    }
+                    let frame_desc = report.active_frame.map_or_else(|| "this state".into(), |f| format!("frame {f}"));
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("No fracture domains evaluated on {frame_desc} (λ = {}).", number(report.active_load_factor)))
+                                    .small()
+                                    .color(t.warm),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+            } else if report.active_profiles.is_empty() {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new("No evaluated fracture frames in this step.").small().color(t.text_dim)).truncate());
+                });
+            } else {
+                let frame_part = match report.active_frame {
+                    Some(f) => format!("Frame {f} (Inc {})", report.active_warp_step),
+                    None => format!("Inc {}", report.active_warp_step),
+                };
+                let summary = format!("{frame_part} · λ = {} · {} stations", number(report.active_load_factor), report.active_profiles.len());
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(summary).small().monospace().color(t.text)).truncate());
+                });
+            }
         },
     );
     ui.add_space(4.0);
@@ -1429,8 +1455,15 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 {
                     state.ring_exclusion = if exclude_ring1 { RingExclusionChoice::Auto } else { RingExclusionChoice::Count(0) };
                 }
+                let rings_min_w = measured_label_width(ui, "Rings 10–99");
+                let row_h = ui.spacing().interact_size.y;
                 if let Some((min_r, max_r)) = ring_bounds {
-                    ui.label(RichText::new(format!("Rings {min_r}–{max_r}")).small().color(t.text_dim));
+                    ui.add_sized(
+                        vec2(rings_min_w, row_h),
+                        egui::Label::new(RichText::new(format!("Rings {min_r}–{max_r}")).small().color(t.text_dim)),
+                    );
+                } else {
+                    ui.add_sized(vec2(rings_min_w, row_h), egui::Label::new(RichText::new("—").small().color(t.text_dim)));
                 }
 
                 ui.label(RichText::new("Rings").small().color(t.text_dim));
@@ -1462,7 +1495,7 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             ui.add_space(4.0);
 
             if let Some(report) = report_snapshot.as_ref() {
-                draw_jump_banner(ui, report, t, &mut sync_frame);
+                draw_frame_status_bar(ui, report, t, &mut sync_frame);
                 draw_left_chart_pane(ui, &mut state, report, &plot, t, &mut clicked_station, &mut sync_frame);
             }
 
@@ -1506,10 +1539,12 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 }
                 ui.separator();
                 ui.label(RichText::new(format!("Step {}", plot.view.step)).small().color(t.text_dim));
-                if let Some(rep) = report_snapshot.as_ref()
-                    && let Some(st) = rep.active_profiles.iter().find_map(|p| p.interaction_stress_state)
-                {
-                    ui.label(RichText::new(stress_state_label(st)).small().color(t.text_dim));
+                let ss_min_w = measured_label_width(ui, "Plane strain");
+                let row_h = ui.spacing().interact_size.y;
+                if let Some(st) = report_snapshot.as_ref().and_then(|rep| rep.active_profiles.iter().find_map(|p| p.interaction_stress_state)) {
+                    ui.add_sized(vec2(ss_min_w, row_h), egui::Label::new(RichText::new(stress_state_label(st)).small().color(t.text_dim)));
+                } else {
+                    ui.add_sized(vec2(ss_min_w, row_h), egui::Label::new(RichText::new("—").small().color(t.text_dim)));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let tip = match active_tab {
@@ -1560,7 +1595,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 }
             } else {
                 if let Some(report) = report_snapshot.as_ref() {
-                    draw_jump_banner(ui, report, t, &mut sync_frame);
+                    draw_frame_status_bar(ui, report, t, &mut sync_frame);
 
                     let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
                     let chart_height = if wide {
@@ -1629,15 +1664,19 @@ fn draw_left_chart_pane(
     sync_frame: &mut Option<usize>,
 ) {
     let stress_state = report.active_profiles.iter().find_map(|p| p.interaction_stress_state);
+    let ss_min_w = measured_label_width(ui, "Plane strain");
+    let row_h = ui.spacing().interact_size.y;
     ui.horizontal_wrapped(|ui| {
         for tab in FfsChartTab::ALL {
             ui.selectable_value(&mut state.chart_tab, tab, tab.label());
         }
-        if let Some(st) = stress_state {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(stress_state_label(st)).small().color(t.text_dim));
-            });
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(st) = stress_state {
+                ui.add_sized(vec2(ss_min_w, row_h), egui::Label::new(RichText::new(stress_state_label(st)).small().color(t.text_dim)));
+            } else {
+                ui.add_sized(vec2(ss_min_w, row_h), egui::Label::new(RichText::new("—").small().color(t.text_dim)));
+            }
+        });
     });
     ui.add_space(2.0);
 
@@ -1677,16 +1716,18 @@ fn draw_profile_section(
         _ => ("s / L".to_string(), false),
     };
 
+    let spread_pct = if report.max_ring_spread.is_finite() { format!("{:.1}%", report.max_ring_spread * 100.0) } else { "—".into() };
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{} along crack front", state.quantity.label())).strong());
-        ui.label(RichText::new(format!("[{y_unit}]")).small().color(t.text_dim));
-        let spread_pct = if report.max_ring_spread.is_finite() { format!("{:.1}%", report.max_ring_spread * 100.0) } else { "—".into() };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("Spread: {} ({spread_pct})", spread_label(report.worst_spread_status)))
                     .small()
+                    .monospace()
                     .color(spread_color(report.worst_spread_status, t)),
             );
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(format!("{} along crack front [{y_unit}]", state.quantity.label())).strong()).truncate());
+            });
         });
     });
 
@@ -1703,11 +1744,11 @@ fn draw_profile_section(
 
     if points.is_empty() {
         let msg = if profiles.is_empty() {
-            "No fracture domains were evaluated on this frame; use the jump banner above or switch to Load History.".to_string()
+            "No fracture domains were evaluated on this frame; use the status bar above or switch to Load History.".to_string()
         } else {
             format!("{} is unavailable for this solve (enable interaction_integral or switch quantity)", state.quantity.label())
         };
-        ui.label(RichText::new(msg).small().color(t.text_dim));
+        crate::ffs_charts::draw_empty_chart_box(ui, PLOT_HEIGHT + AXIS_BOTTOM, &msg, t);
         return;
     }
 
@@ -1903,6 +1944,7 @@ fn draw_profile_section(
                     with_unit(number(sel.j_mean), Some(j_unit))
                 ))
                 .small()
+                .monospace()
                 .color(t.text),
             );
             if plot.frame().is_some_and(|(k, _, n)| k + 1 < n) {
@@ -1915,53 +1957,62 @@ fn draw_profile_section(
 
 fn draw_ring_convergence_section(ui: &mut egui::Ui, state: &mut FfsState, report: &FfsReport, plot: &Plot, t: &Tokens) {
     let profiles = &report.active_profiles;
-    if profiles.is_empty() {
-        ui.label(
-            RichText::new("No fracture domains were evaluated on this frame; use the jump banner above or switch to Load History.")
-                .small()
-                .color(t.text_dim),
-        );
-        return;
-    }
-
     let j_unit = plot.units.symbol(Quantity::ForcePerLength);
     let p_unit = plot.units.symbol(Quantity::Pressure);
     let (_, k_unit) = k_scale_and_unit(&plot.units);
 
     let sel_idx = state.selected_domain.as_deref().and_then(|id| profiles.iter().position(|p| p.domain_id == id)).unwrap_or(0);
-    let Some(prof) = profiles.get(sel_idx) else { return };
+    let prof = profiles.get(sel_idx);
 
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.label(RichText::new("Ring convergence").strong());
         ui.label(RichText::new(format!("[{j_unit}]")).small().color(t.text_dim));
-        if profiles.len() > 1 {
-            let mut active_id = prof.domain_id.clone();
-            egui::ComboBox::from_id_salt("fc_ffs_ring_dom").selected_text(&active_id).width(104.0).show_ui(ui, |ui| {
-                for p in profiles {
-                    ui.selectable_value(&mut active_id, p.domain_id.clone(), &p.domain_id);
+        if let Some(prof) = prof {
+            if profiles.len() > 1 {
+                let mut active_id = prof.domain_id.clone();
+                egui::ComboBox::from_id_salt("fc_ffs_ring_dom").selected_text(&active_id).width(104.0).show_ui(ui, |ui| {
+                    for p in profiles {
+                        ui.selectable_value(&mut active_id, p.domain_id.clone(), &p.domain_id);
+                    }
+                });
+                if active_id != prof.domain_id {
+                    state.selected_domain = Some(active_id);
                 }
-            });
-            if active_id != prof.domain_id {
-                state.selected_domain = Some(active_id);
+            } else {
+                ui.label(RichText::new(&prof.domain_id).small().color(t.text_dim));
             }
+            let spread_pct = if prof.ring_spread.is_finite() { format!("{:.1}%", prof.ring_spread * 100.0) } else { "—".into() };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("Spread: {} ({spread_pct})", spread_label(prof.spread_status)))
+                        .small()
+                        .monospace()
+                        .color(spread_color(prof.spread_status, t)),
+                );
+            });
         } else {
-            ui.label(RichText::new(&prof.domain_id).small().color(t.text_dim));
+            ui.label(RichText::new("—").small().color(t.text_dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Spread: —").small().monospace().color(t.text_dim));
+            });
         }
-        let spread_pct = if prof.ring_spread.is_finite() { format!("{:.1}%", prof.ring_spread * 100.0) } else { "—".into() };
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("Spread: {} ({spread_pct})", spread_label(prof.spread_status)))
-                    .small()
-                    .color(spread_color(prof.spread_status, t)),
-            );
-        });
     });
+
+    let Some(prof) = prof else {
+        crate::ffs_charts::draw_empty_chart_box(
+            ui,
+            PLOT_HEIGHT + AXIS_BOTTOM,
+            "No fracture domains were evaluated on this frame; use the status bar above or switch to Load History.",
+            t,
+        );
+        return;
+    };
 
     let ring_pts: Vec<(usize, &RingSample, f64, bool)> =
         prof.rings.iter().enumerate().filter(|(_, r)| r.j.is_finite()).map(|(i, r)| (i, r, r.j, !prof.excluded_rings.contains(&r.ring))).collect();
 
     if ring_pts.is_empty() {
-        ui.label(RichText::new("No per-ring domain integral values available for this station.").small().color(t.text_dim));
+        crate::ffs_charts::draw_empty_chart_box(ui, PLOT_HEIGHT + AXIS_BOTTOM, "No per-ring domain integral values available for this station.", t);
         return;
     }
 
@@ -2111,14 +2162,8 @@ fn draw_load_history_section(ui: &mut egui::Ui, state: &FfsState, report: &FfsRe
         .collect();
 
     if points.is_empty() {
-        ui.label(
-            RichText::new(format!(
-                "{} load history is unavailable for this solve (switch quantity or enable interaction_integral).",
-                state.quantity.label()
-            ))
-            .small()
-            .color(t.text_dim),
-        );
+        let msg = format!("{} load history is unavailable for this solve (switch quantity or enable interaction_integral).", state.quantity.label());
+        crate::ffs_charts::draw_empty_chart_box(ui, PLOT_HEIGHT + AXIS_BOTTOM, &msg, t);
         return;
     }
 
@@ -2693,7 +2738,7 @@ fn draw_mat_chart_pane(ui: &mut egui::Ui, report: Option<&MatReport>, units: &Di
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(step_label).small().color(t.text_dim));
         ui.separator();
-        ui.label(RichText::new(format!("MAT: {mat_text}")).strong().color(if report.mat_k.is_some() { t.accent } else { t.warm }));
+        ui.label(RichText::new(format!("MAT: {mat_text}")).strong().monospace().color(if report.mat_k.is_some() { t.accent } else { t.warm }));
     });
     ui.add_space(4.0);
 
@@ -2710,11 +2755,11 @@ fn draw_mat_chart_pane(ui: &mut egui::Ui, report: Option<&MatReport>, units: &Di
             ui.end_row();
 
             for pt in &report.points {
-                ui.label(RichText::new(number(pt.temp_k)).small());
-                ui.label(RichText::new(number(pt.k_mat_pa_sqrt_m)).small());
-                ui.label(RichText::new(pt.max_load_factor.map_or_else(|| "—".to_string(), number)).small());
+                ui.label(RichText::new(number(pt.temp_k)).small().monospace());
+                ui.label(RichText::new(number(pt.k_mat_pa_sqrt_m)).small().monospace());
+                ui.label(RichText::new(pt.max_load_factor.map_or_else(|| "—".to_string(), number)).small().monospace());
                 if has_p_allow {
-                    ui.label(RichText::new(pt.p_allow_pa.map_or_else(|| "—".to_string(), number)).small());
+                    ui.label(RichText::new(pt.p_allow_pa.map_or_else(|| "—".to_string(), number)).small().monospace());
                 }
                 let (st_txt, st_col) = match pt.status {
                     MatPointStatus::Converged => ("Converged", t.text),
@@ -2955,6 +3000,7 @@ fn draw_fad_chart(
                     limiting_mode_label(v.limiting_mode)
                 ))
                 .small()
+                .monospace()
                 .color(t.text),
             );
         });
@@ -3324,7 +3370,7 @@ mod tests {
         // Render ffs_body once to populate cached_report and screen dots for cf_0001 / cf_0002.
         let plot = app.plot().unwrap();
         let mut out = ctx.run_ui(
-            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 320.0))), ..Default::default() },
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 420.0))), ..Default::default() },
             |ui| ffs_body(&mut app, ui, &t),
         );
         out.textures_delta.clear();
@@ -3345,7 +3391,7 @@ mod tests {
         let mut click_out = ctx.run_ui(
             egui::RawInput {
                 time: Some(2.0),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 320.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 420.0))),
                 events: click,
                 ..Default::default()
             },
@@ -3363,7 +3409,7 @@ mod tests {
         app.probe = None;
         let plot_mid = app.plot().unwrap();
         let mut mid_out = ctx.run_ui(
-            egui::RawInput { time: Some(3.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 320.0))), ..Default::default() },
+            egui::RawInput { time: Some(3.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 420.0))), ..Default::default() },
             |ui| ffs_body(&mut app, ui, &t),
         );
         mid_out.textures_delta.clear();
@@ -3381,7 +3427,7 @@ mod tests {
         let mut mid_click_out = ctx.run_ui(
             egui::RawInput {
                 time: Some(4.0),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 320.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 420.0))),
                 events: mid_click,
                 ..Default::default()
             },
@@ -4082,5 +4128,96 @@ mod tests {
         assert!((params["mat_sweep"]["t_min"].as_f64().unwrap() - (-100.0)).abs() < 1e-9);
         assert_eq!(params["mat_sweep"]["n_points"], 13);
         assert!((params["mat_sweep"]["ref_pressure"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    }
+
+    fn collect_chart_rects(shapes: &[egui::epaint::ClippedShape], field_fill: Color32) -> Vec<Rect> {
+        fn walk(s: &egui::Shape, field_fill: Color32, out: &mut Vec<Rect>) {
+            match s {
+                egui::Shape::Rect(r) if r.fill == field_fill && r.rect.height() >= 100.0 => out.push(r.rect),
+                egui::Shape::Vec(v) => {
+                    for child in v {
+                        walk(child, field_fill, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, field_fill, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn layout_invariance_across_frame_zero_and_narrow_panels() {
+        let (mut app, _, _) = build_fracture_app();
+        {
+            let ffs = app.ffs.get_or_insert_with(Default::default);
+            ffs.fad_option = FadOption::Option2;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+        }
+        let t = Tokens::dark();
+        let ctx = egui::Context::default();
+
+        // Check both ffs_body and fad_body at frame 0 (unevaluated) vs frame 1 (evaluated).
+        for (panel_w, panel_h) in [(800.0, 520.0), (340.0, 520.0)] {
+            app.run("results.frame", json!({"step": "Pull", "frame": 0})).unwrap();
+            let mut ffs_f0 = ctx.run_ui(
+                egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(panel_w, panel_h))), ..Default::default() },
+                |ui| ffs_body(&mut app, ui, &t),
+            );
+            ffs_f0.textures_delta.clear();
+            let ffs_rects_f0 = collect_chart_rects(&ffs_f0.shapes, t.field);
+            assert!(!ffs_rects_f0.is_empty(), "frame 0 ffs_body must allocate chart box at width {panel_w}");
+
+            // Narrow-panel Jump to Inc button must remain visible inside the panel clip rect.
+            let mut f0_texts = Vec::new();
+            collect_texts(&ffs_f0.shapes, &mut f0_texts);
+            let jump_label = f0_texts.iter().find(|s| s.starts_with("Jump to Inc")).expect("Jump to Inc button on frame 0");
+            let jump_pos = find_button_center(&ffs_f0.shapes, jump_label).expect("Jump to Inc button center");
+            assert!(jump_pos.x > 0.0 && jump_pos.x < panel_w, "Jump to Inc button {jump_pos:?} clipped at width {panel_w}");
+
+            app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+            let mut ffs_f1 = ctx.run_ui(
+                egui::RawInput { time: Some(2.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(panel_w, panel_h))), ..Default::default() },
+                |ui| ffs_body(&mut app, ui, &t),
+            );
+            ffs_f1.textures_delta.clear();
+            let ffs_rects_f1 = collect_chart_rects(&ffs_f1.shapes, t.field);
+            assert!(!ffs_rects_f1.is_empty(), "frame 1 ffs_body must render chart box at width {panel_w}");
+            assert!(
+                (ffs_rects_f0[0].top() - ffs_rects_f1[0].top()).abs() < 1.0 && (ffs_rects_f0[0].height() - ffs_rects_f1[0].height()).abs() < 1.0,
+                "ffs_body chart shifted between frame 0 ({:?}) and frame 1 ({:?}) at width {panel_w}",
+                ffs_rects_f0[0],
+                ffs_rects_f1[0]
+            );
+        }
+
+        // fad_body chart top & height invariance between frame 0 and frame 1.
+        app.run("results.frame", json!({"step": "Pull", "frame": 0})).unwrap();
+        let mut fad_f0 = ctx.run_ui(
+            egui::RawInput { time: Some(3.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        fad_f0.textures_delta.clear();
+        let fad_rects_f0 = collect_chart_rects(&fad_f0.shapes, t.field);
+        assert!(!fad_rects_f0.is_empty(), "frame 0 fad_body must render chart box");
+
+        app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+        let mut fad_f1 = ctx.run_ui(
+            egui::RawInput { time: Some(4.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        fad_f1.textures_delta.clear();
+        let fad_rects_f1 = collect_chart_rects(&fad_f1.shapes, t.field);
+        assert!(!fad_rects_f1.is_empty(), "frame 1 fad_body must render chart box");
+        assert!(
+            (fad_rects_f0[0].top() - fad_rects_f1[0].top()).abs() < 1.0 && (fad_rects_f0[0].height() - fad_rects_f1[0].height()).abs() < 1.0,
+            "fad_body chart shifted between frame 0 ({:?}) and frame 1 ({:?})",
+            fad_rects_f0[0],
+            fad_rects_f1[0]
+        );
     }
 }

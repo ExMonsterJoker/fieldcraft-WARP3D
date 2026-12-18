@@ -38,6 +38,7 @@ mod document;
 pub mod elide;
 mod external_results;
 pub mod feature_graph;
+pub(crate) mod ffs_charts;
 pub mod ffs_panel;
 pub mod fields;
 pub mod files;
@@ -1524,9 +1525,7 @@ impl ModelApp {
                 {
                     let should_prefill = match spec.id {
                         "warp3d.check" => true,
-                        "solve.static" | "solve.nonlinear" => {
-                            fieldcraft_engine::effective_structural_backend(&Value::Object(obj.clone()))
-                        }
+                        "solve.static" | "solve.nonlinear" => fieldcraft_engine::effective_structural_backend(&Value::Object(obj.clone())),
                         "deck.write" => obj.get("format").and_then(Value::as_str) == Some("warp3d"),
                         _ => false,
                     };
