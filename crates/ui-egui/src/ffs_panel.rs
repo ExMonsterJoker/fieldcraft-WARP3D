@@ -238,6 +238,13 @@ impl FadPanelTab {
             Self::MatMpt => "MAT / MPT",
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fad => "fad",
+            Self::MatMpt => "mat_mpt",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -577,6 +584,23 @@ impl FfsState {
     /// Summary JSON exposed through `ui.inspect["ffs"]`.
     pub fn inspect_json(&self, open: bool, fad_open: bool) -> Value {
         let verdict = self.cached_report.as_ref().and_then(|r| r.fad.as_ref()).and_then(|f| f.active_verdict.as_ref());
+        let mat_status_counts = self.cached_mat_report.as_ref().map(|r| {
+            let (mut converged, mut limit_load, mut sec_zero, mut dnc) = (0usize, 0usize, 0usize, 0usize);
+            for pt in &r.points {
+                match pt.status {
+                    MatPointStatus::Converged => converged += 1,
+                    MatPointStatus::LimitLoadGoverned => limit_load += 1,
+                    MatPointStatus::SecondaryFractureAtZeroLoad => sec_zero += 1,
+                    MatPointStatus::DidNotConverge => dnc += 1,
+                }
+            }
+            json!({
+                "converged": converged,
+                "limit_load_governed": limit_load,
+                "secondary_fracture_at_zero_load": sec_zero,
+                "did_not_converge": dnc,
+            })
+        });
         json!({
             "open": open,
             "fad_open": fad_open,
@@ -588,6 +612,12 @@ impl FfsState {
             "reserve_factor": verdict.and_then(|v| v.reserve_factor),
             "stations": self.cached_report.as_ref().map(|r| r.active_profiles.len()),
             "worst_spread_status": self.cached_report.as_ref().map(|r| r.worst_spread_status),
+            "fad_tab": self.fad_tab.as_str(),
+            "units_label": (!self.buffers.units_label.is_empty()).then_some(self.buffers.units_label.as_str()),
+            "mat": self.cached_mat_report.as_ref().and_then(|r| r.mat_k),
+            "mat_status_counts": mat_status_counts,
+            "last_error": self.last_error.as_deref(),
+            "mat_last_error": self.mat_last_error.as_deref(),
         })
     }
 
@@ -597,6 +627,9 @@ impl FfsState {
             return;
         }
         self.buffers.units_label = label;
+        self.cached_mat_report = None;
+        self.mat_cache_key = None;
+        self.mat_last_error = None;
         let fmt_opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map_or_else(String::new, format_input_number);
         let fmt_qty = |q: Quantity, v: Option<f64>| fmt_opt(v.and_then(|si| units.express(q, si).ok()));
         let (k_scale, _) = k_scale_and_unit(units);
@@ -4351,5 +4384,88 @@ mod tests {
         let mat_rect = find_text_rect(&out_edge.shapes, "MAT").expect("MAT label");
         assert!(x_title_rect.bottom() <= plot_rect.bottom(), "x-axis title {x_title_rect:?} should stay inside plot {plot_rect:?}");
         assert!(mat_rect.right() <= plot_rect.right(), "MAT label {mat_rect:?} should flip inside right edge of {plot_rect:?}");
+    }
+
+    #[test]
+    fn inspect_json_additive_fields_and_unit_switch_mat_cache_clear() {
+        let mut st = FfsState::default();
+        let initial = st.inspect_json(true, false);
+        for key in [
+            "open",
+            "fad_open",
+            "chart_tab",
+            "step",
+            "selected_domain",
+            "active_frame",
+            "acceptable",
+            "reserve_factor",
+            "stations",
+            "worst_spread_status",
+        ] {
+            assert!(initial.get(key).is_some(), "missing existing key {key}");
+        }
+        assert_eq!(initial["fad_tab"], "fad");
+        assert!(initial["units_label"].is_null());
+        assert!(initial["mat"].is_null());
+        assert!(initial["mat_status_counts"].is_null());
+        assert!(initial["last_error"].is_null());
+        assert!(initial["mat_last_error"].is_null());
+
+        let si = DisplaySystem::new(Preset::MKgS);
+        st.sync_buffers(&si);
+        st.fad_tab = FadPanelTab::MatMpt;
+        st.last_error = Some("ffs err".into());
+        st.mat_last_error = Some("mat err".into());
+        st.mat_cache_key = Some(MatCacheKey {
+            step: "Load".into(),
+            revision: 1,
+            results_stored: 1,
+            active_frame: Some(1),
+            units_label: si.label(),
+            params_fingerprint: "fp".into(),
+        });
+        st.cached_mat_report = Some(MatReport {
+            step: "Load".into(),
+            active_warp_step: 1,
+            active_frame: Some(1),
+            mat_k: Some(250.0),
+            points: vec![
+                make_mat_point(230.0, 40.0, None, None, MatPointStatus::SecondaryFractureAtZeroLoad),
+                make_mat_point(250.0, 65.0, Some(1.0), Some(12.5), MatPointStatus::Converged),
+                make_mat_point(270.0, 80.0, Some(1.4), Some(17.5), MatPointStatus::LimitLoadGoverned),
+                make_mat_point(290.0, 90.0, None, None, MatPointStatus::DidNotConverge),
+            ],
+            diagnostics: Vec::new(),
+        });
+
+        let populated = st.inspect_json(true, true);
+        assert_eq!(populated["fad_tab"], "mat_mpt");
+        assert_eq!(populated["units_label"], si.label());
+        assert_eq!(populated["mat"], 250.0);
+        assert_eq!(populated["last_error"], "ffs err");
+        assert_eq!(populated["mat_last_error"], "mat err");
+        assert_eq!(
+            populated["mat_status_counts"],
+            json!({
+                "converged": 1,
+                "limit_load_governed": 1,
+                "secondary_fracture_at_zero_load": 1,
+                "did_not_converge": 1,
+            })
+        );
+
+        // Switching display units clears cached_mat_report, mat_cache_key, and mat_last_error.
+        let mm = DisplaySystem::new(Preset::MmTonneS);
+        st.sync_buffers(&mm);
+        assert!(st.cached_mat_report.is_none());
+        assert!(st.mat_cache_key.is_none());
+        assert!(st.mat_last_error.is_none());
+
+        let after_switch = st.inspect_json(true, true);
+        assert_eq!(after_switch["units_label"], mm.label());
+        assert!(after_switch["mat"].is_null());
+        assert!(after_switch["mat_status_counts"].is_null());
+        assert!(after_switch["mat_last_error"].is_null());
+        assert_eq!(after_switch["last_error"], "ffs err");
     }
 }
