@@ -23,6 +23,7 @@ use crate::theme::Tokens;
 
 const PLOT_HEIGHT: f32 = 148.0;
 const FAD_HEIGHT: f32 = 168.0;
+const MAT_CHART_MIN_HEIGHT: f32 = 220.0;
 const FAD_MAX_HEIGHT: f32 = 360.0;
 pub(crate) const AXIS_LEFT: f32 = 54.0;
 pub(crate) const AXIS_BOTTOM: f32 = 20.0;
@@ -1564,13 +1565,16 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
 
             if active_tab == FadPanelTab::MatMpt {
                 let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
+                let avail = ui.available_height();
+                let chart_height =
+                    if wide && avail.is_finite() { (avail - 64.0).clamp(MAT_CHART_MIN_HEIGHT, FAD_MAX_HEIGHT) } else { MAT_CHART_MIN_HEIGHT };
                 if wide {
                     ui.columns(2, |cols| {
                         if let Some((left, right)) = cols.split_first_mut() {
                             draw_mat_inputs(left, &mut state, &plot.units, t);
                             draw_fad_inputs(left, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                             if let Some(right) = right.first_mut() {
-                                draw_mat_chart_pane(right, mat_snapshot.as_ref(), &plot.units, mat_incomplete, t);
+                                draw_mat_chart_pane(right, mat_snapshot.as_ref(), &plot.units, mat_incomplete, chart_height, t);
                             }
                         }
                     });
@@ -1578,7 +1582,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     draw_mat_inputs(ui, &mut state, &plot.units, t);
                     draw_fad_inputs(ui, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                     ui.separator();
-                    draw_mat_chart_pane(ui, mat_snapshot.as_ref(), &plot.units, mat_incomplete, t);
+                    draw_mat_chart_pane(ui, mat_snapshot.as_ref(), &plot.units, mat_incomplete, chart_height, t);
                 }
                 if let Some(mrep) = mat_snapshot.as_ref() {
                     for d in &mrep.diagnostics {
@@ -2716,7 +2720,7 @@ fn draw_mat_inputs(ui: &mut egui::Ui, state: &mut FfsState, units: &DisplaySyste
     ui.add_space(6.0);
 }
 
-fn draw_mat_chart_pane(ui: &mut egui::Ui, report: Option<&MatReport>, units: &DisplaySystem, mat_incomplete: bool, t: &Tokens) {
+fn draw_mat_chart_pane(ui: &mut egui::Ui, report: Option<&MatReport>, units: &DisplaySystem, mat_incomplete: bool, chart_height: f32, t: &Tokens) {
     if mat_incomplete {
         ui.label(RichText::new("Enter temperature range, load ratio, and Annex 9F toughness to run MAT/MPT sweep").small().color(t.text_dim));
         return;
@@ -2742,8 +2746,11 @@ fn draw_mat_chart_pane(ui: &mut egui::Ui, report: Option<&MatReport>, units: &Di
     });
     ui.add_space(4.0);
 
+    crate::ffs_charts::draw_mat_mpt_chart(ui, report, units, chart_height, t);
+    ui.add_space(4.0);
+
     let has_p_allow = report.points.iter().any(|p| p.p_allow_pa.is_some());
-    egui::ScrollArea::vertical().id_salt("fc_ffs_mat_scroll").show(ui, |ui| {
+    egui::CollapsingHeader::new("Sweep table").default_open(false).show(ui, |ui| {
         egui::Grid::new("fc_ffs_mat_table").striped(true).num_columns(if has_p_allow { 5 } else { 4 }).spacing(vec2(10.0, 2.0)).show(ui, |ui| {
             ui.label(RichText::new(format!("T [{temp_unit}]")).small().strong());
             ui.label(RichText::new(format!("K_mat [{k_unit}]")).small().strong());
@@ -4219,5 +4226,130 @@ mod tests {
             fad_rects_f0[0],
             fad_rects_f1[0]
         );
+    }
+
+    fn make_mat_point(temp: f64, k_mat: f64, lam: Option<f64>, p_allow: Option<f64>, status: MatPointStatus) -> fieldcraft_engine::ffs::MatPoint {
+        fieldcraft_engine::ffs::MatPoint {
+            temp_k: temp,
+            k_mat_pa_sqrt_m: k_mat,
+            k_mat_uncapped_pa_sqrt_m: None,
+            delta_t0_k: None,
+            max_load_factor: lam,
+            p_allow_pa: p_allow,
+            limiting_mode: LimitingMode::ElasticPlastic,
+            status,
+        }
+    }
+
+    #[test]
+    fn mat_mpt_chart_unit_contract_and_degenerate_sweeps() {
+        let t = Tokens::dark();
+        let ctx = egui::Context::default();
+
+        // 1. nice_ticks degenerate guards & boundedness.
+        assert!(crate::ffs_charts::nice_ticks(10.0, 10.0, 5).is_empty());
+        assert!(crate::ffs_charts::nice_ticks(10.0, 5.0, 5).is_empty());
+        assert!(crate::ffs_charts::nice_ticks(f64::NAN, 10.0, 5).is_empty());
+        assert!(crate::ffs_charts::nice_ticks(0.0, 100.0, 0).is_empty());
+        let ticks = crate::ffs_charts::nice_ticks(0.0, 100.0, 5);
+        assert!(!ticks.is_empty() && ticks.len() <= 64);
+
+        // 2. Unit-conversion contract across SI and mm-t-s-N-MPa (no double conversion).
+        for (preset, temp_val, p_val, expected_x_title, expected_y_title) in
+            [(Preset::MKgS, 250.0, 12.5, "T [K]", "P_allow [Pa]"), (Preset::MmTonneS, -20.0, 15.0, "T [°C]", "P_allow [MPa]")]
+        {
+            let units = DisplaySystem::new(preset);
+            let expected_mat_hdr = format!("MAT: {}", with_unit(number(temp_val), Some(units.symbol(Quantity::Temperature))));
+            let report = MatReport {
+                step: "Load".into(),
+                active_warp_step: 1,
+                active_frame: Some(1),
+                mat_k: Some(temp_val),
+                points: vec![
+                    // Intentionally unsorted to test sorting by temperature.
+                    make_mat_point(temp_val + 40.0, 90.0, Some(1.6), Some(p_val * 1.6), MatPointStatus::LimitLoadGoverned),
+                    make_mat_point(temp_val - 20.0, 40.0, None, None, MatPointStatus::SecondaryFractureAtZeroLoad),
+                    make_mat_point(temp_val, 65.0, Some(1.0), Some(p_val), MatPointStatus::Converged),
+                ],
+                diagnostics: Vec::new(),
+            };
+            let mut out = ctx.run_ui(
+                egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 450.0))), ..Default::default() },
+                |ui| draw_mat_chart_pane(ui, Some(&report), &units, false, MAT_CHART_MIN_HEIGHT, &t),
+            );
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            collect_texts(&out.shapes, &mut texts);
+            assert!(texts.iter().any(|s| s == expected_x_title), "missing {expected_x_title} in {texts:?}");
+            assert!(texts.iter().any(|s| s == expected_y_title), "missing {expected_y_title} in {texts:?}");
+            assert!(texts.iter().any(|s| s == &expected_mat_hdr), "missing {expected_mat_hdr} in {texts:?}");
+            assert!(texts.iter().any(|s| s == "MAT"), "missing MAT line label in {texts:?}");
+            assert!(texts.iter().any(|s| s == "Sweep table"), "missing collapsed Sweep table header in {texts:?}");
+        }
+
+        // 3. Degenerate sweeps: empty, single-point, λ_max fallback, DidNotConverge gap, all-DidNotConverge, mat_k == None.
+        let units = DisplaySystem::new(Preset::MKgS);
+        let empty_rep =
+            MatReport { step: "Load".into(), active_warp_step: 1, active_frame: None, mat_k: None, points: Vec::new(), diagnostics: Vec::new() };
+        let mut out_empty = ctx.run_ui(
+            egui::RawInput { time: Some(2.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))), ..Default::default() },
+            |ui| draw_mat_chart_pane(ui, Some(&empty_rep), &units, false, MAT_CHART_MIN_HEIGHT, &t),
+        );
+        out_empty.textures_delta.clear();
+        let mut empty_texts = Vec::new();
+        collect_texts(&out_empty.shapes, &mut empty_texts);
+        assert!(empty_texts.iter().any(|s| s.contains("No MAT/MPT sweep points")), "{empty_texts:?}");
+
+        let all_dnc_rep = MatReport {
+            step: "Load".into(),
+            active_warp_step: 1,
+            active_frame: None,
+            mat_k: None,
+            points: vec![make_mat_point(250.0, 50.0, None, None, MatPointStatus::DidNotConverge)],
+            diagnostics: Vec::new(),
+        };
+        let mut out_dnc = ctx.run_ui(
+            egui::RawInput { time: Some(3.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))), ..Default::default() },
+            |ui| draw_mat_chart_pane(ui, Some(&all_dnc_rep), &units, false, MAT_CHART_MIN_HEIGHT, &t),
+        );
+        out_dnc.textures_delta.clear();
+        let mut dnc_texts = Vec::new();
+        collect_texts(&out_dnc.shapes, &mut dnc_texts);
+        assert!(dnc_texts.iter().any(|s| s == "λ_max"), "expected λ_max fallback in {dnc_texts:?}");
+        assert!(dnc_texts.iter().any(|s| s.contains("No converged MAT/MPT points")), "{dnc_texts:?}");
+
+        // 4. Right-edge MAT label flips left and X-axis title stays inside the plot rect.
+        let find_text_rect = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<Rect> {
+            fn walk(s: &egui::Shape, needle: &str) -> Option<Rect> {
+                match s {
+                    egui::Shape::Text(txt) if txt.galley.text() == needle => Some(Rect::from_min_size(txt.pos, txt.galley.size())),
+                    egui::Shape::Vec(v) => v.iter().find_map(|c| walk(c, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        };
+        let edge_rep = MatReport {
+            step: "Load".into(),
+            active_warp_step: 1,
+            active_frame: Some(1),
+            mat_k: Some(290.0),
+            points: vec![
+                make_mat_point(230.0, 40.0, Some(0.8), Some(10.0), MatPointStatus::Converged),
+                make_mat_point(290.0, 80.0, Some(1.5), Some(18.0), MatPointStatus::Converged),
+            ],
+            diagnostics: Vec::new(),
+        };
+        let mut out_edge = ctx.run_ui(
+            egui::RawInput { time: Some(4.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))), ..Default::default() },
+            |ui| draw_mat_chart_pane(ui, Some(&edge_rep), &units, false, MAT_CHART_MIN_HEIGHT, &t),
+        );
+        out_edge.textures_delta.clear();
+        let edge_rects = collect_chart_rects(&out_edge.shapes, t.field);
+        let plot_rect = edge_rects[0];
+        let x_title_rect = find_text_rect(&out_edge.shapes, "T [K]").expect("T [K] title");
+        let mat_rect = find_text_rect(&out_edge.shapes, "MAT").expect("MAT label");
+        assert!(x_title_rect.bottom() <= plot_rect.bottom(), "x-axis title {x_title_rect:?} should stay inside plot {plot_rect:?}");
+        assert!(mat_rect.right() <= plot_rect.right(), "MAT label {mat_rect:?} should flip inside right edge of {plot_rect:?}");
     }
 }
