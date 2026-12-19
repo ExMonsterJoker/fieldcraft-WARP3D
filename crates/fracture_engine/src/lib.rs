@@ -29,8 +29,8 @@ pub use fem::snapshot::GaussPointSnapshot;
 pub use frame::{AdvanceHint, CrackFront, CurvatureFit, CurvatureMode, DEFAULT_BOX_TOL_RELAT, FrontOrder, LocalTriad, SymmetryPlane};
 pub use front_order::{OrderedFront, order_crack_front, resolve_crack_normal_and_symmetry, touches_cap_edge, touching_axial_edges};
 pub use result::{
-    FractureStepResult, InteractionOutcome, InteractionRingTerms, InteractionStationResult, KinematicsMode, PlaneConstraint, RESULT_SCHEMA_VERSION,
-    RingJTerms, StationResult, StepMetadata,
+    DiagnosticThresholds, DomainDiagnostics, FractureStepResult, InteractionOutcome, InteractionRingTerms, InteractionStationResult, KinematicsMode,
+    PlaneConstraint, RESULT_SCHEMA_VERSION, RingJTerms, StationResult, StepMetadata,
 };
 pub use snapshot::{
     AnalyticalSnapshot, CrackFaceLoad, CrackFaceTractionSet, DomainSubsetCache, ElementEntry, FaceLoadKinematics, FaceTractionField,
