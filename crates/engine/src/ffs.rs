@@ -55,11 +55,11 @@ pub fn context(session: &Session, step: &str) -> FfsPanelContext {
 /// Extract crack-zone elastic/plastic defaults in SI for `step` in O(sections + |front_nodes|),
 /// without calling `model.resolve()`.
 pub fn material_defaults(session: &Session, step: &str) -> Option<FfsMaterialDefaults> {
-    let domains = session.fracture_results(step)?;
-    if domains.is_empty() {
+    let fh = session.fracture_history(step)?;
+    if !fh.has_domains() {
         return None;
     }
-    Some(extract_material_defaults(&session.model, domains))
+    Some(extract_material_defaults(&session.model, fh.iter_domains()))
 }
 
 /// Summarize ring-filtered crack-front profiles and spread status in SI, shared across `results.ffs`
@@ -72,13 +72,32 @@ pub fn summarize_fracture_spread(
     build_station_profiles_with_override(model, domains, ring_exclusion, None)
 }
 
+/// Summarize ring-filtered crack-front profiles directly from stored [`StationFractureRecord`]
+/// entries without cloning `DomainIntegralResult` values.
+pub fn summarize_fracture_spread_stations(
+    model: &Model,
+    stations: &[fieldcraft_io::results::StationFractureRecord],
+    ring_exclusion: RingExclusion,
+) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
+    build_station_profiles_iter(model, stations.iter().map(|s| &s.domain), ring_exclusion, None)
+}
+
 pub(crate) fn build_station_profiles_with_override(
     model: &Model,
     domains: &[DomainIntegralResult],
     ring_exclusion: RingExclusion,
     elastic_override: Option<(f64, f64)>,
 ) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
-    let (chosen, _, _) = select_crack_zone_material(model, domains);
+    build_station_profiles_iter(model, domains.iter(), ring_exclusion, elastic_override)
+}
+
+fn build_station_profiles_iter<'a>(
+    model: &Model,
+    domains: impl Iterator<Item = &'a DomainIntegralResult> + Clone,
+    ring_exclusion: RingExclusion,
+    elastic_override: Option<(f64, f64)>,
+) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
+    let (chosen, _, _) = select_crack_zone_material(model, domains.clone());
     let (young, poisson) = chosen
         .and_then(|(_, mat)| match mat.elastic {
             Some(Elastic::Isotropic { young, poisson }) => Some((Some(young), Some(poisson))),
@@ -128,7 +147,7 @@ pub fn reaction_bc_sets(session: &Session, step: &str) -> Vec<String> {
 /// excluding `exclude_step`, for Option 3 FAD elastic-step pairing.
 pub fn elastic_reference_steps(session: &Session, exclude_step: &str) -> Vec<String> {
     session
-        .unpersisted_fracture_steps()
+        .current_fracture_steps()
         .into_iter()
         .filter(|name| {
             *name != exclude_step
@@ -230,6 +249,50 @@ pub fn evaluate_step_ffs_with_history(
     Ok((report, all_profiles))
 }
 
+/// Evaluate complete crack-front fracture profiles and optional API 579-1 Part 9 Option 1 /
+/// Option 2 / Option 3 FAD assessment from a canonical [`fieldcraft_io::results::StepFractureHistory`].
+pub fn evaluate_step_ffs_from_history(
+    model: &Model,
+    static_result: &StaticResult,
+    fh: &fieldcraft_io::results::StepFractureHistory,
+    req: &FfsRequest,
+    elastic_ref: Option<(&fieldcraft_io::results::StepFractureHistory, f64)>,
+) -> Result<(FfsReport, Vec<StationProfile>), FfsError> {
+    let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(model, fh.iter_domains());
+    let material = build_material_input(chosen, material_names, any_solid_plastic, static_result);
+    let domains_truncated = fh.domains_truncated.unwrap_or(false);
+    let mut extra_diags = Vec::new();
+    let series = build_series_from_history(model, static_result, fh, domains_truncated, req, &mut extra_diags)?;
+    let thermal_active = step_has_thermal_loading(model, &static_result.step, static_result, Some(fh));
+    let has_split = fh.split_provenance.is_some();
+    if !has_split && thermal_active && req.fad.as_ref().is_some_and(|f| f.secondary_override.is_none()) {
+        extra_diags.push(FfsDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: "ffs.thermal_split_pr_b1_warning".into(),
+            message: "thermal loads are active without `secondary_override`; PR B1 evaluates total K/J as primary until PR B2 adds dual-RHS F_P/F_SR splitting".into(),
+        });
+    }
+    let elastic_domains: Option<Vec<DomainIntegralResult>> = elastic_ref.map(|(eh, _)| eh.iter_domains().cloned().collect());
+    let elastic_pairing = match (&elastic_domains, elastic_ref) {
+        (Some(doms), Some((_, load_scale))) => Some(build_elastic_pairing(model, ElasticReference { domains: doms, load_scale }, &mut extra_diags)?),
+        _ => None,
+    };
+
+    let input = FfsAssessmentInput {
+        series,
+        material,
+        ring_exclusion: req.ring_exclusion,
+        domain_id: req.domain_id.clone(),
+        fad: req.fad.clone(),
+        elastic_pairing,
+    };
+
+    let (mut report, all_profiles) = ffs_part9::evaluate_with_profiles(&input)?;
+    report.diagnostics.extend(extra_diags);
+    ffs_part9::finalize_diagnostics(&mut report.diagnostics);
+    Ok((report, all_profiles))
+}
+
 /// Evaluate an API 579-1 (2021) Annex 9J MAT/MPT sweep on a linear `Static` step or a verified
 /// elastic Step-1 frame of a `NonlinearStatic` step.
 pub fn evaluate_step_mat(session: &Session, req: &MatRequest) -> Result<MatReport, FfsError> {
@@ -238,15 +301,17 @@ pub fn evaluate_step_mat(session: &Session, req: &MatRequest) -> Result<MatRepor
         Some(crate::results::Kind::Static(sr)) => sr,
         _ => return Err(FfsError::other(format!("step `{}` is not a static step with fracture results", req.step))),
     };
-    let fdata = session
-        .fracture_data(&req.step)
-        .filter(|d| !d.domains.is_empty())
+    let fh = session
+        .fracture_history(&req.step)
+        .filter(|h| h.has_domains())
         .ok_or_else(|| FfsError::other(format!("no fracture results are stored for step `{}`", req.step)))?;
+    let step1_is_elastic = fh.step1_is_elastic;
+    let domains_truncated = fh.domains_truncated.unwrap_or(false);
 
     let effective_frame = match &step_def.procedure {
         Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => req.active_frame,
         Procedure::NonlinearStatic(_) => {
-            if fdata.step1_is_elastic != Some(true) {
+            if step1_is_elastic != Some(true) {
                 return Err(FfsError::param(
                     "step",
                     format!(
@@ -274,17 +339,13 @@ pub fn evaluate_step_mat(session: &Session, req: &MatRequest) -> Result<MatRepor
         active_frame: effective_frame,
         fad: Some(req.fad.clone()),
         domain_id: req.domain_id.clone(),
-        step1_is_elastic: fdata.step1_is_elastic,
+        step1_is_elastic,
     };
 
-    let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(&session.model, &fdata.domains);
+    let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(&session.model, fh.iter_domains());
     let material = build_material_input(chosen, material_names, any_solid_plastic, static_result);
     let mut extra_diags = Vec::new();
-    let series = if let Some(fh) = session.fracture_history(&req.step).filter(|h| !h.frames.is_empty()) {
-        build_series_from_history(&session.model, static_result, fh, fdata.domains_truncated, &ffs_req, &mut extra_diags)?
-    } else {
-        build_series(&session.model, static_result, &fdata.domains, &fdata.step_numbers, fdata.domains_truncated, &ffs_req, &mut extra_diags)?
-    };
+    let series = build_series_from_history(&session.model, static_result, fh, domains_truncated, &ffs_req, &mut extra_diags)?;
 
     let input = FfsAssessmentInput {
         series,
@@ -312,8 +373,11 @@ fn step_increment_count(step: &Step) -> usize {
     }
 }
 
-fn select_crack_zone_material<'a>(model: &'a Model, domains: &[DomainIntegralResult]) -> (Option<(&'a str, &'a Material)>, Vec<String>, bool) {
-    let front_nodes: BTreeSet<u32> = domains.iter().flat_map(|d| d.front_nodes.iter().copied()).collect();
+fn select_crack_zone_material<'a, 'b>(
+    model: &'a Model,
+    domains: impl IntoIterator<Item = &'b DomainIntegralResult>,
+) -> (Option<(&'a str, &'a Material)>, Vec<String>, bool) {
+    let front_nodes: BTreeSet<u32> = domains.into_iter().flat_map(|d| d.front_nodes.iter().copied()).collect();
 
     let mut touching_mats: BTreeSet<String> = BTreeSet::new();
     let mut all_solid_mats: BTreeSet<String> = BTreeSet::new();
@@ -357,7 +421,7 @@ fn select_crack_zone_material<'a>(model: &'a Model, domains: &[DomainIntegralRes
     (candidates.first().copied(), names, any_solid_plastic)
 }
 
-fn extract_material_defaults(model: &Model, domains: &[DomainIntegralResult]) -> FfsMaterialDefaults {
+fn extract_material_defaults<'b>(model: &Model, domains: impl IntoIterator<Item = &'b DomainIntegralResult>) -> FfsMaterialDefaults {
     let (chosen, material_names, any_solid_plastic) = select_crack_zone_material(model, domains);
     let Some((_, mat)) = chosen else {
         return FfsMaterialDefaults {
@@ -442,7 +506,7 @@ fn focus_node_for_domain(d: &DomainIntegralResult) -> Option<u32> {
     }
 }
 
-fn group_domains_by_step(model: &Model, domains: &[DomainIntegralResult]) -> BTreeMap<usize, Vec<StationSample>> {
+fn group_domains_by_step<'a>(model: &Model, domains: impl IntoIterator<Item = &'a DomainIntegralResult>) -> BTreeMap<usize, Vec<StationSample>> {
     let mut by_step_raw: BTreeMap<usize, Vec<&DomainIntegralResult>> = BTreeMap::new();
     for d in domains {
         by_step_raw.entry(d.step).or_default().push(d);
@@ -521,7 +585,7 @@ fn group_domains_by_step(model: &Model, domains: &[DomainIntegralResult]) -> BTr
         .collect()
 }
 
-fn domains_to_increments(model: &Model, domains: &[DomainIntegralResult]) -> Vec<IncrementSample> {
+fn domains_to_increments<'a>(model: &Model, domains: impl IntoIterator<Item = &'a DomainIntegralResult>) -> Vec<IncrementSample> {
     group_domains_by_step(model, domains)
         .into_iter()
         .map(|(step, stations)| IncrementSample {
@@ -635,6 +699,19 @@ fn build_series_from_history(
     _extra_diags: &mut Vec<FfsDiagnostic>,
 ) -> Result<DrivingForceSeries, FfsError> {
     let is_nonlinear = static_result.nonlinear.is_some();
+    if !is_nonlinear && req.active_frame.is_some() && fh.frames.len() <= 1 && fh.frames.first().is_none_or(|f| f.time_s.is_none()) {
+        return Err(FfsError::param("frame", format!("step `{}` is a linear static step: it has one state and no frames", req.step)));
+    }
+    if let Some(hist) = static_result.nonlinear.as_ref()
+        && let Some(frame_idx) = req.active_frame
+        && hist.frames.get(frame_idx).is_none()
+        && !fh.frames.iter().any(|f| f.frame_index == frame_idx)
+    {
+        return Err(FfsError::param(
+            "frame",
+            format!("step `{}` has frames 0 to {}; there is no frame {frame_idx}", req.step, hist.frames.len().saturating_sub(1)),
+        ));
+    }
     let kinematics =
         if model.step(&static_result.step).is_some_and(|s| matches!(s.procedure, Procedure::NonlinearStatic(ref nl) if nl.nonlinear_geometry)) {
             KinematicsMode::FiniteStrain
@@ -643,6 +720,9 @@ fn build_series_from_history(
         };
     let reaction_spec = resolve_reaction_spec(model, static_result, req)?;
     let has_unsplit_secondary = fh.split_provenance.is_none() && step_has_secondary_loads(model, &static_result.step, static_result, Some(fh));
+    let mut reaction_truncated = false;
+    let converged_incs: Vec<_> =
+        static_result.nonlinear.as_ref().map_or_else(Vec::new, |hist| hist.increments.iter().filter(|inc| inc.converged).collect());
 
     let mut increments = Vec::with_capacity(fh.frames.len());
     for (idx, frame) in fh.frames.iter().enumerate() {
@@ -693,23 +773,59 @@ fn build_series_from_history(
                     .filter_map(|&idx| static_result.reaction.get(idx))
                     .fold([0.0; 3], |acc, r| [acc[0] + r[0], acc[1] + r[1], acc[2] + r[2]]);
                 Some(sum_reaction_scalar(sum, rspec.component))
+            } else if is_nonlinear && let Some(nl) = static_result.nonlinear.as_ref() {
+                let fi = if frame.frame_index > 0 && frame.frame_index < nl.frames.len() {
+                    Some(frame.frame_index)
+                } else {
+                    nl.frames.get(idx + 1).map(|_| idx + 1)
+                };
+                match fi.and_then(|i| nl.frames.get(i)) {
+                    None => {
+                        reaction_truncated = true;
+                        None
+                    }
+                    Some(nl_frame) if nl_frame.reaction.is_empty() => None,
+                    Some(nl_frame) => {
+                        let sum = nl_frame
+                            .reaction
+                            .iter()
+                            .filter(|(i, _)| rspec.node_indices.contains(i))
+                            .fold([0.0; 3], |acc, (_, r)| [acc[0] + r[0], acc[1] + r[1], acc[2] + r[2]]);
+                        Some(sum_reaction_scalar(sum, rspec.component))
+                    }
+                }
             } else {
                 return Err(FfsError::param("fad/lr_mode", format!("`reaction_ratio` on step `{}` has no primary-only reactions stored", req.step)));
             }
         } else {
             None
         };
-        let inc_num = idx + 1;
+        let inc_num = frame.stations.first().map(|s| s.domain.step).filter(|&s| s > 0).unwrap_or(if is_nonlinear {
+            frame.frame_index.max(idx + 1)
+        } else {
+            idx + 1
+        });
+        let converged_increment = if is_nonlinear {
+            frame.frame_index.checked_sub(1).and_then(|p| converged_incs.get(p)).map_or(frame.frame_index.max(inc_num), |inc| inc.number)
+        } else {
+            inc_num
+        };
         increments.push(IncrementSample {
             increment: inc_num,
             frame_index: Some(frame.frame_index),
             time_s: frame.time_s,
-            converged_increment: inc_num,
+            converged_increment,
             load_factor: frame.load_factor,
             stations,
             reaction_scalar,
         });
     }
+    let (planned_steps, completed_steps) = if is_nonlinear {
+        let planned = model.step(&static_result.step).filter(|s| matches!(s.procedure, Procedure::NonlinearStatic(_))).map(step_increment_count);
+        (planned, Some(converged_incs.len()))
+    } else {
+        (Some(fh.frames.len()), Some(fh.frames.len()))
+    };
     Ok(DrivingForceSeries {
         step_name: static_result.step.clone(),
         is_nonlinear,
@@ -718,9 +834,9 @@ fn build_series_from_history(
         active_frame: req.active_frame,
         domains_truncated,
         step1_is_elastic: req.step1_is_elastic,
-        planned_steps: Some(fh.frames.len()),
-        completed_steps: Some(fh.frames.len()),
-        reaction_truncated: false,
+        planned_steps,
+        completed_steps,
+        reaction_truncated,
         reaction_bc_has_mpc: reaction_spec.is_some_and(|r| r.has_mpc),
         has_unsplit_secondary,
     })
@@ -1022,9 +1138,69 @@ mod tests {
             step1_is_elastic: None,
         };
         let mut diags = Vec::new();
-        let series = build_series(&model, &static_result, &[dom], &[1, 2], false, &req, &mut diags).unwrap();
+        let series = build_series(&model, &static_result, std::slice::from_ref(&dom), &[1, 2], false, &req, &mut diags).unwrap();
         assert_eq!(series.planned_steps, Some(2));
         assert_eq!(series.completed_steps, Some(2));
+
+        // Verify build_series_from_history uses planned step_increment_count and converged_incs.len()
+        // rather than fh.frames.len() for nonlinear steps (cutback / early termination case).
+        model
+            .add_step(
+                Step::new(
+                    "NL_PARTIAL",
+                    Procedure::NonlinearStatic(fieldcraft_model::NonlinearStatic {
+                        initial_increment: 0.1,
+                        max_increments: 20,
+                        ..Default::default()
+                    }),
+                ),
+                None,
+            )
+            .unwrap();
+        let partial_static = StaticResult {
+            step: "NL_PARTIAL".into(),
+            nonlinear: Some(History {
+                increments: vec![
+                    inc(1, 0.1, true),
+                    inc(2, 0.2, true),
+                    inc(3, 0.3, false),
+                    inc(3, 0.25, true),
+                    inc(4, 0.35, true),
+                    inc(5, 0.45, true),
+                    inc(6, 0.55, true),
+                ],
+                iterations: 14,
+                ..Default::default()
+            }),
+            ..static_result
+        };
+        let fh = fieldcraft_io::results::StepFractureHistory {
+            step: "NL_PARTIAL".into(),
+            frames: vec![fieldcraft_io::results::FrameFractureRecord {
+                frame_index: 1,
+                time_s: None,
+                load_factor: 0.55,
+                stations: vec![fieldcraft_io::results::StationFractureRecord {
+                    domain_id: dom.domain_id.clone(),
+                    temperature_k: None,
+                    domain: dom,
+                    split_rings: None,
+                }],
+                primary_reaction: None,
+            }],
+            split_provenance: None,
+            primary_reaction: None,
+            definition: None,
+            crack_set: None,
+            domains_truncated: Some(false),
+            step1_is_elastic: None,
+            backend: Some(fieldcraft_io::results::FractureBackend::Warp3d),
+            step0: None,
+        };
+        let partial_req = FfsRequest { step: "NL_PARTIAL".into(), ..req };
+        let hist_series = build_series_from_history(&model, &partial_static, &fh, false, &partial_req, &mut diags).unwrap();
+        assert_eq!(hist_series.planned_steps, Some(10));
+        assert_eq!(hist_series.completed_steps, Some(6));
     }
 
     #[test]
@@ -1160,6 +1336,12 @@ mod tests {
             }],
             split_provenance: Some(fieldcraft_io::results::SplitProvenance { primary_override_bcs: Vec::new(), thermal_as_primary: false }),
             primary_reaction: Some(vec![(1, [0.0, 0.0, -25.0e3]), (2, [0.0, 0.0, -25.0e3]), (3, [0.0, 0.0, -25.0e3]), (4, [0.0, 0.0, -25.0e3])]),
+            definition: None,
+            crack_set: None,
+            domains_truncated: Some(false),
+            step1_is_elastic: Some(true),
+            backend: Some(fieldcraft_io::results::FractureBackend::Native),
+            step0: None,
         };
 
         let mut fad = FadConfig::new(
@@ -1188,7 +1370,6 @@ mod tests {
 
         // Also exercise evaluate_step_mat on CoupledTemperatureDisplacement with split history.
         s.store_result(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Static(sr)));
-        s.store_fracture_results("Coupled".into(), vec![dom], vec![1], false, Some(true), Some("front"));
         s.store_fracture_history(Some(fh));
 
         let mut fad_mat = FadConfig::new(

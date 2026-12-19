@@ -611,15 +611,20 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
         if !sol.fracture.is_empty() {
             summary["fracture"] = json!(&sol.fracture);
         }
-        s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
-        s.store_fracture_results(
-            step_name,
-            sol.fracture,
-            sol.step_numbers,
+        let definition = fieldcraft_io::results::definition_hash(&s.model, &step_name, &s.sources);
+        let crack_set = s.crack_set_entry(crack_front.as_ref().map(|c| c.set.as_str()));
+        let history = crate::native_fracture::normalize_warp3d_fracture_history(
+            &step_name,
+            &sol.static_result,
+            &sol.fracture,
+            &sol.step_numbers,
             sol.domains_truncated,
             sol.step1_is_elastic,
-            crack_front.as_ref().map(|c| c.set.as_str()),
-        );
+            definition,
+            crack_set,
+        )?;
+        s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_history(history);
         return Ok(summary);
     }
     let _ = deck_path;
@@ -674,16 +679,15 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
         if !sol.fracture.is_empty() {
             summary["fracture"] = json!(&sol.fracture);
         }
+        let definition = fieldcraft_io::results::definition_hash(&s.model, &chosen, &s.sources);
+        let crack_set = s.crack_set_entry(crack_front.as_ref().map(|c| c.set.as_str()));
+        let history = sol.history.map(|mut h| {
+            h.definition = definition;
+            h.crack_set = crack_set;
+            h
+        });
         s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
-        s.store_fracture_history(sol.history);
-        s.store_fracture_results(
-            chosen.clone(),
-            sol.fracture,
-            sol.step_numbers,
-            sol.domains_truncated,
-            sol.step1_is_elastic,
-            crack_front.as_ref().map(|c| c.set.as_str()),
-        );
+        s.store_fracture_history(history);
         if view_was_empty && let Some(asked) = s.result(&chosen) {
             let view = crate::results::ResultsView::for_result(asked, &s.model);
             s.results_view = Some(view);
@@ -867,15 +871,20 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
         if !sol.fracture.is_empty() {
             summary["fracture"] = json!(&sol.fracture);
         }
-        s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
-        s.store_fracture_results(
-            step_name,
-            sol.fracture,
-            sol.step_numbers,
+        let definition = fieldcraft_io::results::definition_hash(&s.model, &step_name, &s.sources);
+        let crack_set = s.crack_set_entry(crack_front.as_ref().map(|c| c.set.as_str()));
+        let history = crate::native_fracture::normalize_warp3d_fracture_history(
+            &step_name,
+            &sol.static_result,
+            &sol.fracture,
+            &sol.step_numbers,
             sol.domains_truncated,
             sol.step1_is_elastic,
-            crack_front.as_ref().map(|c| c.set.as_str()),
-        );
+            definition,
+            crack_set,
+        )?;
+        s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
+        s.store_fracture_history(history);
         return Ok(summary);
     }
     let _ = deck_path;
@@ -913,16 +922,15 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
         if !sol.fracture.is_empty() {
             summary["fracture"] = json!(&sol.fracture);
         }
+        let definition = fieldcraft_io::results::definition_hash(&s.model, &step_name, &s.sources);
+        let crack_set = s.crack_set_entry(crack_front.as_ref().map(|c| c.set.as_str()));
+        let history = sol.history.map(|mut h| {
+            h.definition = definition;
+            h.crack_set = crack_set;
+            h
+        });
         s.store_result(StepResult::Implicit(ImplicitResult::Static(sol.static_result)));
-        s.store_fracture_history(sol.history);
-        s.store_fracture_results(
-            step_name.clone(),
-            sol.fracture,
-            sol.step_numbers,
-            sol.domains_truncated,
-            sol.step1_is_elastic,
-            crack_front.as_ref().map(|c| c.set.as_str()),
-        );
+        s.store_fracture_history(history);
         if view_was_empty && let Some(asked) = s.result(&step_name) {
             let view = crate::results::ResultsView::for_result(asked, &s.model);
             s.results_view = Some(view);
@@ -6510,8 +6518,8 @@ pub(crate) mod tests {
             assert!((f_lin["k_i_mean"].as_f64().unwrap() - expected_ki_mm).abs() < 1e-9);
             assert!((f_lin["k_j_plane_strain"].as_f64().unwrap() - expected_kj_pstrn_mm).abs() < 1e-9);
 
-            // Session::fracture_results stays in SI.
-            let stored = s_lin.fracture_results("Pull").unwrap();
+            // Session::fracture_history stays in SI.
+            let stored: Vec<_> = s_lin.fracture_history("Pull").unwrap().iter_domains().collect();
             assert_eq!(stored.len(), 1);
             assert!((stored[0].j_mean - 12_000.0).abs() < 1e-9);
             assert!((stored[0].area_aq - 2.5e-5).abs() < 1e-15);
@@ -6522,28 +6530,28 @@ pub(crate) mod tests {
             assert!(probe_mm.get("fracture").is_none());
             assert!(probe_mm["units"].get("stress_intensity").is_none());
 
-            // Switching units with model.units + undo preserves fracture_results via refresh_results().
+            // Switching units with model.units + undo preserves fracture_history via refresh_results().
             s_lin.execute("model.units", &json!({"system": "m-kg-s-N-Pa"})).unwrap();
-            assert!(s_lin.fracture_results("Pull").is_some());
+            assert!(s_lin.fracture_history("Pull").is_some());
             s_lin.execute("edit.undo", &json!({})).unwrap();
-            assert!(s_lin.fracture_results("Pull").is_some());
+            assert!(s_lin.fracture_history("Pull").is_some());
 
-            // 3. Editing the crack-front Set invalidates fracture_results; undoing restores it.
+            // 3. Editing the crack-front Set invalidates fracture_history; undoing restores it.
             s_lin.execute("model.set.edit", &json!({"name": "front", "nodes": [2, 6]})).unwrap();
-            assert!(s_lin.fracture_results("Pull").is_none());
+            assert!(s_lin.fracture_history("Pull").is_none());
             s_lin.execute("edit.undo", &json!({})).unwrap();
-            assert!(s_lin.fracture_results("Pull").is_some());
+            assert!(s_lin.fracture_history("Pull").is_some());
 
-            // General model edit invalidates both result and fracture_results; undoing restores them.
+            // General model edit invalidates both result and fracture_history; undoing restores them.
             s_lin.execute("mesh.node.add", &json!({"label": 99, "xyz": [500, 500, 500]})).unwrap();
-            assert!(s_lin.fracture_results("Pull").is_none());
+            assert!(s_lin.fracture_history("Pull").is_none());
             assert!(s_lin.execute("solve.probe", &json!({"step": "Pull", "nodes": [2]})).is_err());
             s_lin.execute("edit.undo", &json!({})).unwrap();
-            assert!(s_lin.fracture_results("Pull").is_some());
+            assert!(s_lin.fracture_history("Pull").is_some());
 
-            // 4. Re-solving natively clears previous fracture_results for that step.
+            // 4. Re-solving natively clears previous fracture_history for that step.
             s_lin.execute("solve.static", &json!({"step": "Pull", "backend": "native"})).unwrap();
-            assert!(s_lin.fracture_results("Pull").is_none());
+            assert!(s_lin.fracture_history("Pull").is_none());
             let probe_native = s_lin.execute("solve.probe", &json!({"step": "Pull", "nodes": [2]})).unwrap();
             assert!(probe_native.get("fracture").is_none());
             assert!(probe_native.get("k_unit").is_none());
@@ -6564,7 +6572,7 @@ pub(crate) mod tests {
             assert_eq!(r_nl["units"]["stress_intensity"], "MPa·√mm");
             assert!((r_nl["fracture"][0]["j_mean"].as_f64().unwrap() - 12.0).abs() < 1e-12);
             s_nl.execute("file.new", &json!({})).unwrap();
-            assert!(s_nl.fracture_results("Pull").is_none());
+            assert!(s_nl.fracture_history("Pull").is_none());
             return;
         }
 
@@ -6902,8 +6910,8 @@ pub(crate) mod tests {
         assert!(fr[0]["j_mean"].as_f64().unwrap() > 0.0);
         assert!(fr[0]["k_i_mean"].as_f64().unwrap() > 0.0);
 
-        let stored = s.fracture_results("Load").expect("stored fracture_results");
-        assert!(!stored.is_empty());
+        let stored = s.fracture_history("Load").expect("stored fracture_history");
+        assert!(stored.has_domains());
 
         let ffs = s.execute("results.ffs", &json!({"step": "Load"})).unwrap();
         assert!(!ffs["active_profiles"].as_array().unwrap().is_empty());
@@ -7007,7 +7015,7 @@ pub(crate) mod tests {
 
         let reply = s.execute("solve.run", &json!({"auto_crack_front": true})).unwrap();
         assert_eq!(reply["steps"].as_array().unwrap().len(), 1, "{reply}");
-        assert!(s.fracture_results("Coupled").is_none());
+        assert!(s.fracture_history("Coupled").is_none());
     }
 
     #[test]

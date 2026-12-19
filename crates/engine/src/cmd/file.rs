@@ -284,17 +284,24 @@ impl Session {
     }
 
     /// Recovery snapshots include imported frames, whose source may have moved or changed.
-    /// Native solver results follow the existing recovery policy and can be recomputed.
+    /// Native solver results and `fracture_histories` are excluded unconditionally so autosaves
+    /// never stall serializing up to `MAX_FRACTURE_PART_BYTES` of JSON or fail with `Error::Limit`.
     pub(crate) fn recovery_bytes(&self) -> Result<Vec<u8>> {
-        self.package_bytes(None, Keep::default(), self.external_results())
+        self.package_bytes_with_outcome(None, Keep::default(), self.external_results(), false).map(|out| out.bytes)
     }
 
     /// [`Session::file_bytes`], keeping what `keep` says.
     pub fn file_bytes_with(&self, base: Option<&Path>, keep: Keep) -> Result<Vec<u8>> {
-        self.package_bytes(base, keep, if keep.results { self.external_results() } else { None })
+        self.package_bytes_with_outcome(base, keep, if keep.results { self.external_results() } else { None }, keep.results).map(|out| out.bytes)
     }
 
-    fn package_bytes(&self, base: Option<&Path>, keep: Keep, external: Option<&fieldcraft_io::external::Series>) -> Result<Vec<u8>> {
+    fn package_bytes_with_outcome(
+        &self,
+        base: Option<&Path>,
+        keep: Keep,
+        external: Option<&fieldcraft_io::external::Series>,
+        include_fracture: bool,
+    ) -> Result<fieldcraft_io::WriteOutcome> {
         let stored = |s: &SourceFile| s.with_path(stored_path(s.path(), base));
         let geometry = Geometry {
             design: self.sources.design.as_ref().map(stored).transpose()?,
@@ -308,7 +315,7 @@ impl Session {
             }
             _ => None,
         };
-        let fracture_histories = if keep.results { self.stored_fracture_histories() } else { Vec::new() };
+        let fracture_histories = if keep.results && include_fracture { self.stored_fracture_histories() } else { Vec::new() };
         let extras = fieldcraft_io::Extras {
             results: if keep.results { self.stored_results() } else { Vec::new() },
             fracture: (!fracture_histories.is_empty()).then_some(fracture_histories.as_slice()),
@@ -318,7 +325,7 @@ impl Session {
             // The settings of steps the model still has.
             run: self.run.iter().filter(|(step, _)| self.model.step(step).is_some()).map(|(k, v)| (k.clone(), *v)).collect(),
         };
-        Ok(fieldcraft_io::write_with(&self.model, &geometry, &self.journal, &self.journal_header, &self.view, &extras)?)
+        Ok(fieldcraft_io::write_with_outcome(&self.model, &geometry, &self.journal, &self.journal_header, &self.view, &extras)?)
     }
 
     /// The bytes of every geometry file the model is built on, by content hash, to embed: the
@@ -473,6 +480,7 @@ impl Session {
         warnings.extend(failed.into_iter().map(|(n, why)| format!("stitch `{n}`: {why}")));
         // The results come back current when the model is still the one they were solved from.
         warnings.extend(file.results_note);
+        warnings.extend(file.fracture_note);
         for stored in file.results {
             let step = stored.result.step().to_string();
             if !session.keep_stored_result(stored.result.into(), stored.definition) {
@@ -481,10 +489,61 @@ impl Session {
                 ));
             }
         }
+        // 3-way fracture.json load contract:
+        // 1. Mismatched definition or crack_set hash -> keep stale under next_revision() so
+        //    re-saves preserve original hashes and undo/revert revives via refresh_results().
+        // 2. Hash-verified match without file.results (results.bin) -> load as current (standalone WARP3D).
+        // 3. Legacy format-7 entry with definition: None -> gate on session.result(&step_name).is_some().
         for hist in file.fracture {
             let step_name = hist.step.clone();
-            if session.result(&step_name).is_some() {
-                session.fracture_histories.insert(step_name, (session.revision, hist));
+            if !hist.has_domains() {
+                continue;
+            }
+            match hist.definition {
+                None => {
+                    if session.result(&step_name).is_some() {
+                        session.fracture_histories.insert(step_name.clone(), (session.revision, Arc::new(hist)));
+                        warnings.push(format!(
+                            "the fracture history of step `{step_name}` was saved without provenance hashes: it is loaded alongside current field results; re-solve to attach provenance"
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "the fracture history of step `{step_name}` has no provenance hashes and no current field results: it was not loaded; solve again"
+                        ));
+                    }
+                }
+                Some(def_hash) => {
+                    let def_ok = fieldcraft_io::results::definition_hash(&session.model, &step_name, &session.sources) == Some(def_hash);
+                    let set_ok = match &hist.crack_set {
+                        None => true,
+                        Some((name, snap_hash)) => session.model.set(name).and_then(fieldcraft_io::results::crack_set_hash) == Some(*snap_hash),
+                    };
+                    if def_ok && set_ok {
+                        session.fracture_histories.insert(step_name, (session.revision, Arc::new(hist)));
+                    } else {
+                        session.fracture_histories.insert(step_name.clone(), (next_revision(), Arc::new(hist)));
+                        warnings.push(format!(
+                            "the fracture history of step `{step_name}` was solved from another definition or crack-front set than the model's: it is kept, shown as stale; solve again to bring it up to date"
+                        ));
+                    }
+                }
+            }
+        }
+        // Propagate `continues_from` staleness across loaded fracture histories.
+        let mut stale_fracture: Vec<String> = Vec::new();
+        for s in session.model.steps() {
+            if let fieldcraft_model::Procedure::NonlinearStatic(ns) = &s.procedure
+                && let Some(pred) = ns.continues_from.as_deref()
+            {
+                let pred_stale = stale_fracture.iter().any(|x| x == pred)
+                    || session.results.get(pred).is_some_and(|(r, _)| *r != session.revision)
+                    || session.fracture_histories.get(pred).is_some_and(|(r, _)| *r != session.revision);
+                if pred_stale {
+                    stale_fracture.push(s.name.clone());
+                    if let Some((r, _)) = session.fracture_histories.get_mut(&s.name) {
+                        *r = next_revision();
+                    }
+                }
             }
         }
         (session, warnings, names)
@@ -506,8 +565,6 @@ impl Session {
         // The hosts count camera requests across documents.
         opened.camera_requests = self.camera_requests;
         opened.clear_history();
-        opened.fracture_results.clear();
-        opened.fracture_inputs.clear();
         opened.mark_opened();
         *self = opened;
     }
@@ -631,19 +688,27 @@ fn save_to(s: &mut Session, path: &str, keep: Keep) -> Result<Value> {
     if std::fs::metadata(&target).is_ok_and(|m| !m.is_file()) {
         return Err(EngineError::Params(format!("`{target}` exists and is not a regular file")));
     }
-    let bytes = s.file_bytes_with(Path::new(&target).parent(), keep)?;
-    let kept = fieldcraft_io::fs::save_model(Path::new(&target), &bytes)?;
+    let outcome =
+        s.package_bytes_with_outcome(Path::new(&target).parent(), keep, if keep.results { s.external_results() } else { None }, keep.results)?;
+    let kept = fieldcraft_io::fs::save_model(Path::new(&target), &outcome.bytes)?;
     let holds = contents(s, keep);
     s.mark_saved(target.clone());
     s.pack_geometry = keep.geometry;
-    let mut reply = json!({"path": target, "bytes": bytes.len(), "contents": holds});
     let mut warnings: Vec<String> = Vec::new();
-    if keep.results && s.has_unpersisted_fracture() {
-        warnings.push(format!(
-            "fracture results for step(s) {} are session-only and not saved in .fieldcraft files (export via results.export.csv with what: \"fracture\")",
-            s.unpersisted_fracture_steps().join(", ")
-        ));
+    if keep.results {
+        s.omitted_fracture_steps = outcome.omitted_fracture.iter().map(|o| o.step.clone()).collect();
+        for omitted in &outcome.omitted_fracture {
+            warnings.push(format!(
+                "fracture history for step `{}` ({} frame(s), {} station(s), {} bytes) exceeded the {} MiB fracture.json limit and was omitted; decimate frames via heat_frames or export via results.export.csv with what: \"fracture\"",
+                omitted.step,
+                omitted.frames,
+                omitted.stations,
+                omitted.bytes,
+                fieldcraft_io::results::MAX_FRACTURE_PART_BYTES >> 20
+            ));
+        }
     }
+    let mut reply = json!({"path": target, "bytes": outcome.bytes.len(), "contents": holds});
     if let Some(kept) = kept {
         let name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
         reply["backup"] = json!(kept.to_string_lossy());
@@ -2294,7 +2359,10 @@ mod tests {
     }
 
     #[test]
-    fn save_warns_on_unpersisted_fracture_and_omits_when_stale_or_no_results() {
+    fn fracture_persistence_three_way_from_file_recovery_exclusion_and_omitted_steps() {
+        use fieldcraft_io::results::{
+            FractureBackend, FrameFractureRecord, StationFractureRecord, StepFractureHistory, crack_set_hash, definition_hash,
+        };
         let d = std::env::temp_dir().join(format!("fieldcraft-save-frac-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -2314,6 +2382,7 @@ mod tests {
             {"command": "model.set.create", "params": {"name": "all", "elements": [1]}},
             {"command": "model.set.create", "params": {"name": "fix", "nodes": [1, 2, 3, 4]}},
             {"command": "model.set.create", "params": {"name": "top", "nodes": [5, 6, 7, 8]}},
+            {"command": "model.set.create", "params": {"name": "front", "nodes": [1, 2]}},
             {"command": "model.material.create", "params": {"name": "Steel", "elastic": {"type": "isotropic", "young": 2.0e11, "poisson": 0.3}}},
             {"command": "model.section.create", "params": {"name": "solid", "set": "all", "material": "Steel", "kind": {"type": "solid"}}},
             {"command": "model.boundary_condition.create", "params": {"name": "clamp", "type": "fixed", "target": {"set": "fix"}}},
@@ -2346,37 +2415,131 @@ mod tests {
             t_33_mean: None,
             interaction_stress_state: None,
         };
-        s.store_fracture_results("Pull".into(), vec![sample_domain.clone()], vec![1], false, None, None);
-        assert!(s.has_unpersisted_fracture());
+        let def_hash = definition_hash(&s.model, "Pull", &s.sources).unwrap();
+        let set_hash = crack_set_hash(s.model.set("front").unwrap()).unwrap();
+        let hist = StepFractureHistory {
+            step: "Pull".into(),
+            frames: vec![FrameFractureRecord {
+                frame_index: 0,
+                time_s: None,
+                load_factor: 1.0,
+                stations: vec![StationFractureRecord {
+                    domain_id: "cf_0001".into(),
+                    temperature_k: None,
+                    domain: sample_domain.clone(),
+                    split_rings: None,
+                }],
+                primary_reaction: None,
+            }],
+            split_provenance: None,
+            primary_reaction: None,
+            definition: Some(def_hash),
+            crack_set: Some(("front".into(), set_hash)),
+            domains_truncated: Some(false),
+            step1_is_elastic: Some(true),
+            backend: Some(FractureBackend::Warp3d),
+            step0: None,
+        };
+        s.store_fracture_history(Some(hist.clone()));
+        assert!(!s.has_unpersisted_fracture(), "persisted fracture history must not trigger unpersisted prompt");
 
-        // 1. Save with results: true emits warning in both reply["warnings"] and reply["summary"].
-        let path_a = d.join("model_a.fieldcraft");
+        // 1. Recovery bytes unconditionally exclude fracture_histories.
+        let rec_bytes = s.recovery_bytes().unwrap();
+        let rec_file = fieldcraft_io::read(&rec_bytes).unwrap();
+        assert!(rec_file.fracture.is_empty(), "recovery_bytes must exclude fracture_histories");
+
+        // 2. Normal save persists fracture.json without unpersisted warning.
+        let path_a = d.join("model_a.fc");
         let r1 = s.execute("file.save_as", &json!({"path": path_a, "results": true})).unwrap();
-        assert_eq!(r1["warnings"].as_array().unwrap().len(), 1);
-        assert!(r1["warnings"][0].as_str().unwrap().contains("Pull"));
-        assert!(r1["summary"].as_str().unwrap().contains("results.export.csv"));
+        assert!(r1.get("warnings").is_none(), "{r1}");
 
-        // 2. Save with results: false omits warning cleanly.
-        let path_b = d.join("model_b.fieldcraft");
-        let r2 = s.execute("file.save_as", &json!({"path": path_b, "results": false})).unwrap();
-        assert!(r2.get("warnings").is_none(), "{r2}");
-        assert!(r2.get("summary").is_none(), "{r2}");
+        // 3. Reopening standalone (no results.bin) loads hash-verified Case 2 entry as current.
+        let mut s2 = Session::default();
+        let open_res = s2.execute("file.open", &json!({"path": path_a})).unwrap();
+        assert!(s2.result("Pull").is_none());
+        assert!(s2.fracture_history("Pull").is_some(), "Case 2 must load hash-verified history without results.bin");
+        assert!(open_res["warnings"].as_array().unwrap().is_empty(), "{open_res}");
 
-        // 3. Backup save preserves both backup sentence and fracture warning inside summary.
-        let path_old = d.join("migrated.fieldcraft");
-        std::fs::write(&path_old, b"prior unrecognised file content").unwrap();
-        s.store_fracture_results("Pull".into(), vec![sample_domain], vec![1], false, None, None);
-        let r_mig = s.execute("file.save_as", &json!({"path": path_old, "results": true})).unwrap();
-        assert!(r_mig["backup"].is_string(), "{r_mig}");
-        let mig_sum = r_mig["summary"].as_str().unwrap();
-        assert!(mig_sum.contains("kept as") && mig_sum.contains("Pull") && mig_sum.contains("results.export.csv"), "{mig_sum}");
-        assert_eq!(r_mig["warnings"].as_array().unwrap().len(), 1);
+        // results.ffs reports missing static field results explicitly (not "is stale").
+        let ffs_err = s2.execute("results.ffs", &json!({"step": "Pull"})).unwrap_err().to_string();
+        assert!(ffs_err.contains("are current, but static field results are missing"), "{ffs_err}");
 
-        // 4. After a model edit makes fracture stale, file.save emits no fracture warning.
-        s.execute("mesh.node.add", &json!({"label": 99, "xyz": [2, 2, 2]})).unwrap();
-        assert!(!s.has_unpersisted_fracture());
-        let r3 = s.execute("file.save", &json!({"results": true})).unwrap();
-        assert!(r3.get("warnings").is_none(), "{r3}");
+        // results.export.csv exports all frames with frame_index, time_s, load_factor columns.
+        let csv_path = d.join("standalone_fracture.csv");
+        let csv_reply = s2.execute("results.export.csv", &json!({"what": "fracture", "step": "Pull", "path": csv_path})).unwrap();
+        assert_eq!(csv_reply["rows"], 1);
+        let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_text.lines().next().unwrap().starts_with("frame_index,time_s,load_factor,"), "{csv_text}");
+
+        // take_solved_step / store_solved_step preserves Arc<StepFractureHistory> across background transfers.
+        let mut worker = s2.lightweight_solve_session();
+        let sr = fieldcraft_solver::StaticResult {
+            step: "Pull".into(),
+            nodes: vec![1],
+            displacement: vec![[0.0; 3]],
+            rotation: vec![],
+            reaction: vec![],
+            reaction_moment: vec![],
+            stress: vec![],
+            von_mises: vec![],
+            elements: vec![],
+            shells: vec![],
+            beams: vec![],
+            reference_points: vec![],
+            applied_total: [0.0; 3],
+            reaction_total: [0.0; 3],
+            stats: Default::default(),
+            warnings: vec![],
+            temperature: None,
+            nonlinear: None,
+            contacts: vec![],
+            thermal_state: None,
+            table_ranges: vec![],
+        };
+        worker.store_result(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Static(sr)));
+        worker.store_fracture_history(Some(hist.clone()));
+        let (res, frac) = worker.take_solved_step("Pull").expect("take_solved_step returns result");
+        assert!(frac.is_some(), "take_solved_step must transfer fracture history");
+        let mut dst = s2.lightweight_solve_session();
+        dst.store_solved_step(res, frac);
+        assert!(dst.fracture_history("Pull").is_some(), "store_solved_step must restore fracture history");
+
+        // 4. Case 1: editing crack-front set marks history stale, keeps it on re-save, and undo revives it.
+        s2.execute("mesh.node.add", &json!({"label": 99, "xyz": [2, 2, 2]})).unwrap();
+        assert!(s2.fracture_history("Pull").is_none());
+        assert!(s2.fracture_histories.contains_key("Pull"), "stale entry must stay stored");
+        let path_stale = d.join("model_stale.fc");
+        s2.execute("file.save_as", &json!({"path": path_stale, "results": true})).unwrap();
+        let mut s3 = Session::default();
+        let open_stale = s3.execute("file.open", &json!({"path": path_stale})).unwrap();
+        assert!(s3.fracture_history("Pull").is_none());
+        assert!(s3.fracture_histories.contains_key("Pull"), "Case 1 stale entry must survive re-save & reopen");
+        assert_eq!(s3.fracture_histories["Pull"].1.definition, Some(def_hash));
+        assert!(open_stale["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("stale")));
+
+        // Undo in s2 revives the history via refresh_results().
+        s2.execute("edit.undo", &json!({})).unwrap();
+        assert!(s2.fracture_history("Pull").is_some(), "undo must revive matching fracture history");
+
+        // 5. Case 3: legacy definition: None without results.bin is dropped with a warning.
+        let mut legacy = hist;
+        legacy.definition = None;
+        legacy.crack_set = None;
+        s.store_fracture_history(Some(legacy));
+        let path_legacy = d.join("model_legacy.fc");
+        s.execute("file.save_as", &json!({"path": path_legacy, "results": true})).unwrap();
+        let mut s4 = Session::default();
+        let open_legacy = s4.execute("file.open", &json!({"path": path_legacy})).unwrap();
+        assert!(s4.fracture_history("Pull").is_none());
+        assert!(!s4.fracture_histories.contains_key("Pull"));
+        assert!(open_legacy["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("provenance")));
+
+        // 6. has_unpersisted_fracture fires strictly for omitted_fracture_steps still current.
+        s2.omitted_fracture_steps.insert("Pull".into());
+        assert!(s2.has_unpersisted_fracture());
+        assert_eq!(s2.omitted_fracture_steps(), vec!["Pull"]);
+        s2.execute("mesh.node.add", &json!({"label": 100, "xyz": [3, 3, 3]})).unwrap();
+        assert!(!s2.has_unpersisted_fracture(), "stale omitted step must not fire prompt");
 
         let _ = std::fs::remove_dir_all(&d);
     }

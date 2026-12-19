@@ -72,7 +72,6 @@ pub const FORMAT_VERSION: u32 = 7;
 /// The format tag of the files this version writes: `fieldcraft/<FORMAT_VERSION>`.
 pub const FORMAT: &str = "fieldcraft/7";
 
-
 /// The file name extension a model is saved with.
 pub const EXTENSION: &str = "fc";
 
@@ -504,6 +503,9 @@ pub struct ModelFile {
     /// Why the file's results were left unread (they are of another results encoding): the
     /// reader's note to the user.
     pub results_note: Option<String>,
+    /// Why the file's `fracture.json` sidecar was left unread (oversized or invalid JSON):
+    /// the reader's note to the user.
+    pub fracture_note: Option<String>,
     /// Copies of the geometry files the file embeds, by the SHA-256 of their content.
     pub embedded: BTreeMap<String, Vec<u8>>,
     /// The steps' preferred run settings.
@@ -617,6 +619,14 @@ pub fn write(model: &Model, geometry: &Geometry, journal: &[JournalEntry], heade
     write_with(model, geometry, journal, header, view, &Extras::default())
 }
 
+/// Result of encoding a `.fieldcraft` archive, including any fracture steps omitted
+/// to stay within [`results::MAX_FRACTURE_PART_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteOutcome {
+    pub bytes: Vec<u8>,
+    pub omitted_fracture: Vec<results::OmittedFractureStep>,
+}
+
 /// [`write`], with what `extras` adds.
 pub fn write_with(
     model: &Model,
@@ -626,6 +636,18 @@ pub fn write_with(
     view: &View,
     extras: &Extras,
 ) -> Result<Vec<u8>> {
+    write_with_outcome(model, geometry, journal, header, view, extras).map(|out| out.bytes)
+}
+
+/// [`write_with`], returning both archive bytes and any fracture steps omitted due to size caps.
+pub fn write_with_outcome(
+    model: &Model,
+    geometry: &Geometry,
+    journal: &[JournalEntry],
+    header: &JournalHeader,
+    view: &View,
+    extras: &Extras,
+) -> Result<WriteOutcome> {
     if geometry.meshes.len() > MAX_MESH_SOURCES {
         return Err(Error::Limit(format!("a model refers to at most {MAX_MESH_SOURCES} imported meshes")));
     }
@@ -638,8 +660,13 @@ pub fn write_with(
     let journal = journal_text(header, journal)?;
     let mut parts: Vec<(String, std::borrow::Cow<'_, [u8]>)> =
         vec![(MODEL.into(), model_json.into()), (MESH.into(), mesh.into()), (JOURNAL.into(), journal.into())];
+    let mut omitted_fracture = Vec::new();
     if let Some(histories) = extras.fracture.filter(|h| !h.is_empty()) {
-        parts.push((results::FRACTURE_PART.into(), results::encode_fracture_history(histories)?.into()));
+        let (encoded, omitted) = results::encode_fracture_history_budgeted(histories)?;
+        omitted_fracture = omitted;
+        if !encoded.is_empty() {
+            parts.push((results::FRACTURE_PART.into(), encoded.into()));
+        }
     }
     let (packed_entries, packed_digest) = if extras.results.is_empty() {
         (Vec::new(), None)
@@ -729,7 +756,7 @@ pub fn write_with(
         zip.start_file(name, options).map_err(zip_error)?;
         zip.write_all(bytes).map_err(|e| Error::Io(format!("cannot build the package: {e}")))?;
     }
-    Ok(zip.finish().map_err(zip_error)?.into_inner())
+    Ok(WriteOutcome { bytes: zip.finish().map_err(zip_error)?.into_inner(), omitted_fracture })
 }
 
 /// Read a part of at most `cap` bytes, checking its size and ZIP checksum.
@@ -834,10 +861,31 @@ pub fn read_versioned(bytes: &[u8]) -> Result<(ModelFile, u32)> {
     }
     // Decoded at once, so the part's bytes are not kept beside the results.
     let decoded = if listed.contains_key(results::PART) { Some(results::legacy::decode(&part(results::PART, results::MAX_BYTES)?)?) } else { None };
-    let fracture = if listed.contains_key(results::FRACTURE_PART) {
-        results::decode_fracture_history(&part(results::FRACTURE_PART, results::MAX_FRACTURE_PART_BYTES)?)?
+    let (fracture, fracture_note) = if listed.contains_key(results::FRACTURE_PART) {
+        // Verify manifest size and SHA-256 strictly before applying the JSON decode/size cap,
+        // so tampered archives still fail hard while oversized/corrupt sidecars degrade gracefully.
+        let data = part(results::FRACTURE_PART, MAX_FILE_BYTES)?;
+        if data.len() as u64 > results::MAX_FRACTURE_PART_BYTES {
+            (
+                Vec::new(),
+                Some(format!(
+                    "`{}` is {} bytes (at most {} bytes): the model opens without fracture histories",
+                    results::FRACTURE_PART,
+                    data.len(),
+                    results::MAX_FRACTURE_PART_BYTES
+                )),
+            )
+        } else {
+            match results::decode_fracture_history(&data) {
+                Ok(h) => (h, None),
+                Err(Error::Limit(m) | Error::Invalid(m)) => {
+                    (Vec::new(), Some(format!("could not read `{}` ({m}): the model opens without fracture histories", results::FRACTURE_PART)))
+                }
+                Err(e) => return Err(e),
+            }
+        }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let packed = match listed.get(packed::PART) {
         Some(entry) => {
@@ -935,6 +983,7 @@ pub fn read_versioned(bytes: &[u8]) -> Result<(ModelFile, u32)> {
             notes,
             results,
             results_note,
+            fracture_note,
             fracture,
             external,
             external_view: manifest.external_view,

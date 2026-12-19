@@ -371,28 +371,11 @@ impl Default for Limits {
     }
 }
 
-/// Fracture invalidation fingerprint: step physics/mesh hash plus optional crack-front set snapshot.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FractureInputKey {
-    pub definition: [u8; 32],
-    pub crack_set: Option<(String, Option<fieldcraft_model::Set>)>,
-}
-
-/// Session-only 3D domain-integral fracture payload (in SI) and provenance metadata.
-#[derive(Debug, Clone)]
-pub(crate) struct FractureData {
-    pub domains: Vec<fracture_engine::DomainIntegralResult>,
-    pub step_numbers: Vec<usize>,
-    pub domains_truncated: bool,
-    pub step1_is_elastic: Option<bool>,
-}
-
 /// Opaque background solve/import fracture bundle transferred across [`Session::take_solved_step`]
 /// and [`Session::store_solved_step`] without exposing internal storage representation.
 #[derive(Debug, Clone)]
 pub struct SolvedFracture {
-    pub(crate) data: FractureData,
-    pub(crate) crack_set: Option<String>,
+    pub(crate) history: Arc<fieldcraft_io::results::StepFractureHistory>,
 }
 
 /// The model being edited, the geometry it is built on and the commands that built it.
@@ -445,14 +428,12 @@ pub struct Session {
     /// The latest result of each solved step, by step name, with the revision it was solved at;
     /// [`Session::result`] hands out only those that describe the current state.
     results: BTreeMap<String, (u64, Arc<StepResult>)>,
-    /// 3D fracture domain-integral results by step name, tagged with the revision they
-    /// were solved or imported at (stored in SI). Not persisted in `.fieldcraft` files.
-    pub(crate) fracture_results: BTreeMap<String, (u64, FractureData)>,
-    /// Per-frame, per-station fracture histories persisted via optional `fracture.json` (format >= 7).
-    pub(crate) fracture_histories: BTreeMap<String, (u64, fieldcraft_io::results::StepFractureHistory)>,
-    /// Invalidation fingerprints for [`Session::fracture_results`] (`definition_hash` plus
-    /// optional crack-front `Set` snapshot).
-    pub(crate) fracture_inputs: BTreeMap<String, FractureInputKey>,
+    /// Canonical per-step fracture histories persisted via optional `fracture.json` (format >= 7),
+    /// tagged with the revision they were solved, imported, or loaded at (stored in SI).
+    pub(crate) fracture_histories: BTreeMap<String, (u64, Arc<fieldcraft_io::results::StepFractureHistory>)>,
+    /// Steps omitted from `fracture.json` during the last save because serializing them exceeded
+    /// `MAX_FRACTURE_PART_BYTES` (`64 MiB`). Drives `has_unpersisted_fracture` and close prompts.
+    pub(crate) omitted_fracture_steps: std::collections::BTreeSet<String>,
     /// The definition each solved step was solved from ([`fieldcraft_io::results::definition_hash`]): an edit
     /// that leaves it the same keeps the step's result current. Files keep it with the result.
     result_inputs: BTreeMap<String, [u8; 32]>,
@@ -957,78 +938,74 @@ impl Session {
         self.results_stored
     }
 
-    /// Stored domain-integral fracture data for `step` (in SI) at the current revision.
-    pub(crate) fn fracture_data(&self, step: &str) -> Option<&FractureData> {
-        self.fracture_results.get(step).filter(|(revision, _)| *revision == self.revision).map(|(_, data)| data)
-    }
-
-    /// Stored domain-integral fracture results for `step` (in SI), if solved or imported
-    /// at the current session revision. Returns `None` after model edits or if the step was
-    /// re-solved without fracture output.
-    pub fn fracture_results(&self, step: &str) -> Option<&[fracture_engine::DomainIntegralResult]> {
-        self.fracture_data(step).map(|data| data.domains.as_slice())
-    }
-
-    /// True when any step has non-empty fracture results at the current session revision
-    /// (session-only data that `.fieldcraft` files do not save).
+    /// True when any step currently in `fracture_histories` at `self.revision` was omitted
+    /// from the last save's `fracture.json` because it exceeded `MAX_FRACTURE_PART_BYTES`.
     pub fn has_unpersisted_fracture(&self) -> bool {
-        self.fracture_results.values().any(|(rev, data)| *rev == self.revision && !data.domains.is_empty())
+        self.omitted_fracture_steps
+            .iter()
+            .any(|step| self.fracture_histories.get(step).is_some_and(|(rev, h)| *rev == self.revision && h.has_domains()))
     }
 
-    /// Sorted step names that currently hold unpersisted fracture results at `self.revision`.
-    pub fn unpersisted_fracture_steps(&self) -> Vec<&str> {
-        self.fracture_results
+    /// Sorted step names currently holding fracture results at `self.revision`.
+    pub fn current_fracture_steps(&self) -> Vec<&str> {
+        self.fracture_histories.iter().filter(|(_, (rev, h))| *rev == self.revision && h.has_domains()).map(|(step, _)| step.as_str()).collect()
+    }
+
+    /// Sorted step names omitted from the last save's `fracture.json` that still hold
+    /// current fracture results at `self.revision`.
+    pub fn omitted_fracture_steps(&self) -> Vec<&str> {
+        self.omitted_fracture_steps
             .iter()
-            .filter(|(_, (rev, data))| *rev == self.revision && !data.domains.is_empty())
-            .map(|(step, _)| step.as_str())
+            .filter(|step| self.fracture_histories.get(step.as_str()).is_some_and(|(rev, h)| *rev == self.revision && h.has_domains()))
+            .map(String::as_str)
             .collect()
+    }
+
+    /// Record a step as omitted from `fracture.json` (used by downstream tests to simulate
+    /// a `>64 MiB` save omission without allocating a 65 MiB JSON payload).
+    #[doc(hidden)]
+    pub fn mark_omitted_fracture_step(&mut self, step: impl Into<String>) {
+        self.omitted_fracture_steps.insert(step.into());
     }
 
     /// Stored per-frame fracture history for `step` at the current session revision.
     pub fn fracture_history(&self, step: &str) -> Option<&fieldcraft_io::results::StepFractureHistory> {
-        self.fracture_histories.get(step).and_then(|(rev, h)| (*rev == self.revision).then_some(h))
+        self.fracture_histories.get(step).and_then(|(rev, h)| (*rev == self.revision).then_some(h.as_ref()))
+    }
+
+    /// Compute `(name, crack_set_hash)` for an optional crack-front set name in `self.model`.
+    pub(crate) fn crack_set_entry(&self, name: Option<&str>) -> Option<(String, [u8; 32])> {
+        let name = name?;
+        let set = self.model.set(name)?;
+        let hash = fieldcraft_io::results::crack_set_hash(set)?;
+        Some((name.to_string(), hash))
     }
 
     pub(crate) fn store_fracture_history(&mut self, history: Option<fieldcraft_io::results::StepFractureHistory>) {
         if let Some(h) = history {
-            self.fracture_histories.insert(h.step.clone(), (self.revision, h));
+            self.store_fracture_history_arc(Arc::new(h));
+        }
+    }
+
+    pub(crate) fn store_fracture_history_arc(&mut self, history: Arc<fieldcraft_io::results::StepFractureHistory>) {
+        let step = history.step.clone();
+        self.omitted_fracture_steps.remove(&step);
+        if history.has_domains() {
+            self.fracture_histories.insert(step, (self.revision, history));
+            self.results_stored = self.results_stored.wrapping_add(1);
+        } else if self.fracture_histories.remove(&step).is_some() {
             self.results_stored = self.results_stored.wrapping_add(1);
         }
     }
 
+    /// All stored fracture histories whose step exists in the model (including stale entries,
+    /// matching [`Session::stored_results`], so their original provenance hashes survive re-save).
     pub(crate) fn stored_fracture_histories(&self) -> Vec<fieldcraft_io::results::StepFractureHistory> {
         self.fracture_histories
             .values()
-            .filter(|(rev, h)| *rev == self.revision && self.model.step(&h.step).is_some())
-            .map(|(_, h)| h.clone())
+            .filter(|(_, h)| self.model.step(&h.step).is_some() && h.has_domains())
+            .map(|(_, h)| h.as_ref().clone())
             .collect()
-    }
-
-    /// Keep fracture domain-integral results (in SI) and multi-step provenance for `step`
-    /// at the current revision. An empty vector clears any prior fracture results and input key.
-    pub(crate) fn store_fracture_results(
-        &mut self,
-        step: String,
-        fracture: Vec<fracture_engine::DomainIntegralResult>,
-        step_numbers: Vec<usize>,
-        domains_truncated: bool,
-        step1_is_elastic: Option<bool>,
-        crack_set_name: Option<&str>,
-    ) {
-        if fracture.is_empty() {
-            let removed = self.fracture_results.remove(&step).is_some();
-            self.fracture_inputs.remove(&step);
-            if removed {
-                self.results_stored = self.results_stored.wrapping_add(1);
-            }
-        } else {
-            let definition = fieldcraft_io::results::definition_hash(&self.model, &step, &self.sources).unwrap_or([0; 32]);
-            let crack_set = crack_set_name.map(|name| (name.to_string(), self.model.set(name).cloned()));
-            self.fracture_inputs.insert(step.clone(), FractureInputKey { definition, crack_set });
-            self.fracture_results
-                .insert(step, (self.revision, FractureData { domains: fracture, step_numbers, domains_truncated, step1_is_elastic }));
-            self.results_stored = self.results_stored.wrapping_add(1);
-        }
     }
 
     /// The steps with a current result.
@@ -1064,8 +1041,8 @@ impl Session {
             Some(f) => self.result_inputs.insert(step.clone(), f),
             None => self.result_inputs.remove(&step),
         };
-        self.fracture_results.remove(&step);
-        self.fracture_inputs.remove(&step);
+        self.fracture_histories.remove(&step);
+        self.omitted_fracture_steps.remove(&step);
         self.results.insert(step.clone(), (self.revision, result));
         if changed {
             self.invalidate_continued_after(&step);
@@ -1086,6 +1063,9 @@ impl Session {
                 if let Some((rev, _)) = self.results.get_mut(&s.name) {
                     *rev = next_revision();
                 }
+                if let Some((rev, _)) = self.fracture_histories.get_mut(&s.name) {
+                    *rev = next_revision();
+                }
                 self.result_inputs.remove(&s.name);
             }
         }
@@ -1099,8 +1079,8 @@ impl Session {
         let current = fieldcraft_io::results::definition_hash(&self.model, &step, &self.sources) == Some(definition);
         let revision = if current { self.revision } else { next_revision() };
         self.result_inputs.insert(step.clone(), definition);
-        self.fracture_results.remove(&step);
-        self.fracture_inputs.remove(&step);
+        self.fracture_histories.remove(&step);
+        self.omitted_fracture_steps.remove(&step);
         self.results.insert(step, (revision, Arc::new(result)));
         current
     }
@@ -1140,20 +1120,37 @@ impl Session {
                 *r = next_revision();
             }
         }
-        for (step, (solved, data)) in self.fracture_results.iter_mut().filter(|(_, (r, _))| *r != revision) {
-            if data.domains.is_empty() {
+        for (step, (solved, hist)) in self.fracture_histories.iter_mut().filter(|(_, (r, _))| *r != revision) {
+            if !hist.has_domains() {
                 continue;
             }
-            let Some(key) = self.fracture_inputs.get(step) else {
+            let Some(def_hash) = hist.definition else {
                 continue;
             };
-            let def_matches = fieldcraft_io::results::definition_hash(&self.model, step, &self.sources) == Some(key.definition);
-            let set_matches = match &key.crack_set {
+            let def_matches = fieldcraft_io::results::definition_hash(&self.model, step, &self.sources) == Some(def_hash);
+            let set_matches = match &hist.crack_set {
                 None => true,
-                Some((name, snap)) => self.model.set(name) == snap.as_ref(),
+                Some((name, snap_hash)) => self.model.set(name).and_then(fieldcraft_io::results::crack_set_hash) == Some(*snap_hash),
             };
             if def_matches && set_matches {
                 *solved = revision;
+            }
+        }
+        // Propagate `continues_from` staleness across fracture_histories after revival.
+        let mut stale_fracture: Vec<String> = Vec::new();
+        for s in self.model.steps() {
+            if let fieldcraft_model::Procedure::NonlinearStatic(ns) = &s.procedure
+                && let Some(pred) = ns.continues_from.as_deref()
+            {
+                let pred_stale = stale_fracture.iter().any(|x| x == pred)
+                    || self.results.get(pred).is_some_and(|(r, _)| *r != revision)
+                    || self.fracture_histories.get(pred).is_some_and(|(r, _)| *r != revision);
+                if pred_stale {
+                    stale_fracture.push(s.name.clone());
+                    if let Some((r, _)) = self.fracture_histories.get_mut(&s.name) {
+                        *r = next_revision();
+                    }
+                }
             }
         }
     }
@@ -1179,34 +1176,21 @@ impl Session {
         }
     }
 
-    /// Extract the newly solved/imported step result and optional WARP3D fracture data from a
+    /// Extract the newly solved/imported step result and optional fracture history from a
     /// [`Session::lightweight_solve_session`] worker after `execute(...)` succeeded.
     pub fn take_solved_step(&mut self, step: &str) -> Option<(Arc<StepResult>, Option<SolvedFracture>)> {
         let (_, result) = self.results.remove(step)?;
         self.result_inputs.remove(step);
-        let fracture = self.fracture_results.remove(step).map(|(_, data)| {
-            let crack_set = self.fracture_inputs.remove(step).and_then(|k| k.crack_set.map(|(name, _)| name));
-            SolvedFracture { data, crack_set }
-        });
-        if fracture.is_none() {
-            self.fracture_inputs.remove(step);
-        }
+        self.omitted_fracture_steps.remove(step);
+        let fracture = self.fracture_histories.remove(step).map(|(_, history)| SolvedFracture { history });
         Some((result, fracture))
     }
 
     /// Merge a step solved/imported on a background worker into this session at `self.revision`.
     pub fn store_solved_step(&mut self, result: Arc<StepResult>, fracture: Option<SolvedFracture>) {
-        let step = result.step().to_string();
         self.store_result_arc(result);
         if let Some(fracture) = fracture {
-            self.store_fracture_results(
-                step,
-                fracture.data.domains,
-                fracture.data.step_numbers,
-                fracture.data.domains_truncated,
-                fracture.data.step1_is_elastic,
-                fracture.crack_set.as_deref(),
-            );
+            self.store_fracture_history_arc(fracture.history);
         }
     }
 

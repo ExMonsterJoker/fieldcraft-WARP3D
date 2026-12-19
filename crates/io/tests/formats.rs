@@ -786,6 +786,12 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
         step: "Load".into(),
         split_provenance: None,
         primary_reaction: None,
+        definition: None,
+        crack_set: None,
+        domains_truncated: None,
+        step1_is_elastic: None,
+        backend: None,
+        step0: None,
         frames: vec![FrameFractureRecord {
             frame_index: 0,
             time_s: Some(12.5),
@@ -870,12 +876,29 @@ fn format7_fracture_json_backward_compat_and_split_round_trip() {
     assert_eq!(decoded_legacy[0].frames[0].load_factor, 1.0);
     assert!(decoded_legacy[0].frames[0].primary_reaction.is_none());
     assert!(decoded_legacy[0].frames[0].stations[0].split_rings.is_none());
+    assert!(decoded_legacy[0].definition.is_none());
+    assert!(decoded_legacy[0].crack_set.is_none());
+    assert!(decoded_legacy[0].domains_truncated.is_none());
+    assert!(decoded_legacy[0].step1_is_elastic.is_none());
+    assert!(decoded_legacy[0].backend.is_none());
+    assert!(decoded_legacy[0].step0.is_none());
 
     // Split payload round-trips cleanly.
     let split_histories = vec![StepFractureHistory {
         step: "ThermalShock".into(),
         split_provenance: Some(SplitProvenance { primary_override_bcs: vec!["disp_p".into()], thermal_as_primary: false }),
         primary_reaction: Some(vec![(1, [0.0, 0.0, -5000.0]), (2, [100.0, 0.0, -5000.0])]),
+        definition: Some([7u8; 32]),
+        crack_set: Some(("front".into(), [9u8; 32])),
+        domains_truncated: Some(false),
+        step1_is_elastic: Some(true),
+        backend: Some(fieldcraft_io::results::FractureBackend::Native),
+        step0: Some(fieldcraft_io::results::Step0Summary {
+            status: fieldcraft_io::results::Step0Status::Converged,
+            max_peeq: Some(1.0e-4),
+            residual_norm: Some(1.0e-9),
+            iterations: Some(3),
+        }),
         frames: vec![FrameFractureRecord {
             frame_index: 2,
             time_s: Some(30.0),
@@ -898,4 +921,121 @@ fn format7_fracture_json_backward_compat_and_split_round_trip() {
     let encoded = encode_fracture_history(&split_histories).unwrap();
     let round_trip = decode_fracture_history(&encoded).unwrap();
     assert_eq!(round_trip, split_histories);
+}
+
+#[test]
+fn budgeted_fracture_encoding_and_open_degradation() {
+    use fieldcraft_io::results::{
+        FRACTURE_PART, FrameFractureRecord, StationFractureRecord, StepFractureHistory, crack_set_hash, decode_fracture_history,
+        encode_fracture_history_with_cap,
+    };
+    use fieldcraft_io::{Extras, write_with_outcome};
+    use fieldcraft_model::Set;
+    use fracture_engine::DomainIntegralResult;
+
+    let make_hist = |name: &str, pad: usize| StepFractureHistory {
+        step: name.into(),
+        split_provenance: None,
+        primary_reaction: None,
+        definition: Some([1u8; 32]),
+        crack_set: Some(("front".into(), [2u8; 32])),
+        domains_truncated: Some(false),
+        step1_is_elastic: Some(true),
+        backend: Some(fieldcraft_io::results::FractureBackend::Native),
+        step0: None,
+        frames: vec![FrameFractureRecord {
+            frame_index: 0,
+            time_s: None,
+            load_factor: 1.0,
+            primary_reaction: None,
+            stations: vec![StationFractureRecord {
+                domain_id: "d".repeat(pad.max(1)),
+                temperature_k: None,
+                split_rings: None,
+                domain: DomainIntegralResult {
+                    domain_id: "cf_0001".into(),
+                    step: 1,
+                    front_nodes: vec![1, 2],
+                    s_position: Some(0.0),
+                    normal: [0.0, 1.0, 0.0],
+                    tangent: [0.0, 0.0, 1.0],
+                    advance: [1.0, 0.0, 0.0],
+                    area_aq: 1.0e-4,
+                    rings: Vec::new(),
+                    j_mean: 100.0,
+                    j_min: 100.0,
+                    j_max: 100.0,
+                    ring_spread: 0.0,
+                    j_total: Some(100.0),
+                    k_j_plane_strain: None,
+                    k_j_plane_stress: None,
+                    k_i_mean: None,
+                    k_ii_mean: None,
+                    k_iii_mean: None,
+                    t_11_mean: None,
+                    t_33_mean: None,
+                    interaction_stress_state: None,
+                },
+            }],
+        }],
+    };
+
+    let small_a = make_hist("A", 1);
+    let big_b = make_hist("B", 2000);
+    let small_c = make_hist("C", 1);
+    let small_bytes = serde_json::to_vec(&small_a).unwrap().len() as u64;
+    // Allow two small entries, reject big_b.
+    let cap = small_bytes * 2 + 16;
+    let (encoded, omitted) = encode_fracture_history_with_cap(&[small_a.clone(), big_b.clone(), small_c.clone()], cap).unwrap();
+    assert_eq!(omitted.len(), 1);
+    assert_eq!(omitted[0].step, "B");
+    let decoded = decode_fracture_history(&encoded).unwrap();
+    assert_eq!(decoded.iter().map(|h| h.step.as_str()).collect::<Vec<_>>(), vec!["A", "C"]);
+
+    // When nothing fits, return empty bytes so fracture.json is omitted.
+    let (empty_enc, empty_omitted) = encode_fracture_history_with_cap(&[big_b], 10).unwrap();
+    assert!(empty_enc.is_empty());
+    assert_eq!(empty_omitted.len(), 1);
+
+    // Invalid JSON in fracture.json with valid manifest SHA-256 degrades to fracture_note.
+    let (file, _) = read_versioned(&std::fs::read(&fixtures(1)[0].path).unwrap()).unwrap();
+    let outcome = write_with_outcome(
+        &file.model,
+        &file.geometry,
+        &file.journal,
+        &file.journal_header,
+        &file.view,
+        &Extras { fracture: Some(&[small_a]), ..Default::default() },
+    )
+    .unwrap();
+    assert!(outcome.omitted_fracture.is_empty());
+    let mut ps = parts(&outcome.bytes);
+    let bad_json = b"{not valid json".to_vec();
+    let mut manifest: Value = serde_json::from_slice(&ps["fieldcraft.json"]).unwrap();
+    manifest["parts"][FRACTURE_PART]["bytes"] = Value::from(bad_json.len() as u64);
+    manifest["parts"][FRACTURE_PART]["sha256"] = Value::from(fieldcraft_io::sha256_hex(&bad_json));
+    ps.insert(FRACTURE_PART.into(), bad_json);
+    ps.insert("fieldcraft.json".into(), serde_json::to_vec(&manifest).unwrap());
+    let rebuild = |ps: &std::collections::BTreeMap<String, Vec<u8>>| {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, b) in ps {
+            zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut zip, b).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let (degraded, _) = read_versioned(&rebuild(&ps)).unwrap();
+    assert!(degraded.fracture.is_empty());
+    assert!(degraded.fracture_note.as_deref().is_some_and(|n| n.contains(FRACTURE_PART)));
+
+    // Tampered SHA-256 on fracture.json remains a hard error.
+    ps.insert(FRACTURE_PART.into(), b"[]\n".to_vec());
+    let err = read_versioned(&rebuild(&ps)).unwrap_err();
+    assert!(matches!(err, fieldcraft_io::Error::Invalid(ref m) if m.contains("SHA-256")), "unexpected error: {err}");
+
+    // crack_set_hash is deterministic and tracks Set edits.
+    let s1 = Set { nodes: vec![1, 2], ..Set::default() };
+    let s2 = Set { nodes: vec![1, 3], ..Set::default() };
+    assert_eq!(crack_set_hash(&s1), crack_set_hash(&s1));
+    assert_ne!(crack_set_hash(&s1), crack_set_hash(&s2));
 }

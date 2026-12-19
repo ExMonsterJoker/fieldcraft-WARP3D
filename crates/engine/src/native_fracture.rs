@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use fieldcraft_fem::element::{Formulation, Solid, ThermalStrain};
 use fieldcraft_fem::material::{Elasticity, elasticity};
 use fieldcraft_fem::snapshot::{GaussPointData, GaussPointSnapshot};
-use fieldcraft_io::results::{FrameFractureRecord, SplitProvenance, SplitRingSample, StationFractureRecord, StepFractureHistory};
+use fieldcraft_io::results::{
+    FractureBackend, FrameFractureRecord, SplitProvenance, SplitRingSample, StationFractureRecord, Step0Status, Step0Summary, StepFractureHistory,
+};
 use fieldcraft_model::{
     BoundaryCondition, Directional, ElementKind, InitialField, Load, Model, Plastic, Procedure, Resolved, SectionKind, Step, Target,
 };
@@ -348,6 +350,91 @@ fn frame_max_j(domains: &[DomainIntegralResult], step_name: &str) -> Result<Opti
         }
     }
     Ok(max_j)
+}
+
+fn build_step0_summary(model: &Model, static_result: &StaticResult, skip_step0_equilibrium: bool, step0_max_peeq: Option<f64>) -> Step0Summary {
+    let has_initial_stress = model.initial_fields().values().any(|f| matches!(f, InitialField::Stress { .. }));
+    let Some(nl) = static_result.nonlinear.as_ref() else {
+        return Step0Summary { status: Step0Status::NotApplicable, max_peeq: None, residual_norm: None, iterations: None };
+    };
+    if !has_initial_stress {
+        return Step0Summary { status: Step0Status::NotApplicable, max_peeq: None, residual_norm: None, iterations: None };
+    }
+    if skip_step0_equilibrium {
+        return Step0Summary { status: Step0Status::Skipped, max_peeq: None, residual_norm: None, iterations: None };
+    }
+    match nl.step0.as_deref() {
+        Some(inc) if inc.iterations.is_empty() => {
+            Step0Summary { status: Step0Status::AlreadyEquilibrated, max_peeq: step0_max_peeq, residual_norm: None, iterations: Some(0) }
+        }
+        Some(inc) => Step0Summary {
+            status: Step0Status::Converged,
+            max_peeq: step0_max_peeq,
+            residual_norm: inc.iterations.last().map(|it| it.force),
+            iterations: Some(inc.iterations.len()),
+        },
+        None => Step0Summary { status: Step0Status::NotApplicable, max_peeq: None, residual_norm: None, iterations: None },
+    }
+}
+
+/// Normalize flat WARP3D fracture output into a canonical [`StepFractureHistory`].
+///
+/// Groups domain results by `dom.step` (matching `Warp3dSolution::step_numbers`, which is
+/// the sorted list of solved WARP3D step numbers, one per increment rather than one per
+/// station). Pairs `load_factor` from `static_result.nonlinear` converged increments
+/// (defaulting to `1.0` for linear static steps).
+pub(crate) fn normalize_warp3d_fracture_history(
+    step_name: &str,
+    static_result: &StaticResult,
+    fracture: &[DomainIntegralResult],
+    step_numbers: &[usize],
+    domains_truncated: bool,
+    step1_is_elastic: Option<bool>,
+    definition: Option<[u8; 32]>,
+    crack_set: Option<(String, [u8; 32])>,
+) -> Result<Option<StepFractureHistory>> {
+    if fracture.is_empty() {
+        return Ok(None);
+    }
+    let is_nonlinear = static_result.nonlinear.is_some();
+    let nl = static_result.nonlinear.as_ref();
+    let converged_incs: Vec<_> = nl.map_or_else(Vec::new, |h| h.increments.iter().filter(|inc| inc.converged).collect());
+    let mut frames = Vec::new();
+    if step_numbers.is_empty() {
+        let stations = build_station_records(fracture, None, None, step_name)?;
+        frames.push(FrameFractureRecord { frame_index: 0, time_s: None, load_factor: 1.0, stations, primary_reaction: None });
+    } else {
+        let mut grouped: BTreeMap<usize, Vec<DomainIntegralResult>> = BTreeMap::new();
+        for dom in fracture {
+            grouped.entry(dom.step).or_default().push(dom.clone());
+        }
+        for (step_num, doms) in grouped {
+            let pos = step_numbers.iter().position(|&s| s == step_num);
+            let frame_index = if is_nonlinear { pos.map_or(step_num, |p| p + 1) } else { 0 };
+            let load_factor = if is_nonlinear {
+                nl.and_then(|h| h.frames.get(frame_index).map(|f| f.load_factor))
+                    .or_else(|| pos.and_then(|p| converged_incs.get(p)).map(|inc| inc.load_factor))
+                    .or_else(|| step_num.checked_sub(1).and_then(|i| nl.and_then(|h| h.increments.get(i))).map(|inc| inc.load_factor))
+                    .unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            let stations = build_station_records(&doms, None, None, step_name)?;
+            frames.push(FrameFractureRecord { frame_index, time_s: None, load_factor, stations, primary_reaction: None });
+        }
+    }
+    Ok(Some(StepFractureHistory {
+        step: step_name.to_string(),
+        frames,
+        split_provenance: None,
+        primary_reaction: None,
+        definition,
+        crack_set,
+        domains_truncated: Some(domains_truncated),
+        step1_is_elastic,
+        backend: Some(FractureBackend::Warp3d),
+        step0: None,
+    }))
 }
 
 fn build_station_records(
@@ -758,7 +845,19 @@ fn run_static_fracture(
 
         let chosen_k = peak_k.unwrap_or_else(|| frame_indices.len().saturating_sub(1));
         let static_result = solve_static_with_field(model, Some(&step.name), limits, Some(&frame_fields[chosen_k]))?;
-        let history = Some(StepFractureHistory { step: step.name.clone(), frames: frame_records, split_provenance: None, primary_reaction: None });
+        let step0 = Some(build_step0_summary(model, &static_result, false, None));
+        let history = frame_records.iter().any(|f| !f.stations.is_empty()).then(|| StepFractureHistory {
+            step: step.name.clone(),
+            frames: frame_records,
+            split_provenance: None,
+            primary_reaction: None,
+            definition: None,
+            crack_set: None,
+            domains_truncated: Some(false),
+            step1_is_elastic: Some(true),
+            backend: Some(FractureBackend::Native),
+            step0,
+        });
         let step_numbers = if peak_domains.is_empty() { Vec::new() } else { vec![chosen_k + 1] };
         return Ok(NativeFractureSolution {
             static_result,
@@ -807,6 +906,12 @@ fn run_static_fracture(
             frames: vec![FrameFractureRecord { frame_index: 0, time_s: None, load_factor: 1.0, stations, primary_reaction: None }],
             split_provenance: None,
             primary_reaction: None,
+            definition: None,
+            crack_set: None,
+            domains_truncated: Some(false),
+            step1_is_elastic: Some(true),
+            backend: Some(FractureBackend::Native),
+            step0: Some(build_step0_summary(model, &static_result, false, None)),
         })
     };
 
@@ -1111,6 +1216,12 @@ fn run_static_split_fracture(
                 thermal_as_primary: split.thermal_as_primary,
             }),
             primary_reaction,
+            definition: None,
+            crack_set: None,
+            domains_truncated: Some(false),
+            step1_is_elastic: Some(true),
+            backend: Some(FractureBackend::Native),
+            step0: Some(build_step0_summary(model, &out.static_result, false, None)),
         })
     };
 
@@ -1282,6 +1393,19 @@ fn run_nonlinear_fracture(
         .map_err(|e| cb_err.unwrap_or(EngineError::Solver(e)))?;
         let static_result =
             chain.pop().ok_or_else(|| EngineError::Internal { command: "native_fracture".into(), message: "empty nonlinear chain".into() })?;
+        let step0 = Some(build_step0_summary(model, &static_result, skip_step0_equilibrium, step0_max_peeq));
+        let history = frame_records.iter().any(|f| !f.stations.is_empty()).then(|| StepFractureHistory {
+            step: step.name.clone(),
+            frames: frame_records,
+            split_provenance: None,
+            primary_reaction: None,
+            definition: None,
+            crack_set: None,
+            domains_truncated: Some(false),
+            step1_is_elastic: None,
+            backend: Some(FractureBackend::Native),
+            step0,
+        });
         return Ok(NativeFractureSolution {
             static_result,
             ancestor_results: chain,
@@ -1291,11 +1415,12 @@ fn run_nonlinear_fracture(
             step1_is_elastic: None,
             step0_max_peeq,
             warnings,
-            history: Some(StepFractureHistory { step: step.name.clone(), frames: frame_records, split_provenance: None, primary_reaction: None }),
+            history,
         });
     }
 
     let mut observer_err: Option<EngineError> = None;
+    let mut frame_records: Vec<FrameFractureRecord> = Vec::new();
 
     let mut observer = |snap: &dyn GaussPointSnapshot| -> fieldcraft_solver::Result<()> {
         let inc = snap.increment();
@@ -1337,7 +1462,25 @@ fn run_nonlinear_fracture(
             }
         };
 
-        map_step_result(&step_res, prep, function_type, interaction_stress_state, &mut fracture, &mut warnings, &mut warned_inapplicable);
+        let mut frame_domains = Vec::new();
+        map_step_result(&step_res, prep, function_type, interaction_stress_state, &mut frame_domains, &mut warnings, &mut warned_inapplicable);
+        fracture.extend(frame_domains.iter().cloned());
+        let stations = match build_station_records(&frame_domains, None, None, &step.name) {
+            Ok(s) => s,
+            Err(e) => {
+                observer_err = Some(e);
+                return Err(fieldcraft_solver::Error::Internal("station record failed".into()));
+            }
+        };
+        if !stations.is_empty() {
+            frame_records.push(FrameFractureRecord {
+                frame_index: inc,
+                time_s: None,
+                load_factor: snap.load_factor(),
+                stations,
+                primary_reaction: None,
+            });
+        }
         Ok(())
     };
 
@@ -1356,6 +1499,20 @@ fn run_nonlinear_fracture(
     let mut chain = solve_res?;
     let static_result =
         chain.pop().ok_or_else(|| EngineError::Internal { command: "native_fracture".into(), message: "empty nonlinear chain".into() })?;
+    let effective_step1_is_elastic = if is_chained { None } else { step1_is_elastic };
+    let step0 = Some(build_step0_summary(model, &static_result, skip_step0_equilibrium, step0_max_peeq));
+    let history = frame_records.iter().any(|f| !f.stations.is_empty()).then(|| StepFractureHistory {
+        step: step.name.clone(),
+        frames: frame_records,
+        split_provenance: None,
+        primary_reaction: None,
+        definition: None,
+        crack_set: None,
+        domains_truncated: Some(false),
+        step1_is_elastic: effective_step1_is_elastic,
+        backend: Some(FractureBackend::Native),
+        step0,
+    });
 
     Ok(NativeFractureSolution {
         static_result,
@@ -1363,10 +1520,10 @@ fn run_nonlinear_fracture(
         fracture,
         step_numbers,
         domains_truncated: false,
-        step1_is_elastic: if is_chained { None } else { step1_is_elastic },
+        step1_is_elastic: effective_step1_is_elastic,
         step0_max_peeq,
         warnings,
-        history: None,
+        history,
     })
 }
 
@@ -3550,5 +3707,144 @@ mod tests {
         assert!((sp0.k_i_primary + sp0.k_i_secondary - tot0).abs() <= 1.0e-4 * tot0.abs().max(1.0));
         assert!((sp0.k_i_primary - tot0).abs() <= 1.0e-4 * tot0.abs().max(1.0), "expected all K_I in primary when rp_disp overridden");
         assert!(sp0.k_i_secondary.abs() <= 1.0e-4 * tot0.abs().max(1.0));
+    }
+
+    #[test]
+    fn normalize_warp3d_fracture_history_and_step0_summary_contracts() {
+        let make_dom = |id: &str| DomainIntegralResult {
+            domain_id: id.into(),
+            step: 1,
+            front_nodes: vec![1],
+            s_position: Some(0.0),
+            normal: [0.0, 1.0, 0.0],
+            tangent: [0.0, 0.0, 1.0],
+            advance: [1.0, 0.0, 0.0],
+            area_aq: 1.0,
+            rings: vec![],
+            j_mean: 100.0,
+            j_min: 100.0,
+            j_max: 100.0,
+            ring_spread: 0.0,
+            j_total: None,
+            k_j_plane_strain: None,
+            k_j_plane_stress: None,
+            k_i_mean: None,
+            k_ii_mean: None,
+            k_iii_mean: None,
+            t_11_mean: None,
+            t_33_mean: None,
+            interaction_stress_state: None,
+        };
+        let mut sr = StaticResult {
+            step: "Pull".into(),
+            nodes: vec![1],
+            displacement: vec![[0.0; 3]],
+            rotation: vec![],
+            reaction: vec![],
+            reaction_moment: vec![],
+            stress: vec![],
+            von_mises: vec![],
+            elements: vec![],
+            shells: vec![],
+            beams: vec![],
+            reference_points: vec![],
+            applied_total: [0.0; 3],
+            reaction_total: [0.0; 3],
+            stats: Default::default(),
+            warnings: vec![],
+            temperature: None,
+            nonlinear: None,
+            contacts: vec![],
+            thermal_state: None,
+            table_ranges: vec![],
+        };
+
+        // Empty fracture -> Ok(None).
+        assert!(normalize_warp3d_fracture_history("Pull", &sr, &[], &[], false, None, None, None).unwrap().is_none());
+
+        // Multiple stations sharing step 1 group into one frame.
+        let mut d2 = make_dom("d2");
+        d2.step = 2;
+        let doms_same = vec![make_dom("d1"), make_dom("d2")];
+        let same_step = normalize_warp3d_fracture_history("Pull", &sr, &doms_same, &[1], false, Some(true), Some([3u8; 32]), None).unwrap().unwrap();
+        assert_eq!(same_step.frames.len(), 1);
+        assert_eq!(same_step.frames[0].stations.len(), 2);
+        assert_eq!(same_step.frames[0].load_factor, 1.0);
+        assert_eq!(same_step.backend, Some(FractureBackend::Warp3d));
+        assert!(same_step.step0.is_none());
+
+        // Empty step_numbers with non-empty fracture -> single frame at load_factor 1.0.
+        let doms = vec![make_dom("d1"), d2];
+        let single = normalize_warp3d_fracture_history("Pull", &sr, &doms, &[], false, Some(true), Some([3u8; 32]), None).unwrap().unwrap();
+        assert_eq!(single.frames.len(), 1);
+        assert_eq!(single.frames[0].stations.len(), 2);
+        assert_eq!(single.frames[0].load_factor, 1.0);
+
+        // Nonlinear step_numbers pair load_factor from increments.
+        let mut hist = fieldcraft_solver::nonlinear::History::default();
+        hist.increments.push(fieldcraft_solver::nonlinear::Increment {
+            number: 1,
+            load_factor: 0.4,
+            size: 0.4,
+            iterations: vec![],
+            converged: true,
+            cutback: None,
+            negative_pivots: 0,
+            augmentations: 0,
+        });
+        hist.increments.push(fieldcraft_solver::nonlinear::Increment {
+            number: 2,
+            load_factor: 1.0,
+            size: 0.6,
+            iterations: vec![],
+            converged: true,
+            cutback: None,
+            negative_pivots: 0,
+            augmentations: 0,
+        });
+        sr.nonlinear = Some(hist);
+        let grouped = normalize_warp3d_fracture_history("Pull", &sr, &doms, &[1, 2], false, None, None, None).unwrap().unwrap();
+        assert_eq!(grouped.frames.len(), 2);
+        assert_eq!(grouped.frames[0].load_factor, 0.4);
+        assert_eq!(grouped.frames[1].load_factor, 1.0);
+
+        // Step0Summary status mapping.
+        let mut model = Model::default();
+        assert_eq!(build_step0_summary(&model, &sr, false, None).status, Step0Status::NotApplicable);
+        model.set_initial_field("s0", InitialField::Stress { values: BTreeMap::new(), source: String::new() }).unwrap();
+        assert_eq!(build_step0_summary(&model, &sr, true, Some(1.0e-5)).status, Step0Status::Skipped);
+        if let Some(nl) = sr.nonlinear.as_mut() {
+            nl.step0 = Some(Box::new(fieldcraft_solver::nonlinear::Increment {
+                number: 0,
+                load_factor: 0.0,
+                size: 0.0,
+                iterations: vec![],
+                converged: true,
+                cutback: None,
+                negative_pivots: 0,
+                augmentations: 0,
+            }));
+        }
+        let eq = build_step0_summary(&model, &sr, false, Some(2.0e-5));
+        assert_eq!(eq.status, Step0Status::AlreadyEquilibrated);
+        assert_eq!(eq.iterations, Some(0));
+        assert_eq!(eq.max_peeq, Some(2.0e-5));
+        if let Some(nl) = sr.nonlinear.as_mut()
+            && let Some(inc) = nl.step0.as_deref_mut()
+        {
+            inc.iterations.push(fieldcraft_solver::nonlinear::Iteration {
+                force: 1.5e-8,
+                displacement: 2.0e-8,
+                energy: 1.0e-12,
+                line_search: 1.0,
+                negative_pivots: 0,
+                augmentation: 0,
+            });
+        }
+        let conv = build_step0_summary(&model, &sr, false, Some(3.0e-5));
+        assert_eq!(conv.status, Step0Status::Converged);
+        assert_eq!(conv.iterations, Some(1));
+        assert_eq!(conv.residual_norm, Some(1.5e-8));
+        assert_eq!(conv.max_peeq, Some(3.0e-5));
     }
 }

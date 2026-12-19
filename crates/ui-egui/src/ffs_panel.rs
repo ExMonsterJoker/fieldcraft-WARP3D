@@ -13,7 +13,7 @@ use fieldcraft_engine::ffs::{
     ReactionComponent, RingSample, SecondaryMode, SecondaryScaling, SpreadStatus, StationProfile, StepStationPoint, StressState, TempSource,
     Ucs66Curve,
 };
-use fieldcraft_engine::results::{DomainIntegralResult, Quantity};
+use fieldcraft_engine::results::Quantity;
 use fieldcraft_model::DisplaySystem;
 use serde_json::{Map, Value, json};
 
@@ -1026,7 +1026,7 @@ impl FfsState {
 impl ModelApp {
     fn ensure_fracture_plot(&mut self) {
         if self.session.results_view.is_none() {
-            if let Some(step) = self.session.unpersisted_fracture_steps().first().map(|s| (*s).to_string()) {
+            if let Some(step) = self.session.current_fracture_steps().first().map(|s| (*s).to_string()) {
                 let _ = self.run("results.deformed", json!({"step": step}));
             } else {
                 let _ = self.run("results.deformed", json!({}));
@@ -1187,7 +1187,7 @@ fn stress_state_label(s: StressState) -> &'static str {
 const LOCAL_AXIS_LEGEND: &str = "(x1=advance, x2=normal, x3=tangent)";
 
 fn check_fracture_ready(app: &ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) -> bool {
-    let has_fracture = app.session.fracture_results(&plot.view.step).is_some_and(|d: &[DomainIntegralResult]| !d.is_empty());
+    let has_fracture = app.session.fracture_history(&plot.view.step).is_some_and(|h| h.has_domains());
     let has_current_result = app.session.result(&plot.view.step).is_some();
     if !has_current_result || !has_fracture {
         let msg = if !has_current_result {
@@ -1213,7 +1213,7 @@ fn prepare_and_evaluate(
     }
 
     if let Some(sel) = state.selected_domain.as_deref()
-        && !app.session.fracture_results(&plot.view.step).is_some_and(|ds| ds.iter().any(|d| d.domain_id == sel))
+        && !app.session.fracture_history(&plot.view.step).is_some_and(|h| h.iter_domains().any(|d| d.domain_id == sel))
     {
         state.selected_domain = None;
     }
