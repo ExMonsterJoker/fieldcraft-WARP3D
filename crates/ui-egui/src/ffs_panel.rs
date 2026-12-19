@@ -19,6 +19,7 @@ use fieldcraft_model::DisplaySystem;
 use serde_json::{Map, Value, json};
 
 use crate::ModelApp;
+use crate::ffs_charts::PinnedFadSnapshot;
 use crate::results::{Plot, count, number, with_unit};
 use crate::theme::Tokens;
 
@@ -476,11 +477,15 @@ pub struct FfsState {
 
     buffers: FfsTextBuffers,
     cache_key: Option<FfsCacheKey>,
+    evaluated_cache_key: Option<FfsCacheKey>,
     pub cached_report: Option<Arc<FfsReport>>,
     pub last_error: Option<String>,
     mat_cache_key: Option<MatCacheKey>,
+    evaluated_mat_cache_key: Option<MatCacheKey>,
     pub cached_mat_report: Option<Arc<MatReport>>,
     pub mat_last_error: Option<String>,
+    pub(crate) pinned_fad: Option<PinnedFadSnapshot>,
+    fad_copied_until: Option<f64>,
     /// Tracks `Session::opened()` for the dismissible post-reload `FfsState` notice banner.
     pub reload_notice_opened: Option<u64>,
     pub reload_notice_dismissed: bool,
@@ -559,11 +564,15 @@ impl Default for FfsState {
             mat_ref_pressure_si: None,
             buffers: FfsTextBuffers::default(),
             cache_key: None,
+            evaluated_cache_key: None,
             cached_report: None,
             last_error: None,
             mat_cache_key: None,
+            evaluated_mat_cache_key: None,
             cached_mat_report: None,
             mat_last_error: None,
+            pinned_fad: None,
+            fad_copied_until: None,
             reload_notice_opened: None,
             reload_notice_dismissed: false,
         }
@@ -589,13 +598,24 @@ impl FfsState {
         if self.reload_notice_opened != Some(opened) {
             self.reload_notice_opened = Some(opened);
             self.reload_notice_dismissed = false;
+            self.pinned_fad = None;
         }
     }
 
     /// Invalidate the cached `results.ffs` and `results.ffs.mat` evaluations so the next frame re-evaluates.
     pub fn invalidate(&mut self) {
         self.cache_key = None;
+        self.evaluated_cache_key = None;
         self.mat_cache_key = None;
+        self.evaluated_mat_cache_key = None;
+    }
+
+    fn is_fad_stale(&self) -> bool {
+        self.cached_report.is_some() && self.evaluated_cache_key != self.cache_key
+    }
+
+    fn is_mat_stale(&self) -> bool {
+        self.cached_mat_report.is_some() && self.evaluated_mat_cache_key != self.mat_cache_key
     }
 
     /// Summary JSON exposed through `ui.inspect["ffs"]`.
@@ -1273,6 +1293,7 @@ fn prepare_and_evaluate(
                         state.selected_domain = report.active_profiles.first().map(|p| p.domain_id.clone());
                     }
                     state.cached_report = Some(Arc::new(report));
+                    state.evaluated_cache_key = state.cache_key.clone();
                     state.last_error = None;
                 }
                 Err(e) => {
@@ -1314,6 +1335,7 @@ fn prepare_and_evaluate_mat(app: &mut ModelApp, plot: &Plot, state: &mut FfsStat
                 Ok(val) => match serde_json::from_value::<MatReport>(val) {
                     Ok(report) => {
                         state.cached_mat_report = Some(Arc::new(report));
+                        state.evaluated_mat_cache_key = state.mat_cache_key.clone();
                         state.mat_last_error = None;
                     }
                     Err(e) => {
@@ -1465,6 +1487,118 @@ fn draw_wave_b_diagnostics(ui: &mut egui::Ui, app: &ModelApp, plot: &Plot, selec
 
     let snap = crate::ffs_diagnostics::DiagnosticsSnapshot { step0, split_provenance, split_station };
     crate::ffs_diagnostics::draw(ui, &snap, &plot.units, t);
+}
+
+fn fad_option_label(opt: FadOption) -> &'static str {
+    match opt {
+        FadOption::Option1 => "Option 1",
+        FadOption::Option2 => "Option 2",
+        FadOption::Option3 => "Option 3",
+        _ => "Other",
+    }
+}
+
+fn format_fad_summary(
+    step: &str,
+    report: &FfsReport,
+    v: &FadPoint,
+    fad_option: FadOption,
+    units: &DisplaySystem,
+    mat_report: Option<&MatReport>,
+) -> String {
+    let verdict = if v.acceptable { "ACCEPTABLE" } else { "UNACCEPTABLE" };
+    let rf = v.reserve_factor.map_or_else(|| "—".to_string(), number);
+    let margin = v.safety_margin.map_or_else(|| "—".to_string(), number);
+    let frame_str = report.active_frame.map_or_else(|| format!("step {}", report.active_warp_step), |f| format!("frame {f}"));
+    let mut parts = vec![
+        format!("API 579 FAD · Step {step} ({frame_str}) · {}", fad_option_label(fad_option)),
+        format!("Verdict: {verdict} · RF = {rf} (margin {margin}) · Station {}", v.domain_id),
+        format!("L_r = {} · K_r = {} (allow {}) · {}", number(v.l_r), number(v.k_r), number(v.k_r_allow), limiting_mode_label(v.limiting_mode)),
+        format!("Units: {}", units.label()),
+    ];
+    if let Some(mat_k) = mat_report.and_then(|m| m.mat_k)
+        && let Ok(mat_disp) = units.express(Quantity::Temperature, mat_k)
+        && mat_disp.is_finite()
+    {
+        parts.push(format!("MAT = {}", with_unit(number(mat_disp), Some(units.symbol(Quantity::Temperature)))));
+    }
+    parts.join("\n")
+}
+
+fn draw_stale_inputs_badge(ui: &mut egui::Ui, stale: bool, t: &Tokens) {
+    if !stale {
+        return;
+    }
+    ui.label(RichText::new("⚠ Inputs changed — re-evaluate").small().color(t.warm));
+    ui.add_space(4.0);
+}
+
+fn draw_fad_verdict_header(
+    ui: &mut egui::Ui,
+    state: &mut FfsState,
+    report: &FfsReport,
+    units: &DisplaySystem,
+    mat_report: Option<&MatReport>,
+    t: &Tokens,
+) {
+    let row_h = ui.spacing().interact_size.y;
+    let now = ui.ctx().input(|i| i.time);
+    let copied = state.fad_copied_until.is_some_and(|until| now < until);
+    let active_verdict = report.fad.as_ref().and_then(|f| f.active_verdict.as_ref());
+
+    egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.border)).corner_radius(3.0).inner_margin(egui::Margin::symmetric(8, 4)).show(
+        ui,
+        |ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some(v) = active_verdict {
+                    let (badge, color) = if v.acceptable { ("✔ ACCEPTABLE", t.ok) } else { ("⚠ UNACCEPTABLE", t.error) };
+                    let rf = v.reserve_factor.map_or_else(|| "—".to_string(), number);
+                    let margin = v.safety_margin.map_or_else(|| "—".to_string(), number);
+                    ui.label(RichText::new(badge).strong().color(color));
+                    ui.label(
+                        RichText::new(format!("RF = {rf} (margin {margin}) · {} · L_r = {} · K_r = {}", v.domain_id, number(v.l_r), number(v.k_r)))
+                            .small()
+                            .monospace()
+                            .color(t.text),
+                    );
+                } else {
+                    ui.label(RichText::new("No active FAD verdict for this frame").small().color(t.text_dim));
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let copy_label = if copied { "Copied" } else { "Copy summary" };
+                    if ui
+                        .add_enabled(active_verdict.is_some(), egui::Button::new(copy_label).small())
+                        .on_hover_text("Copy concise plain-text FAD verdict summary to clipboard")
+                        .clicked()
+                        && let Some(v) = active_verdict
+                    {
+                        let summary = format_fad_summary(&report.step, report, v, state.fad_option, units, mat_report);
+                        ui.ctx().copy_text(summary);
+                        state.fad_copied_until = Some(now + 2.0);
+                    }
+
+                    if state.pinned_fad.is_some() && ui.small_button("Clear pin").on_hover_text("Remove pinned ghost FAD curve").clicked() {
+                        state.pinned_fad = None;
+                    }
+
+                    if let Some(fad) = report.fad.as_ref()
+                        && ui.small_button("Pin").on_hover_text("Pin current FAD curve as a ghost overlay").clicked()
+                    {
+                        state.pinned_fad = Some(PinnedFadSnapshot {
+                            label: format!("{} · {}", report.step, fad_option_label(state.fad_option)),
+                            step: report.step.clone(),
+                            trajectory: fad.trajectory.iter().map(|p| (p.l_r, p.k_r)).collect(),
+                            active_point: fad.active_verdict.as_ref().map(|v| (v.l_r, v.k_r)),
+                            reserve_factor: fad.active_verdict.as_ref().and_then(|v| v.reserve_factor),
+                            acceptable: fad.active_verdict.as_ref().map(|v| v.acceptable),
+                        });
+                    }
+                });
+            });
+        },
+    );
+    ui.add_space(4.0);
 }
 
 fn draw_diagnostics(ui: &mut egui::Ui, report: Option<&FfsReport>, last_error: Option<&str>, t: &Tokens) {
@@ -1679,6 +1813,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             ui.add_space(4.0);
 
             if active_tab == FadPanelTab::MatMpt {
+                draw_stale_inputs_badge(ui, state.is_mat_stale(), t);
                 let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
                 let avail = ui.available_height();
                 let chart_height =
@@ -1716,6 +1851,8 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 if let Some(report) = report_snapshot.as_deref() {
                     draw_frame_status_bar(ui, report, t, &mut sync_frame);
                     draw_reload_notice_banner(ui, &mut state, opened, t);
+                    draw_stale_inputs_badge(ui, state.is_fad_stale(), t);
+                    draw_fad_verdict_header(ui, &mut state, report, &plot.units, mat_snapshot.as_deref(), t);
                     draw_wave_b_diagnostics(ui, app, &plot, state.selected_domain.as_deref(), t);
 
                     let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
@@ -2933,8 +3070,22 @@ fn draw_fad_chart(
     clicked_station: &mut Option<StationProfile>,
     sync_frame: &mut Option<usize>,
 ) {
-    let max_lr_pts = fad.trajectory.iter().chain(&fad.active_stations).map(|p| p.l_r).filter(|x| x.is_finite()).fold(fad.effective_lr_max, f64::max);
-    let max_kr_pts = fad.trajectory.iter().chain(&fad.active_stations).map(|p| p.k_r).filter(|x| x.is_finite()).fold(1.0_f64, f64::max);
+    let max_lr_pts = fad
+        .trajectory
+        .iter()
+        .chain(&fad.active_stations)
+        .map(|p| p.l_r)
+        .chain(state.pinned_fad.iter().flat_map(|p| p.trajectory.iter().map(|(lr, _)| *lr).chain(p.active_point.map(|(lr, _)| lr))))
+        .filter(|x| x.is_finite())
+        .fold(fad.effective_lr_max, f64::max);
+    let max_kr_pts = fad
+        .trajectory
+        .iter()
+        .chain(&fad.active_stations)
+        .map(|p| p.k_r)
+        .chain(state.pinned_fad.iter().flat_map(|p| p.trajectory.iter().map(|(_, kr)| *kr).chain(p.active_point.map(|(_, kr)| kr))))
+        .filter(|x| x.is_finite())
+        .fold(1.0_f64, f64::max);
 
     let x_max = (max_lr_pts * 1.1).max(1.2);
     let y_max = (max_kr_pts * 1.1).max(1.15);
@@ -2952,12 +3103,7 @@ fn draw_fad_chart(
         pos2(rect.left() + tx * rect.width(), rect.bottom() - ty * rect.height())
     };
 
-    let small = FontId::proportional(10.0);
-    painter.text(pos2(rect.left() - 4.0, rect.top()), Align2::RIGHT_TOP, number(y_max), small.clone(), t.text_dim);
-    painter.text(pos2(rect.left() - 4.0, map(0.0, 1.0).y), Align2::RIGHT_CENTER, "1.0", small.clone(), t.text_dim);
-    painter.text(pos2(rect.left() - 4.0, rect.bottom()), Align2::RIGHT_BOTTOM, "0", small.clone(), t.text_dim);
-    painter.text(pos2(rect.left(), rect.bottom() + 2.0), Align2::LEFT_TOP, "0", small.clone(), t.text_dim);
-    painter.text(pos2(rect.right(), rect.bottom() + 2.0), Align2::RIGHT_TOP, format!("{}  L_r", number(x_max)), small, t.text_dim);
+    crate::ffs_charts::draw_fad_grid(&painter, rect, x_max, y_max, &map, t);
 
     // Safe area shading via triangle-strip Mesh (accurate for non-convex Option 1/2 curves).
     if fad.envelope.len() >= 2 {
@@ -2997,6 +3143,11 @@ fn draw_fad_chart(
     {
         painter.line_segment([map(0.0, 0.0), map(ix, iy)], Stroke::new(1.0, t.text_dim));
         painter.circle_filled(map(ix, iy), 2.5, t.text_dim);
+    }
+
+    // Pinned ghost overlay behind the live FAD curve.
+    if let Some(pinned) = &state.pinned_fad {
+        crate::ffs_charts::draw_pinned_fad_overlay(&painter, pinned, &map, t);
     }
 
     // Trajectory polyline + increment dots.
@@ -3107,27 +3258,15 @@ fn draw_fad_chart(
         }
     }
 
-    // Verdict readout strip.
+    // Secondary verdict detail strip below the FAD chart (headline verdict lives in top header).
     if let Some(v) = &fad.active_verdict {
-        let (badge, color) = if v.acceptable { ("✔ ACCEPTABLE", t.ok) } else { ("⚠ UNACCEPTABLE", t.error) };
-        let rf = v.reserve_factor.map_or_else(|| "—".to_string(), number);
-        let margin = v.safety_margin.map_or_else(|| "—".to_string(), number);
         let k_eff = v.k_eff.map_or_else(|| "—".to_string(), |k| with_unit(number(k), Some(k_unit)));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(badge).strong().color(color));
-            ui.label(
-                RichText::new(format!(
-                    "RF = {rf} (margin {margin}) · L_r = {} · K_r = {} / {} · K_eff = {k_eff} · {}",
-                    number(v.l_r),
-                    number(v.k_r),
-                    number(v.k_r_allow),
-                    limiting_mode_label(v.limiting_mode)
-                ))
+        ui.label(
+            RichText::new(format!("K_eff = {k_eff} · K_r,allow = {} · {}", number(v.k_r_allow), limiting_mode_label(v.limiting_mode)))
                 .small()
                 .monospace()
-                .color(t.text),
-            );
-        });
+                .color(t.text_dim),
+        );
         if v.epfm_k_j_ratio.is_some() || v.epfm_j_ratio.is_some() {
             let kj_r = v.epfm_k_j_ratio.map_or_else(|| "—".to_string(), number);
             let j_r = v.epfm_j_ratio.map_or_else(|| "—".to_string(), number);
@@ -4596,5 +4735,190 @@ mod tests {
         assert!(collect(&out3).iter().any(|s| s.contains("reset to defaults")));
         assert_eq!(st.reload_notice_opened, Some(8));
         assert!(!st.reload_notice_dismissed);
+    }
+
+    #[test]
+    fn fad_verdict_header_replaces_bottom_headline_and_formats_copy_summary() {
+        let (mut app, _, _) = build_fracture_app();
+        app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+        {
+            let ffs = app.ffs.get_or_insert_with(Default::default);
+            ffs.fad_option = FadOption::Option1;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+        }
+        let ctx = egui::Context::default();
+        let t = Tokens::dark();
+        let mut out = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        collect_texts(&out.shapes, &mut texts);
+
+        let verdict_headers = texts.iter().filter(|s| s.contains("ACCEPTABLE") || s.contains("UNACCEPTABLE")).count();
+        assert_eq!(verdict_headers, 1, "expected exactly 1 verdict header (no duplicate bottom headline), got {texts:?}");
+        assert!(texts.iter().any(|s| s.contains("Copy summary")), "expected Copy summary button");
+        assert!(texts.iter().any(|s| s.contains("K_eff =") && s.contains("K_r,allow =")), "expected secondary line below FAD chart");
+
+        let units = app.plot().expect("plot").units.clone();
+        let state = app.ffs.as_ref().expect("ffs state");
+        let report = state.report_for("Pull").expect("cached Pull report");
+        let fad = report.fad.as_ref().expect("fad summary");
+        let v = fad.active_verdict.as_ref().expect("active verdict");
+        let summary = format_fad_summary("Pull", report, v, state.fad_option, &units, None);
+        assert!(summary.contains("Step Pull"), "summary missing step: {summary}");
+        assert!(summary.contains("Option 1"), "summary missing option: {summary}");
+        assert!(summary.contains("RF ="), "summary missing RF: {summary}");
+        assert!(summary.contains("L_r ="), "summary missing L_r: {summary}");
+        assert!(summary.contains("K_r ="), "summary missing K_r: {summary}");
+        assert!(summary.contains(&v.domain_id), "summary missing station: {summary}");
+    }
+
+    #[test]
+    fn pinned_fad_snapshot_pin_clear_and_reload_reset() {
+        let (mut app, _, _) = build_fracture_app();
+        app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+        {
+            let ffs = app.ffs.get_or_insert_with(Default::default);
+            ffs.fad_option = FadOption::Option1;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+        }
+        let t = Tokens::dark();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out.textures_delta.clear();
+        let pin_center = find_button_center(&out.shapes, "Pin").expect("Pin button");
+
+        let click_pin = egui::RawInput {
+            time: Some(2.0),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+            events: vec![
+                egui::Event::PointerMoved(pin_center),
+                egui::Event::PointerButton { pos: pin_center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton {
+                    pos: pin_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click_pin, |ui| fad_body(&mut app, ui, &t));
+        assert!(app.ffs.as_ref().and_then(|s| s.pinned_fad.as_ref()).is_some(), "clicking Pin must capture PinnedFadSnapshot");
+
+        // Second frame shows Clear pin; clicking it clears pinned_fad.
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { time: Some(3.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| {
+                fad_body(&mut app, ui, &t);
+            },
+        );
+        out2.textures_delta.clear();
+        let clear_center = find_button_center(&out2.shapes, "Clear pin").expect("Clear pin button");
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                time: Some(3.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+                events: vec![
+                    egui::Event::PointerMoved(clear_center),
+                    egui::Event::PointerButton {
+                        pos: clear_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: clear_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        assert!(app.ffs.as_ref().and_then(|s| s.pinned_fad.as_ref()).is_none(), "clicking Clear pin must clear pinned_fad");
+
+        // Reload notice on new opened id also clears pinned_fad.
+        let st = app.ffs.as_mut().expect("ffs state");
+        st.pinned_fad = Some(PinnedFadSnapshot {
+            label: "Pull".to_string(),
+            step: "Pull".to_string(),
+            trajectory: vec![(0.2, 0.3)],
+            active_point: Some((0.2, 0.3)),
+            reserve_factor: Some(1.5),
+            acceptable: Some(true),
+        });
+        st.sync_reload_notice(42);
+        assert!(st.pinned_fad.is_none(), "sync_reload_notice on new opened id must clear pinned_fad");
+    }
+
+    #[test]
+    fn stale_input_badge_tracks_mismatched_fad_and_mat_keys() {
+        let (mut app, _, _) = build_fracture_app();
+        app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+        {
+            let ffs = app.ffs.get_or_insert_with(Default::default);
+            ffs.fad_option = FadOption::Option1;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+        }
+        let ctx = egui::Context::default();
+        let t = Tokens::dark();
+        let mut out_init = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out_init.textures_delta.clear();
+
+        // Freshly evaluated state is not stale.
+        assert!(!app.ffs.as_ref().unwrap().is_fad_stale());
+
+        // Mutate an input to a failing/invalid value so cache_key updates while evaluated_cache_key stays on the last good report.
+        app.ffs.as_mut().unwrap().sigma_ref_full_si = Some(-10.0);
+        let mut out_stale = ctx.run_ui(
+            egui::RawInput { time: Some(2.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out_stale.textures_delta.clear();
+        let mut texts = Vec::new();
+        collect_texts(&out_stale.shapes, &mut texts);
+        assert!(app.ffs.as_ref().unwrap().is_fad_stale(), "expected FAD state to be stale after failed re-eval");
+        assert!(texts.iter().any(|s| s.contains("Inputs changed — re-evaluate")), "expected stale badge on FAD tab, got {texts:?}");
+
+        // Switch to MAT / MPT tab and verify MAT stale tracking when mat_incomplete is true.
+        {
+            let ffs = app.ffs.as_mut().unwrap();
+            ffs.fad_tab = FadPanelTab::MatMpt;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+            ffs.cached_mat_report = Some(Arc::new(MatReport {
+                step: "Pull".to_string(),
+                active_warp_step: 1,
+                active_frame: None,
+                mat_k: Some(250.0),
+                points: vec![make_mat_point(250.0, 80.0e6, Some(1.0), Some(12.0e6), MatPointStatus::Converged)],
+                diagnostics: Vec::new(),
+            }));
+            // Leave mat_t_min_si = None so mat_incomplete = true.
+            ffs.mat_t_min_si = None;
+        }
+        let mut out_mat = ctx.run_ui(
+            egui::RawInput { time: Some(3.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out_mat.textures_delta.clear();
+        let mut mat_texts = Vec::new();
+        collect_texts(&out_mat.shapes, &mut mat_texts);
+        assert!(app.ffs.as_ref().unwrap().is_mat_stale(), "expected MAT state to be stale when mat_incomplete is true");
+        assert!(mat_texts.iter().any(|s| s.contains("Inputs changed — re-evaluate")), "expected stale badge on MAT tab, got {mat_texts:?}");
     }
 }

@@ -12,6 +12,64 @@ use crate::theme::Tokens;
 const HIT_RADIUS_PX: f32 = 12.0;
 const MAX_NICE_TICKS: usize = 64;
 
+/// Lightweight pinned FAD curve snapshot used to draw a muted ghost overlay behind the live FAD curve.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PinnedFadSnapshot {
+    pub label: String,
+    pub step: String,
+    pub trajectory: Vec<(f64, f64)>,
+    pub active_point: Option<(f64, f64)>,
+    pub reserve_factor: Option<f64>,
+    pub acceptable: Option<bool>,
+}
+
+/// Renders subtle `nice_ticks` gridlines and monospace axis ticks (`L_r` horizontal, `K_r` vertical)
+/// for the API 579 FAD chart.
+pub(crate) fn draw_fad_grid(painter: &egui::Painter, rect: Rect, x_max: f64, y_max: f64, map: &dyn Fn(f64, f64) -> Pos2, t: &Tokens) {
+    let grid_stroke = Stroke::new(0.75, t.border.gamma_multiply(0.45));
+    let mono = FontId::monospace(9.5);
+
+    for tx in nice_ticks(0.0, x_max, 5) {
+        let px = map(tx, 0.0).x;
+        if tx > 0.0 && tx < x_max {
+            painter.line_segment([pos2(px, rect.top()), pos2(px, rect.bottom())], grid_stroke);
+        }
+        let align = if tx == 0.0 { Align2::LEFT_TOP } else { Align2::CENTER_TOP };
+        painter.text(pos2(px, rect.bottom() + 2.0), align, number(tx), mono.clone(), t.text_dim);
+    }
+    painter.text(pos2(rect.right(), rect.bottom() + 2.0), Align2::RIGHT_TOP, "L_r", mono.clone(), t.text_dim);
+
+    for ty in nice_ticks(0.0, y_max, 5) {
+        let py = map(0.0, ty).y;
+        if ty > 0.0 && ty < y_max {
+            painter.line_segment([pos2(rect.left(), py), pos2(rect.right(), py)], grid_stroke);
+        }
+        let align = if ty == 0.0 { Align2::RIGHT_BOTTOM } else { Align2::RIGHT_CENTER };
+        painter.text(pos2(rect.left() - 4.0, py), align, number(ty), mono.clone(), t.text_dim);
+    }
+    painter.text(pos2(rect.left() - 4.0, rect.top() - 2.0), Align2::RIGHT_BOTTOM, "K_r", mono, t.text_dim);
+}
+
+/// Draws a pinned FAD trajectory as a muted dashed line with a translucent active marker behind the live curve.
+pub(crate) fn draw_pinned_fad_overlay(painter: &egui::Painter, pinned: &PinnedFadSnapshot, map: &dyn Fn(f64, f64) -> Pos2, t: &Tokens) {
+    let ghost_color = t.text_dim.gamma_multiply(0.55);
+    let pts: Vec<Pos2> = pinned.trajectory.iter().filter(|(lr, kr)| lr.is_finite() && kr.is_finite()).map(|&(lr, kr)| map(lr, kr)).collect();
+    if pts.len() >= 2 {
+        painter.add(egui::Shape::dashed_line(&pts, Stroke::new(1.5, ghost_color), 5.0, 4.0));
+    }
+    for &p in &pts {
+        painter.circle_filled(p, 2.5, ghost_color);
+    }
+    if let Some((lr, kr)) = pinned.active_point
+        && lr.is_finite()
+        && kr.is_finite()
+    {
+        let p = map(lr, kr);
+        painter.circle_filled(p, 4.5, ghost_color);
+        painter.circle_stroke(p, 6.5, Stroke::new(1.5, ghost_color));
+    }
+}
+
 /// Computes rounded 1/2/5 × 10^n tick values within `[min, max]`, bounded by [`MAX_NICE_TICKS`].
 pub(crate) fn nice_ticks(min: f64, max: f64, target_count: usize) -> Vec<f64> {
     if target_count == 0 || !min.is_finite() || !max.is_finite() || min >= max {
