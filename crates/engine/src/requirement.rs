@@ -93,6 +93,8 @@ pub enum Requirement {
     ActiveStep,
     /// A solved step's result (current or stale).
     Result,
+    /// A solved step's result or a persisted/stored fracture history.
+    ResultOrFracture,
     /// A grid or time series imported from VTU.
     ExternalResults,
     /// A native result or the visible imported time series.
@@ -202,6 +204,7 @@ impl Requirement {
             Requirement::Step => !m.steps().is_empty(),
             Requirement::ActiveStep => m.idle_steps().next().is_none(),
             Requirement::Result => s.result_steps().next().is_some(),
+            Requirement::ResultOrFracture => s.result_steps().next().is_some() || !s.fracture_histories.is_empty(),
             Requirement::FluidResult
             | Requirement::FluidFvResult
             | Requirement::FlowResult
@@ -267,6 +270,7 @@ impl Requirement {
             Requirement::Step => "a step",
             Requirement::ActiveStep => "every static step with its boundary conditions and loads active",
             Requirement::Result => "a solved step",
+            Requirement::ResultOrFracture => "a solved step or fracture history",
             Requirement::ExternalResults => "imported VTU results",
             Requirement::AnimationSource => "a solved step or an imported time series",
             Requirement::ResultsShown => "results on the display",
@@ -336,7 +340,7 @@ impl Requirement {
             Requirement::InitialField => "model.initial_field.map",
             Requirement::Step => "model.step.create",
             Requirement::ActiveStep => "model.step.activate",
-            Requirement::Result => "solve.run",
+            Requirement::Result | Requirement::ResultOrFracture => "solve.run",
             Requirement::ExternalResults => "results.import.vtu",
             Requirement::AnimationSource => "results.import.vtu",
             Requirement::ResultsShown => "results.contour",

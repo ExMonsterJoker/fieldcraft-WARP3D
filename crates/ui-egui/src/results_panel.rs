@@ -810,20 +810,35 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
         if let Some(r) = app.reactions.as_ref().filter(|r| r["step"] == plot.view.step.as_str()) {
             reactions_table(ui, r, plot);
         }
-        if let Some(domains) = app.session.fracture_results(&plot.view.step).filter(|d| !d.is_empty()) {
-            let active_warp_step = app.ffs.as_ref().and_then(|f| f.report_for(&plot.view.step)).map(|r| r.active_warp_step);
-            let mut show_ffs = app.ui.show_ffs;
-            let mut show_fad = app.ui.show_fad;
-            if let Some(p) =
-                fracture_section(ui, &app.session.model, domains, active_warp_step, &plot.units, &plot.view.step, &mut show_ffs, &mut show_fad, t)
-            {
-                export = Some(p);
-            }
-            if show_ffs != app.ui.show_ffs {
-                app.open_ffs();
-            }
-            if show_fad != app.ui.show_fad {
-                app.open_fad();
+        if let Some(hist) = app.session.fracture_history(&plot.view.step).filter(|h| h.has_domains()) {
+            let frame_rec = plot
+                .view
+                .frame
+                .and_then(|fi| hist.frames.iter().find(|f| f.frame_index == fi))
+                .or_else(|| hist.frames.iter().rev().find(|f| !f.stations.is_empty()));
+            if let Some(stations) = frame_rec.map(|f| f.stations.as_slice()).filter(|s| !s.is_empty()) {
+                let active_warp_step = app.ffs.as_ref().and_then(|f| f.report_for(&plot.view.step)).map(|r| r.active_warp_step);
+                let mut show_ffs = app.ui.show_ffs;
+                let mut show_fad = app.ui.show_fad;
+                if let Some(p) = fracture_section(
+                    ui,
+                    &app.session.model,
+                    stations,
+                    active_warp_step,
+                    &plot.units,
+                    &plot.view.step,
+                    &mut show_ffs,
+                    &mut show_fad,
+                    t,
+                ) {
+                    export = Some(p);
+                }
+                if show_ffs != app.ui.show_ffs {
+                    app.open_ffs();
+                }
+                if show_fad != app.ui.show_fad {
+                    app.open_fad();
+                }
             }
         }
     }
@@ -1725,7 +1740,7 @@ fn reactions_table(ui: &mut egui::Ui, r: &Value, plot: &Plot) {
 fn fracture_section(
     ui: &mut egui::Ui,
     model: &fieldcraft_model::Model,
-    domains: &[fieldcraft_engine::results::DomainIntegralResult],
+    stations: &[fieldcraft_engine::results::StationFractureRecord],
     active_warp_step: Option<usize>,
     units: &fieldcraft_model::DisplaySystem,
     step: &str,
@@ -1733,7 +1748,8 @@ fn fracture_section(
     show_fad: &mut bool,
     t: &Tokens,
 ) -> Option<Value> {
-    let (all_profiles, _, _, _) = fieldcraft_engine::ffs::summarize_fracture_spread(model, domains, fieldcraft_engine::ffs::RingExclusion::Auto);
+    let (all_profiles, _, _, _) =
+        fieldcraft_engine::ffs::summarize_fracture_spread_stations(model, stations, fieldcraft_engine::ffs::RingExclusion::Auto);
     let target_step = active_warp_step.or_else(|| all_profiles.iter().map(|p| p.increment).max());
     let profiles: Vec<&fieldcraft_engine::ffs::StationProfile> = match target_step {
         Some(ws) => all_profiles.iter().filter(|p| p.increment == ws).collect(),

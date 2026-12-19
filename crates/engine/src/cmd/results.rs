@@ -87,7 +87,7 @@ pub const EXPORT_CSV: CommandSpec = CommandSpec {
     params: r#"{"what": "probe" | "reactions" | "fracture", "path": "tip.csv", "step": "Load", …} — writes probe, reaction, or WARP3D fracture domain-integral results as a CSV file (RFC 4180, a header line, numbers in shortest round-trip form); the other parameters are solve.probe's (`nodes`, `at` or `set`, `mode`, `frame`) or results.reactions' (`sets`, `about`). Probe: a row per node with node, x, y, z and the quantities the step has; reactions: a row per set, a total row and an applied row; fracture: a row per crack-front domain with domain_id, step, s_position, front_nodes, area_aq, J, K, T-stress, and normal/tangent/advance directions in display units. Replies with the path, rows, columns, step and units"#,
     form: Some(super::forms::EXPORT_CSV),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result],
+    requires: &[Requirement::ResultOrFracture],
     run: export_csv,
 };
 
@@ -1288,7 +1288,7 @@ fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
     let what: String = super::req(p, "what")?;
     let path = super::file_param(s, p, "path", fieldcraft_io::roots::Access::Write)?;
     let display = s.units().clone();
-    let fv = fluid_forces::is_fv_step(s, p)?;
+    let fv = matches!(what.as_str(), "forces" | "probe") && fluid_forces::is_fv_step(s, p)?;
     let (step, table) = match what.as_str() {
         "forces" if fv => fluid_forces::forces_table(s, p, &display).map(|(step, t)| (json!(step), t))?,
         "probe" if fv => fluid_forces::probe_table(s, p, &display).map(|(step, t)| (json!(step), t))?,
@@ -1313,13 +1313,13 @@ fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
             let step = if let Some(step) = opt::<String>(p, "step")? {
                 step
             } else if let Some(v) = &s.results_view
-                && s.fracture_results.contains_key(&v.step)
+                && s.fracture_histories.contains_key(&v.step)
             {
                 v.step.clone()
             } else {
-                let mut steps: Vec<&str> = s.unpersisted_fracture_steps();
+                let mut steps: Vec<&str> = s.current_fracture_steps();
                 if steps.is_empty() {
-                    steps = s.fracture_results.keys().map(String::as_str).collect();
+                    steps = s.fracture_histories.keys().map(String::as_str).collect();
                 }
                 match steps.as_slice() {
                     [only] => (*only).to_string(),
@@ -1327,16 +1327,16 @@ fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
                     _ => return Err(EngineError::Params("multiple steps have fracture results; specify `step`".into())),
                 }
             };
-            let domains = match s.fracture_results(&step) {
-                Some(d) if !d.is_empty() => d,
-                _ if s.fracture_results.contains_key(&step) => {
+            let history = match s.fracture_history(&step) {
+                Some(h) if h.has_domains() => h,
+                _ if s.fracture_histories.contains_key(&step) => {
                     return Err(EngineError::Params(format!(
                         "the fracture result of step `{step}` is stale (the model changed since it was solved); solve it again"
                     )));
                 }
                 _ => return Err(EngineError::Params(format!("step `{step}` has no fracture results to export"))),
             };
-            (json!(step), fracture_table(&step, domains, &display)?)
+            (json!(step), fracture_table(&step, history, &display)?)
         }
         _ => return Err(EngineError::Params("`what` must be \"probe\", \"reactions\", \"forces\", or \"fracture\"".into())),
     };
@@ -1388,10 +1388,16 @@ impl Table {
     /// Rows of named cells into a table whose columns are every name that has a value, in the
     /// order first met; a column no row has a value in is left out.
     fn from_named(rows: Vec<Vec<(String, Cell)>>) -> Table {
+        Self::from_named_keeping(rows, &[])
+    }
+
+    /// As [`Table::from_named`], while preserving columns listed in `always_keep` even when
+    /// every row holds `Cell::Empty` for them.
+    fn from_named_keeping(rows: Vec<Vec<(String, Cell)>>, always_keep: &[&str]) -> Table {
         let mut header: Vec<String> = Vec::new();
         for row in &rows {
             for (name, c) in row {
-                if *c != Cell::Empty && !header.contains(name) {
+                if (*c != Cell::Empty || always_keep.contains(&name.as_str())) && !header.contains(name) {
                     header.push(name.clone());
                 }
             }
@@ -1509,7 +1515,7 @@ fn reactions_table(r: &Value, display: &fieldcraft_model::DisplaySystem) -> Tabl
     Table::from_named(rows)
 }
 
-fn fracture_table(step: &str, domains: &[crate::results::DomainIntegralResult], display: &fieldcraft_model::DisplaySystem) -> Result<Table> {
+fn fracture_table(step: &str, history: &fieldcraft_io::results::StepFractureHistory, display: &fieldcraft_model::DisplaySystem) -> Result<Table> {
     use fieldcraft_model::units::Quantity;
     let area_unit = display.symbol(Quantity::Area);
     let j_unit = display.symbol(Quantity::ForcePerLength);
@@ -1533,52 +1539,61 @@ fn fracture_table(step: &str, domains: &[crate::results::DomainIntegralResult], 
         }
     };
 
-    let mut rows = Vec::with_capacity(domains.len());
-    for d in domains {
-        let nodes_str = d.front_nodes.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
-        rows.push(vec![
-            ("domain_id".into(), Cell::Text(d.domain_id.clone())),
-            ("step".into(), Cell::Text(step.to_string())),
-            ("s_position".into(), d.s_position.filter(|v| v.is_finite()).map_or(Cell::Empty, Cell::Number)),
-            ("front_nodes".into(), if nodes_str.is_empty() { Cell::Empty } else { Cell::Text(nodes_str) }),
-            (titled("area_aq", Some(area_unit)), express(Quantity::Area, d.area_aq)?),
-            (titled("j_mean", Some(j_unit)), express(Quantity::ForcePerLength, d.j_mean)?),
-            (titled("j_min", Some(j_unit)), express(Quantity::ForcePerLength, d.j_min)?),
-            (titled("j_max", Some(j_unit)), express(Quantity::ForcePerLength, d.j_max)?),
-            ("ring_spread".into(), if d.ring_spread.is_finite() { Cell::Number(d.ring_spread) } else { Cell::Empty }),
-            (titled("j_total", Some(j_unit)), opt_express(Quantity::ForcePerLength, d.j_total)?),
-            (titled("k_j_plane_strain", Some(&k_unit)), opt_k(d.k_j_plane_strain)),
-            (titled("k_j_plane_stress", Some(&k_unit)), opt_k(d.k_j_plane_stress)),
-            (titled("k_i_mean", Some(&k_unit)), opt_k(d.k_i_mean)),
-            (titled("k_ii_mean", Some(&k_unit)), opt_k(d.k_ii_mean)),
-            (titled("k_iii_mean", Some(&k_unit)), opt_k(d.k_iii_mean)),
-            (titled("t_11_mean", Some(p_unit)), opt_express(Quantity::Pressure, d.t_11_mean)?),
-            (titled("t_33_mean", Some(p_unit)), opt_express(Quantity::Pressure, d.t_33_mean)?),
-            ("normal_x".into(), Cell::Number(d.normal[0])),
-            ("normal_y".into(), Cell::Number(d.normal[1])),
-            ("normal_z".into(), Cell::Number(d.normal[2])),
-            ("tangent_x".into(), Cell::Number(d.tangent[0])),
-            ("tangent_y".into(), Cell::Number(d.tangent[1])),
-            ("tangent_z".into(), Cell::Number(d.tangent[2])),
-            ("advance_x".into(), Cell::Number(d.advance[0])),
-            ("advance_y".into(), Cell::Number(d.advance[1])),
-            ("advance_z".into(), Cell::Number(d.advance[2])),
-            ("warp_step".into(), Cell::Number(d.step as f64)),
-            (
-                "interaction_stress_state".into(),
-                d.interaction_stress_state.map_or(Cell::Empty, |st| {
-                    Cell::Text(
-                        match st {
-                            fracture_engine::InteractionStressState::PlaneStrain => "plane_strain",
-                            fracture_engine::InteractionStressState::PlaneStress => "plane_stress",
-                        }
-                        .to_string(),
-                    )
-                }),
-            ),
-        ]);
+    let total_rows: usize = history.frames.iter().map(|f| f.stations.len()).sum();
+    let mut rows = Vec::with_capacity(total_rows);
+    for frame in &history.frames {
+        let time_cell = frame.time_s.filter(|v| v.is_finite()).map_or(Cell::Empty, Cell::Number);
+        let lf_cell = if frame.load_factor.is_finite() { Cell::Number(frame.load_factor) } else { Cell::Empty };
+        for st in &frame.stations {
+            let d = &st.domain;
+            let nodes_str = d.front_nodes.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+            rows.push(vec![
+                ("frame_index".into(), Cell::Number(frame.frame_index as f64)),
+                ("time_s".into(), time_cell.clone()),
+                ("load_factor".into(), lf_cell.clone()),
+                ("domain_id".into(), Cell::Text(d.domain_id.clone())),
+                ("step".into(), Cell::Text(step.to_string())),
+                ("s_position".into(), d.s_position.filter(|v| v.is_finite()).map_or(Cell::Empty, Cell::Number)),
+                ("front_nodes".into(), if nodes_str.is_empty() { Cell::Empty } else { Cell::Text(nodes_str) }),
+                (titled("area_aq", Some(area_unit)), express(Quantity::Area, d.area_aq)?),
+                (titled("j_mean", Some(j_unit)), express(Quantity::ForcePerLength, d.j_mean)?),
+                (titled("j_min", Some(j_unit)), express(Quantity::ForcePerLength, d.j_min)?),
+                (titled("j_max", Some(j_unit)), express(Quantity::ForcePerLength, d.j_max)?),
+                ("ring_spread".into(), if d.ring_spread.is_finite() { Cell::Number(d.ring_spread) } else { Cell::Empty }),
+                (titled("j_total", Some(j_unit)), opt_express(Quantity::ForcePerLength, d.j_total)?),
+                (titled("k_j_plane_strain", Some(&k_unit)), opt_k(d.k_j_plane_strain)),
+                (titled("k_j_plane_stress", Some(&k_unit)), opt_k(d.k_j_plane_stress)),
+                (titled("k_i_mean", Some(&k_unit)), opt_k(d.k_i_mean)),
+                (titled("k_ii_mean", Some(&k_unit)), opt_k(d.k_ii_mean)),
+                (titled("k_iii_mean", Some(&k_unit)), opt_k(d.k_iii_mean)),
+                (titled("t_11_mean", Some(p_unit)), opt_express(Quantity::Pressure, d.t_11_mean)?),
+                (titled("t_33_mean", Some(p_unit)), opt_express(Quantity::Pressure, d.t_33_mean)?),
+                ("normal_x".into(), Cell::Number(d.normal[0])),
+                ("normal_y".into(), Cell::Number(d.normal[1])),
+                ("normal_z".into(), Cell::Number(d.normal[2])),
+                ("tangent_x".into(), Cell::Number(d.tangent[0])),
+                ("tangent_y".into(), Cell::Number(d.tangent[1])),
+                ("tangent_z".into(), Cell::Number(d.tangent[2])),
+                ("advance_x".into(), Cell::Number(d.advance[0])),
+                ("advance_y".into(), Cell::Number(d.advance[1])),
+                ("advance_z".into(), Cell::Number(d.advance[2])),
+                ("warp_step".into(), Cell::Number(d.step as f64)),
+                (
+                    "interaction_stress_state".into(),
+                    d.interaction_stress_state.map_or(Cell::Empty, |st| {
+                        Cell::Text(
+                            match st {
+                                fracture_engine::InteractionStressState::PlaneStrain => "plane_strain",
+                                fracture_engine::InteractionStressState::PlaneStress => "plane_stress",
+                            }
+                            .to_string(),
+                        )
+                    }),
+                ),
+            ]);
+        }
     }
-    Ok(Table::from_named(rows))
+    Ok(Table::from_named_keeping(rows, &["frame_index", "time_s", "load_factor"]))
 }
 
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1620,8 +1635,19 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         if !sol.fracture.is_empty() {
             summary["fracture"] = json!(&sol.fracture);
         }
+        let definition = fieldcraft_io::results::definition_hash(&s.model, &step_name, &s.sources);
+        let history = crate::native_fracture::normalize_warp3d_fracture_history(
+            &step_name,
+            &sol.static_result,
+            &sol.fracture,
+            &sol.step_numbers,
+            sol.domains_truncated,
+            sol.step1_is_elastic,
+            definition,
+            None,
+        )?;
         s.store_result(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Static(sol.static_result)));
-        s.store_fracture_results(step_name, sol.fracture, sol.step_numbers, sol.domains_truncated, sol.step1_is_elastic, None);
+        s.store_fracture_history(history);
         Ok(summary)
     }
 }
@@ -2659,7 +2685,7 @@ mod tests {
         assert!((f["t_33_mean"].as_f64().unwrap() - (-4.5)).abs() < 1e-9);
 
         // Session stores exact SI values.
-        let stored = s.fracture_results("Pull").unwrap();
+        let stored: Vec<_> = s.fracture_history("Pull").unwrap().iter_domains().collect();
         assert_eq!(stored.len(), 1);
         assert!((stored[0].j_mean - 12_000.0).abs() < 1e-6);
         assert!((stored[0].area_aq - 2.5e-5).abs() < 1e-12);
@@ -2676,7 +2702,9 @@ mod tests {
             s.execute("results.export.csv", &json!({"what": "fracture", "step": "Pull", "path": frac_csv_mm.to_string_lossy()})).unwrap();
         assert_eq!(csv_reply_mm["rows"], 1);
         let csv_text_mm = std::fs::read_to_string(&frac_csv_mm).unwrap();
-        assert!(csv_text_mm.lines().next().unwrap().ends_with(",warp_step,interaction_stress_state"), "{csv_text_mm}");
+        let header_mm = csv_text_mm.lines().next().unwrap();
+        assert!(header_mm.starts_with("frame_index,time_s,load_factor,"), "{csv_text_mm}");
+        assert!(header_mm.ends_with(",warp_step,interaction_stress_state"), "{csv_text_mm}");
         assert!(csv_text_mm.contains("j_mean [N/mm]"), "{csv_text_mm}");
         assert!(csv_text_mm.contains("k_i_mean [MPa·√mm]"), "{csv_text_mm}");
         assert!(csv_text_mm.contains("cf_0001") && csv_text_mm.contains("2 3"), "{csv_text_mm}");
@@ -2684,7 +2712,7 @@ mod tests {
 
         // Switching display units preserves fracture results via refresh_results() and re-exports in SI.
         s.execute("model.units", &json!({"system": "m-kg-s-N-Pa"})).unwrap();
-        assert!(s.fracture_results("Pull").is_some());
+        assert!(s.fracture_history("Pull").is_some());
         let frac_csv_si = dir.join("fracture_si.csv");
         s.execute("results.export.csv", &json!({"what": "fracture", "step": "Pull", "path": frac_csv_si.to_string_lossy()})).unwrap();
         let csv_text_si = std::fs::read_to_string(&frac_csv_si).unwrap();
@@ -2694,7 +2722,7 @@ mod tests {
 
         // A model edit invalidates stored fracture results and CSV export refuses stale data.
         s.execute("mesh.node.add", &json!({"label": 99, "xyz": [500, 500, 500]})).unwrap();
-        assert!(s.fracture_results("Pull").is_none());
+        assert!(s.fracture_history("Pull").is_none());
         let stale_err = s
             .execute("results.export.csv", &json!({"what": "fracture", "step": "Pull", "path": frac_csv_si.to_string_lossy()}))
             .unwrap_err()

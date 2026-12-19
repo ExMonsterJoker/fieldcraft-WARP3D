@@ -2166,7 +2166,7 @@ impl ModelApp {
         self.prompt = None;
         match answer {
             FracturePromptAnswer::Export => {
-                if let Some(step) = self.session.unpersisted_fracture_steps().first().copied() {
+                if let Some(step) = self.session.omitted_fracture_steps().first().copied() {
                     let step = step.to_string();
                     self.export_csv(json!({"what": "fracture", "step": step}));
                 }
@@ -2409,13 +2409,13 @@ pub fn show(app: &mut ModelApp, ctx: &egui::Context) {
             }
         }
         Some(Prompt::UnpersistedFracture(next)) => {
-            let steps = app.session.unpersisted_fracture_steps().join(", ");
+            let steps = app.session.omitted_fracture_steps().join(", ");
             let question = match next {
                 Replace::Update => format!(
-                    "Fracture results ({steps}) are session-only and not saved in .fieldcraft files. Export them before restarting to update?",
+                    "Fracture results ({steps}) exceeded the 64 MiB fracture.json limit and were omitted from the saved file. Export them before restarting to update?",
                 ),
                 _ => format!(
-                    "Fracture results ({steps}) are session-only and not saved in .fieldcraft files. Export them before opening {}?",
+                    "Fracture results ({steps}) exceeded the 64 MiB fracture.json limit and were omitted from the saved file. Export them before opening {}?",
                     next.name(),
                 ),
             };
@@ -4427,7 +4427,7 @@ elements
         app.wait_loaded();
         assert!(app.dialog.is_none());
         assert_eq!(app.reply.as_ref().map(|r| r.command.as_str()), Some("results.read"));
-        assert!(app.session.fracture_results("Pull").is_some_and(|f| f.len() == 1));
+        assert!(app.session.fracture_history("Pull").is_some_and(|h| h.iter_domains().count() == 1));
 
         // 4. Act::Rerun on results.read / solve.static dispatches asynchronously via submit_background.
         let ctx = egui::Context::default();
@@ -4499,36 +4499,24 @@ elements
         let mut app = ModelApp::new(Session::default());
         setup_hex_with_warp3d_dir(&mut app, &dir);
         app.run("results.read", json!({"format": "warp3d", "path": dir.to_string_lossy(), "step": "Pull"})).unwrap();
-        assert!(app.session.is_dirty() && app.session.has_unpersisted_fracture());
-        assert!(app.has_unsaved_work());
+        assert!(app.session.is_dirty());
+        assert!(!app.session.has_unpersisted_fracture(), "normal fracture results persist in fracture.json");
 
-        // 1. Dirty + fracture -> Prompt::Unsaved -> Answer::Save saves file & transitions to Prompt::UnpersistedFracture.
-        let saved_fc = dir.join("saved.fieldcraft").to_string_lossy().into_owned();
+        // 1. Normal save clears dirty state and does not trigger Prompt::UnpersistedFracture.
+        let saved_fc = dir.join("saved.fc").to_string_lossy().into_owned();
         let saved_fc_clone = saved_fc.clone();
         app.services.pick_save = Some(Box::new(move |_, _| Some(saved_fc_clone.clone())));
-        app.new_model();
-        assert_eq!(app.prompt, Some(Prompt::Unsaved(Replace::New)));
-        app.answer_unsaved(Answer::Save);
+        app.save();
         assert_eq!(app.session.path.as_deref(), Some(saved_fc.as_str()));
         assert!(!app.session.is_dirty(), "save cleared dirty state");
-        assert!(app.session.has_unpersisted_fracture());
-        assert_eq!(app.prompt, Some(Prompt::UnpersistedFracture(Replace::New)));
+        assert!(!app.has_unsaved_work());
 
-        // Cancel keeps clean model + fracture intact, and has_unsaved_work() remains true.
-        app.answer_unpersisted_fracture(FracturePromptAnswer::Cancel);
-        assert!(app.prompt.is_none());
+        // 2. Simulate an oversized (>64 MiB) step omitted during save.
+        app.session.mark_omitted_fracture_step("Pull");
+        assert!(app.session.has_unpersisted_fracture());
         assert!(app.has_unsaved_work());
 
-        // 2. Named dirty model (journal non-empty + view change) also transitions through Save -> UnpersistedFracture.
-        app.run("view.hide", json!({"items": [{"kind": "load", "name": "pull"}]})).unwrap();
-        assert!(app.has_dirty_unsaved_work());
-        app.new_model();
-        assert_eq!(app.prompt, Some(Prompt::Unsaved(Replace::New)));
-        app.answer_unsaved(Answer::Save);
-        assert_eq!(app.prompt, Some(Prompt::UnpersistedFracture(Replace::New)));
-        app.answer_unpersisted_fracture(FracturePromptAnswer::Cancel);
-
-        // 3. Clean model with unpersisted fracture opens Prompt::UnpersistedFracture directly, renders modal, and exports CSV.
+        // 3. Clean model with omitted fracture opens Prompt::UnpersistedFracture directly, renders modal, and exports CSV.
         app.new_model();
         assert_eq!(app.prompt, Some(Prompt::UnpersistedFracture(Replace::New)));
         let ctx = egui::Context::default();
@@ -4543,6 +4531,7 @@ elements
             }
         }
         assert!(texts.iter().any(|s| s.contains("Fracture results (Pull)")), "{texts:?}");
+        assert!(texts.iter().any(|s| s.contains("64 MiB")), "{texts:?}");
         assert!(texts.iter().any(|s| s == "Export Fracture CSV…"), "{texts:?}");
 
         let csv_path = dir.join("frac_export.csv").to_string_lossy().into_owned();
@@ -4550,6 +4539,7 @@ elements
         app.services.pick_save = Some(Box::new(move |_, _| Some(csv_clone.clone())));
         app.answer_unpersisted_fracture(FracturePromptAnswer::Export);
         let csv_text = std::fs::read_to_string(&csv_path).expect("Export Fracture CSV wrote file");
+        assert!(csv_text.contains("frame_index,time_s,load_factor,"), "{csv_text}");
         assert!(csv_text.contains("domain_id") && csv_text.contains("j_mean"), "{csv_text}");
         assert!(app.session.has_unpersisted_fracture(), "export keeps model until discarded");
 

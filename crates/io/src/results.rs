@@ -55,6 +55,46 @@ pub struct SplitRingSample {
     pub t_11_secondary: f64,
 }
 
+/// Solver backend that produced a [`StepFractureHistory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FractureBackend {
+    Native,
+    Warp3d,
+}
+
+/// Outcome of the Step-0 residual-stress equilibrium check on a nonlinear solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step0Status {
+    Converged,
+    AlreadyEquilibrated,
+    Skipped,
+    NotApplicable,
+}
+
+/// Persisted summary of Step-0 residual-stress equilibrium before load steps.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Step0Summary {
+    pub status: Step0Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_peeq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_norm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<usize>,
+}
+
+/// Metadata describing a step omitted from `fracture.json` because serializing it
+/// would exceed [`MAX_FRACTURE_PART_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmittedFractureStep {
+    pub step: String,
+    pub frames: usize,
+    pub stations: usize,
+    pub bytes: usize,
+}
+
 /// Per-step fracture history wrapping `fracture_engine::DomainIntegralResult` without modifying
 /// the upstream `WARP3D-RUST` type.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -67,6 +107,36 @@ pub struct StepFractureHistory {
     /// constant across frames).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_reaction: Option<Vec<(u32, [f64; 3])>>,
+    /// [`definition_hash`] of the step when this history was solved or imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<[u8; 32]>,
+    /// Crack-front set name and [`crack_set_hash`] when solved with an explicit set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crack_set: Option<(String, [u8; 32])>,
+    /// Whether domain output was truncated by solver caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domains_truncated: Option<bool>,
+    /// Whether increment 1 of a nonlinear step remained linear-elastic (for Annex 9J MAT/MPT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step1_is_elastic: Option<bool>,
+    /// Solver backend that produced this fracture history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<FractureBackend>,
+    /// Step-0 residual-stress equilibrium check summary (native backend only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step0: Option<Step0Summary>,
+}
+
+impl StepFractureHistory {
+    /// Iterate over every [`fracture_engine::DomainIntegralResult`] across all frames and stations.
+    pub fn iter_domains(&self) -> impl Iterator<Item = &fracture_engine::DomainIntegralResult> {
+        self.frames.iter().flat_map(|f| f.stations.iter().map(|s| &s.domain))
+    }
+
+    /// True when at least one frame contains at least one crack-front station.
+    pub fn has_domains(&self) -> bool {
+        self.frames.iter().any(|f| !f.stations.is_empty())
+    }
 }
 
 /// One frame (steady state or transient time step) of crack-front domain integral results.
@@ -103,6 +173,58 @@ pub fn encode_fracture_history(histories: &[StepFractureHistory]) -> Result<Vec<
         )));
     }
     Ok(bytes)
+}
+
+/// Encode `StepFractureHistory` entries in input order within [`MAX_FRACTURE_PART_BYTES`].
+/// Steps that exceed the remaining budget are skipped and reported in the returned
+/// [`OmittedFractureStep`] list. When `histories` is empty or no step fits, returns
+/// `Ok((Vec::new(), omitted))` so callers omit `fracture.json` from the archive.
+pub fn encode_fracture_history_budgeted(histories: &[StepFractureHistory]) -> Result<(Vec<u8>, Vec<OmittedFractureStep>)> {
+    encode_fracture_history_with_cap(histories, MAX_FRACTURE_PART_BYTES)
+}
+
+/// Internal helper allowing tests to exercise budgeted per-step omission with a small cap.
+pub fn encode_fracture_history_with_cap(histories: &[StepFractureHistory], cap: u64) -> Result<(Vec<u8>, Vec<OmittedFractureStep>)> {
+    if histories.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    // JSON array framing: "[" + entry_0 + "," + entry_1 + ... + "]\n"
+    let mut out: Vec<u8> = Vec::new();
+    let mut written = 0usize;
+    let mut omitted = Vec::new();
+    for hist in histories {
+        let entry = serde_json::to_vec(hist).map_err(|e| Error::Invalid(format!("`{FRACTURE_PART}`: {e}")))?;
+        let sep = 1u64; // '[' or ','
+        let close = 2u64; // "]\n"
+        let needed = (out.len() as u64).saturating_add(sep).saturating_add(entry.len() as u64).saturating_add(close);
+        if needed > cap {
+            omitted.push(OmittedFractureStep {
+                step: hist.step.clone(),
+                frames: hist.frames.len(),
+                stations: hist.frames.iter().map(|f| f.stations.len()).sum(),
+                bytes: entry.len(),
+            });
+            continue;
+        }
+        if written == 0 {
+            out.push(b'[');
+        } else {
+            out.push(b',');
+        }
+        out.extend_from_slice(&entry);
+        written += 1;
+    }
+    if written == 0 {
+        return Ok((Vec::new(), omitted));
+    }
+    out.extend_from_slice(b"]\n");
+    Ok((out, omitted))
+}
+
+/// Canonical SHA-256 of a `fieldcraft_model::Set` for crack-front provenance verification.
+pub fn crack_set_hash(set: &fieldcraft_model::Set) -> Option<[u8; 32]> {
+    let bytes = serde_json::to_vec(set).ok()?;
+    Some(Sha256::digest(&bytes).into())
 }
 
 /// Decode `StepFractureHistory` entries from `fracture.json`.

@@ -5,10 +5,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::ffs::{
-    ConstraintConfig, DiagnosticSeverity, ElasticReference, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource,
-    LimitingMode, LrInput, MAX_DIAGNOSTICS, MethodAPsf, Option2Curve, ReactionComponent, RingExclusion, SecondaryMode, SecondaryOverride,
-    SecondaryPhiConfig, SecondaryScaling, SpreadStatus, StationProfile, StationSelection, StressState, TempSource, ToughnessInput, Ucs66Curve,
-    UpperShelfCap, evaluate_step_ffs_with_history,
+    ConstraintConfig, DiagnosticSeverity, FadConfig, FadOption, FadPoint, FfsDiagnostic, FfsReport, FfsRequest, KrSource, LimitingMode, LrInput,
+    MAX_DIAGNOSTICS, MethodAPsf, Option2Curve, ReactionComponent, RingExclusion, SecondaryMode, SecondaryOverride, SecondaryPhiConfig,
+    SecondaryScaling, SpreadStatus, StationProfile, StationSelection, StressState, TempSource, ToughnessInput, Ucs66Curve, UpperShelfCap,
 };
 use fieldcraft_io::roots::Access;
 use fieldcraft_model::units::Quantity;
@@ -25,7 +24,7 @@ pub const FFS: CommandSpec = CommandSpec {
     params: r#"{"step": "Load", "frame": null, "domain_id": "cf_0001", "exclude_inner_rings": "auto", "fad": {"option": "option1", "option2_source": "model_material", "ramberg_alpha": 1.0, "ramberg_n": 5.0, "elastic_step": null, "elastic_load_scale": null, "lr_mode": "reference_stress", "sigma_ref_full": 150.0, "l_r_full": 0.5, "bc_set": "clamp", "reaction_component": "magnitude", "limit_load": 100000.0, "toughness_mode": "k_mat", "k_mat": 100.0, "j_ic": 45.0, "j_ic_plane_strain": true, "kr_source": "auto", "station_mode": "governing", "domain_id": "cf_0001", "sigma_ys": 400.0, "sigma_uts": 550.0, "l_r_max": 1.18, "young": 210000.0, "poisson": 0.3}, "path": "ffs_report.csv"} — evaluate ring-filtered crack-front fracture profiles (J, K_J, K_I, K_II, K_III, T-stress, ring spread, active-step rings), single-station `step_history`, `evaluated_steps`, `step1_is_elastic`, and optional API 579-1 / ASME FFS-1 Option 1, Option 2, or Option 3 Failure Assessment Diagram trajectory and active-frame station verdicts in display units. Optional `path` writes an RFC 4180 CSV report (`trajectory` rows across increments followed by `station` rows at the active frame) in display units. Replies with the FfsReport (plus `path`, `rows`, `columns` when CSV is written)."#,
     form: Some(super::forms::RESULTS_FFS),
     kind: CommandKind::Session,
-    requires: &[crate::requirement::Requirement::Result],
+    requires: &[crate::requirement::Requirement::ResultOrFracture],
     run: run_ffs,
 };
 
@@ -81,7 +80,7 @@ const ALLOWED_FAD_KEYS: &[&str] = &[
     "sigma_ys_curve",
 ];
 
-fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(obj) = p.as_object() else {
         return Err(EngineError::param("", ProblemKind::NotAnObject));
     };
@@ -161,7 +160,12 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::Params(format!("step `{step_name}` is not a static step with fracture results")));
         }
         None => {
-            if s.fracture_results.contains_key(&step_name) {
+            if s.fracture_history(&step_name).is_some_and(|h| h.has_domains()) {
+                return Err(EngineError::Params(format!(
+                    "fracture results for step `{step_name}` are current, but static field results are missing; re-solve or import results to run FFS/FAD"
+                )));
+            }
+            if s.fracture_histories.contains_key(&step_name) {
                 return Err(EngineError::Params(format!(
                     "the fracture result of step `{step_name}` is stale (the model changed since it was solved); solve it again"
                 )));
@@ -171,8 +175,8 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             )));
         }
     };
-    let Some(fdata) = s.fracture_data(&step_name) else {
-        if s.fracture_results.contains_key(&step_name) {
+    let Some(fh) = s.fracture_history(&step_name) else {
+        if s.fracture_histories.contains_key(&step_name) {
             return Err(EngineError::Params(format!(
                 "the fracture result of step `{step_name}` is stale (the model changed since it was solved); solve it again"
             )));
@@ -181,13 +185,13 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             "no fracture results are stored for step `{step_name}`; solve or import a model with a crack_front first"
         )));
     };
-    if fdata.domains.is_empty() {
+    if !fh.has_domains() {
         return Err(EngineError::Params(format!(
             "no fracture results are stored for step `{step_name}`; solve or import a model with a crack_front first"
         )));
     }
 
-    let req = FfsRequest { step: step_name.clone(), ring_exclusion, active_frame, fad, domain_id, step1_is_elastic: fdata.step1_is_elastic };
+    let req = FfsRequest { step: step_name.clone(), ring_exclusion, active_frame, fad, domain_id, step1_is_elastic: fh.step1_is_elastic };
 
     let mut manual_override_scale: Option<f64> = None;
     let (mut report, all_profiles) = if let Some(fad_cfg) = req.fad.as_ref() {
@@ -207,8 +211,14 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(epfm_step_def) = s.model.step(&step_name) else {
                 return Err(EngineError::invalid("fad/elastic_step", format!("EPFM step `{step_name}` does not exist in model")));
             };
-            if s.result(elastic_name).is_none() || s.fracture_data(elastic_name).is_none_or(|d| d.domains.is_empty()) {
-                if s.fracture_results.contains_key(elastic_name) {
+            if s.result(elastic_name).is_none() || s.fracture_history(elastic_name).is_none_or(|h| !h.has_domains()) {
+                if s.fracture_history(elastic_name).is_some_and(|h| h.has_domains()) {
+                    return Err(EngineError::invalid(
+                        "fad/elastic_step",
+                        format!("fracture results for elastic step `{elastic_name}` are current, but static field results are missing; re-solve or import results to run FFS/FAD"),
+                    ));
+                }
+                if s.fracture_histories.contains_key(elastic_name) {
                     return Err(EngineError::invalid(
                         "fad/elastic_step",
                         format!("the fracture result of elastic step `{elastic_name}` is stale; solve it again"),
@@ -216,49 +226,22 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 return Err(EngineError::invalid("fad/elastic_step", format!("no fracture results are stored for elastic step `{elastic_name}`")));
             }
-            let Some(elastic_fdata) = s.fracture_data(elastic_name) else {
+            let Some(elastic_fh) = s.fracture_history(elastic_name) else {
                 return Err(EngineError::invalid("fad/elastic_step", format!("no fracture results are stored for elastic step `{elastic_name}`")));
             };
             let load_scale = verify_elastic_step_load_scale(&s.model, epfm_step_def, elastic_step_def, fad_cfg.elastic_load_scale)?;
             if fad_cfg.elastic_load_scale.is_some() {
                 manual_override_scale = Some(load_scale);
             }
-            evaluate_step_ffs_with_history(
-                &s.model,
-                sr,
-                &fdata.domains,
-                &fdata.step_numbers,
-                fdata.domains_truncated,
-                &req,
-                Some(ElasticReference { domains: &elastic_fdata.domains, load_scale }),
-                s.fracture_history(&step_name),
-            )
+            crate::ffs::evaluate_step_ffs_from_history(&s.model, sr, fh, &req, Some((elastic_fh, load_scale)))
         } else {
             if fad_cfg.elastic_load_scale.is_some() {
                 return Err(EngineError::invalid("fad/elastic_load_scale", "`elastic_load_scale` requires `fad/elastic_step`"));
             }
-            evaluate_step_ffs_with_history(
-                &s.model,
-                sr,
-                &fdata.domains,
-                &fdata.step_numbers,
-                fdata.domains_truncated,
-                &req,
-                None,
-                s.fracture_history(&step_name),
-            )
+            crate::ffs::evaluate_step_ffs_from_history(&s.model, sr, fh, &req, None)
         }
     } else {
-        evaluate_step_ffs_with_history(
-            &s.model,
-            sr,
-            &fdata.domains,
-            &fdata.step_numbers,
-            fdata.domains_truncated,
-            &req,
-            None,
-            s.fracture_history(&step_name),
-        )
+        crate::ffs::evaluate_step_ffs_from_history(&s.model, sr, fh, &req, None)
     }
     .map_err(|e| match e.path {
         Some(path) => EngineError::invalid(path, e.message),
@@ -292,10 +275,10 @@ fn run_ffs(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn resolve_fracture_step(s: &Session, requested: Option<&str>) -> Result<String> {
     if let Some(name) = requested {
-        if s.fracture_data(name).is_some_and(|d| !d.domains.is_empty()) {
+        if s.fracture_history(name).is_some_and(|h| h.has_domains()) {
             return Ok(name.to_string());
         }
-        if s.fracture_results.contains_key(name) {
+        if s.fracture_histories.contains_key(name) {
             return Err(EngineError::Params(format!(
                 "the fracture result of step `{name}` is stale (the model changed since it was solved); solve it again"
             )));
@@ -310,16 +293,16 @@ pub(super) fn resolve_fracture_step(s: &Session, requested: Option<&str>) -> Res
         )));
     }
     if let Some(v) = &s.results_view
-        && s.fracture_data(&v.step).is_some_and(|d| !d.domains.is_empty())
+        && s.fracture_history(&v.step).is_some_and(|h| h.has_domains())
         && s.result(&v.step).is_some()
     {
         return Ok(v.step.clone());
     }
-    let steps = s.unpersisted_fracture_steps();
+    let steps = s.current_fracture_steps();
     match steps.as_slice() {
         [only] => Ok((*only).to_string()),
         [] => {
-            if !s.fracture_results.is_empty() {
+            if !s.fracture_histories.is_empty() {
                 Err(EngineError::Params("fracture results are stale (the model changed since they were solved); solve again".into()))
             } else {
                 Err(EngineError::Params("no fracture results are stored; solve or import a model with a crack_front first".into()))
@@ -1440,7 +1423,25 @@ pub(super) mod tests {
         };
 
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(sr)));
-        s.store_fracture_results("Load".into(), domains, step_numbers, false, Some(true), Some("front"));
+        let definition = fieldcraft_io::results::definition_hash(&s.model, "Load", &s.sources);
+        let crack_set = s.crack_set_entry(Some("front"));
+        let hist = crate::native_fracture::normalize_warp3d_fracture_history(
+            "Load",
+            s.result("Load")
+                .and_then(|r| match r.kind() {
+                    crate::results::Kind::Static(sr) => Some(sr),
+                    _ => None,
+                })
+                .unwrap(),
+            &domains,
+            &step_numbers,
+            false,
+            Some(true),
+            definition,
+            crack_set,
+        )
+        .unwrap();
+        s.store_fracture_history(hist);
         s
     }
 
@@ -1675,7 +1676,7 @@ pub(super) mod tests {
         }
 
         // Underlying stored fracture data remains SI.
-        let si_stored = s.fracture_results("Load").unwrap();
+        let si_stored: Vec<_> = s.fracture_history("Load").unwrap().iter_domains().collect();
         assert!((si_stored[0].j_mean - 5_000.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1690,8 +1691,8 @@ pub(super) mod tests {
         assert!(defs.has_plasticity);
         assert!(defs.option2_supported);
 
-        let domains = s.fracture_results("Load").unwrap();
-        let (profiles, spread, _, _) = summarize_fracture_spread(&s.model, domains, RingExclusion::Auto);
+        let domains: Vec<_> = s.fracture_history("Load").unwrap().iter_domains().cloned().collect();
+        let (profiles, spread, _, _) = summarize_fracture_spread(&s.model, &domains, RingExclusion::Auto);
         assert_eq!(profiles.len(), 2);
         // Auto exclusion on 3 rings drops ring 1 (0.85), leaving rings 2..=3 (1.00..1.02) -> ~2% spread.
         assert!(spread < 0.05, "spread={spread}");
@@ -1778,14 +1779,25 @@ pub(super) mod tests {
         };
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr)));
         // J_e(1.0) = (25.0 * 1.0)^2 * J_unit => choose J_unit = 16.0 -> J_e(1.0) = 10_000.0 (< J_ep = 15_000 / 22_000)
-        s.store_fracture_results(
-            "Elastic".into(),
-            vec![make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
-            vec![1],
+        let e_def = fieldcraft_io::results::definition_hash(&s.model, "Elastic", &s.sources);
+        let e_set = s.crack_set_entry(Some("front"));
+        let e_hist = crate::native_fracture::normalize_warp3d_fracture_history(
+            "Elastic",
+            s.result("Elastic")
+                .and_then(|r| match r.kind() {
+                    crate::results::Kind::Static(sr) => Some(sr),
+                    _ => None,
+                })
+                .unwrap(),
+            &[make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
+            &[1],
             false,
             Some(true),
-            Some("front"),
-        );
+            e_def,
+            e_set,
+        )
+        .unwrap();
+        s.store_fracture_history(e_hist);
 
         // Helper discovers `Elastic` for `Load`, and excludes `Elastic` when queried for `Elastic`.
         assert_eq!(crate::ffs::elastic_reference_steps(&s, "Load"), vec!["Elastic".to_string()]);
@@ -1850,8 +1862,8 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(rep_b["fad"]["option"], "option3");
 
-        if let Some((_, fd)) = s.fracture_results.get_mut("Load") {
-            fd.step1_is_elastic = Some(false);
+        if let Some((_, fd)) = s.fracture_histories.get_mut("Load") {
+            std::sync::Arc::make_mut(fd).step1_is_elastic = Some(false);
         }
         let err_b = s
             .execute(
@@ -1950,14 +1962,25 @@ pub(super) mod tests {
             table_ranges: vec![],
         };
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr2)));
-        s.store_fracture_results(
-            "Elastic".into(),
-            vec![make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
-            vec![1],
+        let e_def2 = fieldcraft_io::results::definition_hash(&s.model, "Elastic", &s.sources);
+        let e_set2 = s.crack_set_entry(Some("front"));
+        let e_hist2 = crate::native_fracture::normalize_warp3d_fracture_history(
+            "Elastic",
+            s.result("Elastic")
+                .and_then(|r| match r.kind() {
+                    crate::results::Kind::Static(sr) => Some(sr),
+                    _ => None,
+                })
+                .unwrap(),
+            &[make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
+            &[1],
             false,
             Some(true),
-            Some("front"),
-        );
+            e_def2,
+            e_set2,
+        )
+        .unwrap();
+        s.store_fracture_history(e_hist2);
 
         let err_nonprop = s
             .execute(
@@ -2007,14 +2030,25 @@ pub(super) mod tests {
             table_ranges: vec![],
         };
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr3)));
-        s.store_fracture_results(
-            "Elastic".into(),
-            vec![make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
-            vec![1],
+        let e_def3 = fieldcraft_io::results::definition_hash(&s.model, "Elastic", &s.sources);
+        let e_set3 = s.crack_set_entry(Some("front"));
+        let e_hist3 = crate::native_fracture::normalize_warp3d_fracture_history(
+            "Elastic",
+            s.result("Elastic")
+                .and_then(|r| match r.kind() {
+                    crate::results::Kind::Static(sr) => Some(sr),
+                    _ => None,
+                })
+                .unwrap(),
+            &[make_e_dom("cf_0001", 1, 16.0), make_e_dom("cf_0002", 2, 20.0)],
+            &[1],
             false,
             Some(true),
-            Some("front"),
-        );
+            e_def3,
+            e_set3,
+        )
+        .unwrap();
+        s.store_fracture_history(e_hist3);
         let err_bc = s
             .execute(
                 "results.ffs",
@@ -2062,13 +2096,17 @@ pub(super) mod tests {
                 augmentations: 0,
             },
         );
-        let (_, fd) = s.fracture_results.get_mut("Load").unwrap();
-        for dom in &mut fd.domains {
-            if dom.step == 2 {
-                dom.step = 3;
+        let (_, fd) = s.fracture_histories.get_mut("Load").unwrap();
+        for frame in &mut std::sync::Arc::make_mut(fd).frames {
+            if frame.frame_index == 2 {
+                frame.frame_index = 3;
+                for st in &mut frame.stations {
+                    if st.domain.step == 2 {
+                        st.domain.step = 3;
+                    }
+                }
             }
         }
-        fd.step_numbers = vec![1, 3];
 
         let rep = s
             .execute(
