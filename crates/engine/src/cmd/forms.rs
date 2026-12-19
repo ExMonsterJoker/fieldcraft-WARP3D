@@ -4775,14 +4775,13 @@ pub const INITIAL_FIELD_WELD_RESIDUAL: &[Field] = &[
     xyz("seam_dir", "Pipe seam direction", D::None).help("The radial direction from the pipe axis toward the longitudinal seam."),
     xyz("origin", "Plate origin", D::Length).help("The origin point on the plate weld centerline."),
     xyz("weld_dir", "Plate weld direction", D::None).help("The unit direction along the plate weld."),
-    xyz("through_thickness_dir", "Thickness direction", D::None)
-        .help("The plate through-thickness direction from x=0 toward x=thickness."),
+    xyz("through_thickness_dir", "Thickness direction", D::None).help("The plate through-thickness direction from x=0 toward x=thickness."),
     tagged(
         "heat_input",
         "Heat input (pipe girth)",
         "mode",
         &[
-            variant("explicit", "Explicit J/m", &[positive("j_per_m", "Heat input", D::None).req().help("The weld heat input in raw J/m.")]),
+            variant("explicit", "Explicit J/m", &[positive("j_per_m", "Heat input (J/m)", D::None).req().help("The weld heat input in raw J/m.")]),
             variant(
                 "table_9d_1m",
                 "Table 9D.1M default",

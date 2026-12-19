@@ -711,18 +711,31 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
                         }
                     };
                     let had_crack_front = supports_crack_front(spec.id, &obj);
-                    // An edge seed's Constraint row sits between its division and its bias.
-                    let (first, rest) = match fields.iter().position(|f| f.key == "bias").filter(|_| divides) {
-                        Some(i) => fields.split_at(i),
-                        None => (fields, &[][..]),
+                    let mut out = if spec.id == "model.initial_field.weld_residual" {
+                        let filtered = crate::weld_residual_form::filtered_fields(fields, &obj);
+                        let mut out = crate::form::show(ui, t, &cx, &filtered, &mut obj);
+                        merge(&mut out, crate::weld_residual_form::show(ui, t, &cx, fields, &mut obj));
+                        out
+                    } else if matches!(spec.id, "solve.static" | "solve.nonlinear") {
+                        let filtered = crate::wave_b_solve_opts::filtered_fields(fields);
+                        let mut out = crate::form::show(ui, t, &cx, &filtered, &mut obj);
+                        merge(&mut out, crate::wave_b_solve_opts::show(ui, t, &cx, spec.id, fields, &session.model, &mut obj));
+                        out
+                    } else {
+                        // An edge seed's Constraint row sits between its division and its bias.
+                        let (first, rest) = match fields.iter().position(|f| f.key == "bias").filter(|_| divides) {
+                            Some(i) => fields.split_at(i),
+                            None => (fields, &[][..]),
+                        };
+                        let mut out = crate::form::show(ui, t, &cx, first, &mut obj);
+                        if divides {
+                            rows_changed |= crate::pick_form::constraint_row(ui, fields, &mut obj);
+                        }
+                        if !rest.is_empty() {
+                            merge(&mut out, crate::form::show(ui, t, &cx, rest, &mut obj));
+                        }
+                        out
                     };
-                    let mut out = crate::form::show(ui, t, &cx, first, &mut obj);
-                    if divides {
-                        rows_changed |= crate::pick_form::constraint_row(ui, fields, &mut obj);
-                    }
-                    if !rest.is_empty() {
-                        merge(&mut out, crate::form::show(ui, t, &cx, rest, &mut obj));
-                    }
                     if hex {
                         rows_changed |= crate::mesher_form::method_changed(&mut obj, crate::mesher_form::chosen(given));
                     }
@@ -888,7 +901,11 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
                 active_form && cur.get("crack_front").and_then(Value::as_object).is_some_and(|o| !o.is_empty())
             });
             if crack_front_notice {
-                kit::status_line(ui, "Crack front settings are kept for this session only; not saved in .fieldcraft", kit::StatusTone::Dim);
+                kit::status_line(
+                    ui,
+                    "Crack front form settings are kept for this session only; solved fracture results are saved in .fieldcraft",
+                    kit::StatusTone::Dim,
+                );
             }
             // Read after the fields are drawn: a field holding something that is not a value, or
             // a running job, keeps OK greyed (the kit's `applying`).

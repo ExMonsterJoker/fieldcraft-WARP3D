@@ -6,6 +6,7 @@
 //! `fieldcraft_engine::ffs` helpers; nothing here calls `model.resolve()` or touches `fieldcraft-warp3d`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, pos2, vec2};
 use fieldcraft_engine::ffs::{
@@ -475,11 +476,14 @@ pub struct FfsState {
 
     buffers: FfsTextBuffers,
     cache_key: Option<FfsCacheKey>,
-    pub cached_report: Option<FfsReport>,
+    pub cached_report: Option<Arc<FfsReport>>,
     pub last_error: Option<String>,
     mat_cache_key: Option<MatCacheKey>,
-    pub cached_mat_report: Option<MatReport>,
+    pub cached_mat_report: Option<Arc<MatReport>>,
     pub mat_last_error: Option<String>,
+    /// Tracks `Session::opened()` for the dismissible post-reload `FfsState` notice banner.
+    pub reload_notice_opened: Option<u64>,
+    pub reload_notice_dismissed: bool,
 }
 
 impl Default for FfsState {
@@ -560,19 +564,32 @@ impl Default for FfsState {
             mat_cache_key: None,
             cached_mat_report: None,
             mat_last_error: None,
+            reload_notice_opened: None,
+            reload_notice_dismissed: false,
         }
     }
 }
 
 impl FfsState {
     /// Return the cached FFS report if it matches `step`.
-    pub fn report_for(&self, step: &str) -> Option<&FfsReport> {
+    pub fn report_for(&self, step: &str) -> Option<&Arc<FfsReport>> {
         self.cached_report.as_ref().filter(|r| r.step == step)
     }
 
     /// Return the cached MAT/MPT report if it matches `step`.
-    pub fn mat_report_for(&self, step: &str) -> Option<&MatReport> {
+    pub fn mat_report_for(&self, step: &str) -> Option<&Arc<MatReport>> {
         self.cached_mat_report.as_ref().filter(|r| r.step == step)
+    }
+
+    /// Track document reloads strictly via `Session::opened()` (ignoring `0`).
+    pub fn sync_reload_notice(&mut self, opened: u64) {
+        if opened == 0 {
+            return;
+        }
+        if self.reload_notice_opened != Some(opened) {
+            self.reload_notice_opened = Some(opened);
+            self.reload_notice_dismissed = false;
+        }
     }
 
     /// Invalidate the cached `results.ffs` and `results.ffs.mat` evaluations so the next frame re-evaluates.
@@ -1255,7 +1272,7 @@ fn prepare_and_evaluate(
                     {
                         state.selected_domain = report.active_profiles.first().map(|p| p.domain_id.clone());
                     }
-                    state.cached_report = Some(report);
+                    state.cached_report = Some(Arc::new(report));
                     state.last_error = None;
                 }
                 Err(e) => {
@@ -1296,7 +1313,7 @@ fn prepare_and_evaluate_mat(app: &mut ModelApp, plot: &Plot, state: &mut FfsStat
             match app.run("results.ffs.mat", params.clone()) {
                 Ok(val) => match serde_json::from_value::<MatReport>(val) {
                     Ok(report) => {
-                        state.cached_mat_report = Some(report);
+                        state.cached_mat_report = Some(Arc::new(report));
                         state.mat_last_error = None;
                     }
                     Err(e) => {
@@ -1392,6 +1409,30 @@ fn draw_frame_status_bar(ui: &mut egui::Ui, report: &FfsReport, t: &Tokens, sync
     ui.add_space(4.0);
 }
 
+fn draw_reload_notice_banner(ui: &mut egui::Ui, state: &mut FfsState, opened: u64, t: &Tokens) {
+    state.sync_reload_notice(opened);
+    if opened == 0 || state.reload_notice_opened != Some(opened) || state.reload_notice_dismissed {
+        return;
+    }
+    egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.border)).corner_radius(3.0).inner_margin(egui::Margin::symmetric(8, 4)).show(
+        ui,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(RichText::new("FFS/FAD panel options reset to defaults when a file is opened.").small().color(t.text_dim))
+                        .wrap(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss").clicked() {
+                        state.reload_notice_dismissed = true;
+                    }
+                });
+            });
+        },
+    );
+    ui.add_space(4.0);
+}
+
 fn draw_diagnostics(ui: &mut egui::Ui, report: Option<&FfsReport>, last_error: Option<&str>, t: &Tokens) {
     if let Some(report) = report
         && !report.diagnostics.is_empty()
@@ -1446,6 +1487,7 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
         let mut clicked_station: Option<StationProfile> = None;
         let mut sync_frame: Option<usize> = None;
         let mut toggled_fad: Option<bool> = None;
+        let opened = app.session.opened();
         let report_snapshot = state.report_for(&plot.view.step).cloned();
 
         ui.push_id("fc_ffs_contents", |ui| {
@@ -1528,12 +1570,15 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
 
             ui.add_space(4.0);
 
-            if let Some(report) = report_snapshot.as_ref() {
+            if let Some(report) = report_snapshot.as_deref() {
                 draw_frame_status_bar(ui, report, t, &mut sync_frame);
+                draw_reload_notice_banner(ui, &mut state, opened, t);
                 draw_left_chart_pane(ui, &mut state, report, &plot, t, &mut clicked_station, &mut sync_frame);
+            } else {
+                draw_reload_notice_banner(ui, &mut state, opened, t);
             }
 
-            draw_diagnostics(ui, report_snapshot.as_ref(), state.last_error.as_deref(), t);
+            draw_diagnostics(ui, report_snapshot.as_deref(), state.last_error.as_deref(), t);
         });
 
         app.ffs = Some(state);
@@ -1562,6 +1607,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
         let mut export_params: Option<Value> = None;
         let mut clicked_station: Option<StationProfile> = None;
         let mut sync_frame: Option<usize> = None;
+        let opened = app.session.opened();
         let report_snapshot = state.report_for(&plot.view.step).cloned();
         let mat_snapshot = state.mat_report_for(&plot.view.step).cloned();
         let active_tab = state.fad_tab;
@@ -1607,7 +1653,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                             draw_mat_inputs(left, &mut state, &plot.units, t);
                             draw_fad_inputs(left, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                             if let Some(right) = right.first_mut() {
-                                draw_mat_chart_pane(right, mat_snapshot.as_ref(), &plot.units, mat_incomplete, chart_height, t);
+                                draw_mat_chart_pane(right, mat_snapshot.as_deref(), &plot.units, mat_incomplete, chart_height, t);
                             }
                         }
                     });
@@ -1615,9 +1661,9 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     draw_mat_inputs(ui, &mut state, &plot.units, t);
                     draw_fad_inputs(ui, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                     ui.separator();
-                    draw_mat_chart_pane(ui, mat_snapshot.as_ref(), &plot.units, mat_incomplete, chart_height, t);
+                    draw_mat_chart_pane(ui, mat_snapshot.as_deref(), &plot.units, mat_incomplete, chart_height, t);
                 }
-                if let Some(mrep) = mat_snapshot.as_ref() {
+                if let Some(mrep) = mat_snapshot.as_deref() {
                     for d in &mrep.diagnostics {
                         let (prefix, color) = match d.severity {
                             fieldcraft_engine::ffs::DiagnosticSeverity::Error => ("✖ ", t.error),
@@ -1631,8 +1677,9 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     ui.add(egui::Label::new(RichText::new(err).small().color(t.error)).wrap());
                 }
             } else {
-                if let Some(report) = report_snapshot.as_ref() {
+                if let Some(report) = report_snapshot.as_deref() {
                     draw_frame_status_bar(ui, report, t, &mut sync_frame);
+                    draw_reload_notice_banner(ui, &mut state, opened, t);
 
                     let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
                     let chart_height = if wide {
@@ -1678,7 +1725,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     }
                 }
 
-                draw_diagnostics(ui, report_snapshot.as_ref(), state.last_error.as_deref(), t);
+                draw_diagnostics(ui, report_snapshot.as_deref(), state.last_error.as_deref(), t);
             }
         });
 
@@ -4424,7 +4471,7 @@ mod tests {
             units_label: si.label(),
             params_fingerprint: "fp".into(),
         });
-        st.cached_mat_report = Some(MatReport {
+        st.cached_mat_report = Some(Arc::new(MatReport {
             step: "Load".into(),
             active_warp_step: 1,
             active_frame: Some(1),
@@ -4436,7 +4483,7 @@ mod tests {
                 make_mat_point(290.0, 90.0, None, None, MatPointStatus::DidNotConverge),
             ],
             diagnostics: Vec::new(),
-        });
+        }));
 
         let populated = st.inspect_json(true, true);
         assert_eq!(populated["fad_tab"], "mat_mpt");
@@ -4467,5 +4514,50 @@ mod tests {
         assert!(after_switch["mat_status_counts"].is_null());
         assert!(after_switch["mat_last_error"].is_null());
         assert_eq!(after_switch["last_error"], "ffs err");
+    }
+
+    #[test]
+    fn reload_notice_keys_on_nonzero_opened_and_resets_on_new_document() {
+        let mut st = FfsState::default();
+        let ctx = egui::Context::default();
+        let t = Tokens::dark();
+        let collect = |out: &egui::FullOutput| {
+            fn walk(s: &egui::Shape, acc: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(tx) => acc.push(tx.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, acc)),
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|cs| walk(&cs.shape, &mut texts));
+            texts
+        };
+
+        // opened == 0 never shows the banner.
+        let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| draw_reload_notice_banner(ui, &mut st, 0, &t));
+        out0.textures_delta.clear();
+        assert!(!collect(&out0).iter().any(|s| s.contains("reset to defaults")));
+        assert_eq!(st.reload_notice_opened, None);
+
+        // First non-zero opened shows the banner.
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| draw_reload_notice_banner(ui, &mut st, 7, &t));
+        out1.textures_delta.clear();
+        assert!(collect(&out1).iter().any(|s| s.contains("reset to defaults")));
+        assert_eq!(st.reload_notice_opened, Some(7));
+        assert!(!st.reload_notice_dismissed);
+
+        // Dismissing keeps it hidden for the same opened id.
+        st.reload_notice_dismissed = true;
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| draw_reload_notice_banner(ui, &mut st, 7, &t));
+        out2.textures_delta.clear();
+        assert!(!collect(&out2).iter().any(|s| s.contains("reset to defaults")));
+
+        // Opening a different document resets dismissed and shows the banner again.
+        let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| draw_reload_notice_banner(ui, &mut st, 8, &t));
+        out3.textures_delta.clear();
+        assert!(collect(&out3).iter().any(|s| s.contains("reset to defaults")));
+        assert_eq!(st.reload_notice_opened, Some(8));
+        assert!(!st.reload_notice_dismissed);
     }
 }

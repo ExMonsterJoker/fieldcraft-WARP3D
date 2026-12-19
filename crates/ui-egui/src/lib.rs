@@ -90,6 +90,8 @@ pub mod titlebar;
 pub mod toolbar;
 pub mod updates;
 pub mod viewport;
+mod wave_b_solve_opts;
+mod weld_residual_form;
 pub mod workspace_mode;
 
 use std::hash::{Hash, Hasher};
@@ -1220,7 +1222,7 @@ impl ModelApp {
             && let Some(ffs) = self.ffs.as_mut()
             && let Ok(report) = serde_json::from_value::<fieldcraft_engine::ffs::FfsReport>(v.clone())
         {
-            ffs.cached_report = Some(report);
+            ffs.cached_report = Some(Arc::new(report));
             ffs.last_error = None;
         }
         if id == "results.ffs.mat"
@@ -1229,7 +1231,7 @@ impl ModelApp {
             && let Some(ffs) = self.ffs.as_mut()
             && let Ok(report) = serde_json::from_value::<fieldcraft_engine::ffs::MatReport>(v.clone())
         {
-            ffs.cached_mat_report = Some(report);
+            ffs.cached_mat_report = Some(Arc::new(report));
             ffs.mat_last_error = None;
         }
         // The XY plot's series, however it was asked for; the panel opens on it.
