@@ -10,7 +10,9 @@ use fem::snapshot::{GaussPointData, GaussPointSnapshot};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use fracture_engine::{
-    AnalyticalSnapshot, DomainSubsetCache, FaceTractionField, FieldCraftContext, FractureError, InitialStateBaseline, apply_consistent_face_tractions,
+    AdvanceHint, AnalyticalSnapshot, DomainConfig, DomainSubsetCache, FaceTractionField, FieldCraftContext, FractureError, FrontOrder,
+    InitialStateBaseline, InteractionOutcome, KinematicsMode, PlaneConstraint, PreparedDomain, QProfile, ResidualFormulation, StepMetadata,
+    SymmetryPlane, apply_consistent_face_tractions,
 };
 use model::{BoundaryCondition, Elastic, ElementFace, Load, Material, NonlinearStatic, Procedure, Set, Step, Target};
 use sha2::{Digest, Sha256};
@@ -312,4 +314,61 @@ fn end_to_end_solver_with_consistent_face_tractions_and_cache() {
     )
     .unwrap();
     assert_eq!(observed_steps, 1);
+}
+
+#[test]
+fn evaluate_all_queries_each_halo_element_once_under_combined_thermal_and_traction() {
+    let fix = common::build_secp_hex20(100.0, 200.0, 20.0, 20.0, 6);
+    let mut m = fix.to_model(isotropic_steel());
+    let mut step =
+        Step::new("Step1", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 1.0, max_increments: 1, ..NonlinearStatic::default() }));
+    step.output.clear();
+    let cf_faces: Vec<ElementFace> = fix.face_sets["crack_face"].iter().map(|&(element, face)| ElementFace { element, face }).collect();
+    let token = apply_consistent_face_tractions(&mut m, &mut step, &cf_faces, FaceTractionField::pressure(|_| 25.0), "crack_face_p").unwrap();
+    m.add_step(step, None).unwrap();
+
+    let ctx = FieldCraftContext::from_model_with_tractions(&m, "Step1", &[], &[&token], false).unwrap();
+    let dom = PreparedDomain::new(
+        &ctx,
+        DomainConfig {
+            front_nodes: fix.front_nodes.clone(),
+            closed_loop: false,
+            front_order: FrontOrder::Quadratic,
+            crack_plane_normal: [0.0, 1.0, 0.0],
+            advance_hint: AdvanceHint::Direction([1.0, 0.0, 0.0]),
+            q_profile: QProfile::UniformFrontAdvance,
+            min_ring: 1,
+            max_ring: 5,
+            summary_ring_range: (2, 5),
+            symmetry: SymmetryPlane::CrackPlaneX2,
+            kinematics: KinematicsMode::SmallStrain,
+            plane_constraint: PlaneConstraint::PlaneStrain,
+            residual: ResidualFormulation::None,
+            include_j_therm: true,
+            ..DomainConfig::default()
+        },
+    )
+    .unwrap();
+
+    let snap = AnalyticalSnapshot::from_fields(
+        &ctx,
+        1.0,
+        1,
+        |xyz| {
+            let mut gp = zero_gp(xyz);
+            gp.eps_thermal = [1.0e-4 * (xyz[0] / 100.0), 1.0e-4 * (xyz[0] / 100.0), 0.0, 0.0, 0.0, 0.0];
+            gp
+        },
+        |_| [0.0; 3],
+    )
+    .unwrap();
+    let counting = CountingSnapshot::new(&snap);
+    let res = dom.evaluate_all(&counting, StepMetadata { step_index: 0 }).unwrap();
+    assert!(matches!(res.stations[0].interaction, InteractionOutcome::Computed(_)));
+
+    let elem_queries = counting.elem_queries.borrow();
+    assert_eq!(elem_queries.len(), dom.halo_elements().len());
+    for &elbl in dom.halo_elements() {
+        assert_eq!(elem_queries.get(&elbl).copied(), Some(1), "halo element {elbl} must be queried strictly once in evaluate_all()");
+    }
 }
