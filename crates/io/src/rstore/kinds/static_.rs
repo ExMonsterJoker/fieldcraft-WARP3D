@@ -48,13 +48,16 @@ struct Head {
     contact_status_names: Vec<String>,
 }
 
-/// The history's head members: its total iterations and whether the end state has temperatures.
+/// The history's head members: its total iterations, whether the end state has temperatures,
+/// whether step 0 is present, and whether the restart end state is omitted (e.g. imported results).
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct HistoryHead {
     iterations: usize,
     end_state_temperatures: bool,
     step0: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    end_state_absent: bool,
 }
 
 /// The counts a history is checked against: the nodes, the dofs, the elements and the end-of-step contacts.
@@ -449,10 +452,18 @@ fn write_history<S: WriteStore + ?Sized>(
     }
     write_critical_points(store, w, &h.critical_points)?;
     let frames = write_frames(store, w, &h.frames, shape.nodes, status, enc)?;
-    write_end_state(store, w, &h.end_state)?;
-    let follower: Vec<(String, f64)> = h.end_state.follower_mags.iter().map(|(name, v)| (name.clone(), *v)).collect();
-    write_named(store, w, FOLLOWER_LOADS, "magnitude", &follower)?;
-    let head = HistoryHead { iterations: h.iterations, end_state_temperatures: h.end_state.temperatures.is_some(), step0: h.step0.is_some() };
+    let end_state_absent = end_state_empty(&h.end_state);
+    if !end_state_absent {
+        write_end_state(store, w, &h.end_state)?;
+        let follower: Vec<(String, f64)> = h.end_state.follower_mags.iter().map(|(name, v)| (name.clone(), *v)).collect();
+        write_named(store, w, FOLLOWER_LOADS, "magnitude", &follower)?;
+    }
+    let head = HistoryHead {
+        iterations: h.iterations,
+        end_state_temperatures: h.end_state.temperatures.is_some(),
+        step0: h.step0.is_some(),
+        end_state_absent,
+    };
     let sets = if frames == 0 { Vec::new() } else { vec![("frames".to_string(), frames)] };
     Ok((head, sets))
 }
@@ -757,8 +768,11 @@ fn read_history<S: ReadStore + ?Sized>(
     contact_list: &[ContactResult],
     names: &[String],
 ) -> Result<History> {
-    let HistoryHead { iterations, end_state_temperatures, step0: has_step0 } = head;
+    let HistoryHead { iterations, end_state_temperatures, step0: has_step0, end_state_absent } = head;
     let follower = read_named(r, FOLLOWER_LOADS, "magnitude")?;
+    if end_state_absent && !follower.is_empty() {
+        return Err(Error::Invalid("an absent end state cannot carry follower loads".into()));
+    }
     let count = follower.len();
     let follower_mags: BTreeMap<String, f64> = follower.into_iter().collect();
     if follower_mags.len() != count {
@@ -774,7 +788,14 @@ fn read_history<S: ReadStore + ?Sized>(
     let critical_points = read_critical_points(r)?;
     let frame_contacts = contacts::read(r, "frame_contacts", names)?;
     let frames = read_frames(r, shape.nodes, frame_contacts)?;
-    let end_state = read_end_state(r, end_state_temperatures, follower_mags, shape, contact_list)?;
+    let end_state = if end_state_absent {
+        if end_state_temperatures {
+            return Err(Error::Invalid("an absent end state cannot carry temperatures".into()));
+        }
+        EndState::default()
+    } else {
+        read_end_state(r, end_state_temperatures, follower_mags, shape, contact_list)?
+    };
     Ok(History { step0, increments, frames, iterations, critical_points, end_state })
 }
 
@@ -873,6 +894,18 @@ fn usize_of(what: &str, v: u32) -> Result<usize> {
     usize::try_from(v).map_err(|_| Error::Invalid(format!("{what} {v} is out of range")))
 }
 
+/// True only when every field of `es` is empty/absent (e.g. imported results without restart state).
+fn end_state_empty(es: &EndState) -> bool {
+    es.u.is_empty()
+        && es.committed.is_empty()
+        && es.contact.is_empty()
+        && es.external.is_empty()
+        && es.dead_external.is_empty()
+        && es.internal.is_empty()
+        && es.follower_mags.is_empty()
+        && es.temperatures.is_none()
+}
+
 /// A static step's result is checked for what reading it relies on: ascending nodes, arrays of the lengths of what
 /// they follow, and its nonlinear frames, end state and contacts.
 pub fn check(s: &StaticResult) -> Result<()> {
@@ -897,21 +930,23 @@ pub fn check(s: &StaticResult) -> Result<()> {
             }
         }
         let es = &h.end_state;
-        let dofs = s.stats.dofs;
-        check_count("the end state's displacement", es.u.len(), dofs, false)?;
-        check_count("the end state's external forces", es.external.len(), dofs, false)?;
-        check_count("the end state's dead external forces", es.dead_external.len(), dofs, false)?;
-        check_count("the end state's internal forces", es.internal.len(), dofs, false)?;
-        check_count("the end state's element histories", es.committed.len(), s.elements.len(), false)?;
-        check_count("the end state's contact states", es.contact.len(), s.contacts.len(), false)?;
-        for (cc, cr) in es.contact.iter().zip(&s.contacts) {
-            check_count("an end-state contact's multipliers", cc.multipliers.len(), cr.nodes.len(), false)?;
-            check_count("an end-state contact's tractions", cc.traction.len(), cr.nodes.len(), true)?;
-            check_count("an end-state contact's slip states", cc.slipping.len(), cr.nodes.len(), true)?;
-        }
-        if let Some((weights, offsets)) = &es.temperatures {
-            check_count("the end state's temperature weights", weights.len(), n, false)?;
-            check_count("the end state's temperature offsets", offsets.len(), n, false)?;
+        if !end_state_empty(es) {
+            let dofs = s.stats.dofs;
+            check_count("the end state's displacement", es.u.len(), dofs, false)?;
+            check_count("the end state's external forces", es.external.len(), dofs, false)?;
+            check_count("the end state's dead external forces", es.dead_external.len(), dofs, false)?;
+            check_count("the end state's internal forces", es.internal.len(), dofs, false)?;
+            check_count("the end state's element histories", es.committed.len(), s.elements.len(), false)?;
+            check_count("the end state's contact states", es.contact.len(), s.contacts.len(), false)?;
+            for (cc, cr) in es.contact.iter().zip(&s.contacts) {
+                check_count("an end-state contact's multipliers", cc.multipliers.len(), cr.nodes.len(), false)?;
+                check_count("an end-state contact's tractions", cc.traction.len(), cr.nodes.len(), true)?;
+                check_count("an end-state contact's slip states", cc.slipping.len(), cr.nodes.len(), true)?;
+            }
+            if let Some((weights, offsets)) = &es.temperatures {
+                check_count("the end state's temperature weights", weights.len(), n, false)?;
+                check_count("the end state's temperature offsets", offsets.len(), n, false)?;
+            }
         }
     }
     let frame_contacts = s.nonlinear.iter().flat_map(|h| &h.frames).flat_map(|f| &f.contacts);

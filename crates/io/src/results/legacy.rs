@@ -38,7 +38,10 @@
 //! (`check_ref`, frozen here so a file that opened keeps opening; not
 //! [`crate::rstore::kinds::check_solved`], which adds to them).
 
-use fieldcraft_solver::{Buckling, BucklingResult, FrequencyResult, Mode, Stats, StepResult};
+use fieldcraft_solver::analysis::{BeamResult, ElementStress, PointResult, ShellResult, StaticResult, Stats};
+use fieldcraft_solver::contact::ContactResult;
+use fieldcraft_solver::nonlinear::{CriticalPoint, EndState, Frame, History, Increment};
+use fieldcraft_solver::{Buckling, BucklingResult, FrequencyResult, Mode, StepResult};
 
 use super::{MAX_BYTES, MAX_CELLS, MAX_STEPS, PART, Solved, SolvedRef, Stored};
 use crate::{Error, Result, codec, invalid};
@@ -75,6 +78,82 @@ pub enum Decoded {
     /// The results were written in another results encoding (its magic, printable): the file
     /// opens without them.
     OtherVersion(String),
+}
+
+/// Nonlinear history as MCRSLT14–16 wrote it (before `History::step0` was added).
+#[derive(serde::Deserialize)]
+struct LegacyHistory {
+    increments: Vec<Increment>,
+    frames: Vec<Frame>,
+    iterations: usize,
+    critical_points: Vec<CriticalPoint>,
+    end_state: EndState,
+}
+
+impl LegacyHistory {
+    fn into_history(self) -> History {
+        History {
+            step0: None,
+            increments: self.increments,
+            frames: self.frames,
+            iterations: self.iterations,
+            critical_points: self.critical_points,
+            end_state: self.end_state,
+        }
+    }
+}
+
+/// Kind 0 as MCRSLT14–16 wrote it (same layout as [`StaticResult`] except `nonlinear` uses
+/// [`LegacyHistory`] without `step0`).
+#[derive(serde::Deserialize)]
+struct LegacyStaticResult {
+    step: String,
+    nodes: Vec<u32>,
+    displacement: Vec<[f64; 3]>,
+    rotation: Vec<[f64; 3]>,
+    reaction: Vec<[f64; 3]>,
+    reaction_moment: Vec<[f64; 3]>,
+    stress: Vec<[f64; 6]>,
+    von_mises: Vec<f64>,
+    elements: Vec<ElementStress>,
+    shells: Vec<ShellResult>,
+    beams: Vec<BeamResult>,
+    reference_points: Vec<PointResult>,
+    applied_total: [f64; 3],
+    reaction_total: [f64; 3],
+    stats: Stats,
+    warnings: Vec<String>,
+    temperature: Option<Vec<f64>>,
+    nonlinear: Option<LegacyHistory>,
+    contacts: Vec<ContactResult>,
+}
+
+impl LegacyStaticResult {
+    fn into_result(self) -> StaticResult {
+        StaticResult {
+            step: self.step,
+            nodes: self.nodes,
+            displacement: self.displacement,
+            rotation: self.rotation,
+            reaction: self.reaction,
+            reaction_moment: self.reaction_moment,
+            stress: self.stress,
+            von_mises: self.von_mises,
+            elements: self.elements,
+            shells: self.shells,
+            beams: self.beams,
+            reference_points: self.reference_points,
+            applied_total: self.applied_total,
+            reaction_total: self.reaction_total,
+            stats: self.stats,
+            warnings: self.warnings,
+            table_ranges: Vec::new(),
+            temperature: self.temperature,
+            nonlinear: self.nonlinear.map(LegacyHistory::into_history),
+            contacts: self.contacts,
+            thermal_state: None,
+        }
+    }
 }
 
 /// Kind 1 as the file holds it: a frequency step's result with its 6-DOF inertia fields and an
@@ -173,7 +252,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
         let payload = r.take(len, "a result")?;
         let damaged = |e: codec::CodecError| Error::Invalid(format!("{PART}: the result of step `{name}` is damaged: {e}"));
         let result = match kind {
-            0 => Solved::Implicit(StepResult::Static(codec::decode(payload).map_err(damaged)?)),
+            0 => Solved::Implicit(StepResult::Static(codec::decode::<LegacyStaticResult>(payload).map_err(damaged)?.into_result())),
             1 => Solved::Implicit(codec::decode::<Modal>(payload).map_err(damaged)?.into_result()),
             2 => Solved::Implicit(StepResult::Heat(codec::decode(payload).map_err(damaged)?)),
             3 => Solved::Explicit(codec::decode(payload).map_err(damaged)?),
