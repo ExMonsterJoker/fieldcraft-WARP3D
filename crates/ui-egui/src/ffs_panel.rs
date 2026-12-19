@@ -19,6 +19,7 @@ use fieldcraft_model::DisplaySystem;
 use serde_json::{Map, Value, json};
 
 use crate::ModelApp;
+use crate::ffs_charts::PinnedFadSnapshot;
 use crate::results::{Plot, count, number, with_unit};
 use crate::theme::Tokens;
 
@@ -476,11 +477,15 @@ pub struct FfsState {
 
     buffers: FfsTextBuffers,
     cache_key: Option<FfsCacheKey>,
+    evaluated_cache_key: Option<FfsCacheKey>,
     pub cached_report: Option<Arc<FfsReport>>,
     pub last_error: Option<String>,
     mat_cache_key: Option<MatCacheKey>,
+    evaluated_mat_cache_key: Option<MatCacheKey>,
     pub cached_mat_report: Option<Arc<MatReport>>,
     pub mat_last_error: Option<String>,
+    pub(crate) pinned_fad: Option<PinnedFadSnapshot>,
+    fad_copied_until: Option<f64>,
     /// Tracks `Session::opened()` for the dismissible post-reload `FfsState` notice banner.
     pub reload_notice_opened: Option<u64>,
     pub reload_notice_dismissed: bool,
@@ -559,11 +564,15 @@ impl Default for FfsState {
             mat_ref_pressure_si: None,
             buffers: FfsTextBuffers::default(),
             cache_key: None,
+            evaluated_cache_key: None,
             cached_report: None,
             last_error: None,
             mat_cache_key: None,
+            evaluated_mat_cache_key: None,
             cached_mat_report: None,
             mat_last_error: None,
+            pinned_fad: None,
+            fad_copied_until: None,
             reload_notice_opened: None,
             reload_notice_dismissed: false,
         }
@@ -589,13 +598,104 @@ impl FfsState {
         if self.reload_notice_opened != Some(opened) {
             self.reload_notice_opened = Some(opened);
             self.reload_notice_dismissed = false;
+            self.pinned_fad = None;
         }
     }
 
     /// Invalidate the cached `results.ffs` and `results.ffs.mat` evaluations so the next frame re-evaluates.
     pub fn invalidate(&mut self) {
         self.cache_key = None;
+        self.evaluated_cache_key = None;
         self.mat_cache_key = None;
+        self.evaluated_mat_cache_key = None;
+    }
+
+    fn is_fad_stale(&self) -> bool {
+        self.cached_report.is_some() && self.evaluated_cache_key != self.cache_key
+    }
+
+    fn is_mat_stale(&self) -> bool {
+        self.cached_mat_report.is_some() && self.evaluated_mat_cache_key != self.mat_cache_key
+    }
+
+    fn has_invalid_override_buffers(&self) -> bool {
+        let mut bad = validate_buf(&self.buffers.b_eff, NumRule::Positive).is_some()
+            || validate_buf(&self.buffers.toughness_prob, NumRule::UnitOpen).is_some()
+            || validate_buf(&self.buffers.sigma_ys, NumRule::Positive).is_some()
+            || validate_buf(&self.buffers.sigma_uts, NumRule::Positive).is_some()
+            || validate_buf(&self.buffers.l_r_max, NumRule::Positive).is_some()
+            || validate_buf(&self.buffers.young, NumRule::Positive).is_some()
+            || validate_buf(&self.buffers.poisson, NumRule::Poisson).is_some();
+        match self.upper_shelf_cap {
+            UpperShelfCapChoice::None => {}
+            UpperShelfCapChoice::Fixed => bad |= validate_buf(&self.buffers.k_max, NumRule::Positive).is_some(),
+            UpperShelfCapChoice::WallinJ1mm => bad |= validate_buf(&self.buffers.wallin_use_energy, NumRule::Positive).is_some(),
+        }
+        if self.constraint == ConstraintChoice::Api579Annex9H {
+            bad |= validate_buf(&self.buffers.delta_t0_min, NumRule::NonPositive).is_some();
+        }
+        bad
+    }
+
+    fn has_invalid_psf_buffers(&self) -> bool {
+        self.method_a_enabled
+            && (validate_buf(&self.buffers.psf_p, NumRule::Positive).is_some()
+                || validate_buf(&self.buffers.psf_sr, NumRule::Positive).is_some()
+                || validate_buf(&self.buffers.psf_k, NumRule::Positive).is_some())
+    }
+
+    fn has_invalid_secondary_buffers(&self) -> bool {
+        self.secondary_enabled
+            && (validate_buf(&self.buffers.k_i_sr, NumRule::AnyFinite).is_some()
+                || validate_buf(&self.buffers.sigma_ref_sr, NumRule::NonNegative).is_some()
+                || validate_buf(&self.buffers.t_11_sr, NumRule::AnyFinite).is_some()
+                || validate_buf(&self.buffers.flaw_size, NumRule::Positive).is_some())
+    }
+
+    fn has_invalid_fad_buffers(&self) -> bool {
+        let mut bad = self.has_invalid_override_buffers() || self.has_invalid_psf_buffers() || self.has_invalid_secondary_buffers();
+        if self.fad_option == FadOption::Option2 && self.option2_source == Option2SourceChoice::RambergOsgood {
+            bad |= validate_buf(&self.buffers.ramberg_alpha, NumRule::Positive).is_some()
+                || validate_buf(&self.buffers.ramberg_n, NumRule::Positive).is_some();
+        }
+        if self.fad_option == FadOption::Option3 && self.elastic_step.is_some() {
+            bad |= validate_buf(&self.buffers.elastic_load_scale, NumRule::Positive).is_some();
+        }
+        bad |= match self.lr_mode {
+            LrModeChoice::ReferenceStress => validate_buf(&self.buffers.sigma_ref_full, NumRule::Positive).is_some(),
+            LrModeChoice::DirectLoadRatio => validate_buf(&self.buffers.l_r_full, NumRule::Positive).is_some(),
+            LrModeChoice::ReactionRatio => validate_buf(&self.buffers.limit_load, NumRule::Positive).is_some(),
+        };
+        bad |= match self.toughness_mode {
+            ToughnessModeChoice::KMat => validate_buf(&self.buffers.k_mat, NumRule::Positive).is_some(),
+            ToughnessModeChoice::JIc => validate_buf(&self.buffers.j_ic, NumRule::Positive).is_some(),
+            ToughnessModeChoice::AsmeExemption => validate_buf(&self.buffers.assessment_temp, NumRule::AnyFinite).is_some(),
+            ToughnessModeChoice::CvnOptionB => {
+                validate_buf(&self.buffers.cvn, NumRule::Positive).is_some()
+                    || validate_buf(&self.buffers.test_temp, NumRule::AnyFinite).is_some()
+                    || validate_buf(&self.buffers.assessment_temp, NumRule::AnyFinite).is_some()
+                    || validate_buf(&self.buffers.specimen_width, NumRule::Positive).is_some()
+                    || validate_buf(&self.buffers.cvn_sigma_ys, NumRule::Positive).is_some()
+            }
+            ToughnessModeChoice::CvnOptionC => {
+                validate_buf(&self.buffers.t_28j, NumRule::AnyFinite).is_some()
+                    || validate_buf(&self.buffers.cv_us, NumRule::Positive).is_some()
+                    || validate_buf(&self.buffers.assessment_temp, NumRule::AnyFinite).is_some()
+            }
+            ToughnessModeChoice::MasterCurve => {
+                validate_buf(&self.buffers.t_0, NumRule::AnyFinite).is_some()
+                    || validate_buf(&self.buffers.assessment_temp, NumRule::AnyFinite).is_some()
+            }
+        };
+        bad
+    }
+
+    fn has_invalid_mat_buffers(&self) -> bool {
+        validate_buf(&self.buffers.mat_t_min, NumRule::AnyFinite).is_some()
+            || validate_buf(&self.buffers.mat_t_max, NumRule::AnyFinite).is_some()
+            || mat_temp_range_error(&self.buffers, self.mat_t_min_si, self.mat_t_max_si).is_some()
+            || self.mat_n_points < 2
+            || validate_buf(&self.buffers.mat_ref_pressure, NumRule::Positive).is_some()
     }
 
     /// Summary JSON exposed through `ui.inspect["ffs"]`.
@@ -1127,6 +1227,68 @@ fn parse_input_f64(raw: &str) -> Option<f64> {
     trimmed.replace(',', "").parse::<f64>().ok().filter(|x| x.is_finite())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumRule {
+    AnyFinite,
+    Positive,
+    NonNegative,
+    NonPositive,
+    UnitOpen,
+    Poisson,
+}
+
+fn validate_buf(raw: &str, rule: NumRule) -> Option<&'static str> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let Some(v) = parse_input_f64(raw) else {
+        return Some("Enter a finite number");
+    };
+    match rule {
+        NumRule::AnyFinite => None,
+        NumRule::Positive if v > 0.0 => None,
+        NumRule::Positive => Some("Must be > 0"),
+        NumRule::NonNegative if v >= 0.0 => None,
+        NumRule::NonNegative => Some("Must be ≥ 0"),
+        NumRule::NonPositive if v <= 0.0 => None,
+        NumRule::NonPositive => Some("Must be ≤ 0"),
+        NumRule::UnitOpen if v > 0.0 && v < 1.0 => None,
+        NumRule::UnitOpen => Some("Must be in (0, 1)"),
+        NumRule::Poisson if v > -1.0 && v < 0.5 => None,
+        NumRule::Poisson => Some("Must be in (−1, 0.5)"),
+    }
+}
+
+fn mat_temp_range_error(buffers: &FfsTextBuffers, t_min_si: Option<f64>, t_max_si: Option<f64>) -> Option<&'static str> {
+    let (lo, hi) = match (parse_input_f64(&buffers.mat_t_min), parse_input_f64(&buffers.mat_t_max)) {
+        (Some(lo), Some(hi)) => (lo, hi),
+        _ => (t_min_si?, t_max_si?),
+    };
+    (lo >= hi).then_some("T_min must be < T_max")
+}
+
+fn help_icon(ui: &mut egui::Ui, tip: &str, t: &Tokens) {
+    ui.label(RichText::new("?").small().color(t.text_dim)).on_hover_text(tip);
+}
+
+fn label_with_help(ui: &mut egui::Ui, label: impl Into<String>, tip: &str, t: &Tokens) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label.into()).small().color(t.text_dim));
+        help_icon(ui, tip, t);
+    });
+}
+
+fn draw_workflow_help_popover(ui: &mut egui::Ui, t: &Tokens) {
+    ui.menu_button(RichText::new("?").small().color(t.text_dim), |ui| {
+        ui.set_min_width(240.0);
+        ui.label(RichText::new("API 579-1 Part 9 workflow").small().strong());
+        ui.add_space(2.0);
+        ui.label(RichText::new("1. Profiles — inspect K_I, J, T_11 & ring convergence").small().color(t.text_dim));
+        ui.label(RichText::new("2. FAD assessment — compare (L_r, K_r) against Options 1–3").small().color(t.text_dim));
+        ui.label(RichText::new("3. Annex 9J MAT/MPT — sweep temperature for minimum allowable T").small().color(t.text_dim));
+    });
+}
+
 fn reaction_component_str(c: ReactionComponent) -> &'static str {
     match c {
         ReactionComponent::X => "x",
@@ -1213,6 +1375,11 @@ fn check_fracture_ready(app: &ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Toke
             format!("Step `{}` has no crack-front fracture results. Select a fracture step or solve with crack_front.", plot.view.step)
         };
         ui.label(RichText::new(msg).small().color(t.text_dim));
+        ui.add_space(4.0);
+        ui.label(RichText::new("To run FFS / FAD:").small().strong().color(t.text));
+        ui.label(RichText::new("1. Define crack_front set").small().color(t.text_dim));
+        ui.label(RichText::new("2. Solve Static or NonlinearStatic with crack_front").small().color(t.text_dim));
+        ui.label(RichText::new("3. Open FFS / FAD to evaluate").small().color(t.text_dim));
         return false;
     }
     true
@@ -1264,25 +1431,30 @@ fn prepare_and_evaluate(
     if state.cache_key.as_ref() != Some(&desired_key) {
         // Store the attempted key immediately so invalid user inputs never loop at 60 FPS.
         state.cache_key = Some(desired_key);
-        match app.run("results.ffs", params.clone()) {
-            Ok(val) => match serde_json::from_value::<FfsReport>(val) {
-                Ok(report) => {
-                    if !report.active_profiles.is_empty()
-                        && state.selected_domain.as_ref().is_none_or(|sel| !report.active_profiles.iter().any(|p| p.domain_id == *sel))
-                    {
-                        state.selected_domain = report.active_profiles.first().map(|p| p.domain_id.clone());
+        if state.has_invalid_fad_buffers() {
+            state.last_error = None;
+        } else {
+            match app.run("results.ffs", params.clone()) {
+                Ok(val) => match serde_json::from_value::<FfsReport>(val) {
+                    Ok(report) => {
+                        if !report.active_profiles.is_empty()
+                            && state.selected_domain.as_ref().is_none_or(|sel| !report.active_profiles.iter().any(|p| p.domain_id == *sel))
+                        {
+                            state.selected_domain = report.active_profiles.first().map(|p| p.domain_id.clone());
+                        }
+                        state.cached_report = Some(Arc::new(report));
+                        state.evaluated_cache_key = state.cache_key.clone();
+                        state.last_error = None;
                     }
-                    state.cached_report = Some(Arc::new(report));
-                    state.last_error = None;
-                }
-                Err(e) => {
-                    state.last_error = Some(format!("Failed to decode FFS report: {e}"));
-                }
-            },
-            Err(err) => {
-                state.last_error = Some(err);
-                if state.cached_report.as_ref().is_some_and(|r| r.step != plot.view.step) {
-                    state.cached_report = None;
+                    Err(e) => {
+                        state.last_error = Some(format!("Failed to decode FFS report: {e}"));
+                    }
+                },
+                Err(err) => {
+                    state.last_error = Some(err);
+                    if state.cached_report.as_ref().is_some_and(|r| r.step != plot.view.step) {
+                        state.cached_report = None;
+                    }
                 }
             }
         }
@@ -1309,11 +1481,12 @@ fn prepare_and_evaluate_mat(app: &mut ModelApp, plot: &Plot, state: &mut FfsStat
     if state.mat_cache_key.as_ref() != Some(&desired_key) {
         // Store attempted key immediately so invalid inputs never loop at 60 FPS.
         state.mat_cache_key = Some(desired_key);
-        if !mat_incomplete {
+        if !mat_incomplete && !state.has_invalid_mat_buffers() {
             match app.run("results.ffs.mat", params.clone()) {
                 Ok(val) => match serde_json::from_value::<MatReport>(val) {
                     Ok(report) => {
                         state.cached_mat_report = Some(Arc::new(report));
+                        state.evaluated_mat_cache_key = state.mat_cache_key.clone();
                         state.mat_last_error = None;
                     }
                     Err(e) => {
@@ -1433,6 +1606,152 @@ fn draw_reload_notice_banner(ui: &mut egui::Ui, state: &mut FfsState, opened: u6
     ui.add_space(4.0);
 }
 
+fn draw_wave_b_diagnostics(ui: &mut egui::Ui, app: &ModelApp, plot: &Plot, selected_domain: Option<&str>, t: &Tokens) {
+    let Some(history) = app.session.fracture_history(&plot.view.step) else { return };
+    let has_split_rings = history.frames.iter().any(|f| f.stations.iter().any(|s| s.split_rings.as_ref().is_some_and(|r| !r.is_empty())));
+    if history.step0.is_none() && history.split_provenance.is_none() && !has_split_rings {
+        return;
+    }
+
+    let step0 = history.step0.as_ref().and_then(|s| serde_json::to_value(s).ok()).and_then(|v| serde_json::from_value(v).ok());
+    let split_provenance = history.split_provenance.as_ref().and_then(|p| serde_json::to_value(p).ok()).and_then(|v| serde_json::from_value(v).ok());
+    let split_station = if has_split_rings {
+        let active_frame = plot.frame().map(|(k, ..)| k);
+        let frame = active_frame
+            .and_then(|idx| {
+                history
+                    .frames
+                    .iter()
+                    .find(|f| f.frame_index == idx && f.stations.iter().any(|s| s.split_rings.as_ref().is_some_and(|r| !r.is_empty())))
+            })
+            .or_else(|| history.frames.iter().rev().find(|f| f.stations.iter().any(|s| s.split_rings.as_ref().is_some_and(|r| !r.is_empty()))));
+        frame.and_then(|f| {
+            let station = selected_domain
+                .and_then(|dom| f.stations.iter().find(|s| s.domain_id == dom && s.split_rings.as_ref().is_some_and(|r| !r.is_empty())))
+                .or_else(|| f.stations.iter().find(|s| s.split_rings.as_ref().is_some_and(|r| !r.is_empty())))?;
+            let rings = station.split_rings.as_ref().and_then(|r| serde_json::to_value(r).ok()).and_then(|v| serde_json::from_value(v).ok())?;
+            Some((f.frame_index, station.domain_id.clone(), rings))
+        })
+    } else {
+        None
+    };
+
+    let snap = crate::ffs_diagnostics::DiagnosticsSnapshot { step0, split_provenance, split_station };
+    crate::ffs_diagnostics::draw(ui, &snap, &plot.units, t);
+}
+
+fn fad_option_label(opt: FadOption) -> &'static str {
+    match opt {
+        FadOption::Option1 => "Option 1",
+        FadOption::Option2 => "Option 2",
+        FadOption::Option3 => "Option 3",
+        _ => "Other",
+    }
+}
+
+fn format_fad_summary(
+    step: &str,
+    report: &FfsReport,
+    v: &FadPoint,
+    fad_option: FadOption,
+    units: &DisplaySystem,
+    mat_report: Option<&MatReport>,
+) -> String {
+    let verdict = if v.acceptable { "ACCEPTABLE" } else { "UNACCEPTABLE" };
+    let rf = v.reserve_factor.map_or_else(|| "—".to_string(), number);
+    let margin = v.safety_margin.map_or_else(|| "—".to_string(), number);
+    let frame_str = report.active_frame.map_or_else(|| format!("step {}", report.active_warp_step), |f| format!("frame {f}"));
+    let mut parts = vec![
+        format!("API 579 FAD · Step {step} ({frame_str}) · {}", fad_option_label(fad_option)),
+        format!("Verdict: {verdict} · RF = {rf} (margin {margin}) · Station {}", v.domain_id),
+        format!("L_r = {} · K_r = {} (allow {}) · {}", number(v.l_r), number(v.k_r), number(v.k_r_allow), limiting_mode_label(v.limiting_mode)),
+        format!("Units: {}", units.label()),
+    ];
+    if let Some(mat_k) = mat_report.and_then(|m| m.mat_k)
+        && let Ok(mat_disp) = units.express(Quantity::Temperature, mat_k)
+        && mat_disp.is_finite()
+    {
+        parts.push(format!("MAT = {}", with_unit(number(mat_disp), Some(units.symbol(Quantity::Temperature)))));
+    }
+    parts.join("\n")
+}
+
+fn draw_stale_inputs_badge(ui: &mut egui::Ui, stale: bool, t: &Tokens) {
+    if !stale {
+        return;
+    }
+    ui.label(RichText::new("⚠ Inputs changed — re-evaluate").small().color(t.warm));
+    ui.add_space(4.0);
+}
+
+fn draw_fad_verdict_header(
+    ui: &mut egui::Ui,
+    state: &mut FfsState,
+    report: &FfsReport,
+    units: &DisplaySystem,
+    mat_report: Option<&MatReport>,
+    t: &Tokens,
+) {
+    let row_h = ui.spacing().interact_size.y;
+    let now = ui.ctx().input(|i| i.time);
+    let copied = state.fad_copied_until.is_some_and(|until| now < until);
+    let active_verdict = report.fad.as_ref().and_then(|f| f.active_verdict.as_ref());
+
+    egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.border)).corner_radius(3.0).inner_margin(egui::Margin::symmetric(8, 4)).show(
+        ui,
+        |ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some(v) = active_verdict {
+                    let (badge, color) = if v.acceptable { ("✔ ACCEPTABLE", t.ok) } else { ("⚠ UNACCEPTABLE", t.error) };
+                    let rf = v.reserve_factor.map_or_else(|| "—".to_string(), number);
+                    let margin = v.safety_margin.map_or_else(|| "—".to_string(), number);
+                    ui.label(RichText::new(badge).strong().color(color));
+                    ui.label(
+                        RichText::new(format!("RF = {rf} (margin {margin}) · {} · L_r = {} · K_r = {}", v.domain_id, number(v.l_r), number(v.k_r)))
+                            .small()
+                            .monospace()
+                            .color(t.text),
+                    );
+                } else {
+                    ui.label(RichText::new("No active FAD verdict for this frame").small().color(t.text_dim));
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let copy_label = if copied { "Copied" } else { "Copy summary" };
+                    if ui
+                        .add_enabled(active_verdict.is_some(), egui::Button::new(copy_label).small())
+                        .on_hover_text("Copy concise plain-text FAD verdict summary to clipboard")
+                        .clicked()
+                        && let Some(v) = active_verdict
+                    {
+                        let summary = format_fad_summary(&report.step, report, v, state.fad_option, units, mat_report);
+                        ui.ctx().copy_text(summary);
+                        state.fad_copied_until = Some(now + 2.0);
+                    }
+
+                    if state.pinned_fad.is_some() && ui.small_button("Clear pin").on_hover_text("Remove pinned ghost FAD curve").clicked() {
+                        state.pinned_fad = None;
+                    }
+
+                    if let Some(fad) = report.fad.as_ref()
+                        && ui.small_button("Pin").on_hover_text("Pin current FAD curve as a ghost overlay").clicked()
+                    {
+                        state.pinned_fad = Some(PinnedFadSnapshot {
+                            label: format!("{} · {}", report.step, fad_option_label(state.fad_option)),
+                            step: report.step.clone(),
+                            trajectory: fad.trajectory.iter().map(|p| (p.l_r, p.k_r)).collect(),
+                            active_point: fad.active_verdict.as_ref().map(|v| (v.l_r, v.k_r)),
+                            reserve_factor: fad.active_verdict.as_ref().and_then(|v| v.reserve_factor),
+                            acceptable: fad.active_verdict.as_ref().map(|v| v.acceptable),
+                        });
+                    }
+                });
+            });
+        },
+    );
+    ui.add_space(4.0);
+}
+
 fn draw_diagnostics(ui: &mut egui::Ui, report: Option<&FfsReport>, last_error: Option<&str>, t: &Tokens) {
     if let Some(report) = report
         && !report.diagnostics.is_empty()
@@ -1542,7 +1861,12 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     ui.add_sized(vec2(rings_min_w, row_h), egui::Label::new(RichText::new("—").small().color(t.text_dim)));
                 }
 
-                ui.label(RichText::new("Rings").small().color(t.text_dim));
+                label_with_help(
+                    ui,
+                    "Rings",
+                    "Exclude innermost rosette rings (Auto drops Ring 1 when 3+ rings are present) to avoid crack-tip mesh distortion",
+                    t,
+                );
                 egui::ComboBox::from_id_salt("fc_ffs_rings").selected_text(state.ring_exclusion.label()).width(156.0).show_ui(ui, |ui| {
                     for choice in RingExclusionChoice::ALL {
                         ui.selectable_value(&mut state.ring_exclusion, choice, choice.label());
@@ -1566,6 +1890,7 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 if ui.button("Export CSV…").on_hover_text("Write crack-front profiles and FAD trajectory to RFC 4180 CSV (results.ffs)").clicked() {
                     export_params = Some(session_export_params.clone());
                 }
+                draw_workflow_help_popover(ui, t);
             });
 
             ui.add_space(4.0);
@@ -1573,9 +1898,11 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             if let Some(report) = report_snapshot.as_deref() {
                 draw_frame_status_bar(ui, report, t, &mut sync_frame);
                 draw_reload_notice_banner(ui, &mut state, opened, t);
+                draw_wave_b_diagnostics(ui, app, &plot, state.selected_domain.as_deref(), t);
                 draw_left_chart_pane(ui, &mut state, report, &plot, t, &mut clicked_station, &mut sync_frame);
             } else {
                 draw_reload_notice_banner(ui, &mut state, opened, t);
+                draw_wave_b_diagnostics(ui, app, &plot, state.selected_domain.as_deref(), t);
             }
 
             draw_diagnostics(ui, report_snapshot.as_deref(), state.last_error.as_deref(), t);
@@ -1627,6 +1954,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                     ui.add_sized(vec2(ss_min_w, row_h), egui::Label::new(RichText::new("—").small().color(t.text_dim)));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_workflow_help_popover(ui, t);
                     let tip = match active_tab {
                         FadPanelTab::Fad => "Write crack-front profiles and FAD trajectory to RFC 4180 CSV (results.ffs)",
                         FadPanelTab::MatMpt => "Write Annex 9J MAT/MPT sweep to RFC 4180 CSV (results.ffs.mat)",
@@ -1643,6 +1971,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             ui.add_space(4.0);
 
             if active_tab == FadPanelTab::MatMpt {
+                draw_stale_inputs_badge(ui, state.is_mat_stale(), t);
                 let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
                 let avail = ui.available_height();
                 let chart_height =
@@ -1680,6 +2009,9 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 if let Some(report) = report_snapshot.as_deref() {
                     draw_frame_status_bar(ui, report, t, &mut sync_frame);
                     draw_reload_notice_banner(ui, &mut state, opened, t);
+                    draw_stale_inputs_badge(ui, state.is_fad_stale(), t);
+                    draw_fad_verdict_header(ui, &mut state, report, &plot.units, mat_snapshot.as_deref(), t);
+                    draw_wave_b_diagnostics(ui, app, &plot, state.selected_domain.as_deref(), t);
 
                     let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
                     let chart_height = if wide {
@@ -1723,6 +2055,11 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                             &mut sync_frame,
                         );
                     }
+                } else {
+                    draw_reload_notice_banner(ui, &mut state, opened, t);
+                    draw_stale_inputs_badge(ui, state.is_fad_stale(), t);
+                    draw_wave_b_diagnostics(ui, app, &plot, state.selected_domain.as_deref(), t);
+                    draw_fad_inputs(ui, &mut state, defaults.as_ref(), &bc_sets, &elastic_steps, &plot.units, t);
                 }
 
                 draw_diagnostics(ui, report_snapshot.as_deref(), state.last_error.as_deref(), t);
@@ -2401,7 +2738,12 @@ fn draw_fad_inputs(
     ui.label(RichText::new("API 579-1 Option 1 / 2 / 3 FAD").strong());
 
     egui::Grid::new("fc_ffs_fad_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
-        ui.label(RichText::new("Option").small().color(t.text_dim));
+        label_with_help(
+            ui,
+            "Option",
+            "Option 1: universal lower-bound curve; Option 2: material stress-strain curve; Option 3: elastic-plastic J_e/J_ep curve",
+            t,
+        );
         ui.horizontal(|ui| {
             ui.selectable_value(&mut state.fad_option, FadOption::Option1, "Option 1");
             ui.selectable_value(&mut state.fad_option, FadOption::Option2, "Option 2");
@@ -2416,15 +2758,6 @@ fn draw_fad_inputs(
                 ui.selectable_value(&mut state.option2_source, Option2SourceChoice::RambergOsgood, Option2SourceChoice::RambergOsgood.label());
             });
             ui.end_row();
-
-            if state.option2_source == Option2SourceChoice::RambergOsgood {
-                ui.label(RichText::new("α / n").small().color(t.text_dim));
-                ui.horizontal(|ui| {
-                    plain_num_input(ui, "α", &mut state.buffers.ramberg_alpha, &mut state.ramberg_alpha, 56.0);
-                    plain_num_input(ui, "n", &mut state.buffers.ramberg_n, &mut state.ramberg_n, 56.0);
-                });
-                ui.end_row();
-            }
         }
 
         if state.fad_option == FadOption::Option3 {
@@ -2440,12 +2773,17 @@ fn draw_fad_inputs(
 
             if state.elastic_step.is_some() {
                 ui.label(RichText::new("Load scale s").small().color(t.text_dim));
-                plain_num_input(ui, "auto", &mut state.buffers.elastic_load_scale, &mut state.elastic_load_scale, 120.0);
+                plain_num_input(ui, "auto", &mut state.buffers.elastic_load_scale, &mut state.elastic_load_scale, 120.0, NumRule::Positive, None, t);
                 ui.end_row();
             }
         }
 
-        ui.label(RichText::new("Load ratio L_r").small().color(t.text_dim));
+        label_with_help(
+            ui,
+            "Load ratio L_r",
+            "Primary load ratio source: reference stress σ_ref/σ_ys, direct full-load L_r, or reaction force ratio R/R_L",
+            t,
+        );
         egui::ComboBox::from_id_salt("fc_ffs_lr_mode").selected_text(state.lr_mode.label()).width(156.0).show_ui(ui, |ui| {
             ui.selectable_value(&mut state.lr_mode, LrModeChoice::ReferenceStress, LrModeChoice::ReferenceStress.label());
             ui.selectable_value(&mut state.lr_mode, LrModeChoice::DirectLoadRatio, LrModeChoice::DirectLoadRatio.label());
@@ -2456,12 +2794,23 @@ fn draw_fad_inputs(
         match state.lr_mode {
             LrModeChoice::ReferenceStress => {
                 ui.label(RichText::new(format!("σ_ref,full [{p_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Pressure, units, "full-load σ_ref", &mut state.buffers.sigma_ref_full, &mut state.sigma_ref_full_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Pressure,
+                    units,
+                    "full-load σ_ref",
+                    &mut state.buffers.sigma_ref_full,
+                    &mut state.sigma_ref_full_si,
+                    120.0,
+                    NumRule::Positive,
+                    None,
+                    t,
+                );
                 ui.end_row();
             }
             LrModeChoice::DirectLoadRatio => {
                 ui.label(RichText::new("L_r,full").small().color(t.text_dim));
-                plain_num_input(ui, "full-load L_r", &mut state.buffers.l_r_full, &mut state.l_r_full, 120.0);
+                plain_num_input(ui, "full-load L_r", &mut state.buffers.l_r_full, &mut state.l_r_full, 120.0, NumRule::Positive, None, t);
                 ui.end_row();
             }
             LrModeChoice::ReactionRatio => {
@@ -2485,12 +2834,28 @@ fn draw_fad_inputs(
                 ui.end_row();
 
                 ui.label(RichText::new(format!("Limit load R_L [{f_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Force, units, "limit load", &mut state.buffers.limit_load, &mut state.limit_load_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Force,
+                    units,
+                    "limit load",
+                    &mut state.buffers.limit_load,
+                    &mut state.limit_load_si,
+                    120.0,
+                    NumRule::Positive,
+                    None,
+                    t,
+                );
                 ui.end_row();
             }
         }
 
-        ui.label(RichText::new("Toughness").small().color(t.text_dim));
+        label_with_help(
+            ui,
+            "Toughness",
+            "Fracture toughness input: direct K_mat, J_Ic conversion, ASME UCS-66 exemption curve, CVN correlation, or Master Curve T_0",
+            t,
+        );
         egui::ComboBox::from_id_salt("fc_ffs_tough_mode").selected_text(state.toughness_mode.label()).width(156.0).show_ui(ui, |ui| {
             for mode in ToughnessModeChoice::ALL {
                 ui.selectable_value(&mut state.toughness_mode, mode, mode.label());
@@ -2501,13 +2866,24 @@ fn draw_fad_inputs(
         match state.toughness_mode {
             ToughnessModeChoice::KMat => {
                 ui.label(RichText::new(format!("K_mat [{k_unit}]")).small().color(t.text_dim));
-                k_input(ui, k_scale, &k_unit, &mut state.buffers.k_mat, &mut state.k_mat_si, 120.0);
+                k_input(ui, k_scale, &k_unit, &mut state.buffers.k_mat, &mut state.k_mat_si, 120.0, NumRule::Positive, t);
                 ui.end_row();
             }
             ToughnessModeChoice::JIc => {
                 ui.label(RichText::new(format!("J_Ic [{j_unit}]")).small().color(t.text_dim));
                 ui.horizontal(|ui| {
-                    qty_input(ui, Quantity::ForcePerLength, units, j_unit, &mut state.buffers.j_ic, &mut state.j_ic_si, 90.0);
+                    qty_input(
+                        ui,
+                        Quantity::ForcePerLength,
+                        units,
+                        j_unit,
+                        &mut state.buffers.j_ic,
+                        &mut state.j_ic_si,
+                        90.0,
+                        NumRule::Positive,
+                        None,
+                        t,
+                    );
                     ui.checkbox(&mut state.j_ic_plane_strain, "Plane strain");
                 });
                 ui.end_row();
@@ -2525,61 +2901,188 @@ fn draw_fad_inputs(
                 ui.end_row();
 
                 ui.label(RichText::new(format!("T_assess [{temp_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.assessment_temp, &mut state.assessment_temp_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Temperature,
+                    units,
+                    temp_unit,
+                    &mut state.buffers.assessment_temp,
+                    &mut state.assessment_temp_si,
+                    120.0,
+                    NumRule::AnyFinite,
+                    None,
+                    t,
+                );
                 ui.end_row();
             }
             ToughnessModeChoice::CvnOptionB => {
                 ui.label(RichText::new("CVN [J]").small().color(t.text_dim));
-                plain_num_input(ui, "J", &mut state.buffers.cvn, &mut state.cvn_j, 120.0);
+                plain_num_input(ui, "J", &mut state.buffers.cvn, &mut state.cvn_j, 120.0, NumRule::Positive, None, t);
                 ui.end_row();
 
                 ui.label(RichText::new(format!("T_test [{temp_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.test_temp, &mut state.test_temp_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Temperature,
+                    units,
+                    temp_unit,
+                    &mut state.buffers.test_temp,
+                    &mut state.test_temp_si,
+                    120.0,
+                    NumRule::AnyFinite,
+                    None,
+                    t,
+                );
                 ui.end_row();
 
                 ui.label(RichText::new(format!("T_assess [{temp_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.assessment_temp, &mut state.assessment_temp_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Temperature,
+                    units,
+                    temp_unit,
+                    &mut state.buffers.assessment_temp,
+                    &mut state.assessment_temp_si,
+                    120.0,
+                    NumRule::AnyFinite,
+                    None,
+                    t,
+                );
                 ui.end_row();
 
                 let len_unit = units.symbol(Quantity::Length);
                 ui.label(RichText::new(format!("B_s [{len_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Length, units, "10 mm", &mut state.buffers.specimen_width, &mut state.specimen_width_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Length,
+                    units,
+                    "10 mm",
+                    &mut state.buffers.specimen_width,
+                    &mut state.specimen_width_si,
+                    120.0,
+                    NumRule::Positive,
+                    None,
+                    t,
+                );
                 ui.end_row();
 
                 ui.label(RichText::new(format!("σ_ys,CVN [{p_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Pressure, units, "optional", &mut state.buffers.cvn_sigma_ys, &mut state.cvn_sigma_ys_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Pressure,
+                    units,
+                    "optional",
+                    &mut state.buffers.cvn_sigma_ys,
+                    &mut state.cvn_sigma_ys_si,
+                    120.0,
+                    NumRule::Positive,
+                    None,
+                    t,
+                );
                 ui.end_row();
             }
             ToughnessModeChoice::CvnOptionC => {
                 ui.label(RichText::new(format!("T_28J [{temp_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.t_28j, &mut state.t_28j_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Temperature,
+                    units,
+                    temp_unit,
+                    &mut state.buffers.t_28j,
+                    &mut state.t_28j_si,
+                    120.0,
+                    NumRule::AnyFinite,
+                    None,
+                    t,
+                );
                 ui.end_row();
 
                 ui.label(RichText::new("C_V-US [J]").small().color(t.text_dim));
-                plain_num_input(ui, "optional J", &mut state.buffers.cv_us, &mut state.cv_us_j, 120.0);
+                plain_num_input(ui, "optional J", &mut state.buffers.cv_us, &mut state.cv_us_j, 120.0, NumRule::Positive, None, t);
                 ui.end_row();
 
                 ui.label(RichText::new(format!("T_assess [{temp_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.assessment_temp, &mut state.assessment_temp_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Temperature,
+                    units,
+                    temp_unit,
+                    &mut state.buffers.assessment_temp,
+                    &mut state.assessment_temp_si,
+                    120.0,
+                    NumRule::AnyFinite,
+                    None,
+                    t,
+                );
                 ui.end_row();
             }
             ToughnessModeChoice::MasterCurve => {
                 ui.label(RichText::new(format!("T_0 [{temp_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.t_0, &mut state.t_0_si, 120.0);
+                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.t_0, &mut state.t_0_si, 120.0, NumRule::AnyFinite, None, t);
                 ui.end_row();
 
                 ui.label(RichText::new(format!("T_assess [{temp_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.assessment_temp, &mut state.assessment_temp_si, 120.0);
+                qty_input(
+                    ui,
+                    Quantity::Temperature,
+                    units,
+                    temp_unit,
+                    &mut state.buffers.assessment_temp,
+                    &mut state.assessment_temp_si,
+                    120.0,
+                    NumRule::AnyFinite,
+                    None,
+                    t,
+                );
                 ui.end_row();
             }
         }
     });
 
-    egui::CollapsingHeader::new(RichText::new("Advanced FAD options").small().color(t.text_dim)).id_salt("fc_ffs_adv_fad").default_open(false).show(
-        ui,
-        |ui| {
-            egui::Grid::new("fc_ffs_adv_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
-                ui.label(RichText::new("Temp source").small().color(t.text_dim));
+    if state.fad_option == FadOption::Option2 && state.option2_source == Option2SourceChoice::RambergOsgood {
+        let ro_invalid = validate_buf(&state.buffers.ramberg_alpha, NumRule::Positive).is_some()
+            || validate_buf(&state.buffers.ramberg_n, NumRule::Positive).is_some();
+        let ro_open = state.ramberg_alpha != Some(1.0) || state.ramberg_n != Some(5.0) || ro_invalid;
+        egui::CollapsingHeader::new(RichText::new("Ramberg–Osgood parameters").small().color(t.text_dim))
+            .id_salt("fc_ffs_ro_params")
+            .default_open(ro_open)
+            .show(ui, |ui| {
+                egui::Grid::new("fc_ffs_ro_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+                    ui.label(RichText::new("α / n").small().color(t.text_dim));
+                    ui.horizontal(|ui| {
+                        plain_num_input(ui, "α", &mut state.buffers.ramberg_alpha, &mut state.ramberg_alpha, 56.0, NumRule::Positive, None, t);
+                        plain_num_input(ui, "n", &mut state.buffers.ramberg_n, &mut state.ramberg_n, 56.0, NumRule::Positive, None, t);
+                    });
+                    ui.end_row();
+                });
+            });
+    }
+
+    let mat_overrides_open = state.has_invalid_override_buffers()
+        || state.temp_source != TempSource::Scalar
+        || state.kr_source != KrSource::Auto
+        || state.station_mode != StationModeChoice::Governing
+        || state.mixed_mode
+        || state.upper_shelf_cap != UpperShelfCapChoice::None
+        || state.constraint != ConstraintChoice::None
+        || state.b_eff_si.is_some()
+        || state.toughness_prob.is_some()
+        || state.sigma_ys_si.is_some()
+        || state.sigma_uts_si.is_some()
+        || state.l_r_max.is_some()
+        || state.young_si.is_some()
+        || state.poisson.is_some();
+    egui::CollapsingHeader::new(RichText::new("Material & curve overrides").small().color(t.text_dim))
+        .id_salt("fc_ffs_adv_mat")
+        .default_open(mat_overrides_open)
+        .show(ui, |ui| {
+            egui::Grid::new("fc_ffs_adv_mat_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+                label_with_help(
+                    ui,
+                    "Temp source",
+                    "Use a single scalar assessment temperature or evaluate toughness from per-station nodal temperatures",
+                    t,
+                );
                 let ts_label = match state.temp_source {
                     TempSource::Scalar => "Scalar",
                     TempSource::StationField => "Station field",
@@ -2639,13 +3142,22 @@ fn draw_fad_inputs(
                     UpperShelfCapChoice::None => {}
                     UpperShelfCapChoice::Fixed => {
                         ui.label(RichText::new(format!("K_max [{k_unit}]")).small().color(t.text_dim));
-                        k_input(ui, k_scale, &k_unit, &mut state.buffers.k_max, &mut state.k_max_si, 110.0);
+                        k_input(ui, k_scale, &k_unit, &mut state.buffers.k_max, &mut state.k_max_si, 110.0, NumRule::Positive, t);
                         ui.end_row();
                     }
                     UpperShelfCapChoice::WallinJ1mm => {
                         ui.label(RichText::new("C_V-US [J]").small().color(t.text_dim));
                         ui.horizontal(|ui| {
-                            plain_num_input(ui, "J", &mut state.buffers.wallin_use_energy, &mut state.wallin_use_energy_j, 80.0);
+                            plain_num_input(
+                                ui,
+                                "J",
+                                &mut state.buffers.wallin_use_energy,
+                                &mut state.wallin_use_energy_j,
+                                80.0,
+                                NumRule::Positive,
+                                None,
+                                t,
+                            );
                             ui.checkbox(&mut state.wallin_lower_bound_5pct, "5% LB");
                         });
                         ui.end_row();
@@ -2669,14 +3181,17 @@ fn draw_fad_inputs(
                         &mut state.buffers.delta_t0_min,
                         &mut state.delta_t0_min_si,
                         110.0,
+                        NumRule::NonPositive,
+                        None,
+                        t,
                     );
                     ui.end_row();
                 }
 
                 ui.label(RichText::new(format!("B_eff [{len_unit}] / P_f")).small().color(t.text_dim));
                 ui.horizontal(|ui| {
-                    qty_input(ui, Quantity::Length, units, "25 mm", &mut state.buffers.b_eff, &mut state.b_eff_si, 64.0);
-                    plain_num_input(ui, "0.05", &mut state.buffers.toughness_prob, &mut state.toughness_prob, 52.0);
+                    qty_input(ui, Quantity::Length, units, "25 mm", &mut state.buffers.b_eff, &mut state.b_eff_si, 64.0, NumRule::Positive, None, t);
+                    plain_num_input(ui, "0.05", &mut state.buffers.toughness_prob, &mut state.toughness_prob, 52.0, NumRule::UnitOpen, None, t);
                 });
                 ui.end_row();
 
@@ -2685,46 +3200,87 @@ fn draw_fad_inputs(
                     .and_then(|v| units.express(Quantity::Pressure, v).ok())
                     .map_or_else(|| "auto".to_string(), number);
                 ui.label(RichText::new(format!("σ_ys [{p_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Pressure, units, &ys_hint, &mut state.buffers.sigma_ys, &mut state.sigma_ys_si, 110.0);
+                qty_input(
+                    ui,
+                    Quantity::Pressure,
+                    units,
+                    &ys_hint,
+                    &mut state.buffers.sigma_ys,
+                    &mut state.sigma_ys_si,
+                    110.0,
+                    NumRule::Positive,
+                    None,
+                    t,
+                );
                 ui.end_row();
 
                 ui.label(RichText::new(format!("σ_uts [{p_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Pressure, units, "optional", &mut state.buffers.sigma_uts, &mut state.sigma_uts_si, 110.0);
+                qty_input(
+                    ui,
+                    Quantity::Pressure,
+                    units,
+                    "optional",
+                    &mut state.buffers.sigma_uts,
+                    &mut state.sigma_uts_si,
+                    110.0,
+                    NumRule::Positive,
+                    None,
+                    t,
+                );
                 ui.end_row();
 
                 ui.label(RichText::new("L_r,max").small().color(t.text_dim));
-                plain_num_input(ui, "auto", &mut state.buffers.l_r_max, &mut state.l_r_max, 110.0);
+                plain_num_input(ui, "auto", &mut state.buffers.l_r_max, &mut state.l_r_max, 110.0, NumRule::Positive, None, t);
                 ui.end_row();
 
                 let e_hint =
                     defaults.and_then(|d| d.young).and_then(|v| units.express(Quantity::Pressure, v).ok()).map_or_else(|| "auto".to_string(), number);
                 ui.label(RichText::new(format!("E [{p_unit}]")).small().color(t.text_dim));
-                qty_input(ui, Quantity::Pressure, units, &e_hint, &mut state.buffers.young, &mut state.young_si, 110.0);
+                qty_input(ui, Quantity::Pressure, units, &e_hint, &mut state.buffers.young, &mut state.young_si, 110.0, NumRule::Positive, None, t);
                 ui.end_row();
 
                 let nu_hint = defaults.and_then(|d| d.poisson).map_or_else(|| "auto".to_string(), number);
                 ui.label(RichText::new("ν").small().color(t.text_dim));
-                plain_num_input(ui, &nu_hint, &mut state.buffers.poisson, &mut state.poisson, 110.0);
+                plain_num_input(ui, &nu_hint, &mut state.buffers.poisson, &mut state.poisson, 110.0, NumRule::Poisson, None, t);
                 ui.end_row();
+            });
+        });
 
+    egui::CollapsingHeader::new(RichText::new("Method A partial safety factors").small().color(t.text_dim))
+        .id_salt("fc_ffs_adv_psf")
+        .default_open(state.method_a_enabled || state.has_invalid_psf_buffers())
+        .show(ui, |ui| {
+            egui::Grid::new("fc_ffs_adv_psf_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
                 ui.label(RichText::new("Method A PSFs").small().color(t.text_dim));
                 ui.checkbox(&mut state.method_a_enabled, "Enable PSF_p / PSF_sr / PSF_K");
                 ui.end_row();
                 if state.method_a_enabled {
                     ui.label(RichText::new("PSF p / sr / K").small().color(t.text_dim));
                     ui.horizontal(|ui| {
-                        plain_num_input(ui, "1.0", &mut state.buffers.psf_p, &mut state.psf_p, 42.0);
-                        plain_num_input(ui, "1.0", &mut state.buffers.psf_sr, &mut state.psf_sr, 42.0);
-                        plain_num_input(ui, "1.0", &mut state.buffers.psf_k, &mut state.psf_k, 42.0);
+                        plain_num_input(ui, "1.0", &mut state.buffers.psf_p, &mut state.psf_p, 42.0, NumRule::Positive, None, t);
+                        plain_num_input(ui, "1.0", &mut state.buffers.psf_sr, &mut state.psf_sr, 42.0, NumRule::Positive, None, t);
+                        plain_num_input(ui, "1.0", &mut state.buffers.psf_k, &mut state.psf_k, 42.0, NumRule::Positive, None, t);
                     });
                     ui.end_row();
                 }
+            });
+        });
 
+    egui::CollapsingHeader::new(RichText::new("Secondary / residual stress (Φ)").small().color(t.text_dim))
+        .id_salt("fc_ffs_adv_sec")
+        .default_open(state.secondary_enabled || state.has_invalid_secondary_buffers())
+        .show(ui, |ui| {
+            egui::Grid::new("fc_ffs_adv_sec_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
                 ui.label(RichText::new("Secondary override").small().color(t.text_dim));
                 ui.checkbox(&mut state.secondary_enabled, "Manual K_I^SR / σ_ref^SR (Φ)");
                 ui.end_row();
                 if state.secondary_enabled {
-                    ui.label(RichText::new("Mode / Scaling").small().color(t.text_dim));
+                    label_with_help(
+                        ui,
+                        "Mode / Scaling",
+                        "Additive adds K_I^SR directly; Partitioned applies the API 579 Annex 9D plasticity interaction factor Φ",
+                        t,
+                    );
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("fc_ffs_sec_mode")
                             .selected_text(match state.sec_mode {
@@ -2750,53 +3306,132 @@ fn draw_fad_inputs(
                     ui.end_row();
 
                     ui.label(RichText::new(format!("K_I^SR [{k_unit}]")).small().color(t.text_dim));
-                    k_input(ui, k_scale, &k_unit, &mut state.buffers.k_i_sr, &mut state.k_i_sr_si, 110.0);
+                    k_input(ui, k_scale, &k_unit, &mut state.buffers.k_i_sr, &mut state.k_i_sr_si, 110.0, NumRule::AnyFinite, t);
                     ui.end_row();
 
                     ui.label(RichText::new(format!("σ_ref^SR [{p_unit}]")).small().color(t.text_dim));
-                    qty_input(ui, Quantity::Pressure, units, "≥ 0", &mut state.buffers.sigma_ref_sr, &mut state.sigma_ref_sr_si, 110.0);
+                    qty_input(
+                        ui,
+                        Quantity::Pressure,
+                        units,
+                        "≥ 0",
+                        &mut state.buffers.sigma_ref_sr,
+                        &mut state.sigma_ref_sr_si,
+                        110.0,
+                        NumRule::NonNegative,
+                        None,
+                        t,
+                    );
                     ui.end_row();
 
                     ui.label(RichText::new(format!("T_11^SR [{p_unit}]")).small().color(t.text_dim));
-                    qty_input(ui, Quantity::Pressure, units, "optional", &mut state.buffers.t_11_sr, &mut state.t_11_sr_si, 110.0);
+                    qty_input(
+                        ui,
+                        Quantity::Pressure,
+                        units,
+                        "optional",
+                        &mut state.buffers.t_11_sr,
+                        &mut state.t_11_sr_si,
+                        110.0,
+                        NumRule::AnyFinite,
+                        None,
+                        t,
+                    );
                     ui.end_row();
 
                     ui.label(RichText::new(format!("Flaw size a [{len_unit}]")).small().color(t.text_dim));
                     ui.horizontal(|ui| {
-                        qty_input(ui, Quantity::Length, units, "optional", &mut state.buffers.flaw_size, &mut state.flaw_size_si, 74.0);
+                        qty_input(
+                            ui,
+                            Quantity::Length,
+                            units,
+                            "optional",
+                            &mut state.buffers.flaw_size,
+                            &mut state.flaw_size_si,
+                            74.0,
+                            NumRule::Positive,
+                            None,
+                            t,
+                        );
                         ui.checkbox(&mut state.sec_plane_strain, "PE");
                     });
                     ui.end_row();
                 }
             });
-        },
-    );
+        });
 }
 
 fn draw_mat_inputs(ui: &mut egui::Ui, state: &mut FfsState, units: &DisplaySystem, t: &Tokens) {
     let temp_unit = units.symbol(Quantity::Temperature);
     let p_unit = units.symbol(Quantity::Pressure);
+    let range_err = mat_temp_range_error(&state.buffers, state.mat_t_min_si, state.mat_t_max_si);
     ui.label(RichText::new("API 579-1 Annex 9J MAT / MPT Sweep").strong());
     egui::Grid::new("fc_ffs_mat_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
         ui.label(RichText::new(format!("T_min [{temp_unit}]")).small().color(t.text_dim));
-        qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.mat_t_min, &mut state.mat_t_min_si, 110.0);
+        qty_input(
+            ui,
+            Quantity::Temperature,
+            units,
+            temp_unit,
+            &mut state.buffers.mat_t_min,
+            &mut state.mat_t_min_si,
+            110.0,
+            NumRule::AnyFinite,
+            range_err,
+            t,
+        );
         ui.end_row();
 
         ui.label(RichText::new(format!("T_max [{temp_unit}]")).small().color(t.text_dim));
-        qty_input(ui, Quantity::Temperature, units, temp_unit, &mut state.buffers.mat_t_max, &mut state.mat_t_max_si, 110.0);
+        qty_input(
+            ui,
+            Quantity::Temperature,
+            units,
+            temp_unit,
+            &mut state.buffers.mat_t_max,
+            &mut state.mat_t_max_si,
+            110.0,
+            NumRule::AnyFinite,
+            range_err,
+            t,
+        );
         ui.end_row();
 
         ui.label(RichText::new("Sweep points").small().color(t.text_dim));
-        let mut n = state.mat_n_points.clamp(2, 100);
-        if ui.add(egui::DragValue::new(&mut n).range(2..=100)).changed() {
-            state.mat_n_points = n;
-        }
-        ui.end_row();
-
-        ui.label(RichText::new(format!("P_ref [{p_unit}]")).small().color(t.text_dim));
-        qty_input(ui, Quantity::Pressure, units, "optional", &mut state.buffers.mat_ref_pressure, &mut state.mat_ref_pressure_si, 110.0);
+        ui.vertical(|ui| {
+            let mut n = state.mat_n_points.clamp(2, 100);
+            if ui.add(egui::DragValue::new(&mut n).range(2..=100)).changed() {
+                state.mat_n_points = n;
+            }
+            if state.mat_n_points < 2 {
+                ui.label(RichText::new("Must be ≥ 2").small().color(t.error));
+            }
+        });
         ui.end_row();
     });
+
+    let p_ref_open = state.mat_ref_pressure_si.is_some() || validate_buf(&state.buffers.mat_ref_pressure, NumRule::Positive).is_some();
+    egui::CollapsingHeader::new(RichText::new("Reference pressure override").small().color(t.text_dim))
+        .id_salt("fc_ffs_mat_pref")
+        .default_open(p_ref_open)
+        .show(ui, |ui| {
+            egui::Grid::new("fc_ffs_mat_pref_grid").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+                ui.label(RichText::new(format!("P_ref [{p_unit}]")).small().color(t.text_dim));
+                qty_input(
+                    ui,
+                    Quantity::Pressure,
+                    units,
+                    "optional",
+                    &mut state.buffers.mat_ref_pressure,
+                    &mut state.mat_ref_pressure_si,
+                    110.0,
+                    NumRule::Positive,
+                    None,
+                    t,
+                );
+                ui.end_row();
+            });
+        });
     ui.add_space(6.0);
 }
 
@@ -2896,8 +3531,22 @@ fn draw_fad_chart(
     clicked_station: &mut Option<StationProfile>,
     sync_frame: &mut Option<usize>,
 ) {
-    let max_lr_pts = fad.trajectory.iter().chain(&fad.active_stations).map(|p| p.l_r).filter(|x| x.is_finite()).fold(fad.effective_lr_max, f64::max);
-    let max_kr_pts = fad.trajectory.iter().chain(&fad.active_stations).map(|p| p.k_r).filter(|x| x.is_finite()).fold(1.0_f64, f64::max);
+    let max_lr_pts = fad
+        .trajectory
+        .iter()
+        .chain(&fad.active_stations)
+        .map(|p| p.l_r)
+        .chain(state.pinned_fad.iter().flat_map(|p| p.trajectory.iter().map(|(lr, _)| *lr).chain(p.active_point.map(|(lr, _)| lr))))
+        .filter(|x| x.is_finite())
+        .fold(fad.effective_lr_max, f64::max);
+    let max_kr_pts = fad
+        .trajectory
+        .iter()
+        .chain(&fad.active_stations)
+        .map(|p| p.k_r)
+        .chain(state.pinned_fad.iter().flat_map(|p| p.trajectory.iter().map(|(_, kr)| *kr).chain(p.active_point.map(|(_, kr)| kr))))
+        .filter(|x| x.is_finite())
+        .fold(1.0_f64, f64::max);
 
     let x_max = (max_lr_pts * 1.1).max(1.2);
     let y_max = (max_kr_pts * 1.1).max(1.15);
@@ -2915,12 +3564,7 @@ fn draw_fad_chart(
         pos2(rect.left() + tx * rect.width(), rect.bottom() - ty * rect.height())
     };
 
-    let small = FontId::proportional(10.0);
-    painter.text(pos2(rect.left() - 4.0, rect.top()), Align2::RIGHT_TOP, number(y_max), small.clone(), t.text_dim);
-    painter.text(pos2(rect.left() - 4.0, map(0.0, 1.0).y), Align2::RIGHT_CENTER, "1.0", small.clone(), t.text_dim);
-    painter.text(pos2(rect.left() - 4.0, rect.bottom()), Align2::RIGHT_BOTTOM, "0", small.clone(), t.text_dim);
-    painter.text(pos2(rect.left(), rect.bottom() + 2.0), Align2::LEFT_TOP, "0", small.clone(), t.text_dim);
-    painter.text(pos2(rect.right(), rect.bottom() + 2.0), Align2::RIGHT_TOP, format!("{}  L_r", number(x_max)), small, t.text_dim);
+    crate::ffs_charts::draw_fad_grid(&painter, rect, x_max, y_max, &map, t);
 
     // Safe area shading via triangle-strip Mesh (accurate for non-convex Option 1/2 curves).
     if fad.envelope.len() >= 2 {
@@ -2960,6 +3604,11 @@ fn draw_fad_chart(
     {
         painter.line_segment([map(0.0, 0.0), map(ix, iy)], Stroke::new(1.0, t.text_dim));
         painter.circle_filled(map(ix, iy), 2.5, t.text_dim);
+    }
+
+    // Pinned ghost overlay behind the live FAD curve.
+    if let Some(pinned) = &state.pinned_fad {
+        crate::ffs_charts::draw_pinned_fad_overlay(&painter, pinned, &map, t);
     }
 
     // Trajectory polyline + increment dots.
@@ -3070,27 +3719,15 @@ fn draw_fad_chart(
         }
     }
 
-    // Verdict readout strip.
+    // Secondary verdict detail strip below the FAD chart (headline verdict lives in top header).
     if let Some(v) = &fad.active_verdict {
-        let (badge, color) = if v.acceptable { ("✔ ACCEPTABLE", t.ok) } else { ("⚠ UNACCEPTABLE", t.error) };
-        let rf = v.reserve_factor.map_or_else(|| "—".to_string(), number);
-        let margin = v.safety_margin.map_or_else(|| "—".to_string(), number);
         let k_eff = v.k_eff.map_or_else(|| "—".to_string(), |k| with_unit(number(k), Some(k_unit)));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(badge).strong().color(color));
-            ui.label(
-                RichText::new(format!(
-                    "RF = {rf} (margin {margin}) · L_r = {} · K_r = {} / {} · K_eff = {k_eff} · {}",
-                    number(v.l_r),
-                    number(v.k_r),
-                    number(v.k_r_allow),
-                    limiting_mode_label(v.limiting_mode)
-                ))
+        ui.label(
+            RichText::new(format!("K_eff = {k_eff} · K_r,allow = {} · {}", number(v.k_r_allow), limiting_mode_label(v.limiting_mode)))
                 .small()
                 .monospace()
-                .color(t.text),
-            );
-        });
+                .color(t.text_dim),
+        );
         if v.epfm_k_j_ratio.is_some() || v.epfm_j_ratio.is_some() {
             let kj_r = v.epfm_k_j_ratio.map_or_else(|| "—".to_string(), number);
             let j_r = v.epfm_j_ratio.map_or_else(|| "—".to_string(), number);
@@ -3118,23 +3755,68 @@ fn draw_fad_chart(
     }
 }
 
-fn plain_num_input(ui: &mut egui::Ui, hint: &str, buf: &mut String, out: &mut Option<f64>, width: f32) {
-    let resp = ui.add(egui::TextEdit::singleline(buf).hint_text(hint).desired_width(width));
-    if resp.changed() {
+fn validated_text_edit(ui: &mut egui::Ui, hint: &str, buf: &mut String, width: f32, err: Option<&str>, t: &Tokens) -> bool {
+    let Some(msg) = err else {
+        return ui.add(egui::TextEdit::singleline(buf).hint_text(hint).desired_width(width)).changed();
+    };
+    ui.vertical(|ui| {
+        let changed = ui
+            .scope(|ui| {
+                let s = Stroke::new(1.0, t.error);
+                ui.visuals_mut().widgets.inactive.bg_stroke = s;
+                ui.visuals_mut().widgets.hovered.bg_stroke = s;
+                ui.visuals_mut().widgets.active.bg_stroke = s;
+                ui.add(egui::TextEdit::singleline(buf).hint_text(hint).desired_width(width))
+            })
+            .inner
+            .on_hover_text(msg)
+            .changed();
+        ui.label(RichText::new(msg).small().color(t.error));
+        changed
+    })
+    .inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plain_num_input(
+    ui: &mut egui::Ui,
+    hint: &str,
+    buf: &mut String,
+    out: &mut Option<f64>,
+    width: f32,
+    rule: NumRule,
+    extra_err: Option<&str>,
+    t: &Tokens,
+) {
+    let err = validate_buf(buf, rule).or(extra_err);
+    if validated_text_edit(ui, hint, buf, width, err, t) {
         *out = parse_input_f64(buf);
     }
 }
 
-fn qty_input(ui: &mut egui::Ui, q: Quantity, units: &DisplaySystem, hint: &str, buf: &mut String, out_si: &mut Option<f64>, width: f32) {
-    let resp = ui.add(egui::TextEdit::singleline(buf).hint_text(hint).desired_width(width));
-    if resp.changed() {
+#[allow(clippy::too_many_arguments)]
+fn qty_input(
+    ui: &mut egui::Ui,
+    q: Quantity,
+    units: &DisplaySystem,
+    hint: &str,
+    buf: &mut String,
+    out_si: &mut Option<f64>,
+    width: f32,
+    rule: NumRule,
+    extra_err: Option<&str>,
+    t: &Tokens,
+) {
+    let err = validate_buf(buf, rule).or(extra_err);
+    if validated_text_edit(ui, hint, buf, width, err, t) {
         *out_si = parse_input_f64(buf).and_then(|v| units.to_si(q, v).ok()).filter(|v| v.is_finite());
     }
 }
 
-fn k_input(ui: &mut egui::Ui, k_scale: f64, k_unit: &str, buf: &mut String, out_si: &mut Option<f64>, width: f32) {
-    let resp = ui.add(egui::TextEdit::singleline(buf).hint_text(k_unit).desired_width(width));
-    if resp.changed() {
+#[allow(clippy::too_many_arguments)]
+fn k_input(ui: &mut egui::Ui, k_scale: f64, k_unit: &str, buf: &mut String, out_si: &mut Option<f64>, width: f32, rule: NumRule, t: &Tokens) {
+    let err = validate_buf(buf, rule);
+    if validated_text_edit(ui, k_unit, buf, width, err, t) {
         *out_si = parse_input_f64(buf).filter(|_| k_scale.is_finite() && k_scale > 0.0).map(|v| v / k_scale);
     }
 }
@@ -4559,5 +5241,328 @@ mod tests {
         assert!(collect(&out3).iter().any(|s| s.contains("reset to defaults")));
         assert_eq!(st.reload_notice_opened, Some(8));
         assert!(!st.reload_notice_dismissed);
+    }
+
+    #[test]
+    fn fad_verdict_header_replaces_bottom_headline_and_formats_copy_summary() {
+        let (mut app, _, _) = build_fracture_app();
+        app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+        {
+            let ffs = app.ffs.get_or_insert_with(Default::default);
+            ffs.fad_option = FadOption::Option1;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+        }
+        let ctx = egui::Context::default();
+        let t = Tokens::dark();
+        let mut out = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        collect_texts(&out.shapes, &mut texts);
+
+        let verdict_headers = texts.iter().filter(|s| s.contains("ACCEPTABLE") || s.contains("UNACCEPTABLE")).count();
+        assert_eq!(verdict_headers, 1, "expected exactly 1 verdict header (no duplicate bottom headline), got {texts:?}");
+        assert!(texts.iter().any(|s| s.contains("Copy summary")), "expected Copy summary button");
+        assert!(texts.iter().any(|s| s.contains("K_eff =") && s.contains("K_r,allow =")), "expected secondary line below FAD chart");
+
+        let units = app.plot().expect("plot").units.clone();
+        let state = app.ffs.as_ref().expect("ffs state");
+        let report = state.report_for("Pull").expect("cached Pull report");
+        let fad = report.fad.as_ref().expect("fad summary");
+        let v = fad.active_verdict.as_ref().expect("active verdict");
+        let summary = format_fad_summary("Pull", report, v, state.fad_option, &units, None);
+        assert!(summary.contains("Step Pull"), "summary missing step: {summary}");
+        assert!(summary.contains("Option 1"), "summary missing option: {summary}");
+        assert!(summary.contains("RF ="), "summary missing RF: {summary}");
+        assert!(summary.contains("L_r ="), "summary missing L_r: {summary}");
+        assert!(summary.contains("K_r ="), "summary missing K_r: {summary}");
+        assert!(summary.contains(&v.domain_id), "summary missing station: {summary}");
+    }
+
+    #[test]
+    fn pinned_fad_snapshot_pin_clear_and_reload_reset() {
+        let (mut app, _, _) = build_fracture_app();
+        app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+        {
+            let ffs = app.ffs.get_or_insert_with(Default::default);
+            ffs.fad_option = FadOption::Option1;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+        }
+        let t = Tokens::dark();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out.textures_delta.clear();
+        let pin_center = find_button_center(&out.shapes, "Pin").expect("Pin button");
+
+        let click_pin = egui::RawInput {
+            time: Some(2.0),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+            events: vec![
+                egui::Event::PointerMoved(pin_center),
+                egui::Event::PointerButton { pos: pin_center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton {
+                    pos: pin_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click_pin, |ui| fad_body(&mut app, ui, &t));
+        assert!(app.ffs.as_ref().and_then(|s| s.pinned_fad.as_ref()).is_some(), "clicking Pin must capture PinnedFadSnapshot");
+
+        // Second frame shows Clear pin; clicking it clears pinned_fad.
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { time: Some(3.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| {
+                fad_body(&mut app, ui, &t);
+            },
+        );
+        out2.textures_delta.clear();
+        let clear_center = find_button_center(&out2.shapes, "Clear pin").expect("Clear pin button");
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                time: Some(3.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+                events: vec![
+                    egui::Event::PointerMoved(clear_center),
+                    egui::Event::PointerButton {
+                        pos: clear_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: clear_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        assert!(app.ffs.as_ref().and_then(|s| s.pinned_fad.as_ref()).is_none(), "clicking Clear pin must clear pinned_fad");
+
+        // Reload notice on new opened id also clears pinned_fad.
+        let st = app.ffs.as_mut().expect("ffs state");
+        st.pinned_fad = Some(PinnedFadSnapshot {
+            label: "Pull".to_string(),
+            step: "Pull".to_string(),
+            trajectory: vec![(0.2, 0.3)],
+            active_point: Some((0.2, 0.3)),
+            reserve_factor: Some(1.5),
+            acceptable: Some(true),
+        });
+        st.sync_reload_notice(42);
+        assert!(st.pinned_fad.is_none(), "sync_reload_notice on new opened id must clear pinned_fad");
+    }
+
+    #[test]
+    fn stale_input_badge_tracks_mismatched_fad_and_mat_keys() {
+        let (mut app, _, _) = build_fracture_app();
+        app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+        {
+            let ffs = app.ffs.get_or_insert_with(Default::default);
+            ffs.fad_option = FadOption::Option1;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+        }
+        let ctx = egui::Context::default();
+        let t = Tokens::dark();
+        let mut out_init = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out_init.textures_delta.clear();
+
+        // Freshly evaluated state is not stale.
+        assert!(!app.ffs.as_ref().unwrap().is_fad_stale());
+
+        // Mutate an input to a failing/invalid value so cache_key updates while evaluated_cache_key stays on the last good report.
+        app.ffs.as_mut().unwrap().sigma_ref_full_si = Some(-10.0);
+        let mut out_stale = ctx.run_ui(
+            egui::RawInput { time: Some(2.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out_stale.textures_delta.clear();
+        let mut texts = Vec::new();
+        collect_texts(&out_stale.shapes, &mut texts);
+        assert!(app.ffs.as_ref().unwrap().is_fad_stale(), "expected FAD state to be stale after failed re-eval");
+        assert!(texts.iter().any(|s| s.contains("Inputs changed — re-evaluate")), "expected stale badge on FAD tab, got {texts:?}");
+
+        // Switch to MAT / MPT tab and verify MAT stale tracking when mat_incomplete is true.
+        {
+            let ffs = app.ffs.as_mut().unwrap();
+            ffs.fad_tab = FadPanelTab::MatMpt;
+            ffs.sigma_ref_full_si = Some(220.0e6);
+            ffs.k_mat_si = Some(80.0e6);
+            ffs.cached_mat_report = Some(Arc::new(MatReport {
+                step: "Pull".to_string(),
+                active_warp_step: 1,
+                active_frame: None,
+                mat_k: Some(250.0),
+                points: vec![make_mat_point(250.0, 80.0e6, Some(1.0), Some(12.0e6), MatPointStatus::Converged)],
+                diagnostics: Vec::new(),
+            }));
+            // Leave mat_t_min_si = None so mat_incomplete = true.
+            ffs.mat_t_min_si = None;
+        }
+        let mut out_mat = ctx.run_ui(
+            egui::RawInput { time: Some(3.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out_mat.textures_delta.clear();
+        let mut mat_texts = Vec::new();
+        collect_texts(&out_mat.shapes, &mut mat_texts);
+        assert!(app.ffs.as_ref().unwrap().is_mat_stale(), "expected MAT state to be stale when mat_incomplete is true");
+        assert!(mat_texts.iter().any(|s| s.contains("Inputs changed — re-evaluate")), "expected stale badge on MAT tab, got {mat_texts:?}");
+    }
+
+    #[test]
+    fn empty_state_checklist_and_help_popover_render() {
+        let (mut app, _, _) = build_fracture_app();
+        app.run("results.deformed", json!({"step": "Other"})).unwrap();
+        let plot = app.plot().expect("plot");
+        let ctx = egui::Context::default();
+        let t = Tokens::dark();
+        let mut ready = true;
+        let mut out = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), ..Default::default() },
+            |ui| {
+                draw_workflow_help_popover(ui, &t);
+                ready = check_fracture_ready(&app, &plot, ui, &t);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!ready);
+        let mut texts = Vec::new();
+        collect_texts(&out.shapes, &mut texts);
+        assert!(texts.iter().any(|s| s == "?"), "expected header ? popover button in {texts:?}");
+        assert!(texts.iter().any(|s| s.contains("has no crack-front fracture results")), "{texts:?}");
+        assert!(texts.iter().any(|s| s.contains("1. Define crack_front set")), "{texts:?}");
+        assert!(texts.iter().any(|s| s.contains("2. Solve Static or NonlinearStatic")), "{texts:?}");
+        assert!(texts.iter().any(|s| s.contains("3. Open FFS / FAD to evaluate")), "{texts:?}");
+    }
+
+    #[test]
+    fn inline_buffer_validation_rules_and_error_highlighting() {
+        assert_eq!(validate_buf("", NumRule::Positive), None);
+        assert_eq!(validate_buf("abc", NumRule::Positive), Some("Enter a finite number"));
+        assert_eq!(validate_buf("NaN", NumRule::AnyFinite), Some("Enter a finite number"));
+        assert_eq!(validate_buf("-5", NumRule::Positive), Some("Must be > 0"));
+        assert_eq!(validate_buf("0", NumRule::Positive), Some("Must be > 0"));
+        assert_eq!(validate_buf("-0.1", NumRule::NonNegative), Some("Must be ≥ 0"));
+        assert_eq!(validate_buf("0", NumRule::NonNegative), None);
+        assert_eq!(validate_buf("1", NumRule::NonPositive), Some("Must be ≤ 0"));
+        assert_eq!(validate_buf("-10", NumRule::NonPositive), None);
+        assert_eq!(validate_buf("1.0", NumRule::UnitOpen), Some("Must be in (0, 1)"));
+        assert_eq!(validate_buf("0.05", NumRule::UnitOpen), None);
+        assert_eq!(validate_buf("0.5", NumRule::Poisson), Some("Must be in (−1, 0.5)"));
+        assert_eq!(validate_buf("0.3", NumRule::Poisson), None);
+
+        let (mut app, _, _) = build_fracture_app();
+        app.run("results.frame", json!({"step": "Pull", "frame": 1})).unwrap();
+        let units = app.plot().expect("plot").units.clone();
+        let ctx = egui::Context::default();
+        let t = Tokens::dark();
+
+        // Negative K_mat & non-numeric sigma_ref_full highlight inline and block eval.
+        {
+            let ffs = app.ffs.get_or_insert_with(Default::default);
+            ffs.sync_buffers(&units);
+            ffs.buffers.k_mat = "-5".to_string();
+            ffs.buffers.sigma_ref_full = "bad".to_string();
+            assert!(ffs.has_invalid_fad_buffers());
+        }
+        let mut out_fad = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))), ..Default::default() },
+            |ui| fad_body(&mut app, ui, &t),
+        );
+        out_fad.textures_delta.clear();
+        let mut fad_texts = Vec::new();
+        collect_texts(&out_fad.shapes, &mut fad_texts);
+        assert!(fad_texts.iter().any(|s| s == "Must be > 0"), "expected negative K_mat error in {fad_texts:?}");
+        assert!(fad_texts.iter().any(|s| s == "Enter a finite number"), "expected finite error in {fad_texts:?}");
+        assert!(app.ffs.as_ref().unwrap().last_error.is_none(), "invalid buffer should skip results.ffs call");
+
+        // Inverted MAT T_min >= T_max & sweep points < 2 highlight inline and block eval.
+        let mut st = FfsState::default();
+        st.sync_buffers(&units);
+        st.buffers.mat_t_min = "350".to_string();
+        st.buffers.mat_t_max = "250".to_string();
+        st.mat_t_min_si = Some(350.0);
+        st.mat_t_max_si = Some(250.0);
+        st.mat_n_points = 1;
+        assert!(st.has_invalid_mat_buffers());
+        let mut out_mat = ctx.run_ui(
+            egui::RawInput { time: Some(2.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), ..Default::default() },
+            |ui| draw_mat_inputs(ui, &mut st, &units, &t),
+        );
+        out_mat.textures_delta.clear();
+        let mut mat_texts = Vec::new();
+        collect_texts(&out_mat.shapes, &mut mat_texts);
+        assert!(mat_texts.iter().any(|s| s == "T_min must be < T_max"), "expected inverted MAT range error in {mat_texts:?}");
+        assert!(mat_texts.iter().any(|s| s == "Must be ≥ 2"), "expected sweep points error in {mat_texts:?}");
+    }
+
+    #[test]
+    fn progressive_disclosure_collapses_override_groups_by_default() {
+        let units = DisplaySystem::new(Preset::MKgS);
+        let ctx = egui::Context::default();
+        let t = Tokens::dark();
+
+        let mut st = FfsState::default();
+        st.sync_buffers(&units);
+        let mut out_closed = ctx.run_ui(
+            egui::RawInput { time: Some(1.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0))), ..Default::default() },
+            |ui| {
+                draw_fad_inputs(ui, &mut st, None, &[], &[], &units, &t);
+                draw_mat_inputs(ui, &mut st, &units, &t);
+            },
+        );
+        out_closed.textures_delta.clear();
+        let mut closed_texts = Vec::new();
+        collect_texts(&out_closed.shapes, &mut closed_texts);
+        assert!(closed_texts.iter().any(|s| s.contains("Material & curve overrides")));
+        assert!(closed_texts.iter().any(|s| s.contains("Method A partial safety factors")));
+        assert!(closed_texts.iter().any(|s| s.contains("Secondary / residual stress")));
+        assert!(closed_texts.iter().any(|s| s.contains("Reference pressure override")));
+        assert!(!closed_texts.iter().any(|s| s.contains("σ_uts")), "overrides should start collapsed: {closed_texts:?}");
+        assert!(!closed_texts.iter().any(|s| s.contains("PSF p / sr / K")), "PSFs should start collapsed: {closed_texts:?}");
+        assert!(!closed_texts.iter().any(|s| s.contains("P_ref")), "P_ref should start collapsed: {closed_texts:?}");
+
+        // Overriding fields opens their respective groups by default on fresh id scope.
+        let mut st_open = FfsState::default();
+        st_open.sync_buffers(&units);
+        st_open.sigma_uts_si = Some(450.0e6);
+        st_open.method_a_enabled = true;
+        st_open.secondary_enabled = true;
+        st_open.mat_ref_pressure_si = Some(10.0e6);
+        let mut out_open = ctx.run_ui(
+            egui::RawInput { time: Some(2.0), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 900.0))), ..Default::default() },
+            |ui| {
+                ui.push_id("open_override", |ui| {
+                    draw_fad_inputs(ui, &mut st_open, None, &[], &[], &units, &t);
+                    draw_mat_inputs(ui, &mut st_open, &units, &t);
+                });
+            },
+        );
+        out_open.textures_delta.clear();
+        let mut open_texts = Vec::new();
+        collect_texts(&out_open.shapes, &mut open_texts);
+        assert!(open_texts.iter().any(|s| s.contains("σ_uts")), "override group should open when σ_uts is set: {open_texts:?}");
+        assert!(open_texts.iter().any(|s| s.contains("PSF p / sr / K")), "PSF group should open when enabled: {open_texts:?}");
+        assert!(open_texts.iter().any(|s| s.contains("Mode / Scaling")), "secondary group should open when enabled: {open_texts:?}");
+        assert!(open_texts.iter().any(|s| s.contains("P_ref")), "P_ref group should open when set: {open_texts:?}");
     }
 }
