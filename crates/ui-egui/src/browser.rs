@@ -1643,6 +1643,21 @@ fn rows(app: &mut ModelApp, ui: &mut egui::Ui, tree: &mut Tree) {
             for item in items {
                 item.draw(app, ui, 2, tree);
             }
+            if key == "loads" {
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    ui.menu_button("+ Initial Field", |ui| {
+                        if ui.button("Map from File / Values…").clicked() {
+                            tree.actions.push(Act::Start("model.initial_field.map"));
+                            ui.close();
+                        }
+                        if ui.button("Weld Residual Stress (API 579)…").clicked() {
+                            tree.actions.push(Act::Start("model.initial_field.weld_residual"));
+                            ui.close();
+                        }
+                    });
+                });
+            }
         }
     }
     // Results.
@@ -2596,5 +2611,31 @@ pub(crate) mod tests {
         assert_eq!(pixel(&opaque, inside), Tokens::get(app.ui.dark).toolbar);
         assert_ne!(pixel(&float, inside), pixel(&opaque, inside), "the view shows through");
         assert_eq!(pixel(&float, beside), pixel(&opaque, beside));
+    }
+
+    #[test]
+    fn loads_group_exposes_two_option_initial_field_create_picker() {
+        let mut app = ModelApp::new(Session::default());
+        app.open_sample("cantilever");
+        app.wait_loaded();
+        app.tree_open.insert("loads".into());
+        assert_eq!(Def::InitialField.command("create"), "model.initial_field.map");
+
+        let ctx = egui::Context::default();
+        let size = vec2(1000.0, 900.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() }, |ui| {
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        fn collect(s: &egui::Shape, acc: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => acc.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|x| collect(x, acc)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts));
+        assert!(texts.iter().any(|t| t.contains("+ Initial Field")), "missing + Initial Field picker in {texts:?}");
     }
 }

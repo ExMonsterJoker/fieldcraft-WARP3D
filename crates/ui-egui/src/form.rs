@@ -89,7 +89,7 @@ pub struct Outcome {
     pub unshown: usize,
 }
 
-struct Form<'a> {
+struct Form<'a, 'f> {
     cx: &'a Context<'a>,
     style: Style,
     /// Each field's problem, by path, phrased with its label ([`messages`]).
@@ -98,7 +98,7 @@ struct Form<'a> {
     /// The objects being drawn, outermost first: each one's fields, and its value as its drawing
     /// began. A topology name finds its body in the innermost one with its body field
     /// ([`Form::body_of`]), wherever the name itself is drawn (a list element, a row).
-    scopes: Vec<(&'static [Field], Map<String, Value>)>,
+    scopes: Vec<(&'f [Field], Map<String, Value>)>,
     /// The body field and the body a Pick took for a topology name whose form named none: the
     /// innermost object with that field writes it as its drawing ends ([`Form::fields`]).
     picked_body: Option<(&'static str, String)>,
@@ -209,7 +209,7 @@ fn each_label(fields: &[Field], units: &DisplaySystem, depth: usize, out: &mut d
 }
 
 /// Draw `fields` editing `params` (an object).
-pub fn show(ui: &mut Ui, t: &Tokens, cx: &Context, fields: &'static [Field], params: &mut Map<String, Value>) -> Outcome {
+pub fn show(ui: &mut Ui, t: &Tokens, cx: &Context, fields: &[Field], params: &mut Map<String, Value>) -> Outcome {
     let problems = cx.problems.iter().cloned().collect();
     let label_width = label_column(ui, fields, cx.units, ui.available_width());
     let mut f =
@@ -219,7 +219,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, cx: &Context, fields: &'static [Field], par
     f.out
 }
 
-impl Form<'_> {
+impl<'f> Form<'_, 'f> {
     /// The problem with the field at `path`, under it: the command's refusal at once, the
     /// form's own once the field was edited or OK was tried.
     fn problem_note(&self, ui: &mut Ui, path: &str) {
@@ -286,7 +286,7 @@ impl Form<'_> {
     /// The fields of one object. `common` are the fields beside a flattened variant (kept when it
     /// switches). A body a Pick took for a topology name drawn within, whose body field is one of
     /// `fields`, is written once they are drawn.
-    fn fields(&mut self, ui: &mut Ui, fields: &'static [Field], common: &[Field], obj: &mut Map<String, Value>, prefix: &str, depth: usize) {
+    fn fields(&mut self, ui: &mut Ui, fields: &'f [Field], common: &[Field], obj: &mut Map<String, Value>, prefix: &str, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
@@ -299,7 +299,7 @@ impl Form<'_> {
         }
     }
 
-    fn each_field(&mut self, ui: &mut Ui, fields: &'static [Field], common: &[Field], obj: &mut Map<String, Value>, prefix: &str, depth: usize) {
+    fn each_field(&mut self, ui: &mut Ui, fields: &'f [Field], common: &[Field], obj: &mut Map<String, Value>, prefix: &str, depth: usize) {
         let is_crack_form = depth == 0
             && prefix.is_empty()
             && fields.first().is_some_and(|f| f.key == "template")
@@ -320,7 +320,7 @@ impl Form<'_> {
                 "phi_clustering",
                 "apply_symmetry_bcs",
             ];
-            let mut advanced: Vec<&'static Field> = Vec::new();
+            let mut advanced: Vec<&'f Field> = Vec::new();
             for f in fields {
                 if ADVANCED_KEYS.contains(&f.key) {
                     advanced.push(f);
@@ -383,8 +383,8 @@ impl Form<'_> {
     /// The exactly-one-of group `row` of `fields` ([`Field::one_of`]): a row of options under
     /// `row`, one per member, then the chosen member's own row (none for a flag: its option says
     /// it). Choosing another removes the other members' values, and turns a flag on.
-    fn one_of(&mut self, ui: &mut Ui, fields: &'static [Field], row: &'static str, obj: &mut Map<String, Value>, prefix: &str, depth: usize) {
-        let members: Vec<&'static Field> = fields.iter().filter(|g| g.one_of == row && !self.hidden(g, prefix)).collect();
+    fn one_of(&mut self, ui: &mut Ui, fields: &'f [Field], row: &'static str, obj: &mut Map<String, Value>, prefix: &str, depth: usize) {
+        let members: Vec<&'f Field> = fields.iter().filter(|g| g.one_of == row && !self.hidden(g, prefix)).collect();
         let Some(first) = members.first() else { return };
         let path = join(prefix, first.key);
         let index = chosen_member(ui, self.id(&path), &members, obj);
@@ -421,8 +421,8 @@ impl Form<'_> {
 
     /// One "+ Add <word>" link per word of `fields`' absent [`addable`] groups, in schema order:
     /// its kit menu lists them, and the one picked is added prefilled.
-    fn add_links(&mut self, ui: &mut Ui, fields: &'static [Field], obj: &mut Map<String, Value>, prefix: &str) {
-        let absent: Vec<&'static Field> = fields.iter().filter(|f| addable(f) && !present(obj, f) && !self.hidden(f, prefix)).collect();
+    fn add_links(&mut self, ui: &mut Ui, fields: &'f [Field], obj: &mut Map<String, Value>, prefix: &str) {
+        let absent: Vec<&'f Field> = fields.iter().filter(|f| addable(f) && !present(obj, f) && !self.hidden(f, prefix)).collect();
         let mut words: Vec<&'static str> = Vec::new();
         for f in &absent {
             if !words.contains(&f.adds) {
@@ -1683,7 +1683,7 @@ fn preselect_in(fields: &[Field], obj: &mut Map<String, Value>, pick: &dyn Fn(Co
 }
 
 /// A form widget's id: the form's `salt` and the field's `path`.
-fn widget_id(salt: Id, path: &str) -> Id {
+pub(crate) fn widget_id(salt: Id, path: &str) -> Id {
     Id::unique(("fc_form", salt, path))
 }
 
