@@ -488,3 +488,32 @@ fn every_fixture_reads_back_with_every_array_read() {
         common::assert_bit_exact(SolvedRef::Implicit(&StepResult::Static(r)));
     }
 }
+
+/// An all-empty `EndState` (imported nonlinear results with no restart state) round-trips cleanly,
+/// while a partially-populated `EndState` is still refused by `static_::check`.
+#[test]
+fn all_empty_end_state_round_trips_and_partial_is_refused() -> Result<(), Error> {
+    let mut r = nonlinear_result();
+    let h = r.nonlinear.as_mut().expect("nonlinear history");
+    h.end_state = EndState::default();
+    let back = round_trip(&r)?;
+    assert_eq!(back, r);
+    let store = stored(&r, Encoding::LOSSLESS)?;
+    let budget = ReadBudget::new(BUDGET);
+    let reader = StepReader::open(&store, key(STEP)?, &budget)?;
+    assert_eq!(reader.head()["end_state_absent"], json!(true));
+
+    // Any single non-empty field disqualifies the absent-end-state exemption.
+    let mut partial = r.clone();
+    partial.nonlinear.as_mut().expect("nonlinear history").end_state.external = vec![0.0; partial.stats.dofs];
+    assert!(invalid(&static_::check(&partial)));
+
+    let mut follower_only = r.clone();
+    follower_only.nonlinear.as_mut().expect("nonlinear history").end_state.follower_mags.insert("load_a".into(), 1.0);
+    assert!(invalid(&static_::check(&follower_only)));
+
+    let mut temp_only = r;
+    temp_only.nonlinear.as_mut().expect("nonlinear history").end_state.temperatures = Some((vec![1.0; 3], vec![20.0; 3]));
+    assert!(invalid(&static_::check(&temp_only)));
+    Ok(())
+}

@@ -526,15 +526,15 @@ fn migrated_fixtures_save_and_reopen_bit_identical() {
         let name = f.name();
         let (file, _) = read_versioned(&std::fs::read(&f.path).unwrap()).unwrap();
         let saved = write(&file.model, &file.geometry, &file.journal, &file.journal_header, &file.view).unwrap();
-        assert_eq!(format_of(Cursor::new(&saved)), Some(6), "{name}");
+        assert_eq!(format_of(Cursor::new(&saved)), Some(7), "{name}");
         let (again, format) = read_versioned(&saved).unwrap();
-        assert_eq!(format, 6, "{name}");
+        assert_eq!(format, 7, "{name}");
         // The same model; the migration's note is the old file's, not the saved one's.
         assert!(again.notes.is_empty(), "{name}");
         assert_eq!(again, fieldcraft_io::ModelFile { notes: Vec::new(), ..file }, "{name}");
         assert_eq!(write(&again.model, &again.geometry, &again.journal, &again.journal_header, &again.view).unwrap(), saved, "{name}: bytes");
         let manifest: Value = serde_json::from_slice(&parts(&saved)["fieldcraft.json"]).unwrap();
-        assert_eq!(manifest["format"], "fieldcraft/6");
+        assert_eq!(manifest["format"], "fieldcraft/7");
     }
 }
 
@@ -602,7 +602,7 @@ fn saving_over_an_older_format_keeps_a_copy_once() {
     assert_eq!(kept, dir.join("bracket.v1.fieldcraft"));
     assert_eq!(std::fs::read(&kept).unwrap(), original, "the copy is the original, byte for byte");
     assert_eq!(std::fs::read(&model).unwrap(), bytes);
-    assert_eq!(format_of_file(&model), Some(6));
+    assert_eq!(format_of_file(&model), Some(7));
 
     // The next save replaces `.bak` as always, but makes no copy and leaves the first one.
     assert_eq!(save_model(&model, &bytes).unwrap(), None);
@@ -762,8 +762,8 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
 
     let (file, _) = read_versioned(&std::fs::read(&fixtures(1)[0].path).unwrap()).unwrap();
 
-    // Without fracture histories (None or empty slice), writer stays on fieldcraft/6 without fracture.json.
-    let saved_v6 = write_with(
+    // Without fracture histories (None or empty slice), writer still writes fieldcraft/7 without fracture.json.
+    let saved_no_frac = write_with(
         &file.model,
         &file.geometry,
         &file.journal,
@@ -772,14 +772,14 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
         &Extras { fracture: Some(&[]), ..Default::default() },
     )
     .unwrap();
-    assert_eq!(format_of(Cursor::new(&saved_v6)), Some(6));
-    let ps_v6 = parts(&saved_v6);
-    assert!(!ps_v6.contains_key(FRACTURE_PART));
-    let manifest_v6: Value = serde_json::from_slice(&ps_v6["fieldcraft.json"]).unwrap();
-    assert_eq!(manifest_v6["format"], "fieldcraft/6");
-    let (back_v6, fmt_v6) = read_versioned(&saved_v6).unwrap();
-    assert_eq!(fmt_v6, 6);
-    assert!(back_v6.fracture.is_empty());
+    assert_eq!(format_of(Cursor::new(&saved_no_frac)), Some(7));
+    let ps_no_frac = parts(&saved_no_frac);
+    assert!(!ps_no_frac.contains_key(FRACTURE_PART));
+    let manifest_no_frac: Value = serde_json::from_slice(&ps_no_frac["fieldcraft.json"]).unwrap();
+    assert_eq!(manifest_no_frac["format"], "fieldcraft/7");
+    let (back_no_frac, fmt_no_frac) = read_versioned(&saved_no_frac).unwrap();
+    assert_eq!(fmt_no_frac, 7);
+    assert!(back_no_frac.fracture.is_empty());
 
     // With non-empty fracture histories, writer bumps to fieldcraft/7 and round-trips fracture.json.
     let histories = vec![StepFractureHistory {

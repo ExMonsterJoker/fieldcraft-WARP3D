@@ -3,6 +3,12 @@ crates/decks/tests/abaqus/*.inp text eol=lf
 crates/decks/tests/lsdyna/*.k text eol=lf
 crates/decks/tests/golden/nastran/*.bdf text eol=lf
 
+# OpenFOAM frozen marker fixtures are byte-exact expectations, always LF.
+crates/engine/tests/openfoam/*.json text eol=lf
+
+# Zarr metadata golden fixtures are byte-exact expectations, always LF.
+crates/io/tests/zarr/*.json text eol=lf
+
 # Persistent geometry names are byte-exact compatibility expectations, always LF.
 crates/geometry/tests/names/*.txt text eol=lf
 
