@@ -3710,6 +3710,122 @@ mod tests {
     }
 
     #[test]
+    fn split_with_initial_stress_keeps_primary_clean_under_j7_j8() {
+        let mut session = build_six_hex20_cracked_block(200.0e9);
+
+        let mut bot_y = Vec::new();
+        let mut x_clamped = Vec::new();
+        let mut stress_map = BTreeMap::new();
+        for (&nid, node) in session.model.nodes() {
+            if (node.xyz[1] + 0.5).abs() < 1.0e-12 {
+                bot_y.push(nid);
+            }
+            if (node.xyz[0] - 1.5).abs() < 1.0e-12 {
+                x_clamped.push(nid);
+            }
+            // Self-varying tensile-to-compressive residual sigma_yy(x) across the block.
+            let sigma_yy = 40.0e6 * (1.0 - 2.0 * node.xyz[0] / 1.5);
+            stress_map.insert(nid, [0.0, sigma_yy, 0.0, 0.0, 0.0, 0.0]);
+        }
+        session.model.add_set("bot_y", Set { nodes: bot_y, ..Set::default() }).unwrap();
+        session.model.add_set("x_clamped", Set { nodes: x_clamped, ..Set::default() }).unwrap();
+        session
+            .model
+            .add_set(
+                "crack_face",
+                Set {
+                    faces: vec![fieldcraft_model::ElementFace { element: 1, face: 5 }, fieldcraft_model::ElementFace { element: 3, face: 3 }],
+                    ..Set::default()
+                },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_y_bot",
+                BoundaryCondition::Displacement { target: Target::Set("bot_y".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_z",
+                BoundaryCondition::Displacement { target: Target::Set("all_nodes".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_x",
+                BoundaryCondition::Displacement { target: Target::Set("x_clamped".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        session.model.add_load("face_p", Load::Pressure { set: "crack_face".into(), magnitude: 50.0e6 }).unwrap();
+
+        let mut step = Step::new("InitSplit", Procedure::Static {});
+        for bc in ["bc_y_bot", "bc_z", "bc_x"] {
+            step.boundary_conditions.insert(bc.into());
+        }
+        step.loads.insert("face_p".into());
+        session.model.add_step(step, None).unwrap();
+
+        let crack = CrackFrontSpec {
+            set: "front".into(),
+            normal: Some([0.0, 1.0, 0.0]),
+            symmetric: None,
+            rings: Some(2),
+            ring_start: None,
+            interaction_integral: Some(true),
+            interaction_stress_state: None,
+            function_type: CrackFunctionType::Pointwise,
+            every_step: None,
+            increment_interval: None,
+        };
+
+        // Baseline without InitialField::Stress.
+        let sol_mech = run_native_fracture_with_thermal(
+            &session.model,
+            "InitSplit",
+            Some(&crack),
+            None,
+            None,
+            &NativeThermalOptions::default(),
+            &NativeSplitOptions::default(),
+            &Limits::default(),
+        )
+        .unwrap();
+        let mech_st = &sol_mech.history.as_ref().expect("mech history").frames[0].stations[0];
+        let ki_mech = mech_st.domain.rings[0].k_i.expect("mech k_i");
+
+        // Add InitialField::Stress so PreparedDomain uses InitialStateJ7J8 while snap_p uses empty_initial_stress.
+        session.model.set_initial_field("wrs", InitialField::Stress { values: stress_map, source: String::new() }).unwrap();
+        let sol_split = run_native_fracture_with_thermal(
+            &session.model,
+            "InitSplit",
+            Some(&crack),
+            None,
+            None,
+            &NativeThermalOptions::default(),
+            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: false },
+            &Limits::default(),
+        )
+        .unwrap();
+        let st = &sol_split.history.as_ref().expect("split history").frames[0].stations[0];
+        let sr = &st.split_rings.as_ref().expect("split_rings")[0];
+        let ki_tot = st.domain.rings[0].k_i.expect("total k_i");
+        let t11_tot = st.domain.rings[0].t_11.expect("total t_11");
+
+        assert!(sr.k_i_secondary.abs() > 1.0, "expected nonzero secondary K_I from InitialField::Stress, got {}", sr.k_i_secondary);
+        assert!(
+            (sr.k_i_primary - ki_mech).abs() <= 1.0e-5 * ki_mech.abs().max(1.0),
+            "primary K_I ({}) under InitialStateJ7J8 + empty_initial_stress must match mech-only baseline ({ki_mech})",
+            sr.k_i_primary
+        );
+        assert!((sr.k_i_primary + sr.k_i_secondary - ki_tot).abs() <= 1.0e-4 * ki_tot.abs().max(1.0));
+        assert!((sr.t_11_primary + sr.t_11_secondary - t11_tot).abs() <= 1.0e-4 * t11_tot.abs().max(1.0));
+    }
+
+    #[test]
     fn normalize_warp3d_fracture_history_and_step0_summary_contracts() {
         let make_dom = |id: &str| DomainIntegralResult {
             domain_id: id.into(),
