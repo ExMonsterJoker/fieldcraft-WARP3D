@@ -9,6 +9,9 @@ crates/engine/tests/openfoam/*.json text eol=lf
 # Zarr metadata golden fixtures are byte-exact expectations, always LF.
 crates/io/tests/zarr/*.json text eol=lf
 
+# WARP3D golden fixtures are SHA-256 verified, always LF.
+crates/fracture_engine/tests/fixtures/warp3d_golden/*.json text eol=lf
+
 # Persistent geometry names are byte-exact compatibility expectations, always LF.
 crates/geometry/tests/names/*.txt text eol=lf
 

@@ -381,7 +381,7 @@ fn tier1_combined_initial_stress_thermal_face_pressure_superposition() {
             elastic: Some(Elastic::Isotropic { young: E, poisson: NU }),
             thermal: with_thermal.then_some(Thermal {
                 expansion: Some(Directional::Isotropic(alpha)),
-                reference_temperature: 0.0,
+                reference_temperature: 293.15,
                 ..Thermal::default()
             }),
             ..Material::default()
@@ -423,7 +423,7 @@ fn tier1_combined_initial_stress_thermal_face_pressure_superposition() {
             tsets.push(apply_consistent_face_tractions(&mut m, &mut step, &cf_faces, FaceTractionField::pressure(|_| 40.0), "cf_p").unwrap());
         }
         if with_thermal {
-            add_grouped_nodal_temperatures(&mut m, &mut step, |xyz| -150.0 * (xyz[0] / w - 0.5).powi(2));
+            add_grouped_nodal_temperatures(&mut m, &mut step, |xyz| 293.15 - 150.0 * (xyz[0] / w - 0.5).powi(2));
         }
         m.add_step(step, None).unwrap();
 

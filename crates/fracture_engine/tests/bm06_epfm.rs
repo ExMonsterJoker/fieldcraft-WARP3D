@@ -973,6 +973,20 @@ fn solve_bm06b_pipe_steps(
     eval_steps: &[usize],
     check_interaction_guard: bool,
 ) -> BTreeMap<usize, FractureStepResult> {
+    solve_bm06b_pipe_steps_kinematics(fix, mat, formulation, p_max, n_steps, eval_steps, check_interaction_guard, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_bm06b_pipe_steps_kinematics(
+    fix: &CrackMeshFixture,
+    mat: Material,
+    formulation: Formulation,
+    p_max: f64,
+    n_steps: usize,
+    eval_steps: &[usize],
+    check_interaction_guard: bool,
+    nonlinear_geometry: bool,
+) -> BTreeMap<usize, FractureStepResult> {
     let r_i = fix.geometry["r_i"];
     let r_o = fix.geometry["r_o"];
     let mut m = fix.to_model_with_formulation(mat, formulation);
@@ -1000,7 +1014,7 @@ fn solve_bm06b_pipe_steps(
     let mut step = Step::new(
         "Pipe",
         Procedure::NonlinearStatic(NonlinearStatic {
-            nonlinear_geometry: false,
+            nonlinear_geometry,
             initial_increment: inc,
             max_increment: inc,
             max_increments: 200,
@@ -1030,7 +1044,7 @@ fn solve_bm06b_pipe_steps(
             max_ring: fix.n_rings,
             summary_ring_range: (5, fix.n_rings),
             symmetry: SymmetryPlane::QuarterX2X3,
-            kinematics: KinematicsMode::SmallStrain,
+            kinematics: if nonlinear_geometry { KinematicsMode::FiniteStrain } else { KinematicsMode::SmallStrain },
             plane_constraint: PlaneConstraint::PlaneStrain,
             ..DomainConfig::default()
         },
@@ -1195,6 +1209,40 @@ fn bm06b_pipe_epfm_warp3d_and_api579a_parity() {
                 100.0 * err_api,
                 100.0 * d_phi0
             );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bm06b_pipe_finite_strain_crack_face_pressure() {
+    let pipe: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm06b_pipe_rt10_at05_ac04").unwrap();
+    let (r_i, t) = (pipe.geometry["r_i"], pipe.geometry["t"]);
+    let h_ref = 1.063074_f64;
+    let p_lr1 = SIGMA_0 * t / (h_ref * r_i);
+    let mat = ramberg_osgood_material(E, NU, SIGMA_0, ALPHA, 5.0, 2.0, 60);
+    let eval_steps = [1_usize, 10, 20];
+    let res = solve_bm06b_pipe_steps_kinematics(
+        &pipe,
+        mat,
+        Formulation { integration: Integration::Reduced, hybrid: false, ..Formulation::default() },
+        1.00 * p_lr1,
+        20,
+        &eval_steps,
+        true,
+        true,
+    );
+
+    for &step_idx in &eval_steps {
+        let fres = &res[&step_idx];
+        for c_idx in [2_usize, 4, 6, 8] {
+            let st = &fres.stations[c_idx];
+            let sp = st.ring_spread_pct.unwrap();
+            assert!(sp < 1.5, "nlgeom=true step={step_idx} st={c_idx}: outer-ring spread={sp:.3}%");
+            assert!(matches!(
+                &st.interaction,
+                InteractionOutcome::Inapplicable(diag) if diag.finite_strain_active
+            ));
         }
     }
 }

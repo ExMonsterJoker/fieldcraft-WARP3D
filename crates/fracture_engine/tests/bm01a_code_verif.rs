@@ -2507,6 +2507,9 @@ fn assert_step_result_bit_identical(a: &fracture_engine::FractureStepResult, b: 
             (InteractionOutcome::NotRequested, InteractionOutcome::NotRequested) => {}
             (InteractionOutcome::Inapplicable(da), InteractionOutcome::Inapplicable(db)) => {
                 assert_eq!(da, db);
+                assert_eq!(da.plasticity_active, db.plasticity_active);
+                assert_eq!(da.finite_strain_active, db.finite_strain_active);
+                assert_eq!(da.initial_state_j7_j8_active, db.initial_state_j7_j8_active);
             }
             (InteractionOutcome::Computed(ia), InteractionOutcome::Computed(ib)) => {
                 assert_eq!(ia.k_i.to_bits(), ib.k_i.to_bits());
@@ -2524,6 +2527,17 @@ fn assert_step_result_bit_identical(a: &fracture_engine::FractureStepResult, b: 
                     assert_eq!(ira.k_iii.to_bits(), irb.k_iii.to_bits());
                     assert_eq!(ira.t_11.to_bits(), irb.t_11.to_bits());
                     assert_eq!(ira.t_33.to_bits(), irb.t_33.to_bits());
+                    for (ta, tb) in [(ira.i_mech, irb.i_mech), (ira.i_therm, irb.i_therm), (ira.i_init, irb.i_init), (ira.i_face, irb.i_face)] {
+                        match (ta, tb) {
+                            (None, None) => {}
+                            (Some(va), Some(vb)) => {
+                                for k in 0..4 {
+                                    assert_eq!(va[k].to_bits(), vb[k].to_bits());
+                                }
+                            }
+                            _ => panic!("interaction ring term Some/None mismatch"),
+                        }
+                    }
                 }
             }
             _ => panic!("interaction outcome variant mismatch"),
@@ -2600,5 +2614,92 @@ fn bm01a_zero_ulp_bit_identity_straight_and_curved() {
         assert_step_result_bit_identical(&all_1, &all_2);
 
         assert!(!all_1.stations.is_empty(), "{label} must have stations");
+    }
+}
+
+#[test]
+fn bm01a_curved_front_eigenstrain_i_therm_and_i_init() {
+    let k_i = 40.0 * 1000.0_f64.sqrt();
+    let k_ii = 25.0 * 1000.0_f64.sqrt();
+    let k_iii = 15.0 * 1000.0_f64.sqrt();
+    let t_11 = -80.0_f64;
+    let e33_prescribed = 2.0e-4_f64;
+    let rot_3d = rotation_matrix_euler(37.0, -22.0, 61.0);
+    let r_inv = fem::rotation::transpose(&rot_3d);
+    let cap_r = 1000.0_f64;
+    let radii = [0.012, 0.0136, 0.0152, 0.0168, 0.0184, 0.020];
+    let fix = build_hex20_tube_with_radii(6, 24, 4, radii[5], Some(&radii), 4.0, Some(cap_r), &rot_3d);
+    let base = populate_williams_plus_t_snapshot(&fix, &rot_3d, Some(cap_r), k_i, k_ii, k_iii, t_11, e33_prescribed);
+
+    // Superpose a stress-free compatible quadratic eigenstrain (60% thermal, 40% initial)
+    let c = 2.0e-3_f64;
+    let mut snap = AnalyticalSnapshot::new(1.0, 1);
+    for (&node_id, &xyz_glob) in &fix.ctx.nodes {
+        let [x, _, z] = fem::rotation::apply(&r_inv, &xyz_glob);
+        let u_star_unrot = [0.5 * c * ((x + cap_r).powi(2) + z * z), 0.0, c * (x + cap_r) * z];
+        let u_star_glob = rotate_vec(&rot_3d, u_star_unrot);
+        let u_base = base.node_displacement(node_id).unwrap();
+        snap.insert_node_displacement(node_id, [u_base[0] + u_star_glob[0], u_base[1] + u_star_glob[1], u_base[2] + u_star_glob[2]]);
+    }
+    for &elem_label in fix.ctx.elements.keys() {
+        let mut pts = base.element_gauss_points(elem_label).unwrap();
+        for gp in &mut pts {
+            let [x, _, z] = fem::rotation::apply(&r_inv, &gp.xyz_ref);
+            let eps_star_unrot = [c * (x + cap_r), 0.0, c * (x + cap_r), 0.0, 2.0 * c * z, 0.0];
+            let eps_star_glob = fem::rotation::rotate_strain(&rot_3d, &eps_star_unrot);
+            for k in 0..6 {
+                gp.eps_thermal[k] = 0.6 * eps_star_glob[k];
+                gp.eps_initial[k] = 0.4 * eps_star_glob[k];
+            }
+        }
+        snap.insert_element(elem_label, pts);
+    }
+
+    let cfg = DomainConfig {
+        front_nodes: fix.front_nodes.clone(),
+        closed_loop: false,
+        front_order: FrontOrder::Quadratic,
+        crack_plane_normal: rotate_vec(&rot_3d, [0.0, 1.0, 0.0]),
+        advance_hint: AdvanceHint::Direction(rotate_vec(&rot_3d, [1.0, 0.0, 0.0])),
+        q_profile: QProfile::PointwiseStation {
+            style: fracture_engine::PointwiseStyle::SingleStation(2),
+            order: fracture_engine::FrontQOrder::Quadratic,
+            include_midside_stations: false,
+        },
+        min_ring: 1,
+        max_ring: 5,
+        summary_ring_range: (2, 5),
+        symmetry: SymmetryPlane::None,
+        kinematics: KinematicsMode::SmallStrain,
+        plane_constraint: PlaneConstraint::PlaneStrain,
+        residual: ResidualFormulation::EigenstrainGradient { include_j_init: true },
+        include_j_therm: true,
+        box_tol_relat: DEFAULT_BOX_TOL_RELAT,
+        ..DomainConfig::default()
+    };
+    let dom = PreparedDomain::new(&fix.ctx, cfg).unwrap();
+    let res = dom.evaluate_all(&snap, StepMetadata { step_index: 0 }).unwrap();
+    let res_b = dom.evaluate_all(&snap, StepMetadata { step_index: 0 }).unwrap();
+    assert_step_result_bit_identical(&res, &res_b);
+
+    let st = &res.stations[0];
+    let InteractionOutcome::Computed(int_res) = &st.interaction else {
+        panic!("expected Computed interaction outcome under combined curved-front eigenstrain");
+    };
+    assert!((int_res.k_i - k_i).abs() / k_i < 0.01);
+    assert!((int_res.k_ii - k_ii).abs() / k_ii < 0.01);
+    assert!((int_res.k_iii - k_iii).abs() / k_iii < 0.01);
+    assert!((int_res.t_11 - t_11).abs() / t_11.abs() < 0.02);
+    assert!(int_res.energy_consistency_rel_err.unwrap() < 0.01);
+    assert!(st.ring_spread_pct.unwrap() < 1.0);
+
+    for r in &int_res.rings {
+        let i_mech = r.i_mech.expect("i_mech must be populated");
+        let i_therm = r.i_therm.expect("i_therm must be populated");
+        let i_init = r.i_init.expect("i_init must be populated");
+        assert!(r.i_face.is_some());
+        assert!(i_mech[0].abs() > 1e-6);
+        assert!(i_therm.iter().any(|v| v.abs() > 1e-10));
+        assert!(i_init.iter().any(|v| v.abs() > 1e-10));
     }
 }

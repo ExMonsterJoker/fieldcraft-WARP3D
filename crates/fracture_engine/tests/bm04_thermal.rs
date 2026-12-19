@@ -34,6 +34,7 @@ const E: f64 = 200_000.0;
 const NU: f64 = 0.30;
 const ALPHA: f64 = 1.2e-5;
 const T0: f64 = 200.0;
+const T_REF_K: f64 = 293.15;
 const MANIFEST_MESHES: &str = "crates/fracture_engine/tests/fixtures/meshes/manifest.json";
 const MANIFEST_WARP3D: &str = "crates/fracture_engine/tests/fixtures/warp3d_golden/manifest.json";
 
@@ -41,7 +42,7 @@ fn solve_secp_thermal(fix: &CrackMeshFixture, include_j_therm: bool, check_guard
     let w = fix.geometry["w"];
     let mat = Material {
         elastic: Some(Elastic::Isotropic { young: E, poisson: NU }),
-        thermal: Some(Thermal { expansion: Some(Directional::Isotropic(ALPHA)), reference_temperature: 0.0, ..Thermal::default() }),
+        thermal: Some(Thermal { expansion: Some(Directional::Isotropic(ALPHA)), reference_temperature: T_REF_K, ..Thermal::default() }),
         ..Material::default()
     };
     let mut m = fix.to_model(mat);
@@ -74,7 +75,7 @@ fn solve_secp_thermal(fix: &CrackMeshFixture, include_j_therm: bool, check_guard
     step.boundary_conditions.insert("fix_z".into());
     step.boundary_conditions.insert("fix_lig".into());
     step.boundary_conditions.insert("fix_pin_x".into());
-    add_grouped_nodal_temperatures(&mut m, &mut step, |xyz| -T0 * (xyz[0] / w - 0.5).powi(2));
+    add_grouped_nodal_temperatures(&mut m, &mut step, |xyz| T_REF_K - T0 * (xyz[0] / w - 0.5).powi(2));
     m.add_step(step, None).unwrap();
 
     let ctx = FieldCraftContext::from_model(&m, "Thermal", &[], false).unwrap();
@@ -102,9 +103,24 @@ fn solve_secp_thermal(fix: &CrackMeshFixture, include_j_therm: bool, check_guard
     let mut out: Option<FractureStepResult> = None;
     let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
         if check_guard {
-            assert!(matches!(domain.evaluate_interaction(snap, StepMetadata { step_index: 0 }), Err(FractureError::MechanicalOnlyViolation(_))));
-            let all = domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?;
-            assert!(matches!(all.stations[0].interaction, InteractionOutcome::Inapplicable(_)));
+            if include_j_therm {
+                let all = domain.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?;
+                let InteractionOutcome::Computed(ref int_res) = all.stations[0].interaction else {
+                    return Err(solver::Error::Invalid("expected InteractionOutcome::Computed for thermoelastic step".to_string()));
+                };
+                assert!(int_res.rings.iter().any(|r| r.i_therm.is_some()), "expected i_therm attribution on thermoelastic rings");
+                let rel_err = int_res.energy_consistency_rel_err.unwrap_or(1.0);
+                assert!(rel_err < 0.02, "thermoelastic J vs J_from_K rel_err={rel_err:.4e}");
+                let summary_rings: Vec<_> = int_res.rings.iter().filter(|r| r.ring >= 2 && r.ring <= 5).collect();
+                let k_min = summary_rings.iter().map(|r| r.k_i).fold(f64::INFINITY, f64::min);
+                let k_max = summary_rings.iter().map(|r| r.k_i).fold(f64::NEG_INFINITY, f64::max);
+                let k_spread_pct = 100.0 * (k_max - k_min) / int_res.k_i.abs();
+                assert!(k_spread_pct < 1.0, "thermoelastic K_I ring spread {k_spread_pct:.3}% >= 1.0%");
+                out = Some(all);
+                return Ok(());
+            } else {
+                assert!(matches!(domain.evaluate_interaction(snap, StepMetadata { step_index: 0 }), Err(FractureError::InvalidInput(_))));
+            }
         }
         out = Some(domain.evaluate_j(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
         Ok(())
@@ -257,7 +273,7 @@ fn bm04_thick_cylinder_thermal_shock_path_independence_and_warp3d() {
     let fix: CrackMeshFixture = load_gzip_json_verified(MANIFEST_MESHES, "bm04_cyl_circ_at025").unwrap();
     let mat = Material {
         elastic: Some(Elastic::Isotropic { young: E, poisson: NU }),
-        thermal: Some(Thermal { expansion: Some(Directional::Isotropic(ALPHA)), reference_temperature: 0.0, ..Thermal::default() }),
+        thermal: Some(Thermal { expansion: Some(Directional::Isotropic(ALPHA)), reference_temperature: T_REF_K, ..Thermal::default() }),
         ..Material::default()
     };
     let mut m = fix.to_model(mat);
@@ -284,7 +300,7 @@ fn bm04_thick_cylinder_thermal_shock_path_independence_and_warp3d() {
     step.boundary_conditions.insert("fix_lig".into());
     add_grouped_nodal_temperatures(&mut m, &mut step, |xyz| {
         let r = (xyz[0] * xyz[0] + xyz[1] * xyz[1]).sqrt();
-        -T0 * (200.0 / r).ln() / 2.0_f64.ln()
+        T_REF_K - T0 * (200.0 / r).ln() / 2.0_f64.ln()
     });
     m.add_step(step, None).unwrap();
 
@@ -343,4 +359,106 @@ fn bm04_thick_cylinder_thermal_shock_path_independence_and_warp3d() {
     assert!(st.j_mean > 0.0, "inner-wall cooling must yield J > 0");
     let err_w3d = (st.j_mean - gst.j_avg).abs() / gst.j_avg.abs();
     assert!(err_w3d < 0.010, "cylinder: J={:.6} vs WARP3D={:.6} (err={:.2}%)", st.j_mean, gst.j_avg, 100.0 * err_w3d);
+}
+
+#[test]
+fn bm04_secp_combined_face_pressure_and_thermal_shock() {
+    let w = 100.0;
+    let a = 0.2 * w;
+    let fix = build_secp_hex20(w, 200.0, 20.0, a, 6);
+    let mat = Material {
+        elastic: Some(Elastic::Isotropic { young: E, poisson: NU }),
+        thermal: Some(Thermal { expansion: Some(Directional::Isotropic(ALPHA)), reference_temperature: T_REF_K, ..Thermal::default() }),
+        ..Material::default()
+    };
+    let mut m = fix.to_model(mat);
+    m.add_boundary_condition(
+        "fix_z",
+        BoundaryCondition::Displacement { target: Target::Set("all_z".into()), values: [None, None, Some(0.0), None, None, None] },
+    )
+    .unwrap();
+    m.add_boundary_condition(
+        "fix_lig",
+        BoundaryCondition::Displacement { target: Target::Set("ligament".into()), values: [None, Some(0.0), None, None, None, None] },
+    )
+    .unwrap();
+    m.add_boundary_condition(
+        "fix_pin_x",
+        BoundaryCondition::Displacement { target: Target::Set("pin_x".into()), values: [Some(0.0), None, None, None, None, None] },
+    )
+    .unwrap();
+
+    let mut step = Step::new(
+        "ThermalFace",
+        Procedure::NonlinearStatic(NonlinearStatic {
+            nonlinear_geometry: false,
+            initial_increment: 1.0,
+            max_increments: 1,
+            ..NonlinearStatic::default()
+        }),
+    );
+    step.output.clear();
+    step.boundary_conditions.insert("fix_z".into());
+    step.boundary_conditions.insert("fix_lig".into());
+    step.boundary_conditions.insert("fix_pin_x".into());
+    add_grouped_nodal_temperatures(&mut m, &mut step, |xyz| T_REF_K - T0 * (xyz[0] / w - 0.5).powi(2));
+
+    let cf_faces: Vec<ElementFace> = fix.face_sets["crack_face"].iter().map(|&(element, face)| ElementFace { element, face }).collect();
+    let tset = apply_consistent_face_tractions(&mut m, &mut step, &cf_faces, FaceTractionField::pressure(|_| 50.0), "crack_face_p").unwrap();
+    m.add_step(step, None).unwrap();
+
+    let ctx = FieldCraftContext::from_model_with_tractions(&m, "ThermalFace", &[], &[&tset], false).unwrap();
+    let dom = PreparedDomain::new(
+        &ctx,
+        DomainConfig {
+            front_nodes: fix.front_nodes.clone(),
+            closed_loop: false,
+            front_order: FrontOrder::Quadratic,
+            crack_plane_normal: [0.0, 1.0, 0.0],
+            advance_hint: AdvanceHint::Direction([1.0, 0.0, 0.0]),
+            q_profile: QProfile::UniformFrontAdvance,
+            min_ring: 1,
+            max_ring: 5,
+            summary_ring_range: (2, 5),
+            symmetry: SymmetryPlane::CrackPlaneX2,
+            kinematics: KinematicsMode::SmallStrain,
+            plane_constraint: PlaneConstraint::PlaneStrain,
+            residual: ResidualFormulation::None,
+            include_j_therm: true,
+            ..DomainConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut res = None;
+    let mut observer = |snap: &dyn GaussPointSnapshot| -> solver::Result<()> {
+        res = Some(dom.evaluate_all(snap, StepMetadata { step_index: 0 }).map_err(|e| solver::Error::Invalid(e.to_string()))?);
+        Ok(())
+    };
+    solve_nonlinear_with(
+        &m,
+        Some("ThermalFace"),
+        &Limits::default(),
+        NonlinearOptions { initial: None, observer: Some(&mut observer), ..Default::default() },
+    )
+    .unwrap();
+
+    let res = res.unwrap();
+    let st = &res.stations[0];
+    let spread = st.ring_spread_pct.unwrap();
+    assert!(spread < 1.0, "combined thermal + face pressure Rings 2-5 spread must be < 1.0%, got {spread:.3}%");
+    let InteractionOutcome::Computed(int_res) = &st.interaction else {
+        panic!("expected Computed interaction outcome under combined thermal + face pressure");
+    };
+    let rel_err = int_res.energy_consistency_rel_err.unwrap();
+    assert!(rel_err < 0.01, "J vs J_from_K consistency error must be < 1%, got {:.3}%", 100.0 * rel_err);
+    let k_err = (int_res.k_i - st.k_j).abs() / st.k_j.abs();
+    assert!(k_err < 0.01, "K_I={} vs K_J={} mismatch ({:.3}%)", int_res.k_i, st.k_j, 100.0 * k_err);
+    for r in &int_res.rings {
+        let i_therm = r.i_therm.expect("i_therm must be populated");
+        let i_face = r.i_face.expect("i_face must be populated");
+        assert!(r.i_mech.is_some());
+        assert!(i_therm[0].abs() > 1e-6);
+        assert!(i_face[0].abs() > 1e-6);
+    }
 }
