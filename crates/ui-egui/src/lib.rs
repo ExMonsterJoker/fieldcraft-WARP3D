@@ -39,6 +39,7 @@ pub mod elide;
 mod external_results;
 pub mod feature_graph;
 pub(crate) mod ffs_charts;
+pub(crate) mod ffs_diagnostics;
 pub mod ffs_panel;
 pub mod fields;
 pub mod files;

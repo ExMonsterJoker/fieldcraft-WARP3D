@@ -1433,6 +1433,40 @@ fn draw_reload_notice_banner(ui: &mut egui::Ui, state: &mut FfsState, opened: u6
     ui.add_space(4.0);
 }
 
+fn draw_wave_b_diagnostics(ui: &mut egui::Ui, app: &ModelApp, plot: &Plot, selected_domain: Option<&str>, t: &Tokens) {
+    let Some(history) = app.session.fracture_history(&plot.view.step) else { return };
+    let has_split_rings = history.frames.iter().any(|f| f.stations.iter().any(|s| s.split_rings.as_ref().is_some_and(|r| !r.is_empty())));
+    if history.step0.is_none() && history.split_provenance.is_none() && !has_split_rings {
+        return;
+    }
+
+    let step0 = history.step0.as_ref().and_then(|s| serde_json::to_value(s).ok()).and_then(|v| serde_json::from_value(v).ok());
+    let split_provenance = history.split_provenance.as_ref().and_then(|p| serde_json::to_value(p).ok()).and_then(|v| serde_json::from_value(v).ok());
+    let split_station = if has_split_rings {
+        let active_frame = plot.frame().map(|(k, ..)| k);
+        let frame = active_frame
+            .and_then(|idx| {
+                history
+                    .frames
+                    .iter()
+                    .find(|f| f.frame_index == idx && f.stations.iter().any(|s| s.split_rings.as_ref().is_some_and(|r| !r.is_empty())))
+            })
+            .or_else(|| history.frames.iter().rev().find(|f| f.stations.iter().any(|s| s.split_rings.as_ref().is_some_and(|r| !r.is_empty()))));
+        frame.and_then(|f| {
+            let station = selected_domain
+                .and_then(|dom| f.stations.iter().find(|s| s.domain_id == dom && s.split_rings.as_ref().is_some_and(|r| !r.is_empty())))
+                .or_else(|| f.stations.iter().find(|s| s.split_rings.as_ref().is_some_and(|r| !r.is_empty())))?;
+            let rings = station.split_rings.as_ref().and_then(|r| serde_json::to_value(r).ok()).and_then(|v| serde_json::from_value(v).ok())?;
+            Some((f.frame_index, station.domain_id.clone(), rings))
+        })
+    } else {
+        None
+    };
+
+    let snap = crate::ffs_diagnostics::DiagnosticsSnapshot { step0, split_provenance, split_station };
+    crate::ffs_diagnostics::draw(ui, &snap, &plot.units, t);
+}
+
 fn draw_diagnostics(ui: &mut egui::Ui, report: Option<&FfsReport>, last_error: Option<&str>, t: &Tokens) {
     if let Some(report) = report
         && !report.diagnostics.is_empty()
@@ -1573,9 +1607,11 @@ pub fn ffs_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
             if let Some(report) = report_snapshot.as_deref() {
                 draw_frame_status_bar(ui, report, t, &mut sync_frame);
                 draw_reload_notice_banner(ui, &mut state, opened, t);
+                draw_wave_b_diagnostics(ui, app, &plot, state.selected_domain.as_deref(), t);
                 draw_left_chart_pane(ui, &mut state, report, &plot, t, &mut clicked_station, &mut sync_frame);
             } else {
                 draw_reload_notice_banner(ui, &mut state, opened, t);
+                draw_wave_b_diagnostics(ui, app, &plot, state.selected_domain.as_deref(), t);
             }
 
             draw_diagnostics(ui, report_snapshot.as_deref(), state.last_error.as_deref(), t);
@@ -1680,6 +1716,7 @@ pub fn fad_body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 if let Some(report) = report_snapshot.as_deref() {
                     draw_frame_status_bar(ui, report, t, &mut sync_frame);
                     draw_reload_notice_banner(ui, &mut state, opened, t);
+                    draw_wave_b_diagnostics(ui, app, &plot, state.selected_domain.as_deref(), t);
 
                     let wide = ui.available_width() >= FAD_WIDE_SPLIT_MIN_WIDTH;
                     let chart_height = if wide {
