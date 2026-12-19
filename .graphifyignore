@@ -57,3 +57,16 @@ xtask/
 crates/*/tests/
 !crates/engine/tests/vv10_wave_b_benchmarks.rs
 !crates/engine/tests/annex9d_step0.rs
+
+# Unrelated / low-signal crates for structural FEA & fracture work (-2,794 nodes)
+crates/lbm/
+crates/decks/
+crates/render/
+crates/spacemouse/
+
+# Gives comfortable headroom under 25k (-1,630 nodes -> ~23,000 total)
+crates/io/
+
+# Catch sibling test files inside src/ that **/tests/ misses
+**/*_test.rs
+**/*_tests.rs
