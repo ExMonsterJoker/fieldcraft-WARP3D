@@ -75,6 +75,7 @@ pub use nonlinear::{
     solve_nonlinear_from, solve_nonlinear_with,
 };
 pub use psd::{PsdDamping, PsdInput, PsdInterpolation, PsdResult, solve_psd};
+pub use tie::{TieDiagnostics, TieStats, diagnose_structural};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Error {

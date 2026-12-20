@@ -5,6 +5,7 @@ pub mod analytical;
 pub mod baseline;
 pub mod context;
 pub mod fieldcraft;
+pub mod halo;
 
 pub use analytical::AnalyticalSnapshot;
 pub use baseline::InitialStateBaseline;
@@ -13,3 +14,4 @@ pub use context::{
 };
 pub(crate) use fieldcraft::quad_face_shape;
 pub use fieldcraft::{CrackFaceTractionSet, FieldCraftContext, apply_consistent_face_tractions};
+pub use halo::{HexHalo, check_dual_buffer_invariant, crack_block_hex_component, extract_hex_halo, topological_ring_depth};

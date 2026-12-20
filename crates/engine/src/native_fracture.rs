@@ -15,7 +15,7 @@ use fieldcraft_io::results::{
     FractureBackend, FrameFractureRecord, SplitProvenance, SplitRingSample, StationFractureRecord, Step0Status, Step0Summary, StepFractureHistory,
 };
 use fieldcraft_model::{
-    BoundaryCondition, Directional, ElementKind, InitialField, Load, Model, Plastic, Procedure, Resolved, SectionKind, Step, Target,
+    BoundaryCondition, Directional, ElementKind, InitialField, Integration, Load, Model, Plastic, Procedure, Resolved, SectionKind, Step, Target,
 };
 use fieldcraft_solver::{
     HeatResult, Limits, NonlinearOptions, SplitBatchFrame, SplitBatchSpec, StaticResult, ThermalFieldFrames, solve_nonlinear_chain_with,
@@ -23,9 +23,10 @@ use fieldcraft_solver::{
 };
 use fracture_engine::{
     AdvanceHint, CrackFrontSpec, CrackFunctionType, DEFAULT_ELASTIC_DOMAIN_RINGS, DEFAULT_EPFM_DOMAIN_RINGS, DomainConfig, DomainIntegralResult,
-    FieldCraftContext, FractureError, FractureStepResult, FrontOrder, FrontQOrder, InteractionOutcome, InteractionStressState, KinematicsMode,
-    MAX_RINGS_PER_DOMAIN, MechanicalOnlyReason, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation, RingIntegral,
-    StepMetadata, SymmetryPlane, order_crack_front, resolve_crack_normal_and_symmetry,
+    FieldCraftContext, FractureError, FractureStepResult, FrontOrder, FrontQOrder, HexHalo, InteractionOutcome, InteractionStressState,
+    KinematicsMode, MAX_RINGS_PER_DOMAIN, MechanicalOnlyReason, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation,
+    RingIntegral, StepMetadata, SymmetryPlane, check_dual_buffer_invariant, crack_block_hex_component, extract_hex_halo, order_crack_front,
+    resolve_crack_normal_and_symmetry, topological_ring_depth,
 };
 
 use crate::{EngineError, Result, Session};
@@ -66,26 +67,234 @@ pub struct NativeFractureSolution {
 }
 
 /// Single source of truth for whether `session` (and optional `step`) is eligible for
-/// native pure-Rust fracture evaluation (only `Hex8`/`Hex20` elements, and every target step
-/// passes `classify_native_fracture_step`).
+/// native pure-Rust fracture evaluation.
+///
+/// When a non-empty canonical `"crack_front"` set exists, mixed `Tet10`/`Hex20` assemblies are
+/// accepted provided the extracted hex halo and its entire connected hex crack-block component
+/// contain only `Hex8`/`Hex20` elements with zero shared nodes touching non-hex elements.
+/// Otherwise, the whole-model `Hex8`/`Hex20` check applies.
 pub fn native_fracture_eligible(session: &Session, step: Option<&str>) -> bool {
     let model = &session.model;
-    if model.elements().values().any(|e| !matches!(e.kind, ElementKind::Hex8 | ElementKind::Hex20)) {
+    let crack_front_nodes = canonical_crack_front_nodes(model);
+    let candidate_steps: Vec<&Step> = match step {
+        Some(name) => match model.step(name) {
+            Some(st) => vec![st],
+            None => return false,
+        },
+        None => model
+            .steps()
+            .iter()
+            .filter(|st| matches!(st.procedure, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} | Procedure::NonlinearStatic(_)))
+            .collect(),
+    };
+    if step.is_none() && candidate_steps.is_empty() && !model.steps().is_empty() {
         return false;
     }
-    match step {
-        Some(name) => model.step(name).is_some_and(|st| classify_native_fracture_step(model, st).is_ok()),
-        None => {
-            let mut candidates = model
-                .steps()
-                .iter()
-                .filter(|st| {
-                    matches!(st.procedure, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} | Procedure::NonlinearStatic(_))
-                })
-                .peekable();
-            if candidates.peek().is_none() { model.steps().is_empty() } else { candidates.all(|st| classify_native_fracture_step(model, st).is_ok()) }
+    if candidate_steps.iter().any(|st| classify_native_fracture_step(model, st).is_err()) {
+        return false;
+    }
+    if let Some(front_nodes) = crack_front_nodes {
+        if candidate_steps.is_empty() {
+            return extract_hex_halo(model, &front_nodes, DEFAULT_ELASTIC_DOMAIN_RINGS.1).is_ok();
+        }
+        return candidate_steps.iter().all(|st| {
+            let max_ring = resolve_max_ring(model, st, &front_nodes, None);
+            extract_hex_halo(model, &front_nodes, max_ring).is_ok()
+        });
+    }
+    !model.elements().values().any(|e| !matches!(e.kind, ElementKind::Hex8 | ElementKind::Hex20))
+}
+
+fn canonical_crack_front_nodes(model: &Model) -> Option<Vec<u32>> {
+    let resolved = model.resolve().ok()?;
+    let set = resolved.sets.get("crack_front")?;
+    (!set.nodes.is_empty()).then(|| set.nodes.clone())
+}
+
+fn resolve_max_ring(model: &Model, step: &Step, front_nodes: &[u32], explicit_rings: Option<usize>) -> usize {
+    match explicit_rings {
+        Some(r) => r,
+        None if matches!(step.procedure, Procedure::NonlinearStatic(_)) => {
+            if topological_ring_depth(model, front_nodes, DEFAULT_EPFM_DOMAIN_RINGS.1) >= DEFAULT_EPFM_DOMAIN_RINGS.1 {
+                DEFAULT_EPFM_DOMAIN_RINGS.1
+            } else {
+                DEFAULT_ELASTIC_DOMAIN_RINGS.1
+            }
+        }
+        None => DEFAULT_ELASTIC_DOMAIN_RINGS.1,
+    }
+}
+
+fn minimum_face_edge_length(model: &Model, faces: &[fieldcraft_model::ElementFace]) -> Option<f64> {
+    let mut min_len_sq = f64::INFINITY;
+    for ef in faces {
+        let Some(elem) = model.element(ef.element) else { continue };
+        let Some(face_idx) = usize::from(ef.face).checked_sub(1) else { continue };
+        let Some(local_face) = elem.kind.faces().get(face_idx) else { continue };
+        let corners = match local_face.len() {
+            6 => 3,
+            8 => 4,
+            n => n,
+        };
+        for i in 0..corners {
+            let (Some(&la), Some(&lb)) = (local_face.get(i), local_face.get((i + 1) % corners)) else { continue };
+            let (Some(&na), Some(&nb)) = (elem.nodes.get(la), elem.nodes.get(lb)) else { continue };
+            let (Some(pa), Some(pb)) = (model.node(na).map(|n| n.xyz), model.node(nb).map(|n| n.xyz)) else { continue };
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let dz = pb[2] - pa[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 > 0.0 && d2 < min_len_sq {
+                min_len_sq = d2;
+            }
         }
     }
+    min_len_sq.is_finite().then(|| min_len_sq.sqrt())
+}
+
+fn halo_has_full_hex20(model: &Model, resolved: &Resolved, halo_elements: &BTreeSet<u32>) -> bool {
+    let mut elem_to_int: BTreeMap<u32, Integration> = BTreeMap::new();
+    for section in model.sections().values() {
+        if let Some(rset) = resolved.sets.get(&section.set) {
+            for &eid in &rset.elements {
+                elem_to_int.insert(eid, section.formulation.integration);
+            }
+        }
+    }
+    halo_elements
+        .iter()
+        .any(|&eid| model.element(eid).is_some_and(|e| e.kind == ElementKind::Hex20) && elem_to_int.get(&eid).copied() != Some(Integration::Reduced))
+}
+
+/// Shared pre-solve mortar-tie and `Hex20R` crack-block gate invoked before all six structural
+/// solver call sites in this module.
+fn gate_crack_block_ties(
+    model: &Model,
+    resolved: &Resolved,
+    step: &Step,
+    prep: Option<&PreparedNativeDomain>,
+    limits: &Limits,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let Some(prep) = prep else { return Ok(()) };
+    let is_nl = matches!(step.procedure, Procedure::NonlinearStatic(_));
+    if model.ties().is_empty() {
+        if is_nl && halo_has_full_hex20(model, resolved, &prep.halo.elements) {
+            warnings.push(
+                "warning: crack-block halo uses full-integration Hex20 in a NonlinearStatic step; Hex20R (reduced integration) is recommended to avoid volumetric locking".into(),
+            );
+        }
+        return Ok(());
+    }
+
+    let component = crack_block_hex_component(model, &prep.halo);
+    let mut component_nodes: BTreeSet<u32> = BTreeSet::new();
+    for &eid in &component {
+        if let Some(elem) = model.element(eid) {
+            component_nodes.extend(elem.nodes.iter().copied());
+        }
+    }
+
+    let mut touching_ties: Vec<(&str, &fieldcraft_model::Tie, Vec<u32>, Option<f64>)> = Vec::new();
+    for (name, tie) in model.ties() {
+        let Some(sec) = resolved.sets.get(&tie.secondary) else { continue };
+        let Some(main) = resolved.sets.get(&tie.main) else { continue };
+        let sec_nodes: BTreeSet<u32> = sec
+            .nodes
+            .iter()
+            .copied()
+            .chain(sec.faces.iter().flat_map(|ef| {
+                let elem = model.element(ef.element);
+                let face_idx = usize::from(ef.face).checked_sub(1);
+                elem.zip(face_idx)
+                    .and_then(|(e, fi)| e.kind.faces().get(fi).map(|lf| lf.iter().filter_map(|&li| e.nodes.get(li).copied()).collect::<Vec<_>>()))
+                    .unwrap_or_default()
+            }))
+            .collect();
+        let main_nodes: BTreeSet<u32> = main
+            .nodes
+            .iter()
+            .copied()
+            .chain(main.faces.iter().flat_map(|ef| {
+                let elem = model.element(ef.element);
+                let face_idx = usize::from(ef.face).checked_sub(1);
+                elem.zip(face_idx)
+                    .and_then(|(e, fi)| e.kind.faces().get(fi).map(|lf| lf.iter().filter_map(|&li| e.nodes.get(li).copied()).collect::<Vec<_>>()))
+                    .unwrap_or_default()
+            }))
+            .collect();
+        let sec_in_comp = sec_nodes.iter().any(|n| component_nodes.contains(n));
+        let main_in_comp = main_nodes.iter().any(|n| component_nodes.contains(n));
+        if sec_in_comp || main_in_comp {
+            let block_tie_nodes: Vec<u32> = if sec_in_comp {
+                sec_nodes.iter().copied().filter(|n| component_nodes.contains(n)).collect()
+            } else {
+                main_nodes.iter().copied().filter(|n| component_nodes.contains(n)).collect()
+            };
+            let host_faces = if sec_in_comp { &main.faces } else { &sec.faces };
+            let h_host = minimum_face_edge_length(model, host_faces);
+            touching_ties.push((name.as_str(), tie, block_tie_nodes, h_host));
+        }
+    }
+
+    if touching_ties.is_empty() {
+        if is_nl && halo_has_full_hex20(model, resolved, &prep.halo.elements) {
+            warnings.push(
+                "warning: crack-block halo uses full-integration Hex20 in a NonlinearStatic step; Hex20R (reduced integration) is recommended to avoid volumetric locking".into(),
+            );
+        }
+        return Ok(());
+    }
+
+    if is_nl && halo_has_full_hex20(model, resolved, &prep.halo.elements) {
+        return Err(EngineError::Params(
+            "tied NonlinearStatic crack-block halos require Hex20R (Integration::Reduced) on all Hex20 elements in halo.elements".into(),
+        ));
+    }
+
+    let diag = fieldcraft_solver::tie::diagnose_structural(model, limits)?;
+    let by_name: BTreeMap<&str, &fieldcraft_solver::tie::TieStats> = diag.ties.iter().map(|t| (t.name.as_str(), t)).collect();
+
+    for (name, _tie, block_tie_nodes, h_host) in touching_ties {
+        let Some(stats) = by_name.get(name).copied() else {
+            return Err(EngineError::Params(format!("tie `{name}`: missing pre-solve mortar diagnostics")));
+        };
+        if !stats.has_explicit_position_tolerance {
+            return Err(EngineError::Params(format!(
+                "tie `{name}` touches the crack-block hex component and must specify an explicit `position_tolerance` (guideline: 0.01..0.05 * h_min)"
+            )));
+        }
+        if stats.untied_nodes > 0 {
+            return Err(EngineError::Params(format!(
+                "tie `{name}` rejected pre-solve: {} secondary node(s) are untied (`untied_nodes` must be 0)",
+                stats.untied_nodes
+            )));
+        }
+        if stats.negative_total_nodes > 0 {
+            return Err(EngineError::Params(format!(
+                "tie `{name}` rejected pre-solve: {} secondary node(s) had non-positive or non-finite mortar total (`negative_total_nodes` must be 0)",
+                stats.negative_total_nodes
+            )));
+        }
+        if !stats.min_coverage_ratio.is_finite() || stats.min_coverage_ratio < 0.99 {
+            return Err(EngineError::Params(format!("tie `{name}` rejected pre-solve: min_coverage_ratio {:.6} < 0.99", stats.min_coverage_ratio)));
+        }
+        if !stats.max_coverage_ratio.is_finite() || stats.max_coverage_ratio > 1.05 {
+            return Err(EngineError::Params(format!("tie `{name}` rejected pre-solve: max_coverage_ratio {:.6} > 1.05", stats.max_coverage_ratio)));
+        }
+        let Some(h_edge) = h_host else {
+            return Err(EngineError::Params(format!(
+                "tie `{name}` touches the crack-block hex component and must define non-empty host element faces so the dual buffer invariant can be verified"
+            )));
+        };
+        check_dual_buffer_invariant(model, &prep.halo, &block_tie_nodes, h_edge).map_err(fracture_to_engine)?;
+        warnings.push(format!(
+            "info: tie `{name}` diagnostics: max_normal_gap={:.3e} m, max_chord_separation={:.3e} m, coverage=[{:.4}, {:.4}], max_stencil_width={}",
+            stats.max_normal_gap, stats.max_chord_separation, stats.min_coverage_ratio, stats.max_coverage_ratio, stats.max_stencil_width
+        ));
+    }
+
+    Ok(())
 }
 
 fn thermal_unsupported_message(kind: &str) -> String {
@@ -702,7 +911,7 @@ fn run_static_fracture(
             .ok_or_else(|| EngineError::Params("`split_primary_secondary: true` requires `crack_front` (or `auto_crack_front: true`)".into()))?;
         return run_static_split_fracture(model, resolved, step, orig_spec, heat, thermal_opts, split, limits);
     }
-    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain, false)?) } else { None };
+    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain)?) } else { None };
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
 
@@ -771,6 +980,7 @@ fn run_static_fracture(
         let mut peak_domains: Vec<DomainIntegralResult> = Vec::new();
 
         let mut cb_err: Option<EngineError> = None;
+        gate_crack_block_ties(model, resolved, step, prepared.as_ref(), limits, &mut warnings)?;
         solve_static_batch_rhs(model, Some(&step.name), limits, &rhs_refs, |k, u| {
             let fi = frame_indices[k];
             let time_s = heat_res.times.get(fi).copied();
@@ -844,6 +1054,7 @@ fn run_static_fracture(
         .map_err(|e| cb_err.unwrap_or(EngineError::Solver(e)))?;
 
         let chosen_k = peak_k.unwrap_or_else(|| frame_indices.len().saturating_sub(1));
+        // `gate_crack_block_ties` already ran before `solve_static_batch_rhs` on the same model/step.
         let static_result = solve_static_with_field(model, Some(&step.name), limits, Some(&frame_fields[chosen_k]))?;
         let step0 = Some(build_step0_summary(model, &static_result, false, None));
         let history = frame_records.iter().any(|f| !f.stations.is_empty()).then(|| StepFractureHistory {
@@ -872,6 +1083,7 @@ fn run_static_fracture(
         });
     }
 
+    gate_crack_block_ties(model, resolved, step, prepared.as_ref(), limits, &mut warnings)?;
     let static_result = solve_static(model, Some(&step.name), limits)?;
     let mut fracture: Vec<DomainIntegralResult> = Vec::new();
 
@@ -951,7 +1163,7 @@ fn run_static_split_fracture(
         log::info!("solve.static: auto-enabled interaction_integral=true for primary/secondary split on step `{}`", step.name);
     }
     let spec = &spec_owned;
-    let prep = prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain, false)?;
+    let prep = prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain)?;
 
     if let Some((heat_res, hash_current)) = heat {
         if !hash_current {
@@ -1049,6 +1261,7 @@ fn run_static_split_fracture(
     let mut cached_const_p: Option<fracture_engine::FractureStepResult> = None;
     let mut cached_const_sr: Option<fracture_engine::FractureStepResult> = None;
 
+    gate_crack_block_ties(model, resolved, step, Some(&prep), limits, &mut warnings)?;
     let out = solve_static_split_batch(model, Some(&step.name), limits, &batch_spec, |k, u_total, u_p, u_sr, frame_r_p, frame_field| {
         let fi = frame_indices[k];
         let time_s = frame_times[k];
@@ -1264,7 +1477,7 @@ fn run_nonlinear_fracture(
     final_target_lambda: f64,
     is_chained: bool,
 ) -> Result<NativeFractureSolution> {
-    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, kinematics, true)?) } else { None };
+    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, kinematics)?) } else { None };
 
     let interaction_requested = crack.and_then(|c| c.interaction_integral).unwrap_or(false);
     let interaction_stress_state = crack.map(|c| c.interaction_stress_state.unwrap_or_default());
@@ -1377,6 +1590,8 @@ fn run_nonlinear_fracture(
             }
             Ok(())
         };
+        let mut tie_warnings = Vec::new();
+        gate_crack_block_ties(model, resolved, step, prepared.as_ref(), limits, &mut tie_warnings)?;
         let mut chain = solve_nonlinear_chain_with(
             model,
             Some(&step.name),
@@ -1391,6 +1606,7 @@ fn run_nonlinear_fracture(
             },
         )
         .map_err(|e| cb_err.unwrap_or(EngineError::Solver(e)))?;
+        warnings.extend(tie_warnings);
         let static_result =
             chain.pop().ok_or_else(|| EngineError::Internal { command: "native_fracture".into(), message: "empty nonlinear chain".into() })?;
         let step0 = Some(build_step0_summary(model, &static_result, skip_step0_equilibrium, step0_max_peeq));
@@ -1484,6 +1700,8 @@ fn run_nonlinear_fracture(
         Ok(())
     };
 
+    let mut tie_warnings = Vec::new();
+    gate_crack_block_ties(model, resolved, step, prepared.as_ref(), limits, &mut tie_warnings)?;
     let solve_res = solve_nonlinear_chain_with(
         model,
         Some(&step.name),
@@ -1491,6 +1709,7 @@ fn run_nonlinear_fracture(
         predecessor,
         NonlinearOptions { initial: None, observer: Some(&mut observer), skip_step0_equilibrium, ..Default::default() },
     );
+    warnings.extend(tie_warnings);
 
     if let Some(err) = observer_err {
         return Err(err);
@@ -1659,6 +1878,7 @@ fn collect_halo_element_props(model: &Model, resolved: &Resolved, halo: &[u32]) 
 
 struct PreparedNativeDomain {
     domain: PreparedDomain,
+    halo: HexHalo,
     ordered_corners: Vec<u32>,
     front_nodes: Vec<u32>,
     is_closed: bool,
@@ -1673,7 +1893,6 @@ fn prepare_domain(
     step: &Step,
     spec: &CrackFrontSpec,
     kinematics: KinematicsMode,
-    is_nonlinear: bool,
 ) -> Result<PreparedNativeDomain> {
     if spec.interaction_stress_state.is_some() && spec.interaction_integral != Some(true) {
         return Err(EngineError::Params("crack front `interaction_stress_state` requires `interaction_integral: true`".into()));
@@ -1699,17 +1918,7 @@ fn prepare_domain(
         (ordered.corners.clone(), FrontOrder::Linear)
     };
 
-    let max_ring = match spec.rings {
-        Some(r) => r,
-        None if is_nonlinear => {
-            if topological_ring_depth(model, &ordered.corners, DEFAULT_EPFM_DOMAIN_RINGS.1) >= DEFAULT_EPFM_DOMAIN_RINGS.1 {
-                DEFAULT_EPFM_DOMAIN_RINGS.1
-            } else {
-                DEFAULT_ELASTIC_DOMAIN_RINGS.1
-            }
-        }
-        None => DEFAULT_ELASTIC_DOMAIN_RINGS.1,
-    };
+    let max_ring = resolve_max_ring(model, step, &ordered.corners, spec.rings);
     if !(2..=MAX_RINGS_PER_DOMAIN).contains(&max_ring) {
         return Err(EngineError::Params(format!("crack front domain `rings` must be in 2..={MAX_RINGS_PER_DOMAIN}, got {max_ring}")));
     }
@@ -1747,7 +1956,8 @@ fn prepare_domain(
 
     let crack_face_loads = detect_crack_face_loads(model, resolved, step, &ordered.corners, normal);
     let crack_face_refs: Vec<&str> = crack_face_loads.iter().map(String::as_str).collect();
-    let ctx = FieldCraftContext::from_model(model, &step.name, &crack_face_refs, has_initial_stress).map_err(fracture_to_engine)?;
+    let halo = extract_hex_halo(model, &ordered.corners, max_ring).map_err(fracture_to_engine)?;
+    let ctx = FieldCraftContext::from_model_halo(model, &step.name, &halo, &crack_face_refs, has_initial_stress).map_err(fracture_to_engine)?;
 
     let residual = if has_initial_stress {
         ResidualFormulation::InitialStateJ7J8 { baseline: None, omit_j7_j8_front_elems: false }
@@ -1779,6 +1989,7 @@ fn prepare_domain(
     let poisson = domain.poisson();
     Ok(PreparedNativeDomain {
         domain,
+        halo,
         ordered_corners: ordered.corners,
         front_nodes,
         is_closed: ordered.is_closed,
@@ -1786,38 +1997,6 @@ fn prepare_domain(
         poisson,
         has_initial_stress,
     })
-}
-
-fn topological_ring_depth(model: &Model, front_nodes: &[u32], max_depth: usize) -> usize {
-    if front_nodes.is_empty() || max_depth == 0 {
-        return 0;
-    }
-    let mut visited_nodes: BTreeSet<u32> = front_nodes.iter().copied().collect();
-    let elems: Vec<&fieldcraft_model::Element> = model.elements().values().collect();
-    let mut visited_elems = vec![false; elems.len()];
-    for depth in 1..=max_depth {
-        let mut next_nodes = BTreeSet::new();
-        for (idx, elem) in elems.iter().enumerate() {
-            if visited_elems.get(idx).copied().unwrap_or(true) {
-                continue;
-            }
-            if elem.nodes.iter().any(|n| visited_nodes.contains(n)) {
-                if let Some(slot) = visited_elems.get_mut(idx) {
-                    *slot = true;
-                }
-                for &n in &elem.nodes {
-                    if !visited_nodes.contains(&n) {
-                        next_nodes.insert(n);
-                    }
-                }
-            }
-        }
-        if next_nodes.is_empty() {
-            return depth - 1;
-        }
-        visited_nodes.extend(next_nodes);
-    }
-    max_depth
 }
 
 fn infer_advance_hints(
@@ -2891,7 +3070,7 @@ mod tests {
         let resolved = session.model.resolve().unwrap();
         let step_ref = session.model.step("Combined").unwrap();
         let static_result = solve_static(&session.model, Some("Combined"), &Limits::default()).unwrap();
-        let prep = prepare_domain(&session.model, &resolved, step_ref, &crack, KinematicsMode::SmallStrain, false).unwrap();
+        let prep = prepare_domain(&session.model, &resolved, step_ref, &crack, KinematicsMode::SmallStrain).unwrap();
         let elem_props = collect_halo_element_props(&session.model, &resolved, prep.domain.halo_elements()).unwrap();
         let empty_init = BTreeMap::new();
         let snap = StaticSnapshot::new(&session.model, 1, 1.0, Some(&static_result), &elem_props, &empty_init);

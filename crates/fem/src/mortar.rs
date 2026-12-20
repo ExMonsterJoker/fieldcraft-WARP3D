@@ -289,6 +289,15 @@ pub fn interpolate_fixed<T: Real>(x: &[[f64; 3]], n: &[T]) -> Point<T> {
 /// when a face has another number of corners or the secondary face has no normal (collapsed);
 /// faces that do not overlap give no point.
 pub fn integrate<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f: impl FnMut(&Sample<T>)) -> Option<()> {
+    integrate_with_normal(secondary, main, None, &mut f)
+}
+
+fn integrate_with_normal<T: Real>(
+    secondary: &[Point<T>],
+    main: &[Point<T>],
+    proj_normal: Option<Point<T>>,
+    mut f: impl FnMut(&Sample<T>),
+) -> Option<()> {
     if !matches!(main.len(), 3 | 4) {
         return None;
     }
@@ -297,7 +306,11 @@ pub fn integrate<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f: impl
     if !(length.val() > 0.0 && length.val().is_finite()) {
         return None;
     }
-    let normal = scale(area, T::cst(1.0) / length);
+    let flat_normal = scale(area, T::cst(1.0) / length);
+    let normal = match proj_normal {
+        Some(n) if dot(n, flat_normal).val() > 0.5 => n,
+        _ => flat_normal,
+    };
     let count = T::cst(secondary.len() as f64);
     let mut center = [T::cst(0.0); 3];
     for x in secondary {
@@ -332,17 +345,34 @@ pub fn integrate<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f: impl
                 if !(doubled.val() > 0.0) {
                     continue;
                 }
-                for (bary, weight) in rule {
-                    let y = [0, 1].map(|k| o[k] + (p[k] - o[k]) * bary[0] + (q[k] - o[k]) * bary[1]);
-                    let (Some(ns), Some(nm)) = (shape_at(&own, y), shape_at(&theirs, y)) else { continue };
-                    f(&Sample {
-                        weight: doubled * (0.5 * weight),
-                        secondary: ns,
-                        main: nm,
-                        xs: interpolate(secondary, &ns),
-                        xm: interpolate(main, &nm),
-                        normal,
-                    });
+                // Non-parallelogram Quad4 sub-facets of curved/skewed Quad8 faces have rational
+                // inverse bilinear maps; a 1->4 midpoint split on the curved tie path cuts the
+                // clipped-vs-unclipped Radon-7 quadrature discrepancy by ~2^6 (~64x) while leaving
+                // contact's `integrate_faces` (`proj_normal = None`) untouched.
+                let mid = |a: Flat<T>, b: Flat<T>| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                let tris_buf: [[Flat<T>; 3]; 4];
+                let tri_slice: &[[Flat<T>; 3]] = if proj_normal.is_some() && secondary.len() == 4 {
+                    let (op, pq, qo) = (mid(o, p), mid(p, q), mid(q, o));
+                    tris_buf = [[o, op, qo], [op, p, pq], [qo, pq, q], [op, pq, qo]];
+                    &tris_buf
+                } else {
+                    tris_buf = [[o, p, q]; 4];
+                    &tris_buf[..1]
+                };
+                for &[t0, t1, t2] in tri_slice {
+                    let td = cross2(sub2(t1, t0), sub2(t2, t0));
+                    if !(td.val() > 0.0) {
+                        continue;
+                    }
+                    for (bary, weight) in rule {
+                        let y = [0, 1].map(|k| t0[k] + (t1[k] - t0[k]) * bary[0] + (t2[k] - t0[k]) * bary[1]);
+                        let (Some(ns), Some(nm)) = (shape_at(&own, y), shape_at(&theirs, y)) else { continue };
+                        // When projected onto a smooth secondary normal plane, divide by cos(angle)
+                        // so the area element stays exact for the flat sub-facet.
+                        let cos_a = dot(flat_normal, normal);
+                        let w_area = if cos_a.val() > 0.5 { td * (0.5 * weight) / cos_a } else { td * (0.5 * weight) };
+                        f(&Sample { weight: w_area, secondary: ns, main: nm, xs: interpolate(secondary, &ns), xm: interpolate(main, &nm), normal });
+                    }
                 }
             }
         }
@@ -552,6 +582,212 @@ fn parent_at<T: Real>(count: usize, facet: &[usize], n: &[T; 4]) -> [T; 2] {
 /// faces, the samples carrying the parent faces' shape functions at the point (the facets'
 /// parent coordinates are linear in theirs: exact on faces with straight edges, mid-side nodes
 /// at their middles).
+/// Partial derivatives `(∂N/∂r, ∂N/∂s)` of [`shape`] at parent coordinates `c`.
+fn dshape<T: Real>(n: usize, c: [T; 2]) -> ([T; FACE_NODES], [T; FACE_NODES]) {
+    let zero = T::cst(0.0);
+    let one = T::cst(1.0);
+    let mut dr = [zero; FACE_NODES];
+    let mut ds = [zero; FACE_NODES];
+    let [r, s] = c;
+    match n {
+        3 | 6 => {
+            let l = [one - r - s, r, s];
+            let dl_r = [T::cst(-1.0), one, zero];
+            let dl_s = [T::cst(-1.0), zero, one];
+            if n == 3 {
+                dr[..3].copy_from_slice(&dl_r);
+                ds[..3].copy_from_slice(&dl_s);
+            } else {
+                for k in 0..3 {
+                    let df = l[k] * 4.0 - 1.0;
+                    dr[k] = df * dl_r[k];
+                    ds[k] = df * dl_s[k];
+                    let j = (k + 1) % 3;
+                    dr[3 + k] = (dl_r[k] * l[j] + l[k] * dl_r[j]) * 4.0;
+                    ds[3 + k] = (dl_s[k] * l[j] + l[k] * dl_s[j]) * 4.0;
+                }
+            }
+        }
+        4 | 8 => {
+            for k in 0..4 {
+                let [a, b] = parent(4, k);
+                let (u, v) = (one + r * a, one + s * b);
+                if n == 4 {
+                    dr[k] = v * (a * 0.25);
+                    ds[k] = u * (b * 0.25);
+                } else {
+                    let w = r * a + s * b - 1.0;
+                    dr[k] = v * (w + u) * (a * 0.25);
+                    ds[k] = u * (w + v) * (b * 0.25);
+                }
+            }
+            if n == 8 {
+                for k in 4..8 {
+                    let [a, b] = parent(8, k);
+                    if a == 0.0 {
+                        dr[k] = (one + s * b) * r * T::cst(-1.0);
+                        ds[k] = (one - r * r) * (b * 0.5);
+                    } else {
+                        dr[k] = (one - s * s) * (a * 0.5);
+                        ds[k] = (one + r * a) * s * T::cst(-1.0);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (dr, ds)
+}
+
+/// Refines the flat-sub-facet main parent coordinates `cm_init` by projecting `xs(cs)` along the
+/// exact quadratic secondary normal `n_s(cs)` onto the curved quadratic main surface
+/// (Puso, Laursen & Solberg, CMAME 197:555–566, 2008, §3). On flat faces the initial residual is
+/// zero to rounding and the sample is returned unchanged.
+fn refine_curved_sample<T: Real>(secondary: &[Point<T>], cs: [T; 2], main: &[Point<T>], cm_init: [T; 2], q: &mut FaceSample<T>) {
+    let (ns, nm) = (secondary.len(), main.len());
+    let zero = T::cst(0.0);
+    let one = T::cst(1.0);
+    let mut h_scale = 0.0_f64;
+    if let Some(m0) = main.first() {
+        for mk in main.iter().skip(1) {
+            let dx = mk[0].val() - m0[0].val();
+            let dy = mk[1].val() - m0[1].val();
+            let dz = mk[2].val() - m0[2].val();
+            h_scale = h_scale.max((dx * dx + dy * dy + dz * dz).sqrt());
+        }
+    }
+    if !(h_scale > 0.0 && h_scale.is_finite()) {
+        return;
+    }
+
+    // Exact secondary surface normal at `cs`, oriented to match the flat sub-facet normal.
+    let normal = if ns > 4 {
+        let (ds_r, ds_s) = dshape(ns, cs);
+        let tr = interpolate(secondary, &ds_r);
+        let ts = interpolate(secondary, &ds_s);
+        let cr = cross(tr, ts);
+        let len = dot(cr, cr).sqrt();
+        if len.val() > 1e-16 * h_scale * h_scale && len.val().is_finite() {
+            let n_unit = scale(cr, one / len);
+            if dot(n_unit, q.normal).val() < 0.0 { scale(n_unit, T::cst(-1.0)) } else { n_unit }
+        } else {
+            q.normal
+        }
+    } else {
+        q.normal
+    };
+
+    // Orthonormal tangent basis (e1, e2) perpendicular to `normal`.
+    let seed = if normal[0].val().abs() < 0.9 { [one, zero, zero] } else { [zero, one, zero] };
+    let e1_raw = cross(normal, seed);
+    let e1_len = dot(e1_raw, e1_raw).sqrt();
+    if !(e1_len.val() > 1e-12 && e1_len.val().is_finite()) {
+        return;
+    }
+    let e1 = scale(e1_raw, one / e1_len);
+    let e2 = cross(normal, e1);
+
+    let res = |xm: Point<T>| {
+        let d = sub(xm, q.xs);
+        [dot(e1, d), dot(e2, d)]
+    };
+    let r0 = res(q.xm);
+    let r0_norm = r0[0].val().hypot(r0[1].val());
+    if !r0_norm.is_finite() || r0_norm <= 1e-12 * h_scale {
+        q.normal = normal;
+        return;
+    }
+
+    let mut cm = cm_init;
+    let mut best_norm = r0_norm;
+    let mut converged = false;
+    for _ in 0..8 {
+        let n_m = shape(nm, cm);
+        let xm = interpolate(main, &n_m);
+        let f = res(xm);
+        let f_norm = f[0].val().hypot(f[1].val());
+        if !f_norm.is_finite() {
+            return;
+        }
+        if f_norm <= 1e-13 * h_scale {
+            best_norm = f_norm;
+            converged = true;
+            break;
+        }
+        let (dm_r, dm_s) = dshape(nm, cm);
+        let xr = interpolate(main, &dm_r);
+        let xs = interpolate(main, &dm_s);
+        let j00 = dot(e1, xr);
+        let j01 = dot(e1, xs);
+        let j10 = dot(e2, xr);
+        let j11 = dot(e2, xs);
+        let det = j00 * j11 - j01 * j10;
+        if !(det.val().abs() > 1e-16 * h_scale * h_scale && det.val().is_finite()) {
+            return;
+        }
+        let dr = (j01 * f[1] - j11 * f[0]) / det;
+        let ds = (j10 * f[0] - j00 * f[1]) / det;
+        let step = dr.val().hypot(ds.val());
+        if !step.is_finite() {
+            return;
+        }
+        cm = [cm[0] + dr, cm[1] + ds];
+        best_norm = f_norm;
+        if step <= 1e-13 {
+            converged = true;
+            break;
+        }
+    }
+
+    let drift = (cm[0].val() - cm_init[0].val()).hypot(cm[1].val() - cm_init[1].val());
+    if !converged && !(best_norm < r0_norm) {
+        return;
+    }
+    if !drift.is_finite() || drift > 0.25 {
+        return;
+    }
+    let n_m = shape(nm, cm);
+    let xm = interpolate(main, &n_m);
+    let rf = res(xm);
+    let rf_norm = rf[0].val().hypot(rf[1].val());
+    if rf_norm.is_finite() && rf_norm < r0_norm {
+        q.main = n_m;
+        q.xm = xm;
+        q.normal = normal;
+    }
+}
+
+fn integrate_facet_with_parents<T: Real>(
+    (ns, fs): (usize, usize),
+    xs: &[Point<T>],
+    (nm, fm): (usize, usize),
+    xm: &[Point<T>],
+    proj_normal: Option<Point<T>>,
+    mut f: impl FnMut(&FaceSample<T>, [T; 2], [T; 2]),
+) -> Option<()> {
+    let (facet_s, facet_m) = (facets(ns)?.get(fs)?, facets(nm)?.get(fm)?);
+    let zero = T::cst(0.0);
+    integrate_with_normal(xs, xm, proj_normal, |p| {
+        let mut q = FaceSample::linear(p);
+        let cs = if ns > 4 {
+            let c = parent_at(ns, facet_s, &p.secondary);
+            q.secondary = shape(ns, c);
+            q.multiplier = multiplier(ns, &q.secondary);
+            c
+        } else {
+            [zero, zero]
+        };
+        let cm = if nm > 4 {
+            let c = parent_at(nm, facet_m, &p.main);
+            q.main = shape(nm, c);
+            c
+        } else {
+            [zero, zero]
+        };
+        f(&q, cs, cm)
+    })
+}
+
 pub fn integrate_facet<T: Real>(
     (ns, fs): (usize, usize),
     xs: &[Point<T>],
@@ -559,18 +795,32 @@ pub fn integrate_facet<T: Real>(
     xm: &[Point<T>],
     mut f: impl FnMut(&FaceSample<T>),
 ) -> Option<()> {
-    let (facet_s, facet_m) = (facets(ns)?.get(fs)?, facets(nm)?.get(fm)?);
-    integrate(xs, xm, |p| {
-        let mut q = FaceSample::linear(p);
-        if ns > 4 {
-            q.secondary = shape(ns, parent_at(ns, facet_s, &p.secondary));
-            q.multiplier = multiplier(ns, &q.secondary);
-        }
-        if nm > 4 {
-            q.main = shape(nm, parent_at(nm, facet_m, &p.main));
-        }
-        f(&q)
-    })
+    integrate_facet_with_parents((ns, fs), xs, (nm, fm), xm, None, |q, _, _| f(q))
+}
+
+/// Exact unit normal of quadratic face `face` at the centroid of sub-facet `facet_idx`.
+fn subfacet_smooth_normal<T: Real>(face: &[Point<T>], facet: &[usize], flat_facet: &[Point<T>]) -> Option<Point<T>> {
+    let n = face.len();
+    if n <= 4 || facet.is_empty() {
+        return None;
+    }
+    let inv = T::cst(1.0 / (facet.len() as f64));
+    let mut c = [T::cst(0.0); 2];
+    for &v in facet {
+        let p = parent(n, v);
+        c[0] = c[0] + inv * p[0];
+        c[1] = c[1] + inv * p[1];
+    }
+    let (dr, ds) = dshape(n, c);
+    let cr = cross(interpolate(face, &dr), interpolate(face, &ds));
+    let len = dot(cr, cr).sqrt();
+    if !(len.val() > 0.0 && len.val().is_finite()) {
+        return None;
+    }
+    let unit = scale(cr, T::cst(1.0) / len);
+    let flat_area = area_vector(flat_facet)?;
+    let oriented = if dot(unit, flat_area).val() < 0.0 { scale(unit, T::cst(-1.0)) } else { unit };
+    Some(oriented)
 }
 
 /// Integrate over the overlap of two faces of any order (3, 4, 6 or 8 nodes in their faces'
@@ -607,6 +857,43 @@ pub fn integrate_faces<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f
                 }
                 if nm > 4 {
                     q.xm = interpolate(main, &p.main);
+                }
+                f(&q)
+            })?;
+        }
+    }
+    Some(())
+}
+
+/// Like [`integrate_faces`], but for curved quadratic tie interfaces projects each sub-facet onto
+/// the smooth quadratic secondary centroid normal plane and refines `main` parent coordinates by
+/// projecting `xs(cs)` along the exact quadratic secondary normal onto the curved quadratic main
+/// surface (Puso, Laursen & Solberg, CMAME 197:555–566, 2008, §3). On flat faces this reduces
+/// identically to [`integrate_faces`].
+pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f: impl FnMut(&FaceSample<T>)) -> Option<()> {
+    let (ns, nm) = (secondary.len(), main.len());
+    if ns <= 4 && nm <= 4 {
+        return integrate(secondary, main, |p| f(&FaceSample::linear(p)));
+    }
+    let (ps, pm) = (facet_points(secondary)?, facet_points(main)?);
+    let mains: Vec<Vec<Point<T>>> = facets(nm)?.iter().map(|m| facet_vertices(&pm, m)).collect();
+    for (i, s) in facets(ns)?.iter().enumerate() {
+        let xs = facet_vertices(&ps, s);
+        let smooth_n = subfacet_smooth_normal(secondary, s, &xs);
+        for (j, xm) in mains.iter().enumerate() {
+            integrate_facet_with_parents((ns, i), &xs, (nm, j), xm, smooth_n, |p, cs, cm| {
+                // The points of the quadratic faces themselves (on a facet's plane only where the
+                // face is flat), then refined onto the curved main surface along the secondary
+                // normal so tangential offset from flat-sub-facet projection is eliminated.
+                let mut q = *p;
+                if ns > 4 {
+                    q.xs = interpolate(secondary, &p.secondary);
+                }
+                if nm > 4 {
+                    q.xm = interpolate(main, &p.main);
+                }
+                if ns > 4 && nm > 4 {
+                    refine_curved_sample(secondary, cs, main, cm, &mut q);
                 }
                 f(&q)
             })?;

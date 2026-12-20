@@ -34,5 +34,6 @@ pub use result::{
 };
 pub use snapshot::{
     AnalyticalSnapshot, CrackFaceLoad, CrackFaceTractionSet, DomainSubsetCache, ElementEntry, FaceLoadKinematics, FaceTractionField,
-    FieldCraftContext, FractureContext, InitialStateBaseline, LoadSchedule, TractionSpec, apply_consistent_face_tractions,
+    FieldCraftContext, FractureContext, HexHalo, InitialStateBaseline, LoadSchedule, TractionSpec, apply_consistent_face_tractions,
+    check_dual_buffer_invariant, crack_block_hex_component, extract_hex_halo, topological_ring_depth,
 };
