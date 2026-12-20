@@ -10,10 +10,10 @@ use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_mesh::tet::geometry::AnalyticSurface;
 use fieldcraft_mesh::tet::{Order, QualityOptions, quality_mesh};
 use fieldcraft_model::{
-    BoundaryCondition, Distribution, Elastic, ElementFace, ElementKind, Formulation, Load, Material, Model, Procedure, Section, SectionKind, Set,
-    Step, Symmetry, Target, Tie,
+    BoundaryCondition, Directional, Distribution, Elastic, ElementFace, ElementKind, Formulation, Load, Material, Model, Procedure, Section,
+    SectionKind, Set, Step, Symmetry, Target, Thermal, Tie,
 };
-use fieldcraft_solver::{Limits, diagnose_structural, solve_static};
+use fieldcraft_solver::{Limits, diagnose_heat, diagnose_structural, solve_heat, solve_static};
 
 fn add_steel_material(model: &mut Model, young: f64, poisson: f64) {
     model.add_material("steel", Material { elastic: Some(Elastic::Isotropic { young, poisson }), ..Material::default() }).unwrap();
@@ -1069,4 +1069,155 @@ fn b1_1_curved_cylinder_patch_quad8_to_tri6() {
 #[test]
 fn b1_1_curved_cylinder_patch_tri6_to_quad8() {
     run_b1_1_cylinder_patch_test(true);
+}
+
+fn attach_conductivity(model: &mut Model, k: f64) {
+    let mut mat = model.material("steel").unwrap().clone();
+    mat.thermal = Some(Thermal { conductivity: Some(Directional::Isotropic(k)), ..Thermal::default() });
+    model.replace_material("steel", mat).unwrap();
+}
+
+#[test]
+fn diagnose_heat_parity_and_shared_node_attribution() {
+    // Partially overlapping pair (overhang gives untied nodes) plus a shared-node multi-tie case.
+    let mut m = two_tied_hex8_model_opt(Some(0.1), 0.0, 0.5, true);
+    attach_conductivity(&mut m, 40.0);
+    let ds = diagnose_structural(&m, &Limits::default()).expect("diagnose_structural");
+    let dh = diagnose_heat(&m, &Limits::default()).expect("diagnose_heat");
+    assert_eq!(ds.ties.len(), dh.ties.len());
+    for (ts, th) in ds.ties.iter().zip(&dh.ties) {
+        assert_eq!(ts.name, th.name);
+        assert_eq!(ts.tied_secondary_nodes, th.tied_secondary_nodes);
+        assert_eq!(ts.untied_secondary_nodes, th.untied_secondary_nodes);
+        assert_eq!(ts.untied_nodes, ts.untied_secondary_nodes.len());
+        assert!(ts.tied_secondary_nodes.windows(2).all(|w| w[0] < w[1]), "tied nodes must be sorted and deduped");
+        assert!(ts.untied_secondary_nodes.windows(2).all(|w| w[0] < w[1]), "untied nodes must be sorted and deduped");
+        assert!(!ts.untied_secondary_nodes.is_empty(), "expected untied overhang nodes");
+    }
+
+    // Multi-tie shared node attribution (both ties share the secondary surface node set).
+    let mut m2 = two_tied_hex8_model_opt(Some(0.1), 0.0, 0.5, true);
+    attach_conductivity(&mut m2, 40.0);
+    m2.add_tie("t2", Tie { main: "main_top".into(), secondary: "sec_bot".into(), position_tolerance: Some(0.1) }).unwrap();
+    let ds2 = diagnose_structural(&m2, &Limits::default()).unwrap();
+    let dh2 = diagnose_heat(&m2, &Limits::default()).unwrap();
+    assert_eq!(ds2.ties.len(), 2);
+    assert_eq!(ds2.ties[0].tied_secondary_nodes, ds2.ties[1].tied_secondary_nodes);
+    assert_eq!(ds2.ties[0].untied_secondary_nodes, ds2.ties[1].untied_secondary_nodes);
+    for (ts, th) in ds2.ties.iter().zip(&dh2.ties) {
+        assert_eq!(ts.tied_secondary_nodes, th.tied_secondary_nodes);
+        assert_eq!(ts.untied_secondary_nodes, th.untied_secondary_nodes);
+        assert!(!ts.tied_secondary_nodes.is_empty());
+        assert!(!ts.untied_secondary_nodes.is_empty());
+    }
+}
+
+fn run_b1b_steady_heat_patch_test(swap_roles: bool) {
+    let label = if swap_roles { "Tri6->Quad8" } else { "Quad8->Tri6" };
+    let (mut m, cap_nodes, _h_min, r_out) = build_b1_1_cylinder_model(32, 1, 32, swap_roles);
+    attach_conductivity(&mut m, 40.0);
+    let r_tie = 0.050_f64;
+    let r_in = r_tie - 2.0 * r_tie * (TAU / 64.0).sin();
+    let h = 2.0 * r_tie * (TAU / 64.0).sin();
+
+    // 1. Axial linear temperature patch test: T(z) = 300 + 100 * (z / h).
+    // Prescribe T = 300 K on z = 0 and uniform heat flux q = +k * dT / h entering z = h so the
+    // tie interface carries full axial conduction without redundant Dirichlet rows at z = h.
+    let (t0, dt) = (300.0_f64, 100.0_f64);
+    let k_th = 40.0_f64;
+    let mut m_lin = m.clone();
+    let mut st_lin = Step::new("B1b_HeatLinear", Procedure::HeatTransfer { transient: None });
+    let bot_cap: Vec<u32> = cap_nodes.iter().copied().filter(|&nid| m_lin.node(nid).unwrap().xyz[2].abs() < 1e-9).collect();
+    m_lin.add_set("cap_bot", Set { nodes: bot_cap, ..Set::default() }).unwrap();
+    m_lin.add_boundary_condition("cap_bot_t", BoundaryCondition::Temperature { target: Target::Set("cap_bot".into()), value: t0 }).unwrap();
+    st_lin.boundary_conditions.insert("cap_bot_t".into());
+    let mut top_faces = Vec::new();
+    for (&eid, elem) in m_lin.elements() {
+        for fnum in 1..=elem.kind.faces().len() as u8 {
+            let fc = ElementFace { element: eid, face: fnum };
+            if let Some(ns) = m_lin.face_nodes(fc)
+                && ns.iter().all(|&nid| (m_lin.node(nid).unwrap().xyz[2] - h).abs() < 1e-7)
+            {
+                top_faces.push(fc);
+            }
+        }
+    }
+    m_lin.add_set("cap_top", Set { faces: top_faces, ..Set::default() }).unwrap();
+    m_lin.add_load("cap_top_q", Load::SurfaceFlux { set: "cap_top".into(), flux: k_th * dt / h }).unwrap();
+    st_lin.loads.insert("cap_top_q".into());
+    m_lin.add_step(st_lin, None).unwrap();
+
+    // Verify exact thermal-vs-structural tie node parity on the curved cylinder interface.
+    let ds = diagnose_structural(&m_lin, &Limits::default()).expect("diagnose_structural");
+    let dh = diagnose_heat(&m_lin, &Limits::default()).expect("diagnose_heat");
+    assert_eq!(ds.ties.len(), 1);
+    assert_eq!(dh.ties.len(), 1);
+    assert_eq!(ds.ties[0].tied_secondary_nodes, dh.ties[0].tied_secondary_nodes);
+    assert_eq!(ds.ties[0].untied_secondary_nodes, dh.ties[0].untied_secondary_nodes);
+    assert_eq!(dh.ties[0].untied_nodes, 0);
+    assert_eq!(dh.ties[0].negative_total_nodes, 0);
+
+    let res_lin = solve_heat(&m_lin, Some("B1b_HeatLinear"), &Limits::default()).expect("steady linear heat");
+    let (mut num_lin, mut den_lin) = (0.0_f64, 0.0_f64);
+    for (&nid, &t_val) in res_lin.nodes.iter().zip(res_lin.temperature()) {
+        let p = m_lin.node(nid).unwrap().xyz;
+        let t_ex = t0 + dt * (p[2] / h);
+        num_lin += (t_val - t_ex).powi(2);
+        den_lin += t_ex * t_ex;
+    }
+    let rel_l2_lin = (num_lin / den_lin.max(1e-30)).sqrt();
+    eprintln!("[B1b steady_heat {label}] axial_linear rel_l2_T={rel_l2_lin:.3e}");
+    assert!(rel_l2_lin < 1e-5, "[{label}] axial linear heat rel_l2_T={rel_l2_lin:.3e} >= 1e-5");
+
+    // 2. Radial logarithmic thick-cylinder conduction across the curved tie interface:
+    //    T(r) = T_in + (T_out - T_in) * ln(r / r_in) / ln(r_out / r_in).
+    // Note: on a 1-element-thick quadratic sleeve, the FE discretization error of ln(r) is ~7.5e-5
+    // (same order for both orientations).
+    let (t_in, t_out) = (500.0_f64, 300.0_f64);
+    let ln_ratio = (r_out / r_in).ln();
+    let t_exact = |r: f64| t_in + (t_out - t_in) * (r / r_in).ln() / ln_ratio;
+    let mut m_rad = m;
+    let mut st_rad = Step::new("B1b_HeatRadial", Procedure::HeatTransfer { transient: None });
+    let radial_bcs: Vec<(u32, f64)> = m_rad
+        .nodes()
+        .iter()
+        .filter_map(|(&nid, node)| {
+            let r = node.xyz[0].hypot(node.xyz[1]);
+            if (r - r_in).abs() < 1e-5 {
+                Some((nid, t_in))
+            } else if (r - r_out).abs() < 1e-5 {
+                Some((nid, t_out))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (nid, value) in radial_bcs {
+        let sn = format!("hr{nid}");
+        m_rad.add_set(&sn, Set { nodes: vec![nid], ..Set::default() }).unwrap();
+        m_rad.add_boundary_condition(&sn, BoundaryCondition::Temperature { target: Target::Set(sn.clone()), value }).unwrap();
+        st_rad.boundary_conditions.insert(sn);
+    }
+    m_rad.add_step(st_rad, None).unwrap();
+    let res_rad = solve_heat(&m_rad, Some("B1b_HeatRadial"), &Limits::default()).expect("steady radial heat");
+    let (mut num_rad, mut den_rad) = (0.0_f64, 0.0_f64);
+    for (&nid, &t_val) in res_rad.nodes.iter().zip(res_rad.temperature()) {
+        let p = m_rad.node(nid).unwrap().xyz;
+        let t_ex = t_exact(p[0].hypot(p[1]));
+        num_rad += (t_val - t_ex).powi(2);
+        den_rad += t_ex * t_ex;
+    }
+    let rel_l2_rad = (num_rad / den_rad.max(1e-30)).sqrt();
+    eprintln!("[B1b steady_heat {label}] radial_log rel_l2_T={rel_l2_rad:.3e}");
+    assert!(rel_l2_rad < 1e-4, "[{label}] radial log heat rel_l2_T={rel_l2_rad:.3e} >= 1e-4");
+}
+
+#[test]
+fn b1b_steady_heat_patch_quad8_to_tri6() {
+    run_b1b_steady_heat_patch_test(false);
+}
+
+#[test]
+fn b1b_steady_heat_patch_tri6_to_quad8() {
+    run_b1b_steady_heat_patch_test(true);
 }

@@ -56,7 +56,7 @@
 //! **Scope.** Linear and quadratic solid faces (tri3, quad4, tri6, quad8, including mixed
 //! linear/quadratic pairs) in 3D models; explicit dynamics refuses ties by name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_fem::DofKind;
 use fieldcraft_fem::contact::{Aabb, Grid, bounds};
@@ -122,6 +122,12 @@ pub struct TieStats {
     /// Maximum expanded constraint row term count per secondary node (including the pivot term).
     pub max_stencil_width: usize,
     pub has_explicit_position_tolerance: bool,
+    /// Sorted, deduplicated secondary node labels paired to at least one main node (shared nodes
+    /// are attributed to every tie sharing the node).
+    pub tied_secondary_nodes: Vec<u32>,
+    /// Sorted, deduplicated secondary node labels left untied (out of tolerance, cancelling/non-positive
+    /// total, or invalid diagonal; shared nodes are attributed to every tie sharing the node).
+    pub untied_secondary_nodes: Vec<u32>,
 }
 
 /// Collection of [`TieStats`] in deterministic `Model::ties()` order.
@@ -201,6 +207,8 @@ where
     let mut mid_sides: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new();
     let mut stats_map: BTreeMap<&'m str, TieStats> = BTreeMap::new();
     let mut coverage_seen: BTreeMap<&'m str, bool> = BTreeMap::new();
+    let mut tied_nodes_map: BTreeMap<&'m str, BTreeSet<u32>> = BTreeMap::new();
+    let mut untied_nodes_map: BTreeMap<&'m str, BTreeSet<u32>> = BTreeMap::new();
 
     let corners = |f: &TieFace| -> Vec<Vec3> { f.nodes.iter().map(|n| nodes.xyz.get(*n).copied().unwrap_or_default()).collect() };
     let label = |n: usize| nodes.labels.get(n).copied().unwrap_or(0);
@@ -218,9 +226,13 @@ where
                 max_chord_separation: 0.0,
                 max_stencil_width: 0,
                 has_explicit_position_tolerance: tie.position_tolerance.is_some(),
+                tied_secondary_nodes: Vec::new(),
+                untied_secondary_nodes: Vec::new(),
             },
         );
         coverage_seen.insert(name_ref, false);
+        tied_nodes_map.insert(name_ref, BTreeSet::new());
+        untied_nodes_map.insert(name_ref, BTreeSet::new());
 
         let owner = format!("tie `{name}`");
         let secondary = (nodes.faces)(&owner, &tie.secondary)?;
@@ -324,10 +336,14 @@ where
         // Out-of-tolerance node (no overlapping main face within position_tolerance): untied,
         // distinct from a covered node whose α = 3/8 dual-basis total cancels or goes negative.
         if row.is_empty() {
-            free.entry(first_name).or_default().push(label(*node));
+            let nid = label(*node);
+            free.entry(first_name).or_default().push(nid);
             for &tname in ties {
                 if let Some(st) = stats_map.get_mut(tname) {
                     st.untied_nodes += 1;
+                }
+                if let Some(set) = untied_nodes_map.get_mut(tname) {
+                    set.insert(nid);
                 }
             }
             continue;
@@ -337,21 +353,29 @@ where
         // Guard against negative or cancelling totals produced by the α = 3/8 dual basis dipping
         // negative on partially covered faces.
         if !(total > 0.0 && total.is_finite()) {
-            free.entry(first_name).or_default().push(label(*node));
+            let nid = label(*node);
+            free.entry(first_name).or_default().push(nid);
             for &tname in ties {
                 if let Some(st) = stats_map.get_mut(tname) {
                     st.untied_nodes += 1;
                     st.negative_total_nodes += 1;
                 }
+                if let Some(set) = untied_nodes_map.get_mut(tname) {
+                    set.insert(nid);
+                }
             }
             continue;
         }
         if !(exp_d > 0.0 && exp_d.is_finite()) {
-            free.entry(first_name).or_default().push(label(*node));
+            let nid = label(*node);
+            free.entry(first_name).or_default().push(nid);
             for &tname in ties {
                 if let Some(st) = stats_map.get_mut(tname) {
                     st.untied_nodes += 1;
                     st.negative_total_nodes += 1;
+                }
+                if let Some(set) = untied_nodes_map.get_mut(tname) {
+                    set.insert(nid);
                 }
             }
             continue;
@@ -385,9 +409,13 @@ where
             row.iter().map(|(j, w)| (*j, w / total)).filter(|(_, w)| w.abs() > NEGLIGIBLE).collect()
         };
         let stencil_width = 1 + terms.len();
+        let nid = label(*node);
         for &tname in ties {
             if let Some(st) = stats_map.get_mut(tname) {
                 st.max_stencil_width = st.max_stencil_width.max(stencil_width);
+            }
+            if let Some(set) = tied_nodes_map.get_mut(tname) {
+                set.insert(nid);
             }
         }
         follows.insert(*node, (ties.clone(), terms));
@@ -398,6 +426,12 @@ where
         if !coverage_seen.get(tname).copied().unwrap_or(false) {
             st.min_coverage_ratio = 0.0;
             st.max_coverage_ratio = 0.0;
+        }
+        if let Some(set) = tied_nodes_map.remove(tname) {
+            st.tied_secondary_nodes = set.into_iter().collect();
+        }
+        if let Some(set) = untied_nodes_map.remove(tname) {
+            st.untied_secondary_nodes = set.into_iter().collect();
         }
         ties_out.push(st);
     }
@@ -491,6 +525,23 @@ pub fn diagnose_structural(model: &Model, limits: &Limits) -> Result<TieDiagnost
         faces: |owner: &str, set: &str| -> Result<Vec<TieFace>> {
             Ok(faces(model, &resolved, &mesh, owner, set, true)?.into_iter().map(|f| TieFace { nodes: f.nodes, thickness: f.thickness }).collect())
         },
+    };
+    let paired = pair_ties(model, &nodes)?;
+    Ok(paired.diagnostics)
+}
+
+/// Standalone pre-solve thermal mortar-tie diagnostics using the same [`pair_ties`] kernel
+/// and [`crate::heat::tie_faces`] as heat transfer solves. Resolves `model` with `step: None`.
+pub fn diagnose_heat(model: &Model, limits: &Limits) -> Result<TieDiagnostics> {
+    if model.ties().is_empty() {
+        return Ok(TieDiagnostics { ties: Vec::new() });
+    }
+    let resolved = model.resolve()?;
+    let mesh = crate::heat::HeatMesh::new(model, &resolved, limits.max_dofs)?;
+    let nodes = TieNodes {
+        xyz: &mesh.xyz,
+        labels: &mesh.labels,
+        faces: |owner: &str, set: &str| crate::heat::tie_faces(model, &resolved, &mesh, owner, set),
     };
     let paired = pair_ties(model, &nodes)?;
     Ok(paired.diagnostics)
