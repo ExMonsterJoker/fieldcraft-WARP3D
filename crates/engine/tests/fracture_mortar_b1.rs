@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
-use fieldcraft_engine::native_fracture::run_native_fracture;
+use fieldcraft_engine::native_fracture::{NativeSplitOptions, NativeThermalOptions, run_native_fracture, run_native_fracture_with_thermal};
 use fieldcraft_engine::{Session, native_fracture_eligible};
 use fieldcraft_mesh::cdt::{CdtOptions, tetrahedralize};
 use fieldcraft_mesh::crack::{
@@ -15,10 +15,10 @@ use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_mesh::tet::geometry::AnalyticSurface;
 use fieldcraft_mesh::tet::{Order, QualityOptions, quality_mesh};
 use fieldcraft_model::{
-    BoundaryCondition, Distribution, Elastic, ElementFace, ElementKind, Formulation, HardeningPoint, Integration, Load, Material, Model,
-    NonlinearStatic, Plastic, Procedure, Section, SectionKind, Set, Step, Symmetry, Target, Tie,
+    BoundaryCondition, Directional, Distribution, Elastic, ElementFace, ElementKind, Formulation, HardeningPoint, InitialField, Integration, Load,
+    Material, Model, NonlinearStatic, Plastic, Procedure, Section, SectionKind, Set, Step, Symmetry, Target, Thermal, Tie, Transient,
 };
-use fieldcraft_solver::{Limits, diagnose_structural};
+use fieldcraft_solver::{Limits, diagnose_heat, diagnose_structural, solve_heat};
 use fracture_engine::{
     CrackFrontSpec, CrackFunctionType, FieldCraftContext, check_dual_buffer_invariant, crack_block_hex_component, extract_hex_halo,
 };
@@ -560,8 +560,8 @@ fn hex20_from_3x3x3(g: [[[u32; 3]; 3]; 3], pts: &[[f64; 3]]) -> [u32; 20] {
     nodes
 }
 
-fn min_face_edge_len(model: &Model, faces: &[ElementFace]) -> f64 {
-    let mut h_min = f64::INFINITY;
+fn face_edge_len_stats(model: &Model, faces: &[ElementFace]) -> (f64, f64, f64) {
+    let mut lens = Vec::new();
     for &f in faces {
         let Some(nodes) = model.face_nodes(f) else { continue };
         let c = if nodes.len() >= 8 {
@@ -575,10 +575,18 @@ fn min_face_edge_len(model: &Model, faces: &[ElementFace]) -> f64 {
             let a = model.node(nodes[k]).unwrap().xyz;
             let b = model.node(nodes[(k + 1) % c]).unwrap().xyz;
             let len = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
-            h_min = h_min.min(len);
+            lens.push(len);
         }
     }
-    h_min
+    lens.sort_by(f64::total_cmp);
+    let min = lens.first().copied().unwrap_or(0.0);
+    let med = lens.get(lens.len() / 2).copied().unwrap_or(0.0);
+    let max = lens.last().copied().unwrap_or(0.0);
+    (min, med, max)
+}
+
+fn min_face_edge_len(model: &Model, faces: &[ElementFace]) -> f64 {
+    face_edge_len_stats(model, faces).0
 }
 
 fn load_crack_mesh_into_model(mesh: &CrackMesh, mat: Material, integration: Integration) -> (Model, Vec<u32>) {
@@ -2032,10 +2040,8 @@ fn crack_mouth_opening_disp(model: &Model, res: &fieldcraft_solver::StaticResult
     2.0 * res.displacement[slot][1].abs()
 }
 
-#[test]
-#[ignore = "heavy: cargo xtask test --heavy (monthly heavy run)"]
-fn b1_5_ssy_plate_hex20r_heavy() {
-    // B1.5 SSY: a/t = 0.5, a/c = 0.5, E/sigma_ys = 500, n = 5 and 10, L_r = 0.4, Hex20R.
+fn run_b1_5_plate_hex20r(l_r: f64, tag: &str, init_inc: f64, max_inc: f64, max_incs: u32, max_iters: u32) {
+    // B1.5: a/t = 0.5, a/c = 0.5, E/sigma_ys = 500, n = 5 and 10, Hex20R.
     // Reference-stress limit load (API 579 / Goodall-Webster):
     //   zeta = (a/t) / (1 + t/c),  sigma_ref = sigma_app / (1 - zeta),  L_r = sigma_ref / sigma_ys.
     let e_mod = 200_000.0_f64;
@@ -2044,7 +2050,6 @@ fn b1_5_ssy_plate_hex20r_heavy() {
     let (a_over_t, a_over_c) = (0.5, 0.5);
     let t_over_c = a_over_c / a_over_t;
     let zeta = a_over_t / (1.0 + t_over_c);
-    let l_r = 0.4_f64;
     let sigma_app = l_r * sigma_ys * (1.0 - zeta);
 
     for n_exp in [5.0_f64, 10.0] {
@@ -2052,38 +2057,715 @@ fn b1_5_ssy_plate_hex20r_heavy() {
         let (mut tied, mut conf, crack, t, _a, _c, _w_half, _h_half) = build_plate_pair(a_over_t, a_over_c, Integration::Reduced, mat, 5, 16);
         let proc = Procedure::NonlinearStatic(NonlinearStatic {
             nonlinear_geometry: false,
-            initial_increment: 0.5,
-            max_increment: 0.5,
-            max_increments: 4,
-            max_iterations: 20,
+            initial_increment: init_inc,
+            max_increment: max_inc,
+            max_increments: max_incs,
+            max_iterations: max_iters,
             ..NonlinearStatic::default()
         });
         add_plate_bcs_and_load(&mut tied, t, sigma_app, 0.0, proc.clone());
         add_plate_bcs_and_load(&mut conf, t, sigma_app, 0.0, proc);
 
+        let t0 = std::time::Instant::now();
         let sol_t = run_native_fracture(&tied, "Load", Some(&crack), None, &Limits::default()).expect("B1.5 tied Hex20R solve");
+        eprintln!(
+            "[B1.5 {tag} L_r={l_r} n={n_exp}] tied done in {:.1}s ({} elems, {} nodes, eqs={}, nnz={})",
+            t0.elapsed().as_secs_f64(),
+            tied.elements().len(),
+            tied.nodes().len(),
+            sol_t.static_result.stats.equations,
+            sol_t.static_result.stats.factor_entries
+        );
+        let t1 = std::time::Instant::now();
         let sol_c = run_native_fracture(&conf, "Load", Some(&crack), None, &Limits::default()).expect("B1.5 conforming Hex20R solve");
+        eprintln!(
+            "[B1.5 {tag} L_r={l_r} n={n_exp}] conf done in {:.1}s ({} elems, {} nodes, eqs={}, nnz={})",
+            t1.elapsed().as_secs_f64(),
+            conf.elements().len(),
+            conf.nodes().len(),
+            sol_c.static_result.stats.equations,
+            sol_c.static_result.stats.factor_entries
+        );
         assert_eq!(sol_t.fracture.len(), sol_c.fracture.len());
 
         let mut max_j_err = 0.0_f64;
+        let mut sum_j_err = 0.0_f64;
+        let mut max_signed_j_bias = 0.0_f64;
         for (idx, (dt, dc)) in sol_t.fracture.iter().zip(&sol_c.fracture).enumerate() {
-            let je = (dt.j_mean - dc.j_mean).abs() / dc.j_mean.abs().max(1e-12);
+            let signed = (dt.j_mean - dc.j_mean) / dc.j_mean.abs().max(1e-12);
+            let je = signed.abs();
             if je > 0.015 {
                 eprintln!(
-                    "[B1.5 st{idx}] s={:.3} J_tied={:.4e} J_conf={:.4e} err={:.3}%",
+                    "[B1.5 {tag} st{idx}] s={:.3} J_tied={:.4e} J_conf={:.4e} bias={:+.3}%",
                     dt.s_position.unwrap_or(0.0),
                     dt.j_mean,
                     dc.j_mean,
-                    100.0 * je
+                    100.0 * signed
                 );
             }
             max_j_err = max_j_err.max(je);
+            sum_j_err += je;
+            if je > max_signed_j_bias.abs() {
+                max_signed_j_bias = signed;
+            }
         }
+        let mean_j_err = sum_j_err / sol_t.fracture.len().max(1) as f64;
         let cmod_t = crack_mouth_opening_disp(&tied, &sol_t.static_result);
         let cmod_c = crack_mouth_opening_disp(&conf, &sol_c.static_result);
-        let cmod_err = (cmod_t - cmod_c).abs() / cmod_c.abs().max(1e-12);
-        eprintln!("[B1.5 SSY L_r=0.4 n={n_exp}] max_J_err={:.3}% CMOD_err={:.3}%", 100.0 * max_j_err, 100.0 * cmod_err);
-        assert!(max_j_err <= 0.020, "B1.5 SSY n={n_exp} J err {:.3}% > 2.0%", 100.0 * max_j_err);
-        assert!(cmod_err <= 0.020, "B1.5 SSY n={n_exp} CMOD err {:.3}% > 2.0%", 100.0 * cmod_err);
+        let cmod_signed = (cmod_t - cmod_c) / cmod_c.abs().max(1e-12);
+        let cmod_err = cmod_signed.abs();
+        eprintln!(
+            "[B1.5 {tag} L_r={l_r} n={n_exp}] max_J_err={:.3}% (signed={:+.3}%) mean_J_err={:.3}% CMOD_err={:.3}% (signed={:+.3}%)",
+            100.0 * max_j_err,
+            100.0 * max_signed_j_bias,
+            100.0 * mean_j_err,
+            100.0 * cmod_err,
+            100.0 * cmod_signed
+        );
+        assert!(max_j_err <= 0.020, "B1.5 {tag} n={n_exp} J err {:.3}% > 2.0%", 100.0 * max_j_err);
+        assert!(cmod_err <= 0.020, "B1.5 {tag} n={n_exp} CMOD err {:.3}% > 2.0%", 100.0 * cmod_err);
     }
+}
+
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (monthly heavy run)"]
+fn b1_5_ssy_plate_hex20r_heavy() {
+    run_b1_5_plate_hex20r(0.4, "SSY", 0.5, 0.5, 4, 20);
+}
+
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (monthly heavy run)"]
+fn b1_5_lsy_plate_hex20r_heavy() {
+    // Stage B1b: quantify Tet10 host locking bias at L_r = 0.9 vs conforming Hex20R.
+    run_b1_5_plate_hex20r(0.9, "LSY", 0.25, 0.25, 12, 25);
+}
+
+/// Integrates `∫ q · normal dA` over a face set (`Quad8` or `Tri6` faces) using nodal heat flux.
+fn integrate_surface_heat_flow(model: &Model, nodes: &[u32], flux: &[[f64; 3]], faces: &[ElementFace], normal: [f64; 3]) -> f64 {
+    let slot_of: BTreeMap<u32, usize> = nodes.iter().enumerate().map(|(i, &nid)| (nid, i)).collect();
+    let g3 = [-(0.6_f64).sqrt(), 0.0, (0.6_f64).sqrt()];
+    let w3 = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+    let tri3 = [(1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0), (2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0), (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0)];
+    let mut total = 0.0_f64;
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    for &fc in faces {
+        let Some(ns) = model.face_nodes(fc) else { continue };
+        let pts: Vec<[f64; 3]> = ns.iter().map(|&nid| model.node(nid).unwrap().xyz).collect();
+        let qs: Vec<[f64; 3]> = ns.iter().map(|&nid| flux[slot_of[&nid]]).collect();
+        if pts.len() == 8 {
+            for (&xi, &wx) in g3.iter().zip(&w3) {
+                for (&eta, &we) in g3.iter().zip(&w3) {
+                    let (mut n, mut dxi, mut deta) = ([0.0; 8], [0.0; 8], [0.0; 8]);
+                    let (xm, xp, em, ep) = (1.0 - xi, 1.0 + xi, 1.0 - eta, 1.0 + eta);
+                    n[0] = 0.25 * xm * em * (-xi - eta - 1.0);
+                    n[1] = 0.25 * xp * em * (xi - eta - 1.0);
+                    n[2] = 0.25 * xp * ep * (xi + eta - 1.0);
+                    n[3] = 0.25 * xm * ep * (-xi + eta - 1.0);
+                    n[4] = 0.5 * (1.0 - xi * xi) * em;
+                    n[5] = 0.5 * xp * (1.0 - eta * eta);
+                    n[6] = 0.5 * (1.0 - xi * xi) * ep;
+                    n[7] = 0.5 * xm * (1.0 - eta * eta);
+                    dxi[0] = 0.25 * em * (2.0 * xi + eta);
+                    dxi[1] = 0.25 * em * (2.0 * xi - eta);
+                    dxi[2] = 0.25 * ep * (2.0 * xi + eta);
+                    dxi[3] = 0.25 * ep * (2.0 * xi - eta);
+                    dxi[4] = -xi * em;
+                    dxi[5] = 0.5 * (1.0 - eta * eta);
+                    dxi[6] = -xi * ep;
+                    dxi[7] = -0.5 * (1.0 - eta * eta);
+                    deta[0] = 0.25 * xm * (xi + 2.0 * eta);
+                    deta[1] = 0.25 * xp * (-xi + 2.0 * eta);
+                    deta[2] = 0.25 * xp * (xi + 2.0 * eta);
+                    deta[3] = 0.25 * xm * (-xi + 2.0 * eta);
+                    deta[4] = -0.5 * (1.0 - xi * xi);
+                    deta[5] = -eta * xp;
+                    deta[6] = 0.5 * (1.0 - xi * xi);
+                    deta[7] = -eta * xm;
+                    let (mut xr, mut xs, mut q) = ([0.0; 3], [0.0; 3], [0.0; 3]);
+                    for k in 0..8 {
+                        for d in 0..3 {
+                            xr[d] += dxi[k] * pts[k][d];
+                            xs[d] += deta[k] * pts[k][d];
+                            q[d] += n[k] * qs[k][d];
+                        }
+                    }
+                    let c = cross(xr, xs);
+                    let da = dot(c, c).sqrt();
+                    total += wx * we * da * dot(q, normal);
+                }
+            }
+        } else if pts.len() == 6 {
+            for &(r, s, wq) in &tri3 {
+                let l = [1.0 - r - s, r, s];
+                let dl_r = [-1.0, 1.0, 0.0];
+                let dl_s = [-1.0, 0.0, 1.0];
+                let (mut n, mut dr, mut ds) = ([0.0; 6], [0.0; 6], [0.0; 6]);
+                for k in 0..3 {
+                    n[k] = l[k] * (2.0 * l[k] - 1.0);
+                    dr[k] = (4.0 * l[k] - 1.0) * dl_r[k];
+                    ds[k] = (4.0 * l[k] - 1.0) * dl_s[k];
+                    let j = (k + 1) % 3;
+                    n[3 + k] = 4.0 * l[k] * l[j];
+                    dr[3 + k] = 4.0 * (dl_r[k] * l[j] + l[k] * dl_r[j]);
+                    ds[3 + k] = 4.0 * (dl_s[k] * l[j] + l[k] * dl_s[j]);
+                }
+                let (mut xr, mut xs, mut q) = ([0.0; 3], [0.0; 3], [0.0; 3]);
+                for k in 0..6 {
+                    for d in 0..3 {
+                        xr[d] += dr[k] * pts[k][d];
+                        xs[d] += ds[k] * pts[k][d];
+                        q[d] += n[k] * qs[k][d];
+                    }
+                }
+                let c = cross(xr, xs);
+                let da = dot(c, c).sqrt();
+                total += wq * da * dot(q, normal);
+            }
+        }
+    }
+    total
+}
+
+/// Builds a genuinely non-conforming structured `Tet10` half-pipe host on `x_loc in [z0, z1]`,
+/// `r in [r_in, r_out]`, `psi in [0, PI]` using conforming 6-tet Kuhn subdivision with curved
+/// cylindrical mid-side nodes evaluated in `(z_ax, r, psi)` coordinates (zero straightened edges,
+/// exact `n_rad` radial layers matching the tie jump cap `H_host,cavity / h_block,outer <= 3.0`).
+fn attach_structured_tet10_pipe_host(
+    model: &mut Model,
+    r_in: f64,
+    r_out: f64,
+    z0: f64,
+    z1: f64,
+    psi_vals: &[f64],
+    n_rad: usize,
+    nz: usize,
+    tilt_rad: f64,
+) -> (Vec<u32>, Vec<u32>, Vec<ElementFace>) {
+    let n_theta = psi_vals.len() - 1;
+    let rot_z = |p: [f64; 3]| {
+        let (s, c) = tilt_rad.sin_cos();
+        [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+    };
+    let map_pt = |z_ax: f64, r: f64, psi: f64| rot_z([z_ax, r * psi.sin(), r * psi.cos()]);
+    let node_off = 100_000u32;
+    let elem_off = 100_000u32;
+    let mut lat_to_id: BTreeMap<(usize, usize, usize), u32> = BTreeMap::new();
+    let mut tet_nodes = Vec::new();
+    let mut z_vals = Vec::with_capacity(nz + 1);
+    for iz in 0..=nz {
+        // Gentle quadratic grading from fine axial step near tie face `z0` to coarser at `z1`.
+        let xi = (iz as f64) / (nz as f64);
+        z_vals.push(z0 + (z1 - z0) * (0.35 * xi + 0.65 * xi * xi));
+    }
+    let corner_xyz = |i2: usize, j2: usize, k2: usize| -> [f64; 3] {
+        let z = z_vals[i2 / 2];
+        let psi = psi_vals[j2 / 2];
+        let r = r_in + (r_out - r_in) * ((k2 / 2) as f64) / (n_rad as f64);
+        map_pt(z, r, psi)
+    };
+    let pt_at = |i2: usize, j2: usize, k2: usize| -> [f64; 3] {
+        // Place mid-side nodes on the exact cylindrical arc (matching PipeAxial's curved r_i/r_o
+        // outer rim) so there is zero radial overhang between the Hex20 arc and Tet10 host.
+        let z = if i2.is_multiple_of(2) { z_vals[i2 / 2] } else { 0.5 * (z_vals[i2 / 2] + z_vals[i2 / 2 + 1]) };
+        let psi = if j2.is_multiple_of(2) { psi_vals[j2 / 2] } else { 0.5 * (psi_vals[j2 / 2] + psi_vals[j2 / 2 + 1]) };
+        let r = r_in + (r_out - r_in) * (k2 as f64) / ((2 * n_rad) as f64);
+        map_pt(z, r, psi)
+    };
+    let mut get_node = |model: &mut Model, i2: usize, j2: usize, k2: usize| -> u32 {
+        if let Some(&id) = lat_to_id.get(&(i2, j2, k2)) {
+            return id;
+        }
+        let id = node_off + tet_nodes.len() as u32;
+        model.set_node(id, pt_at(i2, j2, k2)).unwrap();
+        lat_to_id.insert((i2, j2, k2), id);
+        tet_nodes.push(id);
+        id
+    };
+
+    let kuhn: [[usize; 4]; 6] = [[0, 1, 2, 6], [0, 2, 3, 6], [0, 3, 7, 6], [0, 7, 4, 6], [0, 4, 5, 6], [0, 5, 1, 6]];
+    let corner_off: [(usize, usize, usize); 8] = [(0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0), (0, 0, 2), (2, 0, 2), (2, 2, 2), (0, 2, 2)];
+    let tet_edges: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)];
+    let mut tet_elems = Vec::with_capacity(nz * n_theta * n_rad * 6);
+    let mut tet_tie_faces = Vec::new();
+    for iz in 0..nz {
+        for it in 0..n_theta {
+            for ir in 0..n_rad {
+                let (i0, j0, k0) = (2 * iz, 2 * it, 2 * ir);
+                for mut tet_c in kuhn {
+                    let pts: [[usize; 3]; 4] = std::array::from_fn(|m| {
+                        let (di, dj, dk) = corner_off[tet_c[m]];
+                        [i0 + di, j0 + dj, k0 + dk]
+                    });
+                    let xyz: [[f64; 3]; 4] = std::array::from_fn(|m| corner_xyz(pts[m][0], pts[m][1], pts[m][2]));
+                    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                    let a = sub(xyz[1], xyz[0]);
+                    let b = sub(xyz[2], xyz[0]);
+                    let c = sub(xyz[3], xyz[0]);
+                    let vol6 = a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+                    if vol6 < 0.0 {
+                        tet_c.swap(1, 2);
+                    }
+                    let mut conn = Vec::with_capacity(10);
+                    for &lc in &tet_c {
+                        let (di, dj, dk) = corner_off[lc];
+                        conn.push(get_node(model, i0 + di, j0 + dj, k0 + dk));
+                    }
+                    for &(ea, eb) in &tet_edges {
+                        let (ai, aj, ak) = corner_off[tet_c[ea]];
+                        let (bi, bj, bk) = corner_off[tet_c[eb]];
+                        conn.push(get_node(model, i0 + (ai + bi) / 2, j0 + (aj + bj) / 2, k0 + (ak + bk) / 2));
+                    }
+                    let eid = elem_off + tet_elems.len() as u32;
+                    model.set_element(eid, ElementKind::Tet10, conn).unwrap();
+                    tet_elems.push(eid);
+                    if iz == 0 {
+                        for fnum in 1..=4u8 {
+                            let fc = ElementFace { element: eid, face: fnum };
+                            if let Some(ns) = model.face_nodes(fc) {
+                                let on_z0 = ns.iter().take(3).all(|&nid| {
+                                    let p = model.node(nid).unwrap().xyz;
+                                    let axis = rot_z([1.0, 0.0, 0.0]);
+                                    ((p[0] * axis[0] + p[1] * axis[1]) - z0).abs() < 1e-6 * (r_out - r_in)
+                                });
+                                if on_z0 {
+                                    tet_tie_faces.push(fc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (tet_nodes, tet_elems, tet_tie_faces)
+}
+
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (monthly heavy run)"]
+fn b1_6_pts_thick_cylinder_heavy() {
+    // Stage B1b PTS thick cylinder (R_i/t = 10, a/t = 0.5, a/c = 0.4, ID, inclined symmetry):
+    // - standard ferritic RPV steel thermal & elastic properties in strict SI (Pa, m, kg, s, K)
+    // - thermal mesh jump cap H_host,cavity / h_block,outer <= 3.0 asserted explicitly
+    // - thermal-vs-structural tie node parity via diagnose_heat vs diagnose_structural
+    // - transient HeatTransfer quench -> Static split-batch (solve_static_split_batch, !has_constant_motion)
+    // - record DMP overshoot/undershoot, H_local / mu, early-time interface heat-flux conservation
+    // - steady-state CoupledTemperatureDisplacement sanity check
+    let e_mod = 207.0e9_f64;
+    let nu = 0.3_f64;
+    let rho = 7_800.0_f64;
+    let k_th = 40.0_f64;
+    let c_p = 500.0_f64;
+    let alpha_exp = 1.2e-5_f64;
+    let alpha_th = k_th / (rho * c_p);
+    let t_init = 561.15_f64; // 288 C
+    let t_sink = 293.15_f64; // 20 C
+    let h_film = 3_000.0_f64; // W/(m^2*K)
+    let dt_shock = 2.0_f64; // s
+    let end_time = 20.0_f64; // s (10 increments)
+    let mu = (alpha_th * dt_shock).sqrt();
+
+    let t = 0.0254_f64;
+    let r_i = 10.0 * t;
+    let r_o = r_i + t;
+    let a = 0.5 * t;
+    let c = a / 0.4;
+    let l_full = 4.0 * r_i;
+    let l_blk = (2.8 * c).max(2.4 * t).min(0.45 * l_full);
+    let p_int = 10.0e6_f64; // 10 MPa in Pa
+    let tilt = 37.0_f64.to_radians();
+
+    let mat = Material {
+        elastic: Some(Elastic::Isotropic { young: e_mod, poisson: nu }),
+        density: Some(rho),
+        thermal: Some(Thermal {
+            conductivity: Some(Directional::Isotropic(k_th)),
+            specific_heat: Some(c_p),
+            expansion: Some(Directional::Isotropic(alpha_exp)),
+            reference_temperature: t_init,
+        }),
+        ..Material::default()
+    };
+
+    let conf_params = CrackParams {
+        template: CrackTemplate::PipeAxial,
+        wall_side: WallSide::Id,
+        a,
+        c: Some(c),
+        t,
+        r_i: Some(r_i),
+        length: Some(l_full),
+        tube_radius_ratio: 0.10,
+        n_rings: 5,
+        n_sectors: 8,
+        n_phi: 16,
+        tip_connectivity: TipConnectivity::Untied,
+        midside_position: MidsidePosition::Midpoint,
+        ..Default::default()
+    };
+    let conf_mesh = generate_crack_mesh(&conf_params).expect("B1.6 conforming PipeAxial");
+    let (mut conf, _) = load_crack_mesh_into_model(&conf_mesh, mat.clone(), Integration::Full);
+
+    let blk_params = CrackParams { length: Some(l_blk), ..conf_params };
+    let blk_mesh = generate_crack_mesh(&blk_params).expect("B1.6 block PipeAxial");
+    let (mut tied, _) = load_crack_mesh_into_model(&blk_mesh, mat, Integration::Full);
+
+    let rot_z = |p: [f64; 3]| -> [f64; 3] {
+        let (s, c_a) = tilt.sin_cos();
+        [c_a * p[0] - s * p[1], s * p[0] + c_a * p[1], p[2]]
+    };
+    for mdl in [&mut conf, &mut tied] {
+        let ids: Vec<u32> = mdl.nodes().keys().copied().collect();
+        for nid in ids {
+            let p = mdl.node(nid).unwrap().xyz;
+            mdl.set_node(nid, rot_z(p)).unwrap();
+        }
+    }
+
+    let tol_x = 1e-6 * t;
+    let axis = rot_z([1.0, 0.0, 0.0]);
+    let sym_n = rot_z([0.0, 1.0, 0.0]);
+    let hex_tie_faces: Vec<ElementFace> = tied
+        .elements()
+        .iter()
+        .flat_map(|(&eid, elem)| (1..=elem.kind.faces().len() as u8).map(move |face| ElementFace { element: eid, face }))
+        .filter(|&f| {
+            tied.face_nodes(f).is_some_and(|ns| {
+                ns.iter().all(|&nid| {
+                    let p = tied.node(nid).unwrap().xyz;
+                    ((p[0] * axis[0] + p[1] * axis[1]) - l_blk).abs() < tol_x
+                })
+            })
+        })
+        .collect();
+    let (h_hex_min, h_hex_med, h_hex_max) = face_edge_len_stats(&tied, &hex_tie_faces);
+
+    // Collect bore corner angles on x_loc = l_blk (matching PipeAxial's exact rim polygon)
+    // while using a non-conforming radial layout (n_rad=4, dr=t/4) on the structured Tet10 host.
+    let mut raw_psi: Vec<f64> = Vec::new();
+    for &f in &hex_tie_faces {
+        if let Some(ns) = tied.face_nodes(f) {
+            for &nid in ns.iter().take(4) {
+                let p = tied.node(nid).unwrap().xyz;
+                let axial = p[0] * axis[0] + p[1] * axis[1];
+                let rad = ((p[0] - axial * axis[0]).powi(2) + (p[1] - axial * axis[1]).powi(2) + p[2] * p[2]).sqrt();
+                let (rad_i_ok, rad_o_ok) = ((rad - r_i).abs() < 1e-4 * r_i, (rad - r_o).abs() < 1e-4 * r_o);
+                if !rad_i_ok && !rad_o_ok {
+                    continue;
+                }
+                let y_loc = p[0] * sym_n[0] + p[1] * sym_n[1];
+                let psi = y_loc.atan2(p[2]).clamp(0.0, PI);
+                if !raw_psi.iter().any(|&q| (q - psi).abs() < 1e-4) {
+                    raw_psi.push(psi);
+                }
+            }
+        }
+    }
+    raw_psi.sort_by(f64::total_cmp);
+    if raw_psi.first().is_none_or(|&q| q > 1e-6) {
+        raw_psi.insert(0, 0.0);
+    }
+    if raw_psi.last().is_none_or(|&q| (PI - q) > 1e-6) {
+        raw_psi.push(PI);
+    }
+    let t_mesh = std::time::Instant::now();
+    let (tet_nodes, tet_elems, tet_tie_faces) = attach_structured_tet10_pipe_host(&mut tied, r_i, r_o, l_blk, l_full, &raw_psi, 4, 8, tilt);
+    let h_min = min_face_edge_len(&tied, &hex_tie_faces).min(min_face_edge_len(&tied, &tet_tie_faces));
+    tied.add_set("tet_all", Set { elements: tet_elems.clone(), ..Set::default() }).unwrap();
+    tied.add_section(
+        "tet_solid",
+        Section {
+            set: "tet_all".into(),
+            material: "steel".into(),
+            kind: SectionKind::Solid {},
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
+    tied.add_set("pipe_tie_hex", Set { faces: hex_tie_faces.clone(), ..Set::default() }).unwrap();
+    tied.add_set("pipe_tie_tet", Set { faces: tet_tie_faces.clone(), ..Set::default() }).unwrap();
+    let (h_tet_min, h_tet_med, h_tet_max) = face_edge_len_stats(&tied, &tet_tie_faces);
+    // Uniform B1 tie-role selection rule based on characteristic (median) face edge length.
+    let (main, secondary) = if h_hex_med <= h_tet_med { ("pipe_tie_tet", "pipe_tie_hex") } else { ("pipe_tie_hex", "pipe_tie_tet") };
+    tied.add_tie("pipe_tie", Tie { main: main.into(), secondary: secondary.into(), position_tolerance: Some(0.05 * h_min) }).unwrap();
+    eprintln!(
+        "[B1.6 mesh] structured Tet10 built + tied in {:.2}s ({} tets, sec={secondary}, hex_faces={}, tet_faces={})",
+        t_mesh.elapsed().as_secs_f64(),
+        tet_elems.len(),
+        hex_tie_faces.len(),
+        tet_tie_faces.len()
+    );
+    let mut dm = tied.clone();
+    if dm.steps().is_empty() {
+        dm.add_step(Step::new("DiagStep", Procedure::Static {}), None).unwrap();
+    }
+    let diag = diagnose_structural(&dm, &Limits::default()).expect("diagnose_structural");
+    let st = diag.ties.into_iter().find(|x| x.name == "pipe_tie").expect("pipe_tie stats");
+    if st.untied_nodes > 0 {
+        eprintln!(
+            "[B1.6 untied stats] untied={} neg={} cov=[{:.4}, {:.4}] max_gap={:.3e} max_chord={:.3e}",
+            st.untied_nodes, st.negative_total_nodes, st.min_coverage_ratio, st.max_coverage_ratio, st.max_normal_gap, st.max_chord_separation
+        );
+    }
+    assert_eq!(st.untied_nodes, 0, "pipe_tie untied={}", st.untied_nodes);
+    assert_eq!(st.negative_total_nodes, 0, "pipe_tie neg={}", st.negative_total_nodes);
+    assert!(st.min_coverage_ratio >= 0.99 && st.max_coverage_ratio <= 1.05, "pipe_tie cov=[{}, {}]", st.min_coverage_ratio, st.max_coverage_ratio);
+
+    let jump_min = h_tet_min / h_hex_min.max(1e-15);
+    let jump_med = h_tet_med / h_hex_med.max(1e-15);
+    let jump_max = h_tet_max / h_hex_max.max(1e-15);
+    let h_local = h_hex_med.max(h_tet_med);
+    eprintln!(
+        "[B1.6 mesh] hex(min/med/max)=({h_hex_min:.3e}/{h_hex_med:.3e}/{h_hex_max:.3e}) m, tet(min/med/max)=({h_tet_min:.3e}/{h_tet_med:.3e}/{h_tet_max:.3e}) m, jump(min/med/max)=({jump_min:.2}x/{jump_med:.2}x/{jump_max:.2}x), mu={mu:.3e} m, H_local/mu={:.3}",
+        h_local / mu
+    );
+    assert!(jump_med <= 3.0, "B1.6 thermal mesh jump (median) H_host,cavity / h_block,outer = {jump_med:.3} > 3.0");
+
+    // Extend symmetry sets, bore_wall, outer_wall, and load_end on tied host.
+    let mut sym_mid = tied.set("sym_midplane").unwrap().nodes.clone();
+    let mut sym_crack = tied.set("sym_crack_plane").unwrap().nodes.clone();
+    for &nid in &tet_nodes {
+        let p = tied.node(nid).unwrap().xyz;
+        if (p[0] * sym_n[0] + p[1] * sym_n[1]).abs() < tol_x {
+            sym_crack.push(nid);
+        }
+        if (p[0] * axis[0] + p[1] * axis[1]).abs() < tol_x {
+            sym_mid.push(nid);
+        }
+    }
+    tied.replace_set("sym_crack_plane", Set { nodes: sym_crack, ..Set::default() }).unwrap();
+    tied.replace_set("sym_midplane", Set { nodes: sym_mid, ..Set::default() }).unwrap();
+
+    let mut bore_f = tied.set("bore_wall").unwrap().faces.clone();
+    let mut load_f = Vec::new();
+    for &eid in &tet_elems {
+        for fnum in 1..=4u8 {
+            let f = ElementFace { element: eid, face: fnum };
+            let Some(ns) = tied.face_nodes(f) else { continue };
+            let on_bore = ns.iter().all(|&nid| {
+                let p = tied.node(nid).unwrap().xyz;
+                let axial = p[0] * axis[0] + p[1] * axis[1];
+                let rad = ((p[0] - axial * axis[0]).powi(2) + (p[1] - axial * axis[1]).powi(2) + p[2] * p[2]).sqrt();
+                (rad - r_i).abs() < 1e-4 * r_i
+            });
+            let on_end = ns.iter().all(|&nid| {
+                let p = tied.node(nid).unwrap().xyz;
+                ((p[0] * axis[0] + p[1] * axis[1]) - l_full).abs() < tol_x
+            });
+            if on_bore {
+                bore_f.push(f);
+            }
+            if on_end {
+                load_f.push(f);
+            }
+        }
+    }
+    tied.replace_set("bore_wall", Set { faces: bore_f, ..Set::default() }).unwrap();
+    tied.replace_set("load_end", Set { faces: load_f, ..Set::default() }).unwrap();
+
+    // Build bore/outer wall node sets for the steady-state CoupledTemperatureDisplacement sanity check.
+    for mdl in [&mut conf, &mut tied] {
+        let mut bore_nodes = Vec::new();
+        let mut outer_nodes = Vec::new();
+        let mut init_t = BTreeMap::new();
+        for (&nid, node) in mdl.nodes() {
+            let p = node.xyz;
+            let axial = p[0] * axis[0] + p[1] * axis[1];
+            let rad = ((p[0] - axial * axis[0]).powi(2) + (p[1] - axial * axis[1]).powi(2) + p[2] * p[2]).sqrt();
+            if (rad - r_i).abs() < 1e-4 * r_i {
+                bore_nodes.push(nid);
+            }
+            if (rad - r_o).abs() < 1e-4 * r_o {
+                outer_nodes.push(nid);
+            }
+            init_t.insert(nid, t_init);
+        }
+        mdl.add_set("bore_nodes", Set { nodes: bore_nodes, ..Set::default() }).unwrap();
+        mdl.add_set("outer_nodes", Set { nodes: outer_nodes, ..Set::default() }).unwrap();
+        mdl.set_initial_field("t0", InitialField::Temperature { values: init_t, source: "uniform".into() }).unwrap();
+
+        let s_end = p_int * r_i * r_i / (r_o * r_o - r_i * r_i);
+        mdl.add_boundary_condition(
+            "sym_crack",
+            BoundaryCondition::Symmetry { target: Target::Set("sym_crack_plane".into()), plane: Symmetry::from_normal(sym_n).unwrap() },
+        )
+        .unwrap();
+        mdl.add_boundary_condition(
+            "sym_mid",
+            BoundaryCondition::Symmetry { target: Target::Set("sym_midplane".into()), plane: Symmetry::from_normal(axis).unwrap() },
+        )
+        .unwrap();
+        mdl.add_boundary_condition(
+            "fix_z",
+            BoundaryCondition::Displacement { target: Target::Set("fix_rigid_z".into()), values: [None, None, Some(0.0), None, None, None] },
+        )
+        .unwrap();
+        mdl.add_boundary_condition("t_bore", BoundaryCondition::Temperature { target: Target::Set("bore_nodes".into()), value: t_sink }).unwrap();
+        mdl.add_boundary_condition("t_outer", BoundaryCondition::Temperature { target: Target::Set("outer_nodes".into()), value: t_init }).unwrap();
+        mdl.add_load("quench", Load::Convection { set: "bore_wall".into(), film: h_film, sink: t_sink }).unwrap();
+        mdl.add_load("p_bore", Load::Pressure { set: "bore_wall".into(), magnitude: p_int }).unwrap();
+        mdl.add_load("p_end", Load::Pressure { set: "load_end".into(), magnitude: -s_end }).unwrap();
+        mdl.add_load("p_crack", Load::Pressure { set: "crack_face".into(), magnitude: p_int }).unwrap();
+
+        let mut q_step = Step::new(
+            "Quench",
+            Procedure::HeatTransfer { transient: Some(Transient { end_time, increment: dt_shock, theta: 1.0, initial_temperature: t_init }) },
+        );
+        q_step.loads.insert("quench".into());
+        mdl.add_step(q_step, None).unwrap();
+
+        let mut p_step = Step::new("PtsLoad", Procedure::Static {});
+        for bc in ["sym_crack", "sym_mid", "fix_z"] {
+            p_step.boundary_conditions.insert(bc.into());
+        }
+        for ld in ["p_bore", "p_end", "p_crack"] {
+            p_step.loads.insert(ld.into());
+        }
+        mdl.add_step(p_step, None).unwrap();
+
+        let mut c_step = Step::new("CoupledSteady", Procedure::CoupledTemperatureDisplacement {});
+        for bc in ["sym_crack", "sym_mid", "fix_z", "t_bore", "t_outer"] {
+            c_step.boundary_conditions.insert(bc.into());
+        }
+        // native_fracture does not support crack-face pressure loads on CoupledTemperatureDisplacement.
+        for ld in ["p_bore", "p_end"] {
+            c_step.loads.insert(ld.into());
+        }
+        mdl.add_step(c_step, None).unwrap();
+    }
+
+    let limits = Limits { max_factor_entries: 750_000_000, ..Limits::default() };
+
+    // Thermal-vs-structural tie node parity check.
+    let ds = diagnose_structural(&tied, &limits).expect("B1.6 diagnose_structural");
+    let dh = diagnose_heat(&tied, &limits).expect("B1.6 diagnose_heat");
+    assert_eq!(ds.ties.len(), 1);
+    assert_eq!(dh.ties.len(), 1);
+    assert_eq!(ds.ties[0].tied_secondary_nodes, dh.ties[0].tied_secondary_nodes);
+    assert_eq!(ds.ties[0].untied_secondary_nodes, dh.ties[0].untied_secondary_nodes);
+    assert_eq!(dh.ties[0].untied_nodes, 0);
+    assert_eq!(dh.ties[0].negative_total_nodes, 0);
+    eprintln!(
+        "[B1.6 parity] tied_nodes={} untied_nodes={} min_cov={:.4} max_cov={:.4} max_gap={:.3e} max_chord={:.3e}",
+        dh.ties[0].tied_secondary_nodes.len(),
+        dh.ties[0].untied_nodes,
+        dh.ties[0].min_coverage_ratio,
+        dh.ties[0].max_coverage_ratio,
+        dh.ties[0].max_normal_gap,
+        dh.ties[0].max_chord_separation
+    );
+
+    // 1. Transient heat quench solves + DMP overshoot/undershoot + interface heat-flux conservation.
+    let ht_t = solve_heat(&tied, Some("Quench"), &limits).expect("B1.6 tied transient heat");
+    let ht_c = solve_heat(&conf, Some("Quench"), &limits).expect("B1.6 conf transient heat");
+    let dmp_stats = |hr: &fieldcraft_solver::HeatResult| -> (f64, f64) {
+        let (mut over, mut under) = (0.0_f64, 0.0_f64);
+        for fr in &hr.frames {
+            for &tv in fr {
+                over = over.max(tv - t_init);
+                under = under.max(t_sink - tv);
+            }
+        }
+        (over, under)
+    };
+    let (over_t, under_t) = dmp_stats(&ht_t);
+    let (over_c, under_c) = dmp_stats(&ht_c);
+    let slot_ht: BTreeMap<u32, usize> = ht_t.nodes.iter().enumerate().map(|(i, &nid)| (nid, i)).collect();
+    let tie_temps = |fi: usize| -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &nid in &dh.ties[0].tied_secondary_nodes {
+            let tv = ht_t.frames[fi][slot_ht[&nid]];
+            lo = lo.min(tv);
+            hi = hi.max(tv);
+        }
+        (lo, hi)
+    };
+    let (tl_e, th_e) = tie_temps(1.min(ht_t.frames.len() - 1));
+    let (tl_f, th_f) = tie_temps(ht_t.frames.len() - 1);
+    eprintln!(
+        "[B1.6 DMP] tied: overshoot={over_t:.4} K, undershoot={under_t:.4} K | conf: overshoot={over_c:.4} K, undershoot={under_c:.4} K | tie_T(early)=[{tl_e:.2}, {th_e:.2}] K, tie_T(final)=[{tl_f:.2}, {th_f:.2}] K"
+    );
+
+    let neg_axis = [-axis[0], -axis[1], -axis[2]];
+    let early_idx = 1.min(ht_t.frames.len() - 1);
+    let final_idx = ht_t.frames.len() - 1;
+    let q_bore = ht_t.applied_total.abs().max(1e-12);
+    for (tag, fi) in [("early", early_idx), ("final", final_idx)] {
+        let flux = ht_t.flux_at(&tied, fi).expect("B1.6 heat flux");
+        let q_hex = integrate_surface_heat_flow(&tied, &ht_t.nodes, &flux, &hex_tie_faces, axis);
+        let q_tet = integrate_surface_heat_flow(&tied, &ht_t.nodes, &flux, &tet_tie_faces, neg_axis);
+        let denom = q_hex.abs().max(q_tet.abs()).max(1e-12);
+        let rel_imb = (q_hex + q_tet).abs() / denom;
+        let imb_vs_bore = (q_hex + q_tet).abs() / q_bore;
+        eprintln!(
+            "[B1.6 flux {tag} t={:.1}s] Q_hex={q_hex:.4e} W, Q_tet={q_tet:.4e} W, rel_imb={:.3}%, |Q_hex+Q_tet|/|Q_bore_end|={:.4e} (Q_bore_end={:.4e} W)",
+            ht_t.times[fi],
+            100.0 * rel_imb,
+            imb_vs_bore,
+            ht_t.applied_total
+        );
+    }
+
+    // 2. Transient PTS mechanical split-batch (exercises solve_static_split_batch & !has_constant_motion).
+    let crack = CrackFrontSpec {
+        set: "crack_front".into(),
+        normal: Some(sym_n),
+        symmetric: Some(true),
+        rings: Some(3),
+        ring_start: Some(2),
+        interaction_integral: Some(true),
+        interaction_stress_state: None,
+        function_type: CrackFunctionType::Pointwise,
+        every_step: None,
+        increment_interval: None,
+    };
+    let th_opts = NativeThermalOptions { heat_step: Some("Quench".into()), ..NativeThermalOptions::default() };
+    let sp_opts = NativeSplitOptions { split_primary_secondary: true, thermal_as_primary: true, ..NativeSplitOptions::default() };
+    let sol_t = run_native_fracture_with_thermal(&tied, "PtsLoad", Some(&crack), None, Some((&ht_t, true)), &th_opts, &sp_opts, &limits)
+        .expect("B1.6 tied PTS split-batch");
+    let sol_c = run_native_fracture_with_thermal(&conf, "PtsLoad", Some(&crack), None, Some((&ht_c, true)), &th_opts, &sp_opts, &limits)
+        .expect("B1.6 conf PTS split-batch");
+    log_inclined_symmetry_crosspoint_residual(&tied, &sol_t.static_result, &[sym_n], "B1.6 PTS");
+
+    let hist_t = sol_t.history.as_ref().expect("tied PTS history");
+    let hist_c = sol_c.history.as_ref().expect("conf PTS history");
+    assert_eq!(hist_t.frames.len(), hist_c.frames.len());
+    let (mut max_ki_err, mut max_j_err) = (0.0_f64, 0.0_f64);
+    for (ft, fc) in hist_t.frames.iter().zip(&hist_c.frames) {
+        let (mut f_ki, mut f_j) = (0.0_f64, 0.0_f64);
+        for (st_t, st_c) in ft.stations.iter().zip(&fc.stations) {
+            let kt = st_t.domain.k_i_mean.expect("tied K_I");
+            let kc = st_c.domain.k_i_mean.expect("conf K_I");
+            let jt = st_t.domain.j_mean;
+            let jc = st_c.domain.j_mean;
+            f_ki = f_ki.max((kt - kc).abs() / kc.abs().max(1e-12));
+            f_j = f_j.max((jt - jc).abs() / jc.abs().max(1e-12));
+        }
+        eprintln!("[B1.6 PTS t={:.1}s] max_KI_err={:.3}% max_J_err={:.3}%", ft.time_s.unwrap_or(0.0), 100.0 * f_ki, 100.0 * f_j);
+        max_ki_err = max_ki_err.max(f_ki);
+        max_j_err = max_j_err.max(f_j);
+    }
+    eprintln!("[B1.6 PTS WORST] max_KI_err={:.3}% max_J_err={:.3}%", 100.0 * max_ki_err, 100.0 * max_j_err);
+
+    // 3. Steady-state CoupledTemperatureDisplacement sanity check (also verifies !red.has_constant_motion).
+    let no_th = NativeThermalOptions::default();
+    let cs_t = run_native_fracture_with_thermal(&tied, "CoupledSteady", Some(&crack), None, None, &no_th, &sp_opts, &limits)
+        .expect("B1.6 tied CoupledSteady");
+    let cs_c = run_native_fracture_with_thermal(&conf, "CoupledSteady", Some(&crack), None, None, &no_th, &sp_opts, &limits)
+        .expect("B1.6 conf CoupledSteady");
+    let (mut cs_ki_err, mut cs_j_err) = (0.0_f64, 0.0_f64);
+    for (dt, dc) in cs_t.fracture.iter().zip(&cs_c.fracture) {
+        let kt = dt.k_i_mean.expect("tied coupled K_I");
+        let kc = dc.k_i_mean.expect("conf coupled K_I");
+        cs_ki_err = cs_ki_err.max((kt - kc).abs() / kc.abs().max(1e-12));
+        cs_j_err = cs_j_err.max((dt.j_mean - dc.j_mean).abs() / dc.j_mean.abs().max(1e-12));
+    }
+    eprintln!("[B1.6 CoupledSteady] max_KI_err={:.3}% max_J_err={:.3}%", 100.0 * cs_ki_err, 100.0 * cs_j_err);
+
+    assert!(max_ki_err <= 0.020, "B1.6 PTS K_I(t) err {:.3}% > 2.0%", 100.0 * max_ki_err);
+    assert!(max_j_err <= 0.020, "B1.6 PTS J(t) err {:.3}% > 2.0%", 100.0 * max_j_err);
+    assert!(cs_ki_err <= 0.020, "B1.6 CoupledSteady K_I err {:.3}% > 2.0%", 100.0 * cs_ki_err);
+    assert!(cs_j_err <= 0.020, "B1.6 CoupledSteady J err {:.3}% > 2.0%", 100.0 * cs_j_err);
 }
