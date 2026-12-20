@@ -345,14 +345,34 @@ fn integrate_with_normal<T: Real>(
                 if !(doubled.val() > 0.0) {
                     continue;
                 }
-                for (bary, weight) in rule {
-                    let y = [0, 1].map(|k| o[k] + (p[k] - o[k]) * bary[0] + (q[k] - o[k]) * bary[1]);
-                    let (Some(ns), Some(nm)) = (shape_at(&own, y), shape_at(&theirs, y)) else { continue };
-                    // When projected onto a smooth secondary normal plane, divide by cos(angle)
-                    // so the area element stays exact for the flat sub-facet.
-                    let cos_a = dot(flat_normal, normal);
-                    let w_area = if cos_a.val() > 0.5 { doubled * (0.5 * weight) / cos_a } else { doubled * (0.5 * weight) };
-                    f(&Sample { weight: w_area, secondary: ns, main: nm, xs: interpolate(secondary, &ns), xm: interpolate(main, &nm), normal });
+                // Non-parallelogram Quad4 sub-facets of curved/skewed Quad8 faces have rational
+                // inverse bilinear maps; a 1->4 midpoint split on the curved tie path cuts the
+                // clipped-vs-unclipped Radon-7 quadrature discrepancy by ~2^6 (~64x) while leaving
+                // contact's `integrate_faces` (`proj_normal = None`) untouched.
+                let mid = |a: Flat<T>, b: Flat<T>| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                let tris_buf: [[Flat<T>; 3]; 4];
+                let tri_slice: &[[Flat<T>; 3]] = if proj_normal.is_some() && secondary.len() == 4 {
+                    let (op, pq, qo) = (mid(o, p), mid(p, q), mid(q, o));
+                    tris_buf = [[o, op, qo], [op, p, pq], [qo, pq, q], [op, pq, qo]];
+                    &tris_buf
+                } else {
+                    tris_buf = [[o, p, q]; 4];
+                    &tris_buf[..1]
+                };
+                for &[t0, t1, t2] in tri_slice {
+                    let td = cross2(sub2(t1, t0), sub2(t2, t0));
+                    if !(td.val() > 0.0) {
+                        continue;
+                    }
+                    for (bary, weight) in rule {
+                        let y = [0, 1].map(|k| t0[k] + (t1[k] - t0[k]) * bary[0] + (t2[k] - t0[k]) * bary[1]);
+                        let (Some(ns), Some(nm)) = (shape_at(&own, y), shape_at(&theirs, y)) else { continue };
+                        // When projected onto a smooth secondary normal plane, divide by cos(angle)
+                        // so the area element stays exact for the flat sub-facet.
+                        let cos_a = dot(flat_normal, normal);
+                        let w_area = if cos_a.val() > 0.5 { td * (0.5 * weight) / cos_a } else { td * (0.5 * weight) };
+                        f(&Sample { weight: w_area, secondary: ns, main: nm, xs: interpolate(secondary, &ns), xm: interpolate(main, &nm), normal });
+                    }
                 }
             }
         }

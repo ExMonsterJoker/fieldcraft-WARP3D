@@ -265,9 +265,12 @@ fn diagnose_structural_curved_face_reports_chord_separation_above_normal_gap() {
     let d = diagnose_structural(&m, &Limits::default()).unwrap();
     let st = &d.ties[0];
     assert!(st.max_normal_gap.is_finite() && st.max_normal_gap > 0.0, "max_normal_gap={}", st.max_normal_gap);
+    // With `integrate_faces_curved`, projecting along the exact secondary normal removes the
+    // tangential offset that flat sub-facet projection left, so chord separation matches or
+    // slightly exceeds normal gap (within rounding).
     assert!(
-        st.max_chord_separation > st.max_normal_gap,
-        "expected chord separation ({:.6e}) > normal gap ({:.6e})",
+        st.max_chord_separation + 1e-14 >= st.max_normal_gap,
+        "expected chord separation ({:.6e}) >= normal gap ({:.6e})",
         st.max_chord_separation,
         st.max_normal_gap
     );

@@ -4,10 +4,66 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use model::{ElementKind, Model};
 
+use crate::frame::front::DEFAULT_BOX_TOL_RELAT;
 use crate::{FractureError, Result};
 
 /// Safety cap on BFS expansion when flood-filling a crack-block hex component.
 const MAX_COMPONENT_ELEMENTS: usize = 10_000_000;
+
+/// Expand `front_nodes` to include all coincident hex-element nodes within the same relative box
+/// tolerance used by `frame::front::cluster_coincident_tips`, so `TipConnectivity::Untied`
+/// crack-tip wedges (distinct node IDs sharing the same coordinate) seed BFS together across
+/// every angular sector around the front.
+fn expand_coincident_tip_nodes(model: &Model, front_nodes: &[u32]) -> BTreeSet<u32> {
+    let mut seeds: BTreeSet<u32> = front_nodes.iter().copied().collect();
+    let mut coords: Vec<[f64; 3]> = Vec::with_capacity(front_nodes.len());
+    for &nid in front_nodes {
+        if let Some(n) = model.node(nid) {
+            coords.push(n.xyz);
+        }
+    }
+    if coords.len() < 2 {
+        return seeds;
+    }
+    let mut raw_min = [f64::INFINITY; 3];
+    let mut raw_max = [f64::NEG_INFINITY; 3];
+    for &p in &coords {
+        for k in 0..3 {
+            raw_min[k] = raw_min[k].min(p[k]);
+            raw_max[k] = raw_max[k].max(p[k]);
+        }
+    }
+    let dx = raw_max[0] - raw_min[0];
+    let dy = raw_max[1] - raw_min[1];
+    let dz = raw_max[2] - raw_min[2];
+    let ref_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !ref_dist.is_finite() || ref_dist <= 0.0 {
+        return seeds;
+    }
+    let box_tol = DEFAULT_BOX_TOL_RELAT * ref_dist;
+
+    let min_p = [raw_min[0] - box_tol, raw_min[1] - box_tol, raw_min[2] - box_tol];
+    let max_p = [raw_max[0] + box_tol, raw_max[1] + box_tol, raw_max[2] + box_tol];
+
+    for elem in model.elements().values() {
+        if !matches!(elem.kind, ElementKind::Hex8 | ElementKind::Hex20) {
+            continue;
+        }
+        for &nid in &elem.nodes {
+            if seeds.contains(&nid) {
+                continue;
+            }
+            let Some(p) = model.node(nid).map(|n| n.xyz) else { continue };
+            if p[0] < min_p[0] || p[0] > max_p[0] || p[1] < min_p[1] || p[1] > max_p[1] || p[2] < min_p[2] || p[2] > max_p[2] {
+                continue;
+            }
+            if coords.iter().any(|&c| (p[0] - c[0]).abs() <= box_tol && (p[1] - c[1]).abs() <= box_tol && (p[2] - c[2]).abs() <= box_tol) {
+                seeds.insert(nid);
+            }
+        }
+    }
+    seeds
+}
 
 /// Subset of elements and nodes forming the hex crack-block halo passed to `fracture_engine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +78,7 @@ pub fn topological_ring_depth(model: &Model, front_nodes: &[u32], max_depth: usi
     if front_nodes.is_empty() || max_depth == 0 {
         return 0;
     }
-    let mut visited_nodes: BTreeSet<u32> = front_nodes.iter().copied().collect();
+    let mut visited_nodes = expand_coincident_tip_nodes(model, front_nodes);
     let elems: Vec<&model::Element> = model.elements().values().collect();
     let mut visited_elems = vec![false; elems.len()];
     for depth in 1..=max_depth {
@@ -60,7 +116,7 @@ pub fn extract_hex_halo(model: &Model, front_nodes: &[u32], max_ring: usize) -> 
     }
     let total_rings = max_ring.checked_add(1).ok_or_else(|| FractureError::InvalidInput("max_ring overflow in extract_hex_halo".into()))?;
 
-    let mut visited_nodes: BTreeSet<u32> = front_nodes.iter().copied().collect();
+    let mut visited_nodes = expand_coincident_tip_nodes(model, front_nodes);
     let mut halo_elements: BTreeSet<u32> = BTreeSet::new();
     let mut halo_nodes: BTreeSet<u32> = visited_nodes.clone();
 
@@ -258,4 +314,47 @@ pub fn check_dual_buffer_invariant(model: &Model, halo: &HexHalo, crack_block_ti
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add_unit_hex8(model: &mut Model, elem_id: u32, node_ids: [u32; 8], x0: f64, y0: f64) {
+        let coords = [
+            [x0, y0, 0.0],
+            [x0 + 1.0, y0, 0.0],
+            [x0 + 1.0, y0 + 1.0, 0.0],
+            [x0, y0 + 1.0, 0.0],
+            [x0, y0, 1.0],
+            [x0 + 1.0, y0, 1.0],
+            [x0 + 1.0, y0 + 1.0, 1.0],
+            [x0, y0 + 1.0, 1.0],
+        ];
+        for (&nid, &xyz) in node_ids.iter().zip(&coords) {
+            model.set_node(nid, xyz).unwrap();
+        }
+        model.set_element(elem_id, ElementKind::Hex8, node_ids.to_vec()).unwrap();
+    }
+
+    #[test]
+    fn extract_hex_halo_expands_coincident_untied_tip_nodes() {
+        let mut model = Model::default();
+        // Two hexes meeting at x = 0, y = 0 with distinct node IDs sharing the front edge
+        // coordinates (simulating TipConnectivity::Untied crack-tip wedges).
+        add_unit_hex8(&mut model, 1, [1, 2, 3, 4, 5, 6, 7, 8], 0.0, 0.0);
+        add_unit_hex8(&mut model, 2, [11, 12, 13, 14, 15, 16, 17, 18], -1.0, 0.0);
+        // Move elem 2's nodes 12 and 16 to coincide with elem 1's front nodes 1 and 5.
+        model.set_node(12, [0.0, 0.0, 0.0]).unwrap();
+        model.set_node(16, [0.0, 0.0, 1.0]).unwrap();
+
+        let halo = extract_hex_halo(&model, &[1, 5], 0).unwrap();
+        assert!(halo.elements.contains(&1));
+        assert!(halo.elements.contains(&2), "coincident untied tip sector must be included in ring 1");
+        assert_eq!(topological_ring_depth(&model, &[1, 5], 2), 1);
+
+        // Leading coincident untied tip nodes (coords[0] == coords[1]) must not skip expansion.
+        let expanded = expand_coincident_tip_nodes(&model, &[1, 12, 5]);
+        assert!(expanded.contains(&16), "expansion must use full front extent when leading nodes coincide");
+    }
 }
