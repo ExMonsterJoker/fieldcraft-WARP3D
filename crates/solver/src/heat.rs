@@ -660,7 +660,7 @@ impl Solution {
 
 /// The faces of set `set` for tie `owner`, refused unless they are faces of conducting solid
 /// elements (linear or quadratic: tri3, quad4, tri6, quad8).
-fn tie_faces(model: &Model, resolved: &Resolved, mesh: &HeatMesh, owner: &str, set: &str) -> Result<Vec<TieFace>> {
+pub(crate) fn tie_faces(model: &Model, resolved: &Resolved, mesh: &HeatMesh, owner: &str, set: &str) -> Result<Vec<TieFace>> {
     let list = resolved.sets.get(set).map(|s| s.faces.as_slice()).unwrap_or_default();
     list.iter()
         .map(|fc| {
