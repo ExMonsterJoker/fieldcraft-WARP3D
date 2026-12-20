@@ -1,6 +1,6 @@
 //! Deterministic hex halo extraction and dual-buffer validation for mixed-mesh fracture.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use model::{ElementKind, Model};
 
@@ -148,25 +148,43 @@ pub fn crack_block_hex_component(model: &Model, halo: &HexHalo) -> BTreeSet<u32>
         return component;
     }
 
-    let cap = model.elements().len().min(MAX_COMPONENT_ELEMENTS);
+    // Build deterministic node -> hex element adjacency once so BFS is O(E_hex)
+    // instead of scanning all model elements (including Tet10 hosts) on every wave.
+    let mut node_to_hex: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut hex_count = 0usize;
+    for (&elem_id, elem) in model.elements() {
+        if !matches!(elem.kind, ElementKind::Hex8 | ElementKind::Hex20) {
+            continue;
+        }
+        hex_count += 1;
+        for &n in &elem.nodes {
+            node_to_hex.entry(n).or_default().push(elem_id);
+        }
+    }
+
+    let cap = hex_count.min(MAX_COMPONENT_ELEMENTS);
     let mut visited_nodes: BTreeSet<u32> = frontier_nodes.clone();
 
     while !frontier_nodes.is_empty() && component.len() < cap {
         let mut next_nodes: BTreeSet<u32> = BTreeSet::new();
-        for (&elem_id, elem) in model.elements() {
-            if component.len() >= cap {
-                break;
-            }
-            if !matches!(elem.kind, ElementKind::Hex8 | ElementKind::Hex20) || component.contains(&elem_id) {
-                continue;
-            }
-            if elem.nodes.iter().any(|n| frontier_nodes.contains(n)) {
-                component.insert(elem_id);
-                for &n in &elem.nodes {
-                    if visited_nodes.insert(n) {
-                        next_nodes.insert(n);
+        for node in frontier_nodes {
+            let Some(adj_elems) = node_to_hex.get(&node) else { continue };
+            for &elem_id in adj_elems {
+                if component.len() >= cap {
+                    break;
+                }
+                if component.insert(elem_id)
+                    && let Some(elem) = model.element(elem_id)
+                {
+                    for &n in &elem.nodes {
+                        if visited_nodes.insert(n) {
+                            next_nodes.insert(n);
+                        }
                     }
                 }
+            }
+            if component.len() >= cap {
+                break;
             }
         }
         frontier_nodes = next_nodes;
@@ -180,19 +198,12 @@ pub fn crack_block_hex_component(model: &Model, halo: &HexHalo) -> BTreeSet<u32>
 ///    and every crack-block tie node.
 /// 2. The minimum Euclidean distance `d_buf` from `halo.nodes` to `crack_block_tie_nodes`
 ///    satisfies `d_buf >= 1.0 * host_cavity_edge_len`.
-pub fn check_dual_buffer_invariant(
-    model: &Model,
-    halo: &HexHalo,
-    crack_block_tie_nodes: &[u32],
-    host_cavity_edge_len: f64,
-) -> Result<()> {
+pub fn check_dual_buffer_invariant(model: &Model, halo: &HexHalo, crack_block_tie_nodes: &[u32], host_cavity_edge_len: f64) -> Result<()> {
     if crack_block_tie_nodes.is_empty() {
         return Err(FractureError::InvalidInput("check_dual_buffer_invariant requires at least one crack-block tie node".into()));
     }
     if !host_cavity_edge_len.is_finite() || host_cavity_edge_len <= 0.0 {
-        return Err(FractureError::InvalidInput(format!(
-            "host_cavity_edge_len must be finite and positive, got {host_cavity_edge_len}"
-        )));
+        return Err(FractureError::InvalidInput(format!("host_cavity_edge_len must be finite and positive, got {host_cavity_edge_len}")));
     }
 
     let tie_set: BTreeSet<u32> = crack_block_tie_nodes.iter().copied().collect();

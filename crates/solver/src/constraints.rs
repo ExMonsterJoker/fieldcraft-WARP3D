@@ -1061,6 +1061,11 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
         (len.is_finite() && len > 1e-12).then_some([a[0] / len, a[1] / len, a[2] / len])
     };
 
+    // Relative tolerance against floating-point roundoff from chained-step `u0` shifts
+    // (`analysis.rs` shifts rows by `-c·u0` and prescribed values by `-x0`).
+    let rhs_scale = rows.iter().map(|r| r.value.abs()).chain(values.iter().map(|v| v.abs())).fold(0.0_f64, f64::max);
+    let rhs_tol = 1e-12 * rhs_scale; // unit-factors: relative tolerance against u0 roundoff
+
     // Collect inclined symmetry/support translation planes keyed by node slot.
     let mut inclined_planes: BTreeMap<usize, (Vec<[f64; 3]>, Vec<usize>, bool)> = BTreeMap::new();
     for row in rows {
@@ -1095,7 +1100,9 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
             let entry = inclined_planes.entry(slot).or_default();
             entry.0.push(u);
             entry.1.push(row.pivot);
-            if row.value != 0.0 {
+            // Symmetry rows are always homogeneous (`n · u = 0`); any non-zero RHS comes from
+            // `u0` roundoff in chained nonlinear steps.
+            if row.source != Source::Symmetry && row.value.abs() > rhs_tol {
                 entry.2 = true;
             }
         }
@@ -1143,7 +1150,7 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
             if let Some(dof) = d
                 && state.get(dof) == Some(&State::Fixed)
             {
-                if values.get(dof).copied().unwrap_or(0.0) != 0.0 {
+                if values.get(dof).copied().unwrap_or(0.0).abs() > rhs_tol {
                     has_nonzero_fixed = true;
                     break;
                 }
@@ -1199,6 +1206,7 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
         let (Some(r0), Some(r1), Some(r2)) = (rows.get(i0), rows.get(i1), rows.get(i2)) else { continue };
         let src_rows = [r0, r1, r2];
         let mut projected = Vec::with_capacity(tangents.len());
+        let mut claimed_pivots: Vec<usize> = Vec::with_capacity(tangents.len());
         let mut valid = true;
         for t in tangents {
             let mut combined_terms: Vec<(usize, f64)> = Vec::new();
@@ -1214,11 +1222,16 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
                 }
             }
             let terms = combine(combined_terms);
-            // Prefer the largest-magnitude component of `t` among uneliminated DOFs of `slot`.
+            // Prefer the largest-magnitude non-negligible component of `t` among uneliminated
+            // DOFs of `slot` not already claimed by a plane row or an earlier projected row.
             let best = (0..3)
                 .filter_map(|axis| {
                     let dof = slot_dofs[axis]?;
-                    if state.get(dof) == Some(&State::Fixed) || plane_pivots.contains(&dof) {
+                    if state.get(dof) == Some(&State::Fixed)
+                        || plane_pivots.contains(&dof)
+                        || claimed_pivots.contains(&dof)
+                        || t[axis].abs() <= NEGLIGIBLE
+                    {
                         return None;
                     }
                     Some((dof, t[axis].abs()))
@@ -1228,7 +1241,10 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
                     (0..3)
                         .filter_map(|axis| {
                             let dof = slot_dofs[axis]?;
-                            (state.get(dof) != Some(&State::Fixed)).then_some((dof, t[axis].abs()))
+                            if state.get(dof) == Some(&State::Fixed) || claimed_pivots.contains(&dof) {
+                                return None;
+                            }
+                            Some((dof, t[axis].abs()))
                         })
                         .max_by(|a, b| a.1.total_cmp(&b.1))
                 });
@@ -1236,6 +1252,7 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
                 valid = false;
                 break;
             };
+            claimed_pivots.push(pivot);
             projected.push(Row { terms, pivot, value, coupling: r0.coupling, source: Source::Tie });
         }
         if !valid {

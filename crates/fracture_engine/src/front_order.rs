@@ -60,14 +60,11 @@ pub fn touches_cap_edge(nodes: &[u32], front_nodes: &BTreeSet<u32>) -> bool {
 /// Order the nodes of `front_set` along shared `Hex8`, `Hex20`, or (when `allow_wedge6` is
 /// `true`) `Wedge6` element edges into a continuous open chain or closed loop.
 ///
-/// Refuses tetrahedral (`Tet4`/`Tet10`) meshes, mixed linear/quadratic fronts, wedge cap/multi-axial
-/// front contacts, and branched or disconnected fronts.
+/// Refuses tetrahedral (`Tet4`/`Tet10`) elements touching the crack front, mixed linear/quadratic
+/// fronts, wedge cap/multi-axial front contacts, and branched or disconnected fronts.
+/// Disconnected tetrahedral host elements coupled via mortar ties are allowed here; halo
+/// extraction (`extract_hex_halo`) verifies zero shared nodes with the crack-block hex component.
 pub fn order_crack_front(model: &Model, set_name: &str, front_set: &[u32], allow_wedge6: bool) -> Result<OrderedFront> {
-    if model.elements().values().any(|e| matches!(e.kind, ElementKind::Tet4 | ElementKind::Tet10)) {
-        let supported = if allow_wedge6 { "hex8, wedge6, or hex20" } else { "hex8 or hex20" };
-        return Err(FractureError::InvalidInput(format!("domain integrals do not support tetrahedral (tet4/tet10) meshes; mesh with {supported}")));
-    }
-
     let in_front: BTreeSet<u32> = front_set.iter().copied().collect();
     if in_front.len() < 2 {
         return Err(FractureError::DegenerateFront(format!("crack front set `{set_name}` must contain at least 2 nodes along hex or wedge edges")));
@@ -84,6 +81,12 @@ pub fn order_crack_front(model: &Model, set_name: &str, front_set: &[u32], allow
             continue;
         }
         match elem.kind {
+            ElementKind::Tet4 | ElementKind::Tet10 => {
+                let supported = if allow_wedge6 { "hex8, wedge6, or hex20" } else { "hex8 or hex20" };
+                return Err(FractureError::InvalidInput(format!(
+                    "domain integrals do not support tetrahedral (tet4/tet10) meshes; mesh with {supported}"
+                )));
+            }
             ElementKind::Hex8 => has_linear = true,
             ElementKind::Wedge6 if allow_wedge6 => {
                 has_linear = true;

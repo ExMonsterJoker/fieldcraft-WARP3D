@@ -84,9 +84,7 @@ pub fn native_fracture_eligible(session: &Session, step: Option<&str>) -> bool {
         None => model
             .steps()
             .iter()
-            .filter(|st| {
-                matches!(st.procedure, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} | Procedure::NonlinearStatic(_))
-            })
+            .filter(|st| matches!(st.procedure, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} | Procedure::NonlinearStatic(_)))
             .collect(),
     };
     if step.is_none() && candidate_steps.is_empty() && !model.steps().is_empty() {
@@ -163,9 +161,9 @@ fn halo_has_full_hex20(model: &Model, resolved: &Resolved, halo_elements: &BTree
             }
         }
     }
-    halo_elements.iter().any(|&eid| {
-        model.element(eid).is_some_and(|e| e.kind == ElementKind::Hex20) && elem_to_int.get(&eid).copied() != Some(Integration::Reduced)
-    })
+    halo_elements
+        .iter()
+        .any(|&eid| model.element(eid).is_some_and(|e| e.kind == ElementKind::Hex20) && elem_to_int.get(&eid).copied() != Some(Integration::Reduced))
 }
 
 /// Shared pre-solve mortar-tie and `Hex20R` crack-block gate invoked before all six structural
@@ -279,20 +277,17 @@ fn gate_crack_block_ties(
             )));
         }
         if !stats.min_coverage_ratio.is_finite() || stats.min_coverage_ratio < 0.99 {
-            return Err(EngineError::Params(format!(
-                "tie `{name}` rejected pre-solve: min_coverage_ratio {:.6} < 0.99",
-                stats.min_coverage_ratio
-            )));
+            return Err(EngineError::Params(format!("tie `{name}` rejected pre-solve: min_coverage_ratio {:.6} < 0.99", stats.min_coverage_ratio)));
         }
         if !stats.max_coverage_ratio.is_finite() || stats.max_coverage_ratio > 1.05 {
+            return Err(EngineError::Params(format!("tie `{name}` rejected pre-solve: max_coverage_ratio {:.6} > 1.05", stats.max_coverage_ratio)));
+        }
+        let Some(h_edge) = h_host else {
             return Err(EngineError::Params(format!(
-                "tie `{name}` rejected pre-solve: max_coverage_ratio {:.6} > 1.05",
-                stats.max_coverage_ratio
+                "tie `{name}` touches the crack-block hex component and must define non-empty host element faces so the dual buffer invariant can be verified"
             )));
-        }
-        if let Some(h_edge) = h_host {
-            check_dual_buffer_invariant(model, &prep.halo, &block_tie_nodes, h_edge).map_err(fracture_to_engine)?;
-        }
+        };
+        check_dual_buffer_invariant(model, &prep.halo, &block_tie_nodes, h_edge).map_err(fracture_to_engine)?;
         warnings.push(format!(
             "info: tie `{name}` diagnostics: max_normal_gap={:.3e} m, max_chord_separation={:.3e} m, coverage=[{:.4}, {:.4}], max_stencil_width={}",
             stats.max_normal_gap, stats.max_chord_separation, stats.min_coverage_ratio, stats.max_coverage_ratio, stats.max_stencil_width
@@ -916,7 +911,7 @@ fn run_static_fracture(
             .ok_or_else(|| EngineError::Params("`split_primary_secondary: true` requires `crack_front` (or `auto_crack_front: true`)".into()))?;
         return run_static_split_fracture(model, resolved, step, orig_spec, heat, thermal_opts, split, limits);
     }
-    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain, false)?) } else { None };
+    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain)?) } else { None };
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
 
@@ -1059,7 +1054,7 @@ fn run_static_fracture(
         .map_err(|e| cb_err.unwrap_or(EngineError::Solver(e)))?;
 
         let chosen_k = peak_k.unwrap_or_else(|| frame_indices.len().saturating_sub(1));
-        gate_crack_block_ties(model, resolved, step, prepared.as_ref(), limits, &mut warnings)?;
+        // `gate_crack_block_ties` already ran before `solve_static_batch_rhs` on the same model/step.
         let static_result = solve_static_with_field(model, Some(&step.name), limits, Some(&frame_fields[chosen_k]))?;
         let step0 = Some(build_step0_summary(model, &static_result, false, None));
         let history = frame_records.iter().any(|f| !f.stations.is_empty()).then(|| StepFractureHistory {
@@ -1168,7 +1163,7 @@ fn run_static_split_fracture(
         log::info!("solve.static: auto-enabled interaction_integral=true for primary/secondary split on step `{}`", step.name);
     }
     let spec = &spec_owned;
-    let prep = prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain, false)?;
+    let prep = prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain)?;
 
     if let Some((heat_res, hash_current)) = heat {
         if !hash_current {
@@ -1482,7 +1477,7 @@ fn run_nonlinear_fracture(
     final_target_lambda: f64,
     is_chained: bool,
 ) -> Result<NativeFractureSolution> {
-    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, kinematics, true)?) } else { None };
+    let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, kinematics)?) } else { None };
 
     let interaction_requested = crack.and_then(|c| c.interaction_integral).unwrap_or(false);
     let interaction_stress_state = crack.map(|c| c.interaction_stress_state.unwrap_or_default());
@@ -1898,7 +1893,6 @@ fn prepare_domain(
     step: &Step,
     spec: &CrackFrontSpec,
     kinematics: KinematicsMode,
-    _is_nonlinear: bool,
 ) -> Result<PreparedNativeDomain> {
     if spec.interaction_stress_state.is_some() && spec.interaction_integral != Some(true) {
         return Err(EngineError::Params("crack front `interaction_stress_state` requires `interaction_integral: true`".into()));
@@ -3076,7 +3070,7 @@ mod tests {
         let resolved = session.model.resolve().unwrap();
         let step_ref = session.model.step("Combined").unwrap();
         let static_result = solve_static(&session.model, Some("Combined"), &Limits::default()).unwrap();
-        let prep = prepare_domain(&session.model, &resolved, step_ref, &crack, KinematicsMode::SmallStrain, false).unwrap();
+        let prep = prepare_domain(&session.model, &resolved, step_ref, &crack, KinematicsMode::SmallStrain).unwrap();
         let elem_props = collect_halo_element_props(&session.model, &resolved, prep.domain.halo_elements()).unwrap();
         let empty_init = BTreeMap::new();
         let snap = StaticSnapshot::new(&session.model, 1, 1.0, Some(&static_result), &elem_props, &empty_init);

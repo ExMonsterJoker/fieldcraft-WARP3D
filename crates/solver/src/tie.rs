@@ -254,8 +254,7 @@ where
         for f in &secondary {
             let xs = corners(f);
             let first = f.nodes.first().map_or(0, |n| label(*n));
-            let (coefficients, diag) =
-                dual(&xs).ok_or_else(|| Error::Invalid(format!("{owner}: a secondary face at node {first} has no area")))?;
+            let (coefficients, diag) = dual(&xs).ok_or_else(|| Error::Invalid(format!("{owner}: a secondary face at node {first} has no area")))?;
             for (a, n) in f.nodes.iter().enumerate() {
                 let (ties, _) = held.entry(*n).or_default();
                 if ties.last() != Some(&name_ref) {
@@ -322,6 +321,17 @@ where
     let mut follows: BTreeMap<usize, (Vec<&'m str>, Vec<(usize, f64)>)> = BTreeMap::new();
     for (node, (ties, row)) in &held {
         let Some(&first_name) = ties.first() else { continue };
+        // Out-of-tolerance node (no overlapping main face within position_tolerance): untied,
+        // distinct from a covered node whose α = 3/8 dual-basis total cancels or goes negative.
+        if row.is_empty() {
+            free.entry(first_name).or_default().push(label(*node));
+            for &tname in ties {
+                if let Some(st) = stats_map.get_mut(tname) {
+                    st.untied_nodes += 1;
+                }
+            }
+            continue;
+        }
         let total: f64 = row.values().sum();
         let exp_d = expected_diag.get(node).copied().unwrap_or(0.0);
         // Guard against negative or cancelling totals produced by the α = 3/8 dual basis dipping
