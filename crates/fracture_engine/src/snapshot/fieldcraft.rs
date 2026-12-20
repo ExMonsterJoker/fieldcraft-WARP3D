@@ -330,9 +330,7 @@ fn build_context(
                 }
             }
             other => {
-                return Err(FractureError::InvalidInput(format!(
-                    "native crack-face load `{load_name}` must be Pressure or Traction, got {other:?}"
-                )));
+                return Err(FractureError::InvalidInput(format!("native crack-face load `{load_name}` must be Pressure or Traction, got {other:?}")));
             }
         }
     }

@@ -60,7 +60,7 @@ use std::collections::BTreeMap;
 
 use fieldcraft_fem::DofKind;
 use fieldcraft_fem::contact::{Aabb, Grid, bounds};
-use fieldcraft_fem::mortar::{FACE_NODES, alpha, integrate_faces, reversed};
+use fieldcraft_fem::mortar::{FACE_NODES, alpha, integrate_faces_curved as integrate_faces, reversed};
 use fieldcraft_model::{Model, Resolved};
 
 use crate::constraints::{Row, Source};
