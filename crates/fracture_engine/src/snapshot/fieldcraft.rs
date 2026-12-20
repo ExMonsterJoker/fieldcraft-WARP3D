@@ -9,6 +9,7 @@ use model::{
 };
 
 use crate::snapshot::context::{CrackFaceLoad, ElementEntry, FaceLoadKinematics, FaceTractionField, FractureContext, LoadSchedule, TractionSpec};
+use crate::snapshot::halo::HexHalo;
 use crate::{FractureError, Result};
 
 /// Opaque token returned by [`apply_consistent_face_tractions`] so solver loads and
@@ -193,133 +194,189 @@ impl FieldCraftContext {
         traction_sets: &[&CrackFaceTractionSet],
         initial_stress_active: bool,
     ) -> Result<FractureContext> {
-        let resolved = model.resolve()?;
-        let step = model.step(step_name).ok_or_else(|| FractureError::InvalidInput(format!("missing step `{step_name}`")))?;
-
-        let mut nodes = BTreeMap::new();
-        for (&node_label, node) in model.nodes() {
-            nodes.insert(node_label, node.xyz);
-        }
-
-        let mut elem_to_section: BTreeMap<u32, &model::Section> = BTreeMap::new();
-        for section in model.sections().values() {
-            if let Some(rset) = resolved.sets.get(&section.set) {
-                for &elem_label in &rset.elements {
-                    elem_to_section.insert(elem_label, section);
-                }
-            }
-        }
-
-        let mut elements = BTreeMap::new();
-        for (&elem_label, elem) in model.elements() {
-            if !matches!(elem.kind, ElementKind::Hex8 | ElementKind::Hex20) {
-                return Err(FractureError::InvalidInput(format!("element {elem_label} has unsupported kind {:?}", elem.kind)));
-            }
-            let section = elem_to_section
-                .get(&elem_label)
-                .copied()
-                .ok_or_else(|| FractureError::InvalidInput(format!("element {elem_label} has no assigned section")))?;
-            if !matches!(section.kind, SectionKind::Solid {}) {
-                return Err(FractureError::InvalidInput(format!("element {elem_label} section is not Solid")));
-            }
-            let material = model
-                .material(&section.material)
-                .ok_or_else(|| FractureError::InvalidInput(format!("missing material `{}` for element {elem_label}", section.material)))?;
-            let Some(Elastic::Isotropic { young, poisson }) = material.elastic else {
-                return Err(FractureError::InvalidInput(format!("element {elem_label} material `{}` must be isotropic elastic", section.material)));
-            };
-            let rule = resolve_rule(elem.kind, &section.formulation)?;
-            elements.insert(elem_label, ElementEntry { kind: elem.kind, nodes: elem.nodes.clone(), rule, young, poisson });
-        }
-
-        let pressure_kinematics = match &step.procedure {
-            Procedure::NonlinearStatic(nl) if nl.nonlinear_geometry => FaceLoadKinematics::DeformedFollower,
-            _ => FaceLoadKinematics::ReferenceDead,
-        };
-        let mut crack_faces = Vec::new();
-        for &load_name in native_crack_face_load_names {
-            if !step.loads.contains(load_name) {
-                return Err(FractureError::InvalidInput(format!("crack-face load `{load_name}` is not active in step `{step_name}`")));
-            }
-            let load = model.load(load_name).ok_or_else(|| FractureError::InvalidInput(format!("missing load `{load_name}`")))?;
-            let schedule = resolve_load_schedule(model, step, load_name)?;
-            match load {
-                Load::Pressure { set, magnitude } => {
-                    let rset = resolved.sets.get(set).ok_or_else(|| FractureError::InvalidInput(format!("missing set `{set}`")))?;
-                    for ef in &rset.faces {
-                        let face_idx = usize::from(ef.face)
-                            .checked_sub(1)
-                            .ok_or_else(|| FractureError::InvalidInput(format!("1-based face index must be >= 1 on element {}", ef.element)))?;
-                        crack_faces.push(CrackFaceLoad {
-                            elem_label: ef.element,
-                            face_idx,
-                            traction: TractionSpec::UniformPressure(*magnitude),
-                            schedule: schedule.clone(),
-                            kinematics: pressure_kinematics,
-                        });
-                    }
-                }
-                Load::Traction { set, vector } => {
-                    let rset = resolved.sets.get(set).ok_or_else(|| FractureError::InvalidInput(format!("missing set `{set}`")))?;
-                    for ef in &rset.faces {
-                        let face_idx = usize::from(ef.face)
-                            .checked_sub(1)
-                            .ok_or_else(|| FractureError::InvalidInput(format!("1-based face index must be >= 1 on element {}", ef.element)))?;
-                        crack_faces.push(CrackFaceLoad {
-                            elem_label: ef.element,
-                            face_idx,
-                            traction: TractionSpec::UniformTraction(*vector),
-                            schedule: schedule.clone(),
-                            kinematics: FaceLoadKinematics::ReferenceDead,
-                        });
-                    }
-                }
-                other => {
-                    return Err(FractureError::InvalidInput(format!(
-                        "native crack-face load `{load_name}` must be Pressure or Traction, got {other:?}"
-                    )));
-                }
-            }
-        }
-
-        for token in traction_sets {
-            let mut schedules = BTreeSet::new();
-            let mut resolved_schedule = None;
-            for load_name in &token.registered_load_names {
-                if !step.loads.contains(load_name) {
-                    return Err(FractureError::InvalidInput(format!("traction-set load `{load_name}` is not active in step `{step_name}`")));
-                }
-                let sched = resolve_load_schedule(model, step, load_name)?;
-                let key = format!("{sched:?}");
-                schedules.insert(key);
-                if resolved_schedule.is_none() {
-                    resolved_schedule = Some(sched);
-                }
-            }
-            if schedules.len() > 1 {
-                return Err(FractureError::UnsupportedLoadSchedule {
-                    load_name: token.registered_load_names.first().cloned().unwrap_or_default(),
-                    reason: "traction set loads have inconsistent schedules".into(),
-                });
-            }
-            let schedule = resolved_schedule.unwrap_or(LoadSchedule::GlobalLoadFactor);
-            for &(elem_label, face_idx) in &token.faces {
-                crack_faces.push(CrackFaceLoad {
-                    elem_label,
-                    face_idx,
-                    traction: TractionSpec::Field(token.field.clone()),
-                    schedule: schedule.clone(),
-                    kinematics: FaceLoadKinematics::ReferenceDead,
-                });
-            }
-        }
-
-        let has_initial_stress = initial_stress_active || model.initial_fields().values().any(|f| matches!(f, InitialField::Stress { .. }));
-
-        let ctx = FractureContext { nodes, elements, crack_faces, initial_stress_active: has_initial_stress };
-        ctx.validate()?;
-        Ok(ctx)
+        build_context(model, step_name, None, native_crack_face_load_names, traction_sets, initial_stress_active)
     }
+
+    /// Build a [`FractureContext`] restricted to `halo` (elements, nodes, their sections/materials,
+    /// and crack-face loads whose elements belong to `halo.elements`).
+    pub fn from_model_halo(
+        model: &Model,
+        step_name: &str,
+        halo: &HexHalo,
+        crack_face_load_names: &[&str],
+        initial_stress_active: bool,
+    ) -> Result<FractureContext> {
+        build_context(model, step_name, Some(halo), crack_face_load_names, &[], initial_stress_active)
+    }
+}
+
+fn build_context(
+    model: &Model,
+    step_name: &str,
+    halo: Option<&HexHalo>,
+    native_crack_face_load_names: &[&str],
+    traction_sets: &[&CrackFaceTractionSet],
+    initial_stress_active: bool,
+) -> Result<FractureContext> {
+    let resolved = model.resolve()?;
+    let step = model.step(step_name).ok_or_else(|| FractureError::InvalidInput(format!("missing step `{step_name}`")))?;
+
+    let mut nodes = BTreeMap::new();
+    match halo {
+        Some(h) => {
+            for &node_label in &h.nodes {
+                let node = model.node(node_label).ok_or_else(|| FractureError::InvalidInput(format!("missing halo node {node_label}")))?;
+                nodes.insert(node_label, node.xyz);
+            }
+        }
+        None => {
+            for (&node_label, node) in model.nodes() {
+                nodes.insert(node_label, node.xyz);
+            }
+        }
+    }
+
+    let mut elem_to_section: BTreeMap<u32, &model::Section> = BTreeMap::new();
+    for section in model.sections().values() {
+        if let Some(rset) = resolved.sets.get(&section.set) {
+            for &elem_label in &rset.elements {
+                elem_to_section.insert(elem_label, section);
+            }
+        }
+    }
+
+    let mut elements = BTreeMap::new();
+    let convert_elem = |elem_label: u32, elem: &model::Element| -> Result<ElementEntry> {
+        if !matches!(elem.kind, ElementKind::Hex8 | ElementKind::Hex20) {
+            return Err(FractureError::InvalidInput(format!("element {elem_label} has unsupported kind {:?}", elem.kind)));
+        }
+        let section = elem_to_section
+            .get(&elem_label)
+            .copied()
+            .ok_or_else(|| FractureError::InvalidInput(format!("element {elem_label} has no assigned section")))?;
+        if !matches!(section.kind, SectionKind::Solid {}) {
+            return Err(FractureError::InvalidInput(format!("element {elem_label} section is not Solid")));
+        }
+        let material = model
+            .material(&section.material)
+            .ok_or_else(|| FractureError::InvalidInput(format!("missing material `{}` for element {elem_label}", section.material)))?;
+        let Some(Elastic::Isotropic { young, poisson }) = material.elastic else {
+            return Err(FractureError::InvalidInput(format!("element {elem_label} material `{}` must be isotropic elastic", section.material)));
+        };
+        let rule = resolve_rule(elem.kind, &section.formulation)?;
+        Ok(ElementEntry { kind: elem.kind, nodes: elem.nodes.clone(), rule, young, poisson })
+    };
+    match halo {
+        Some(h) => {
+            for &elem_label in &h.elements {
+                let elem = model.element(elem_label).ok_or_else(|| FractureError::InvalidInput(format!("missing halo element {elem_label}")))?;
+                elements.insert(elem_label, convert_elem(elem_label, elem)?);
+            }
+        }
+        None => {
+            for (&elem_label, elem) in model.elements() {
+                elements.insert(elem_label, convert_elem(elem_label, elem)?);
+            }
+        }
+    }
+
+    let in_scope = |elem_label: u32| halo.is_none_or(|h| h.elements.contains(&elem_label));
+    let pressure_kinematics = match &step.procedure {
+        Procedure::NonlinearStatic(nl) if nl.nonlinear_geometry => FaceLoadKinematics::DeformedFollower,
+        _ => FaceLoadKinematics::ReferenceDead,
+    };
+    let mut crack_faces = Vec::new();
+    for &load_name in native_crack_face_load_names {
+        if !step.loads.contains(load_name) {
+            return Err(FractureError::InvalidInput(format!("crack-face load `{load_name}` is not active in step `{step_name}`")));
+        }
+        let load = model.load(load_name).ok_or_else(|| FractureError::InvalidInput(format!("missing load `{load_name}`")))?;
+        let schedule = resolve_load_schedule(model, step, load_name)?;
+        match load {
+            Load::Pressure { set, magnitude } => {
+                let rset = resolved.sets.get(set).ok_or_else(|| FractureError::InvalidInput(format!("missing set `{set}`")))?;
+                for ef in &rset.faces {
+                    if !in_scope(ef.element) {
+                        continue;
+                    }
+                    let face_idx = usize::from(ef.face)
+                        .checked_sub(1)
+                        .ok_or_else(|| FractureError::InvalidInput(format!("1-based face index must be >= 1 on element {}", ef.element)))?;
+                    crack_faces.push(CrackFaceLoad {
+                        elem_label: ef.element,
+                        face_idx,
+                        traction: TractionSpec::UniformPressure(*magnitude),
+                        schedule: schedule.clone(),
+                        kinematics: pressure_kinematics,
+                    });
+                }
+            }
+            Load::Traction { set, vector } => {
+                let rset = resolved.sets.get(set).ok_or_else(|| FractureError::InvalidInput(format!("missing set `{set}`")))?;
+                for ef in &rset.faces {
+                    if !in_scope(ef.element) {
+                        continue;
+                    }
+                    let face_idx = usize::from(ef.face)
+                        .checked_sub(1)
+                        .ok_or_else(|| FractureError::InvalidInput(format!("1-based face index must be >= 1 on element {}", ef.element)))?;
+                    crack_faces.push(CrackFaceLoad {
+                        elem_label: ef.element,
+                        face_idx,
+                        traction: TractionSpec::UniformTraction(*vector),
+                        schedule: schedule.clone(),
+                        kinematics: FaceLoadKinematics::ReferenceDead,
+                    });
+                }
+            }
+            other => {
+                return Err(FractureError::InvalidInput(format!(
+                    "native crack-face load `{load_name}` must be Pressure or Traction, got {other:?}"
+                )));
+            }
+        }
+    }
+
+    for token in traction_sets {
+        let mut schedules = BTreeSet::new();
+        let mut resolved_schedule = None;
+        for load_name in &token.registered_load_names {
+            if !step.loads.contains(load_name) {
+                return Err(FractureError::InvalidInput(format!("traction-set load `{load_name}` is not active in step `{step_name}`")));
+            }
+            let sched = resolve_load_schedule(model, step, load_name)?;
+            let key = format!("{sched:?}");
+            schedules.insert(key);
+            if resolved_schedule.is_none() {
+                resolved_schedule = Some(sched);
+            }
+        }
+        if schedules.len() > 1 {
+            return Err(FractureError::UnsupportedLoadSchedule {
+                load_name: token.registered_load_names.first().cloned().unwrap_or_default(),
+                reason: "traction set loads have inconsistent schedules".into(),
+            });
+        }
+        let schedule = resolved_schedule.unwrap_or(LoadSchedule::GlobalLoadFactor);
+        for &(elem_label, face_idx) in &token.faces {
+            if !in_scope(elem_label) {
+                continue;
+            }
+            crack_faces.push(CrackFaceLoad {
+                elem_label,
+                face_idx,
+                traction: TractionSpec::Field(token.field.clone()),
+                schedule: schedule.clone(),
+                kinematics: FaceLoadKinematics::ReferenceDead,
+            });
+        }
+    }
+
+    let has_initial_stress = initial_stress_active || model.initial_fields().values().any(|f| matches!(f, InitialField::Stress { .. }));
+
+    let ctx = FractureContext { nodes, elements, crack_faces, initial_stress_active: has_initial_stress };
+    ctx.validate()?;
+    Ok(ctx)
 }
 
 fn resolve_rule(kind: ElementKind, formulation: &Formulation) -> Result<Rule> {

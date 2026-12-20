@@ -252,7 +252,11 @@ fn check_unsupported_entities(model: &Model, diags: &mut DiagnosticList) {
         diags.error("warp3d.unsupported_entity", "model", "contact pairs are not supported in WARP3D");
     }
     if !model.ties().is_empty() {
-        diags.error("warp3d.unsupported_entity", "model", "tied surface pairs are not supported in WARP3D");
+        diags.error(
+            "warp3d.unsupported_entity",
+            "model",
+            "tied surface pairs are not supported in WARP3D; use `backend: \"fieldcraft\"` (native solver) instead",
+        );
     }
     if !model.masses().is_empty() {
         diags.error("warp3d.unsupported_entity", "model", "point masses are not supported in WARP3D");
@@ -1372,7 +1376,7 @@ pub fn quick_note(model: &Model, step: Option<&str>, crack_set: Option<&str>, cr
         unsupported_kinds.push("contacts");
     }
     if !model.ties().is_empty() {
-        unsupported_kinds.push("ties");
+        unsupported_kinds.push("ties (use `backend: \"fieldcraft\"`)");
     }
     if !model.masses().is_empty() {
         unsupported_kinds.push("point masses");

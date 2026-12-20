@@ -1039,6 +1039,230 @@ pub(crate) fn gigabytes(bytes: usize) -> String {
     format!("{:.2} GB", bytes as f64 / GIGABYTE)
 }
 
+/// Project Cartesian `Source::Tie` rows at secondary nodes that also sit on one or more
+/// inclined `Source::Symmetry` or `Source::Support` planes (plus any axis-aligned `State::Fixed`
+/// translation DOFs on the same node) onto the orthonormal complement of the active plane normals
+/// (`3 - k` projected rows for `1 <= k <= 3` linearly independent homogeneous planes; Puso & Laursen
+/// 2003). Returns `None` when no tie node touches an inclined plane (zero allocation fast path).
+fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[State], values: &[f64]) -> Option<Vec<Row<'m>>> {
+    let trans_axis = |kind: DofKind| -> Option<usize> {
+        match kind {
+            DofKind::Ux => Some(0),
+            DofKind::Uy => Some(1),
+            DofKind::Uz => Some(2),
+            _ => None,
+        }
+    };
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let norm3 = |a: [f64; 3]| dot3(a, a).sqrt();
+    let cross3 = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let normalize3 = |a: [f64; 3]| -> Option<[f64; 3]> {
+        let len = norm3(a);
+        (len.is_finite() && len > 1e-12).then_some([a[0] / len, a[1] / len, a[2] / len])
+    };
+
+    // Collect inclined symmetry/support translation planes keyed by node slot.
+    let mut inclined_planes: BTreeMap<usize, (Vec<[f64; 3]>, Vec<usize>, bool)> = BTreeMap::new();
+    for row in rows {
+        if !matches!(row.source, Source::Symmetry | Source::Support) {
+            continue;
+        }
+        let Some((slot, pkind)) = layout.locate(row.pivot) else { continue };
+        if trans_axis(pkind).is_none() {
+            continue;
+        }
+        let mut n = [0.0_f64; 3];
+        let mut all_same_slot = true;
+        for &(dof, c) in &row.terms {
+            let Some((s, k)) = layout.locate(dof) else {
+                all_same_slot = false;
+                break;
+            };
+            let Some(axis) = trans_axis(k) else {
+                all_same_slot = false;
+                break;
+            };
+            if s != slot {
+                all_same_slot = false;
+                break;
+            }
+            n[axis] += c;
+        }
+        if !all_same_slot {
+            continue;
+        }
+        if let Some(u) = normalize3(n) {
+            let entry = inclined_planes.entry(slot).or_default();
+            entry.0.push(u);
+            entry.1.push(row.pivot);
+            if row.value != 0.0 {
+                entry.2 = true;
+            }
+        }
+    }
+    if inclined_planes.is_empty() {
+        return None;
+    }
+
+    // Group Source::Tie row indices for slots that have at least one inclined plane.
+    let mut tie_rows_by_slot: BTreeMap<usize, [Option<usize>; 3]> = BTreeMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if row.source != Source::Tie {
+            continue;
+        }
+        let Some((slot, pkind)) = layout.locate(row.pivot) else { continue };
+        let Some(axis) = trans_axis(pkind) else { continue };
+        if !inclined_planes.contains_key(&slot) {
+            continue;
+        }
+        let entry = tie_rows_by_slot.entry(slot).or_insert([None, None, None]);
+        entry[axis] = Some(idx);
+    }
+    if tie_rows_by_slot.is_empty() {
+        return None;
+    }
+
+    let mut skip_row = vec![false; rows.len()];
+    let mut replacements: BTreeMap<usize, Vec<Row<'m>>> = BTreeMap::new();
+    let mut any_changed = false;
+
+    for (slot, slot_rows) in tie_rows_by_slot {
+        let [Some(i0), Some(i1), Some(i2)] = slot_rows else { continue };
+        let Some((planes, plane_pivots, has_nonzero_plane)) = inclined_planes.get(&slot) else { continue };
+        // Skip projection if any active plane or fixed DOF at this node has a non-zero RHS;
+        // keep the existing constraint refusal path for conflicting inhomogeneous rows.
+        if *has_nonzero_plane {
+            continue;
+        }
+        let mut normals = planes.clone();
+        let mut has_nonzero_fixed = false;
+        let mut slot_dofs = [None; 3];
+        for (axis, kind) in [(0, DofKind::Ux), (1, DofKind::Uy), (2, DofKind::Uz)] {
+            let d = layout.dof(slot, kind);
+            slot_dofs[axis] = d;
+            if let Some(dof) = d
+                && state.get(dof) == Some(&State::Fixed)
+            {
+                if values.get(dof).copied().unwrap_or(0.0) != 0.0 {
+                    has_nonzero_fixed = true;
+                    break;
+                }
+                let mut e = [0.0; 3];
+                e[axis] = 1.0;
+                normals.push(e);
+            }
+        }
+        if has_nonzero_fixed {
+            continue;
+        }
+
+        // Modified Gram-Schmidt to obtain orthonormal basis Q of the active plane normals.
+        let mut basis: Vec<[f64; 3]> = Vec::with_capacity(3);
+        for mut v in normals {
+            for q in &basis {
+                let p = dot3(v, *q);
+                v = [v[0] - p * q[0], v[1] - p * q[1], v[2] - p * q[2]];
+            }
+            if let Some(u) = normalize3(v)
+                && norm3(v) > 1e-10
+            {
+                basis.push(u);
+                if basis.len() == 3 {
+                    break;
+                }
+            }
+        }
+        if basis.is_empty() {
+            continue;
+        }
+
+        // Build the 3 - k orthonormal tangent vectors spanning Q^⊥.
+        let tangents: Vec<[f64; 3]> = match basis.len() {
+            1 => {
+                let q = basis[0];
+                let least = (0..3).min_by(|&a, &b| q[a].abs().total_cmp(&q[b].abs())).unwrap_or(0);
+                let mut e = [0.0; 3];
+                e[least] = 1.0;
+                let d = dot3(e, q);
+                let v1 = [e[0] - d * q[0], e[1] - d * q[1], e[2] - d * q[2]];
+                let Some(t1) = normalize3(v1) else { continue };
+                let Some(t2) = normalize3(cross3(q, t1)) else { continue };
+                vec![t1, t2]
+            }
+            2 => {
+                let Some(t1) = normalize3(cross3(basis[0], basis[1])) else { continue };
+                vec![t1]
+            }
+            _ => Vec::new(),
+        };
+
+        let (Some(r0), Some(r1), Some(r2)) = (rows.get(i0), rows.get(i1), rows.get(i2)) else { continue };
+        let src_rows = [r0, r1, r2];
+        let mut projected = Vec::with_capacity(tangents.len());
+        let mut valid = true;
+        for t in tangents {
+            let mut combined_terms: Vec<(usize, f64)> = Vec::new();
+            let mut value = 0.0;
+            for (axis, &c) in t.iter().enumerate() {
+                if c == 0.0 {
+                    continue;
+                }
+                let sr = src_rows[axis];
+                value += c * sr.value;
+                for &(d, w) in &sr.terms {
+                    combined_terms.push((d, c * w));
+                }
+            }
+            let terms = combine(combined_terms);
+            // Prefer the largest-magnitude component of `t` among uneliminated DOFs of `slot`.
+            let best = (0..3)
+                .filter_map(|axis| {
+                    let dof = slot_dofs[axis]?;
+                    if state.get(dof) == Some(&State::Fixed) || plane_pivots.contains(&dof) {
+                        return None;
+                    }
+                    Some((dof, t[axis].abs()))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .or_else(|| {
+                    (0..3)
+                        .filter_map(|axis| {
+                            let dof = slot_dofs[axis]?;
+                            (state.get(dof) != Some(&State::Fixed)).then_some((dof, t[axis].abs()))
+                        })
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                });
+            let Some((pivot, _)) = best else {
+                valid = false;
+                break;
+            };
+            projected.push(Row { terms, pivot, value, coupling: r0.coupling, source: Source::Tie });
+        }
+        if !valid {
+            continue;
+        }
+        skip_row[i0] = true;
+        skip_row[i1] = true;
+        skip_row[i2] = true;
+        replacements.insert(i0, projected);
+        any_changed = true;
+    }
+
+    if !any_changed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        if let Some(proj) = replacements.remove(&idx) {
+            out.extend(proj);
+        }
+        if !skip_row[idx] {
+            out.push(row.clone());
+        }
+    }
+    Some(out)
+}
+
 impl Reduction {
     /// Eliminate the prescribed values (`prescribed(active)` gives them) and the constraint rows.
     /// `order` is the mesh nodes' order for numbering the free equations; reference point
@@ -1071,6 +1295,11 @@ impl Reduction {
             .collect();
         let values: Vec<f64> = (0..n).map(|d| prescribed.get(d).copied().flatten().unwrap_or(0.0)).collect();
         let mut dropped: Vec<Dropped> = Vec::new();
+        let projected_rows = project_tie_crosspoints(layout, rows, &state, &values);
+        let rows: &[Row] = match &projected_rows {
+            Some(v) => v.as_slice(),
+            None => rows,
+        };
         // Dense blocks: the mesh degrees of freedom of the rows meant to eliminate a held
         // reference point, one block per coupling.
         let mut coupled: BTreeMap<&str, Vec<usize>> = BTreeMap::new();

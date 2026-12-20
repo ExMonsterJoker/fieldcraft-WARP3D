@@ -66,7 +66,7 @@ use fieldcraft_model::{Model, Resolved};
 use crate::constraints::{Row, Source};
 use crate::contact::faces;
 use crate::system::Mesh;
-use crate::{Error, Result};
+use crate::{Error, Limits, Result};
 
 type Vec3 = fieldcraft_fem::frame::Vec3;
 
@@ -107,10 +107,33 @@ fn solve(m: &[[f64; FACE_NODES]; FACE_NODES], n: usize, b: [f64; FACE_NODES]) ->
     x.iter().take(n).all(|v| v.is_finite()).then_some(x)
 }
 
-/// The dual coefficients A = D M⁻¹ of a face of 3, 4, 6 or 8 nodes (rows a: ψ_a = Σ_b A_ab Φ_b),
-/// with M_ab = ∫ Φ_a Φ_b dA and D_aa = ∫ Φ_a dA from the positive-integral transformed basis Φ
+/// Per-tie mortar pairing diagnostics computed by the shared pairing kernel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TieStats {
+    pub name: String,
+    pub untied_nodes: usize,
+    pub negative_total_nodes: usize,
+    pub min_coverage_ratio: f64,
+    pub max_coverage_ratio: f64,
+    /// Maximum normal gap `|(x_m - x_s) · n|` over integrated overlap samples (SI metres).
+    pub max_normal_gap: f64,
+    /// Maximum full Euclidean separation `||x_m - x_s||` over integrated overlap samples (SI metres).
+    pub max_chord_separation: f64,
+    /// Maximum expanded constraint row term count per secondary node (including the pivot term).
+    pub max_stencil_width: usize,
+    pub has_explicit_position_tolerance: bool,
+}
+
+/// Collection of [`TieStats`] in deterministic `Model::ties()` order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TieDiagnostics {
+    pub ties: Vec<TieStats>,
+}
+
+/// The dual coefficients A = D M⁻¹ of a face of 3, 4, 6 or 8 nodes (rows a: ψ_a = Σ_b A_ab Φ_b)
+/// along with the diagonal integrals D_aa = ∫ Φ_a dA from the positive-integral transformed basis Φ
 /// (Puso et al. 2008; Popp et al. 2012, §2.2–2.3).
-fn dual(x: &[Vec3]) -> Option<[[f64; FACE_NODES]; FACE_NODES]> {
+fn dual(x: &[Vec3]) -> Option<([[f64; FACE_NODES]; FACE_NODES], [f64; FACE_NODES])> {
     let n = x.len();
     if !matches!(n, 3 | 4 | 6 | 8) {
         return None;
@@ -136,7 +159,7 @@ fn dual(x: &[Vec3]) -> Option<[[f64; FACE_NODES]; FACE_NODES]> {
         e[a] = diag[a];
         out[a] = solve(&mass, n, e)?;
     }
-    Some(out)
+    Some((out, diag))
 }
 
 /// One face of a tie surface: its nodes (slots of the caller's numbering, in the face's order)
@@ -154,29 +177,51 @@ pub(crate) struct TieNodes<'a, F> {
     pub faces: F,
 }
 
-/// The constraint rows of the ties, one per secondary node (of one tie or several) and kind in
-/// `kinds` (secondary nodes by slot, kinds in order); `dof(slot, kind)` numbers the degrees of
-/// freedom. The same mortar weights tie displacements (the translations) and temperatures (one
-/// scalar per node). Warnings name the secondary nodes left free and those several ties share.
-pub(crate) fn rows_of<'m, F>(
-    model: &'m Model,
-    nodes: &TieNodes<'_, F>,
-    kinds: &[DofKind],
-    dof: impl Fn(usize, DofKind) -> Result<usize>,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<Row<'m>>>
+/// Internal result of pairing all ties in a model before row expansion.
+struct PairedTies<'m> {
+    follows: BTreeMap<usize, (Vec<&'m str>, Vec<(usize, f64)>)>,
+    free: BTreeMap<&'m str, Vec<u32>>,
+    shared: BTreeMap<Vec<&'m str>, Vec<u32>>,
+    diagnostics: TieDiagnostics,
+}
+
+/// Shared mortar pairing kernel used by both [`rows_of`] and [`diagnose_structural`] so the
+/// pre-solve gate and solved constraint system cannot drift.
+fn pair_ties<'m, F>(model: &'m Model, nodes: &TieNodes<'_, F>) -> Result<PairedTies<'m>>
 where
     F: Fn(&str, &str) -> Result<Vec<TieFace>>,
 {
     // Per secondary node (slot): the ties it is a secondary node of, and its main nodes'
     // weights M_AJ summed over them.
     let mut held: BTreeMap<usize, (Vec<&'m str>, BTreeMap<usize, f64>)> = BTreeMap::new();
+    // Per secondary node (slot): expected diagonal integral Σ ∫ Φ_a dA across its secondary faces.
+    let mut expected_diag: BTreeMap<usize, f64> = BTreeMap::new();
     // Per secondary quadratic mid-side node (slot): its two corner slots (sorted) and face node
     // count (6 for tri6, 8 for quad8), which fixes the basis transformation parameter α.
     let mut mid_sides: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new();
+    let mut stats_map: BTreeMap<&'m str, TieStats> = BTreeMap::new();
+    let mut coverage_seen: BTreeMap<&'m str, bool> = BTreeMap::new();
+
     let corners = |f: &TieFace| -> Vec<Vec3> { f.nodes.iter().map(|n| nodes.xyz.get(*n).copied().unwrap_or_default()).collect() };
     let label = |n: usize| nodes.labels.get(n).copied().unwrap_or(0);
     for (name, tie) in model.ties() {
+        let name_ref = name.as_str();
+        stats_map.insert(
+            name_ref,
+            TieStats {
+                name: name.clone(),
+                untied_nodes: 0,
+                negative_total_nodes: 0,
+                min_coverage_ratio: f64::INFINITY,
+                max_coverage_ratio: f64::NEG_INFINITY,
+                max_normal_gap: 0.0,
+                max_chord_separation: 0.0,
+                max_stencil_width: 0,
+                has_explicit_position_tolerance: tie.position_tolerance.is_some(),
+            },
+        );
+        coverage_seen.insert(name_ref, false);
+
         let owner = format!("tie `{name}`");
         let secondary = (nodes.faces)(&owner, &tie.secondary)?;
         let main = (nodes.faces)(&owner, &tie.main)?;
@@ -209,11 +254,15 @@ where
         for f in &secondary {
             let xs = corners(f);
             let first = f.nodes.first().map_or(0, |n| label(*n));
-            let coefficients = dual(&xs).ok_or_else(|| Error::Invalid(format!("{owner}: a secondary face at node {first} has no area")))?;
-            for n in &f.nodes {
+            let (coefficients, diag) =
+                dual(&xs).ok_or_else(|| Error::Invalid(format!("{owner}: a secondary face at node {first} has no area")))?;
+            for (a, n) in f.nodes.iter().enumerate() {
                 let (ties, _) = held.entry(*n).or_default();
-                if ties.last() != Some(&name.as_str()) {
-                    ties.push(name.as_str());
+                if ties.last() != Some(&name_ref) {
+                    ties.push(name_ref);
+                }
+                if let Some(&d_a) = diag.get(a) {
+                    *expected_diag.entry(*n).or_insert(0.0) += d_a;
                 }
             }
             grid.candidates_in(&bounds(&xs, 0.0), &mut candidates);
@@ -225,9 +274,21 @@ where
                 let (ns, nm) = (f.nodes.len().min(FACE_NODES), m.nodes.len().min(FACE_NODES));
                 let mut local = [[0.0; FACE_NODES]; FACE_NODES];
                 let (mut area, mut gap) = (0.0, 0.0);
+                let (mut pair_max_normal_gap, mut pair_max_chord_sep) = (0.0_f64, 0.0_f64);
                 integrate_faces(&xs, xm, |p| {
                     area += p.weight;
-                    gap += p.weight * p.gap().abs();
+                    let n_gap = p.gap().abs();
+                    gap += p.weight * n_gap;
+                    if n_gap.is_finite() {
+                        pair_max_normal_gap = pair_max_normal_gap.max(n_gap);
+                    }
+                    let dx = p.xm[0] - p.xs[0];
+                    let dy = p.xm[1] - p.xs[1];
+                    let dz = p.xm[2] - p.xs[2];
+                    let chord = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if chord.is_finite() {
+                        pair_max_chord_sep = pair_max_chord_sep.max(chord);
+                    }
                     for a in 0..ns {
                         let psi: f64 = (0..ns).map(|b| coefficients[a][b] * p.multiplier[b]).sum();
                         for j in 0..nm {
@@ -237,6 +298,10 @@ where
                 });
                 if !(area > 0.0) || gap / area > reach(m) {
                     continue;
+                }
+                if let Some(st) = stats_map.get_mut(name_ref) {
+                    st.max_normal_gap = st.max_normal_gap.max(pair_max_normal_gap);
+                    st.max_chord_separation = st.max_chord_separation.max(pair_max_chord_sep);
                 }
                 for (a, s) in f.nodes.iter().enumerate() {
                     let (_, row) = held.entry(*s).or_default();
@@ -250,17 +315,48 @@ where
     // One constraint per secondary node, over the main faces of all its ties together: two ties
     // holding one node (secondary surfaces meeting at an edge) would otherwise give it two
     // constraints that nearly repeat each other (#389).
-    let mut free: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
-    let mut shared: BTreeMap<Vec<&str>, Vec<u32>> = BTreeMap::new();
+    let mut free: BTreeMap<&'m str, Vec<u32>> = BTreeMap::new();
+    let mut shared: BTreeMap<Vec<&'m str>, Vec<u32>> = BTreeMap::new();
     // Per held node: its ties and the nodes it follows (main nodes, plus the two edge corners
     // with weight α at quadratic mid-side nodes from u_m = α(u_c1 + u_c2) + (1 − 2α) û_m).
-    let mut follows: BTreeMap<usize, (&Vec<&'m str>, Vec<(usize, f64)>)> = BTreeMap::new();
+    let mut follows: BTreeMap<usize, (Vec<&'m str>, Vec<(usize, f64)>)> = BTreeMap::new();
     for (node, (ties, row)) in &held {
-        let Some(&name) = ties.first() else { continue };
+        let Some(&first_name) = ties.first() else { continue };
         let total: f64 = row.values().sum();
-        if !(total.abs() > 0.0 && total.is_finite()) {
-            free.entry(name).or_default().push(label(*node));
+        let exp_d = expected_diag.get(node).copied().unwrap_or(0.0);
+        // Guard against negative or cancelling totals produced by the α = 3/8 dual basis dipping
+        // negative on partially covered faces.
+        if !(total > 0.0 && total.is_finite()) {
+            free.entry(first_name).or_default().push(label(*node));
+            for &tname in ties {
+                if let Some(st) = stats_map.get_mut(tname) {
+                    st.untied_nodes += 1;
+                    st.negative_total_nodes += 1;
+                }
+            }
             continue;
+        }
+        if !(exp_d > 0.0 && exp_d.is_finite()) {
+            free.entry(first_name).or_default().push(label(*node));
+            for &tname in ties {
+                if let Some(st) = stats_map.get_mut(tname) {
+                    st.untied_nodes += 1;
+                    st.negative_total_nodes += 1;
+                }
+            }
+            continue;
+        }
+        let cov = total / exp_d;
+        for &tname in ties {
+            if let Some(st) = stats_map.get_mut(tname) {
+                if cov.is_finite() {
+                    st.min_coverage_ratio = st.min_coverage_ratio.min(cov);
+                    st.max_coverage_ratio = st.max_coverage_ratio.max(cov);
+                    coverage_seen.insert(tname, true);
+                } else {
+                    st.negative_total_nodes += 1;
+                }
+            }
         }
         if ties.len() > 1 {
             shared.entry(ties.clone()).or_default().push(label(*node));
@@ -278,13 +374,48 @@ where
         } else {
             row.iter().map(|(j, w)| (*j, w / total)).filter(|(_, w)| w.abs() > NEGLIGIBLE).collect()
         };
-        follows.insert(*node, (ties, terms));
+        let stencil_width = 1 + terms.len();
+        for &tname in ties {
+            if let Some(st) = stats_map.get_mut(tname) {
+                st.max_stencil_width = st.max_stencil_width.max(stencil_width);
+            }
+        }
+        follows.insert(*node, (ties.clone(), terms));
     }
+
+    let mut ties_out = Vec::with_capacity(stats_map.len());
+    for (tname, mut st) in stats_map {
+        if !coverage_seen.get(tname).copied().unwrap_or(false) {
+            st.min_coverage_ratio = 0.0;
+            st.max_coverage_ratio = 0.0;
+        }
+        ties_out.push(st);
+    }
+
+    Ok(PairedTies { follows, free, shared, diagnostics: TieDiagnostics { ties: ties_out } })
+}
+
+/// The constraint rows of the ties, one per secondary node (of one tie or several) and kind in
+/// `kinds` (secondary nodes by slot, kinds in order); `dof(slot, kind)` numbers the degrees of
+/// freedom. The same mortar weights tie displacements (the translations) and temperatures (one
+/// scalar per node). Warnings name the secondary nodes left free and those several ties share.
+pub(crate) fn rows_of<'m, F>(
+    model: &'m Model,
+    nodes: &TieNodes<'_, F>,
+    kinds: &[DofKind],
+    dof: impl Fn(usize, DofKind) -> Result<usize>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Row<'m>>>
+where
+    F: Fn(&str, &str) -> Result<Vec<TieFace>>,
+{
+    let paired = pair_ties(model, nodes)?;
+    let label = |n: usize| nodes.labels.get(n).copied().unwrap_or(0);
     // A node may not follow a node that follows it (a tie each way on one interface): the two
     // constraints would hold both twice.
-    for (node, (ties, terms)) in &follows {
+    for (node, (ties, terms)) in &paired.follows {
         for (j, _) in terms {
-            let Some((back, theirs)) = follows.get(j) else { continue };
+            let Some((back, theirs)) = paired.follows.get(j) else { continue };
             if theirs.iter().any(|(k, _)| k == node) {
                 let names = |t: &Vec<&str>| t.iter().map(|n| format!("tie `{n}`")).collect::<Vec<_>>().join(" and ");
                 let at = nodes.xyz.get(*node).copied().unwrap_or_default();
@@ -302,7 +433,7 @@ where
         }
     }
     let mut out = Vec::new();
-    for (node, (ties, terms)) in &follows {
+    for (node, (ties, terms)) in &paired.follows {
         let Some(&name) = ties.first() else { continue };
         for &kind in kinds {
             let pivot = dof(*node, kind)?;
@@ -313,14 +444,14 @@ where
             out.push(Row { terms: row, pivot, value: 0.0, coupling: name, source: Source::Tie });
         }
     }
-    for (name, list) in &free {
+    for (name, list) in &paired.free {
         warnings.push(format!(
             "tie `{name}`: {} secondary node(s) have no main face within the position tolerance and stay free (node {} first)",
             list.len(),
             list.first().copied().unwrap_or(0)
         ));
     }
-    for (ties, list) in &shared {
+    for (ties, list) in &paired.shared {
         let names: Vec<String> = ties.iter().map(|t| format!("`{t}`")).collect();
         warnings.push(format!(
             "ties {}: {} node(s) are secondary nodes of each, and follow their main surfaces together (node {} first)",
@@ -330,6 +461,29 @@ where
         ));
     }
     Ok(out)
+}
+
+/// Standalone pre-solve structural mortar-tie diagnostics using the same [`pair_ties`] kernel
+/// as [`rows`]. Resolves `model` with `step: None` (mesh and tie geometry are step-independent).
+pub fn diagnose_structural(model: &Model, limits: &Limits) -> Result<TieDiagnostics> {
+    if model.ties().is_empty() {
+        return Ok(TieDiagnostics { ties: Vec::new() });
+    }
+    let resolved = model.resolve()?;
+    let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
+    if mesh.theory.is_some() {
+        let name = model.ties().keys().next().map_or("", String::as_str);
+        return Err(Error::NotSupported(format!("ties (tie `{name}`) in 2D models")));
+    }
+    let nodes = TieNodes {
+        xyz: &mesh.xyz,
+        labels: &mesh.labels,
+        faces: |owner: &str, set: &str| -> Result<Vec<TieFace>> {
+            Ok(faces(model, &resolved, &mesh, owner, set, true)?.into_iter().map(|f| TieFace { nodes: f.nodes, thickness: f.thickness }).collect())
+        },
+    };
+    let paired = pair_ties(model, &nodes)?;
+    Ok(paired.diagnostics)
 }
 
 /// The displacement constraint rows of every tie in a structural analysis (three translations
@@ -377,7 +531,7 @@ mod tests {
             // solve a 6x6 / 8x8 transformed-basis mass matrix (cond ~ 10^2..10^3 on distorted
             // faces), losing ~1-2 digits in Gauss-Jordan elimination.
             let tol = if n <= 4 { 1e-12 } else { 1e-11 };
-            let a = dual(face).unwrap();
+            let (a, _diag) = dual(face).unwrap();
             let mirror = reversed(face);
             let mut check = [[0.0; FACE_NODES]; FACE_NODES];
             let mut own = [0.0; FACE_NODES];
