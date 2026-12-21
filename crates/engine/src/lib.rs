@@ -47,7 +47,7 @@ pub use fieldcraft_io::{Item as ViewItem, ItemKind};
 #[cfg(feature = "warp3d")]
 pub use fieldcraft_warp3d::{CheckScope, Warp3dCheckReport, Warp3dDiagnostic};
 pub use fracture_engine::{CrackFrontSpec, CrackFunctionType, DomainIntegralResult, InteractionStressState, RingIntegral};
-pub use native_fracture::native_fracture_eligible;
+pub use native_fracture::{native_fracture_eligible, native_fracture_eligible_for};
 pub mod history;
 pub mod linearise;
 pub mod path;

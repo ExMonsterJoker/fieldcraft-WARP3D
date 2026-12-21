@@ -14,7 +14,7 @@ use serde::Serialize;
 use fieldcraft_parallel as parallel;
 
 use crate::cholesky::{Factor, FactorError, UpperColumns};
-use crate::constraints::{Budget, Reduction, connector_rows, coupling_rows, support_rows, symmetry_rows};
+use crate::constraints::{Budget, Reduction, Row, Source, connector_rows, coupling_rows, support_rows, symmetry_rows, tip_tie_pairs};
 use crate::eigen::{Operator, Wanted, lanczos};
 use crate::ldlt::{Kind, Symmetric};
 use crate::ordering::fill_reducing_order;
@@ -561,6 +561,24 @@ pub(crate) fn reduction(s: &Setup, values: bool, order: &[usize], budget: Budget
 /// constraint rows (inclined symmetries, frictionless/cylindrical supports) become increments
 /// from `u0` to the step's end values (ties and couplings included), so
 /// `u0 + expand_scaled(q, 1)` satisfies the step's constraints.
+/// Homogeneous equality rows tying each coincident crack-tip cluster in resolved `*_tip_tied`
+/// sets to its lowest sorted node ID with [`Source::TipTie`].
+fn tip_tie_rows<'m>(resolved: &'m Resolved, mesh: &Mesh) -> Vec<Row<'m>> {
+    let pairs = tip_tie_pairs(resolved, &mesh.xyz, |label| mesh.layout.slot(label), mesh.coordinate_scale);
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(pairs.len().saturating_mul(3));
+    for (name, rep_slot, sec_slot) in pairs {
+        for kind in [DofKind::Ux, DofKind::Uy, DofKind::Uz] {
+            if let (Some(sec_dof), Some(rep_dof)) = (mesh.layout.dof(sec_slot, kind), mesh.layout.dof(rep_slot, kind)) {
+                rows.push(Row { terms: vec![(sec_dof, 1.0), (rep_dof, -1.0)], pivot: sec_dof, value: 0.0, coupling: name, source: Source::TipTie });
+            }
+        }
+    }
+    rows
+}
+
 pub(crate) fn reduction_from(
     s: &Setup,
     values: bool,
@@ -584,6 +602,7 @@ pub(crate) fn reduction_from(
     let mut symmetry = symmetry_rows(s.model, s.resolved, s.mesh, s.step, |d| d < node_dofs || used.contains(&d))?;
     symmetry.extend(support_rows(s.model, s.resolved, s.mesh, s.step, values, warnings)?);
     symmetry.extend(grounded_conn);
+    symmetry.extend(tip_tie_rows(s.resolved, s.mesh));
     symmetry.append(&mut rows);
     let mut rows = symmetry;
     // Every row, ties and couplings too, is measured from `u0`: the step ends on its constraints
@@ -2498,5 +2517,90 @@ mod tests {
             .err()
             .expect("broken dropped coupling across partitions must fail");
         assert!(err_drop.to_string().contains("contradicts"), "unexpected error: {err_drop}");
+    }
+
+    #[test]
+    fn reduction_from_tip_tie_enforces_equality_with_inclined_symmetry() {
+        let mut model = Model::default();
+        // Two unit cubes separated in X except nodes 2 and 9 coincide at [1, 0, 0] (within 1e-12 * L).
+        let xyz_a = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+        for (i, p) in xyz_a.into_iter().enumerate() {
+            model.set_node((i + 1) as u32, p).unwrap();
+        }
+        let xyz_b = [
+            [1.0 + 2e-13, 0., 0.], // 9: coincident with 2
+            [2., 0., 0.],
+            [2., 1., 0.],
+            [1.0 + 1e-6, 1., 0.], // 12: distinct from 3 (1e-6 > 1e-12 * L)
+            [1.0 + 1e-6, 0., 1.],
+            [2., 0., 1.],
+            [2., 1., 1.],
+            [1.0 + 1e-6, 1., 1.],
+        ];
+        for (i, p) in xyz_b.into_iter().enumerate() {
+            model.set_node((i + 9) as u32, p).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, (1..=8).collect()).unwrap();
+        model.set_element(2, ElementKind::Hex8, (9..=16).collect()).unwrap();
+        model.add_set("all", Set { elements: vec![1, 2], ..Set::default() }).unwrap();
+        model.add_set("fixed_a", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        model.add_set("sym_tip", Set { nodes: vec![2, 9], ..Set::default() }).unwrap();
+        model.add_set("c1_tip_tied", Set { nodes: vec![9, 2, 3, 12], ..Set::default() }).unwrap();
+        model.add_set("load_b", Set { nodes: vec![10, 11, 14, 15], ..Set::default() }).unwrap();
+        model.add_material("Mat", Material { elastic: Some(Elastic::Isotropic { young: 1000.0, poisson: 0.3 }), ..Material::default() }).unwrap();
+        model
+            .add_section(
+                "solid",
+                Section {
+                    set: "all".into(),
+                    material: "Mat".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model.add_boundary_condition("fix_a", BoundaryCondition::Fixed { target: Target::Set("fixed_a".into()) }).unwrap();
+        // Prevent rigid-body rotation of cube B about the single tied tip point while keeping X free.
+        model
+            .add_boundary_condition(
+                "guide_b",
+                BoundaryCondition::Displacement { target: Target::Set("load_b".into()), values: [None, Some(0.0), Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition(
+                "sym_incl",
+                BoundaryCondition::Symmetry { target: Target::Set("sym_tip".into()), plane: fieldcraft_model::Symmetry::Normal([1.0, 1.0, 0.0]) },
+            )
+            .unwrap();
+        model
+            .add_load("pull", Load::Force { target: Target::Set("load_b".into()), vector: [1.0, 0.0, 0.0], distribution: Default::default() })
+            .unwrap();
+        let mut step = Step::new("TipTie", Procedure::Static {});
+        step.boundary_conditions.insert("fix_a".into());
+        step.boundary_conditions.insert("guide_b".into());
+        step.boundary_conditions.insert("sym_incl".into());
+        step.loads.insert("pull".into());
+        model.add_step(step, None).unwrap();
+
+        let resolved = model.resolve().unwrap();
+        let mesh = Mesh::new(&model, &resolved, Limits::default().max_dofs).unwrap();
+        // Verify tip_tie_rows only clusters {2, 9} and NOT {3, 12} (1e-6 apart).
+        let tt = tip_tie_rows(&resolved, &mesh);
+        assert_eq!(tt.len(), 3);
+        assert!(tt.iter().all(|r| r.source == Source::TipTie && r.coupling == "c1_tip_tied"));
+
+        let res = solve_static(&model, Some("TipTie"), &Limits::default()).unwrap();
+        let idx_2 = res.nodes.binary_search(&2).unwrap();
+        let idx_9 = res.nodes.binary_search(&9).unwrap();
+        let u2 = res.displacement[idx_2];
+        let u9 = res.displacement[idx_9];
+        for axis in 0..3 {
+            assert!((u2[axis] - u9[axis]).abs() < 1e-12, "tip displacement mismatch on axis {axis}: {u2:?} vs {u9:?}");
+        }
+        assert!((u2[0] + u2[1]).abs() < 1e-12, "inclined symmetry violated: {u2:?}");
+        // Free DOFs = 16*3 - 12 (fixed_a) - 8 (guide_b) - 2 (sym_incl on 2 & 9) - 2 (projected TipTie on 9) = 24.
+        assert_eq!(res.stats.equations, 24);
     }
 }

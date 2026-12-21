@@ -183,6 +183,7 @@ pub fn frame(id: &str) -> Frame {
         "mesh.tag",
         "mesh.tag.clear",
         "mesh.crack",
+        "mesh.crack_block",
     ];
     if INPUT.contains(&id) {
         Frame::Input

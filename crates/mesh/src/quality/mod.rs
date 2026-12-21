@@ -36,7 +36,7 @@ pub(crate) mod shape;
 use fieldcraft_model::{ElementKind, admissible_jacobian, check_coordinates, tet4_jacobian};
 
 pub use conformity::{Conformity, conformity};
-pub use jacobian::{JacobianCheck, Validity, is_collapsed_hex20_wedge};
+pub use jacobian::{COLLAPSED_WEDGE_SLICE_TOL, JacobianCheck, Validity, certify_collapsed_hex20_wedge, is_collapsed_hex20_wedge};
 pub use report::{
     GateOptions, GateReport, Marked, MetricStats, QualityReport, VOLUME_TOLERANCE, enclosed_volume, mark_elements, quality_report, validity_gate,
     validity_gate_checks, validity_gate_elements,
@@ -203,10 +203,12 @@ fn checked(kind: ElementKind, xyz: &[[f64; 3]], p: &[[f64; 3]]) -> Result<(Optio
             Sign::Positive | Sign::Zero => (Validity::Invalid, 0.0),
             Sign::Negative => (Validity::Invalid, -1.0),
         };
-        return Ok((None, JacobianCheck { validity, ratio, volume }));
+        return Ok((None, JacobianCheck { validity, ratio, volume, collapsed_wedge_multiplicity: None }));
     }
-    if kind == ElementKind::Hex20 && jacobian::is_collapsed_hex20_wedge(p) {
-        let (check, _) = jacobian::check_collapsed_hex20_wedge(p)?;
+    if kind == ElementKind::Hex20
+        && let Some(axis) = jacobian::collapsed_hex20_wedge_axis(p)
+    {
+        let (check, _) = jacobian::check_collapsed_hex20_wedge_with_axis(p, axis)?;
         return Ok((None, check));
     }
     let jacobian::Jacobian { columns, det } = jacobian::jacobian(kind, p)?;
@@ -312,8 +314,10 @@ fn generic_quality(kind: ElementKind, xyz: &[[f64; 3]], p: &[[f64; 3]]) -> Resul
         }
         ElementKind::Hex8 | ElementKind::Hex20 => vec![(Metric::EdgeRatio, shape::edge_ratio(&corners::<8>(p)?, &jacobian::HEX_EDGES))],
     };
-    if kind == ElementKind::Hex20 && jacobian::is_collapsed_hex20_wedge(p) {
-        let (check, min_norm_j) = jacobian::check_collapsed_hex20_wedge(p)?;
+    if kind == ElementKind::Hex20
+        && let Some(axis) = jacobian::collapsed_hex20_wedge_axis(p)
+    {
+        let (check, min_norm_j) = jacobian::check_collapsed_hex20_wedge_with_axis(p, axis)?;
         metrics.extend([(Metric::ScaledJacobian, min_norm_j), (Metric::JacobianRatio, check.ratio)]);
         return Ok(ElementQuality { kind, size: check.volume, jacobian: Some(check), metrics });
     }
@@ -370,7 +374,12 @@ pub fn planar_quad_quality(p: &[[f64; 2]; 4]) -> Result<ElementQuality> {
         }
     }
     metrics.push((Metric::JacobianRatio, ratio));
-    Ok(ElementQuality { kind: ElementKind::Quad4, size: area, jacobian: Some(JacobianCheck { validity, ratio, volume: area }), metrics })
+    Ok(ElementQuality {
+        kind: ElementKind::Quad4,
+        size: area,
+        jacobian: Some(JacobianCheck { validity, ratio, volume: area, collapsed_wedge_multiplicity: None }),
+        metrics,
+    })
 }
 
 #[cfg(test)]

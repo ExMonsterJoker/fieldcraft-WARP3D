@@ -365,6 +365,61 @@ impl Bernstein {
             })
             .sum()
     }
+
+    /// Factor out the leading zero boundary factor `u^k` (when `at_hi == false`) or `(1 - u)^k`
+    /// (when `at_hi == true`) along segment factor `axis` (with `k <= max_k`).
+    ///
+    /// Returns `(k, quotient)` where `k` is the count of leading slices whose coefficients satisfy
+    /// `|c| <= rel_tol * max_abs_coeff`. When `k == 0`, returns `(0, self.clone())`.
+    pub fn factor_boundary_zeros(&self, axis: usize, at_hi: bool, max_k: usize, rel_tol: f64) -> Result<(usize, Self)> {
+        let fac = self.factors.get(axis).copied().ok_or_else(|| Error::Invalid(format!("no factor {axis}")))?;
+        if fac.dim != 1 {
+            return Err(Error::Invalid(format!("boundary zero factoring requires a 1-D segment factor, got {fac:?}")));
+        }
+        let max_abs = self.multis().iter().map(|m| self.get(m).abs()).fold(0.0_f64, f64::max);
+        if !max_abs.is_finite() {
+            return Err(Error::Invalid("Bernstein polynomial contains non-finite coefficients".into()));
+        }
+        let tol = rel_tol * max_abs;
+        let deg = fac.deg;
+        let off = self.offset(axis);
+        let limit = max_k.min(deg);
+        let all_multis = self.multis();
+
+        let mut k = 0usize;
+        for slice in 0..limit {
+            let target_idx = if at_hi { deg - slice } else { slice };
+            let slice_max =
+                all_multis.iter().filter(|m| m.get(off).copied().unwrap_or(0) == target_idx).map(|m| self.get(m).abs()).fold(0.0_f64, f64::max);
+            if slice_max <= tol {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if k == 0 {
+            return Ok((0, self.clone()));
+        }
+
+        let new_deg = deg - k;
+        let mut factors = self.factors.clone();
+        if let Some(f) = factors.get_mut(axis) {
+            f.deg = new_deg;
+        }
+        let mut out = Self::zero(&factors)?;
+        let binom = |n: usize, r: usize| -> f64 { factorial(n) / (factorial(r) * factorial(n - r)) };
+        for m in out.multis() {
+            let j = m.get(off).copied().unwrap_or(0);
+            let src_i = if at_hi { j } else { j + k };
+            let mut src_m = m;
+            if let Some(x) = src_m.get_mut(off) {
+                *x = src_i;
+            }
+            let scale = binom(deg, src_i) / binom(new_deg, j);
+            out.set(m, self.get(&src_m) * scale);
+        }
+        Ok((k, out))
+    }
 }
 
 #[cfg(test)]

@@ -73,6 +73,18 @@ pub struct JacobianCheck {
     pub ratio: f64,
     /// The exact signed volume (`∫ det J` over the reference domain).
     pub volume: f64,
+    /// For collapsed `Hex20` crack-tip wedges, the leading-zero multiplicity `k ∈ {0, 1, 2, 3}` of
+    /// `det J` along the collapsed radial axis (`Some(3)` for straight-chord quarter-point wedges).
+    pub collapsed_wedge_multiplicity: Option<u8>,
+}
+
+/// Orientation of a collapsed `Hex20` wedge face in reference `[0, 1]^3` coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CollapsedWedgeAxis {
+    /// Reference axis (`0`, `1`, or `2`) perpendicular to the collapsed face.
+    pub axis: usize,
+    /// `false` when the collapsed face sits at `u = 0`, `true` when it sits at `u = 1`.
+    pub at_hi: bool,
 }
 
 /// The geometry map's Jacobian of one element: its columns (each three coordinate polynomials)
@@ -459,7 +471,7 @@ pub(crate) fn certify(det: Bernstein, floor: f64) -> Result<JacobianCheck> {
             break;
         }
         if piece.det.vertex_values().iter().any(|v| !(*v > tol)) {
-            return Ok(JacobianCheck { validity: Validity::Invalid, ratio: ratio_of(lo), volume });
+            return Ok(JacobianCheck { validity: Validity::Invalid, ratio: ratio_of(lo), volume, collapsed_wedge_multiplicity: None });
         }
         if piece.min > tol {
             lower = lower.min(piece.min);
@@ -476,9 +488,9 @@ pub(crate) fn certify(det: Bernstein, floor: f64) -> Result<JacobianCheck> {
         stack.push(first);
     }
     if undetermined {
-        return Ok(JacobianCheck { validity: Validity::Undetermined, ratio: ratio_of(lo), volume });
+        return Ok(JacobianCheck { validity: Validity::Undetermined, ratio: ratio_of(lo), volume, collapsed_wedge_multiplicity: None });
     }
-    Ok(JacobianCheck { validity: Validity::Valid, ratio: ratio_of(lower), volume })
+    Ok(JacobianCheck { validity: Validity::Valid, ratio: ratio_of(lower), volume, collapsed_wedge_multiplicity: None })
 }
 
 fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -488,21 +500,31 @@ fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-/// Returns `true` if `xyz` (20 nodes in `Hex20` order) is a collapsed crack-tip wedge: on any
-/// one quad face, two opposite edges collapse to points forming a non-degenerate crack-front
-/// segment while the opposite quad face is non-degenerate.
-pub fn is_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> bool {
+/// Relative tolerance for identifying zero leading Bernstein `u`-slices on collapsed `Hex20` wedges.
+pub const COLLAPSED_WEDGE_SLICE_TOL: f64 = 1e-10; // unit-factors: relative to max |det J| Bernstein coefficient
+
+/// Detects whether `xyz` (20 nodes in `Hex20` order) is a collapsed crack-tip wedge and returns
+/// the collapsed face's reference axis and side in `[0, 1]^3`.
+pub(crate) fn collapsed_hex20_wedge_axis(xyz: &[[f64; 3]]) -> Option<CollapsedWedgeAxis> {
     if xyz.len() != 20 {
-        return false;
+        return None;
     }
     let l_edge = HEX_EDGES.iter().map(|&(a, b)| dist3(xyz[a], xyz[b])).fold(0.0_f64, f64::max);
     if !l_edge.is_finite() || l_edge <= 0.0 {
-        return false;
+        return None;
     }
     let tol = 1e-12 * l_edge; // unit-factors: relative tolerance on collapsed wedge edge lengths
     let faces = ElementKind::Hex20.faces();
-    const OPPOSITE_PAIRS: [(usize, usize); 6] = [(0, 1), (1, 0), (2, 4), (4, 2), (3, 5), (5, 3)];
-    for &(fi, oi) in &OPPOSITE_PAIRS {
+    // Matches ElementKind::Hex20.faces() ordering against HEX_CORNERS.
+    const FACE_AXES: [(usize, usize, CollapsedWedgeAxis); 6] = [
+        (0, 1, CollapsedWedgeAxis { axis: 2, at_hi: false }),
+        (1, 0, CollapsedWedgeAxis { axis: 2, at_hi: true }),
+        (2, 4, CollapsedWedgeAxis { axis: 1, at_hi: false }),
+        (4, 2, CollapsedWedgeAxis { axis: 1, at_hi: true }),
+        (3, 5, CollapsedWedgeAxis { axis: 0, at_hi: true }),
+        (5, 3, CollapsedWedgeAxis { axis: 0, at_hi: false }),
+    ];
+    for &(fi, oi, axis) in &FACE_AXES {
         let f = faces[fi];
         let o = faces[oi];
         let [c0, c1, c2, c3, m01, m12, m23, m30] = [xyz[f[0]], xyz[f[1]], xyz[f[2]], xyz[f[3]], xyz[f[4]], xyz[f[5]], xyz[f[6]], xyz[f[7]]];
@@ -530,10 +552,17 @@ pub fn is_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> bool {
         let cross = [d02[1] * d13[2] - d02[2] * d13[1], d02[2] * d13[0] - d02[0] * d13[2], d02[0] * d13[1] - d02[1] * d13[0]];
         let area = 0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
         if area > tol * tol {
-            return true;
+            return Some(axis);
         }
     }
-    false
+    None
+}
+
+/// Returns `true` if `xyz` (20 nodes in `Hex20` order) is a collapsed crack-tip wedge: on any
+/// one quad face, two opposite edges collapse to points forming a non-degenerate crack-front
+/// segment while the opposite quad face is non-degenerate.
+pub fn is_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> bool {
+    collapsed_hex20_wedge_axis(xyz).is_some()
 }
 
 /// Jacobian matrix `J[a] = ∂x/∂ξ_a` of a 20-node serendipity hexahedron at `xi ∈ [-1, 1]^3`.
@@ -571,64 +600,72 @@ pub(crate) fn hex20_jacobian_at(xi: [f64; 3], xyz: &[[f64; 3]]) -> [[f64; 3]; 3]
     j
 }
 
-fn mat3_det(m: &[[f64; 3]; 3]) -> f64 {
-    let [a, b, c] = m;
-    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+/// Certifies a collapsed `Hex20` crack-tip wedge by forming the full Bernstein Jacobian
+/// determinant polynomial, factoring out leading zero slices `u^k` (or `(1 - u)^k`) along the
+/// collapsed radial axis (`k ∈ {1, 2, 3}` within `1e-10 * max_abs_coeff`), and running
+/// [`certify`] on the reduced quotient `q(u, v, w)` over `[0, 1]^3`.
+///
+/// Also returns the minimum normalized Jacobian across the interior 2×2×2 and 3×3×3 quadrature
+/// points for the `ScaledJacobian` reporting metric.
+pub(crate) fn check_collapsed_hex20_wedge_with_axis(xyz: &[[f64; 3]], axis: CollapsedWedgeAxis) -> Result<(JacobianCheck, f64)> {
+    let Jacobian { det, .. } = jacobian(ElementKind::Hex20, xyz)?;
+    let volume = det.integral();
+    if !volume.is_finite() {
+        return Err(Error::Invalid("the collapsed hex20 wedge's Jacobian is not a finite number".into()));
+    }
+    let (k, quotient) = det.factor_boundary_zeros(axis.axis, axis.at_hi, 3, COLLAPSED_WEDGE_SLICE_TOL)?;
+    let min_norm_j = collapsed_hex20_min_norm_j(xyz)?;
+    if k == 0 {
+        return Ok((JacobianCheck { validity: Validity::Invalid, ratio: 0.0, volume, collapsed_wedge_multiplicity: Some(0) }, min_norm_j));
+    }
+    let mut check = certify(quotient, 0.0)?;
+    check.volume = volume;
+    check.collapsed_wedge_multiplicity = Some(k as u8);
+    Ok((check, min_norm_j))
 }
 
-/// Validates a collapsed `Hex20` crack-tip wedge at both 2×2×2 and 3×3×3 interior Gauss points
-/// against [`fieldcraft_model::admissible_jacobian`], returning the `JacobianCheck` and minimum
-/// normalized Jacobian across all 35 quadrature points.
-pub(crate) fn check_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> Result<(JacobianCheck, f64)> {
+/// Validates a collapsed `Hex20` wedge via multiplicity-aware factorized Bernstein certification.
+/// When `require_quarter_point_multiplicity` is `true`, multiplicity `k < 3` is marked invalid.
+pub fn certify_collapsed_hex20_wedge(xyz: &[[f64; 3]], require_quarter_point_multiplicity: bool) -> Result<JacobianCheck> {
+    let axis = collapsed_hex20_wedge_axis(xyz).ok_or_else(|| Error::Invalid("element is not a collapsed hex20 wedge".into()))?;
+    let (mut check, _) = check_collapsed_hex20_wedge_with_axis(xyz, axis)?;
+    if require_quarter_point_multiplicity && check.collapsed_wedge_multiplicity.unwrap_or(0) < 3 {
+        check.validity = Validity::Invalid;
+    }
+    Ok(check)
+}
+
+fn collapsed_hex20_min_norm_j(xyz: &[[f64; 3]]) -> Result<f64> {
     let g2 = 1.0 / 3.0_f64.sqrt();
     let pts2 = [-g2, g2];
     let g3 = (3.0_f64 / 5.0).sqrt();
     let pts3 = [-g3, 0.0, g3];
-    let w3 = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
-
     let mut min_norm_j = f64::INFINITY;
-    let mut min_det = f64::INFINITY;
-    let mut max_abs_det = 0.0_f64;
-    let mut all_admissible = true;
-
     for &xi0 in &pts2 {
         for &xi1 in &pts2 {
             for &xi2 in &pts2 {
                 let j = hex20_jacobian_at([xi0, xi1, xi2], xyz);
-                let det = mat3_det(&j);
-                let nq = fieldcraft_model::normalized_jacobian(&j);
-                if !fieldcraft_model::admissible_jacobian(&j) {
-                    all_admissible = false;
-                }
-                min_norm_j = min_norm_j.min(nq);
-                min_det = min_det.min(det);
-                max_abs_det = max_abs_det.max(det.abs());
+                min_norm_j = min_norm_j.min(fieldcraft_model::normalized_jacobian(&j));
             }
         }
     }
-
-    let mut volume = 0.0;
-    for (&xi0, &w0) in pts3.iter().zip(&w3) {
-        for (&xi1, &w1) in pts3.iter().zip(&w3) {
-            for (&xi2, &w2) in pts3.iter().zip(&w3) {
+    for &xi0 in &pts3 {
+        for &xi1 in &pts3 {
+            for &xi2 in &pts3 {
                 let j = hex20_jacobian_at([xi0, xi1, xi2], xyz);
-                let det = mat3_det(&j);
-                let nq = fieldcraft_model::normalized_jacobian(&j);
-                if !fieldcraft_model::admissible_jacobian(&j) {
-                    all_admissible = false;
-                }
-                min_norm_j = min_norm_j.min(nq);
-                min_det = min_det.min(det);
-                max_abs_det = max_abs_det.max(det.abs());
-                volume += w0 * w1 * w2 * det;
+                min_norm_j = min_norm_j.min(fieldcraft_model::normalized_jacobian(&j));
             }
         }
     }
-
-    if !volume.is_finite() || !max_abs_det.is_finite() || !min_det.is_finite() || !min_norm_j.is_finite() {
+    if !min_norm_j.is_finite() {
         return Err(Error::Invalid("the collapsed hex20 wedge's Jacobian is not a finite number".into()));
     }
-    let validity = if all_admissible && volume > 0.0 { Validity::Valid } else { Validity::Invalid };
-    let ratio = if max_abs_det > 0.0 { (min_det / max_abs_det).clamp(-1.0, 1.0) } else { 0.0 };
-    Ok((JacobianCheck { validity, ratio, volume }, min_norm_j))
+    Ok(min_norm_j)
+}
+
+/// Validates a collapsed `Hex20` crack-tip wedge via factorized Bernstein certification.
+#[allow(dead_code)]
+pub(crate) fn check_collapsed_hex20_wedge(xyz: &[[f64; 3]]) -> Result<(JacobianCheck, f64)> {
+    let axis = collapsed_hex20_wedge_axis(xyz).ok_or_else(|| Error::Invalid("element is not a collapsed hex20 wedge".into()))?;
+    check_collapsed_hex20_wedge_with_axis(xyz, axis)
 }

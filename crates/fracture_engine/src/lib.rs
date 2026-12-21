@@ -26,7 +26,10 @@ pub use domain::{FrontQOrder, PointwiseStyle, QProfile};
 pub use driver::{DomainConfig, PreparedDomain, ResidualFormulation};
 pub use error::{FiniteStrainConflict, FractureError, MechanicalOnlyDiagnostic, MechanicalOnlyReason, Result};
 pub use fem::snapshot::GaussPointSnapshot;
-pub use frame::{AdvanceHint, CrackFront, CurvatureFit, CurvatureMode, DEFAULT_BOX_TOL_RELAT, FrontOrder, LocalTriad, SymmetryPlane};
+pub use frame::{
+    AdvanceHint, CrackFront, CurvatureFit, CurvatureMode, DEFAULT_BOX_TOL_RELAT, FrontOrder, LocalTriad, SymmetryPlane, coincident_tip_tolerance,
+    should_cluster_coincident_tips,
+};
 pub use front_order::{OrderedFront, order_crack_front, resolve_crack_normal_and_symmetry, touches_cap_edge, touching_axial_edges};
 pub use result::{
     DiagnosticThresholds, DomainDiagnostics, FractureStepResult, InteractionOutcome, InteractionRingTerms, InteractionStationResult, KinematicsMode,
@@ -35,5 +38,6 @@ pub use result::{
 pub use snapshot::{
     AnalyticalSnapshot, CrackFaceLoad, CrackFaceTractionSet, DomainSubsetCache, ElementEntry, FaceLoadKinematics, FaceTractionField,
     FieldCraftContext, FractureContext, HexHalo, InitialStateBaseline, LoadSchedule, TractionSpec, apply_consistent_face_tractions,
-    check_dual_buffer_invariant, crack_block_hex_component, extract_hex_halo, topological_ring_depth,
+    check_dual_buffer_invariant, crack_block_hex_component, extract_hex_halo, extract_hex_halo_with_tip_mode, topological_ring_depth,
+    topological_ring_depth_with_tip_mode,
 };

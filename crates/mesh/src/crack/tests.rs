@@ -232,20 +232,42 @@ fn all_four_templates_generate_valid_meshes() {
 #[test]
 fn tip_connectivity_midside_and_custom_tube_params() {
     for tip in [TipConnectivity::Untied, TipConnectivity::Tied] {
-        for mid in [MidsidePosition::Midpoint, MidsidePosition::QuarterPoint] {
-            let p = CrackParams {
-                template: CrackTemplate::PlateSurface,
-                tip_connectivity: tip,
-                midside_position: mid,
-                n_rings: 4,
-                ring_grading: 1.5,
-                n_sectors: 6,
-                n_phi: 12,
-                ..Default::default()
-            };
-            let mesh = generate_crack_mesh(&p).unwrap();
-            check_mesh_invariants(&mesh, tip == TipConnectivity::Tied, 4, 12, CrackTemplate::PlateSurface);
-        }
+        let p = CrackParams {
+            template: CrackTemplate::PlateSurface,
+            tip_connectivity: tip,
+            midside_position: MidsidePosition::Midpoint,
+            n_rings: 4,
+            ring_grading: 1.5,
+            n_sectors: 6,
+            n_phi: 12,
+            ..Default::default()
+        };
+        let mesh = generate_crack_mesh(&p).unwrap();
+        check_mesh_invariants(&mesh, tip == TipConnectivity::Tied, 4, 12, CrackTemplate::PlateSurface);
+    }
+}
+
+/// Known legacy defect (Doc B2 Risk #3): frozen `templates.rs` places Ring-1 outer
+/// circumferential mid-sides on the curved polar arc (`templates.rs:625-626`) instead of straight
+/// chords, so the strict factorized Bernstein certifier rejects all `n_sectors * n_phi = 72`
+/// Ring-1 wedges in `MidsidePosition::QuarterPoint` mode. Keep `templates.rs` frozen and keep
+/// the strict certifier intact; the curve-swept engine in `block.rs` fixes this by design.
+#[test]
+fn legacy_templates_quarter_point_known_defect() {
+    for tip in [TipConnectivity::Untied, TipConnectivity::Tied] {
+        let p = CrackParams {
+            template: CrackTemplate::PlateSurface,
+            tip_connectivity: tip,
+            midside_position: MidsidePosition::QuarterPoint,
+            n_rings: 4,
+            ring_grading: 1.5,
+            n_sectors: 6,
+            n_phi: 12,
+            ..Default::default()
+        };
+        let err = generate_crack_mesh(&p).expect_err("strict Bernstein certifier must catch legacy Risk #3 defect");
+        let msg = err.to_string();
+        assert!(msg.contains("72 inverted or degenerate elements"), "unexpected Risk #3 error for {tip:?}: {msg}");
     }
 }
 
@@ -589,5 +611,257 @@ fn uniform_plate_surface_refinement_and_invariants() {
     for bad_tpl in [CrackTemplate::PlateThrough, CrackTemplate::PipeAxial, CrackTemplate::PipeCircumferential] {
         let bad = CrackParams { template: bad_tpl, ..params.clone() };
         assert!(matches!(generate_uniform_crack_mesh(&bad, 2), Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
+fn crack_block_curves_and_frames_cover_darboux_bishop_and_caps() {
+    let origin = [0.0, 0.0, 0.0];
+    let normal = [0.0, 1.0, 0.0];
+    let tangent = [1.0, 0.0, 0.0];
+
+    let semi = semi_elliptical_surface(0.01, 0.02, origin, normal, tangent).unwrap();
+    assert!(!semi.is_closed());
+    assert!(semi.arc_length() > 0.04);
+
+    let qtr = quarter_elliptical_corner(0.01, 0.02, origin, normal, tangent).unwrap();
+    assert!(!qtr.is_closed());
+    assert!((qtr.arc_length() - 0.5 * semi.arc_length()).abs() < 1e-10);
+
+    let emb = embedded_elliptical(0.01, 0.02, origin, normal, tangent).unwrap();
+    assert!(emb.is_closed());
+    assert!((emb.arc_length() - 2.0 * semi.arc_length()).abs() < 1e-10);
+
+    let thr = through_wall(0.025, origin, normal, tangent).unwrap();
+    assert!(!thr.is_closed());
+    assert!((thr.arc_length() - 0.025).abs() < 1e-15);
+
+    // Collinear tangent/normal is rejected cleanly.
+    assert!(semi_elliptical_surface(0.01, 0.02, origin, normal, normal).is_err());
+    assert!(through_wall(0.0, origin, normal, tangent).is_err());
+
+    // Planar curve triggers Bishop fallback and clamps curvature when target r_tube is huge.
+    let stations = curves::sample_curve_stations(&qtr, 8, 1.0);
+    let sweep = build_sweep_frames(&qtr, normal, &stations, 0.1).unwrap();
+    assert!(sweep.used_bishop_fallback);
+    assert!(sweep.curvature_clamped);
+    assert!(sweep.max_kappa_r < MAX_KAPPA_R);
+
+    // Non-planar twisting curve uses Darboux frame and auto-subdivides to satisfy twist cap.
+    struct HelicalCurve;
+    impl CrackFrontCurve for HelicalCurve {
+        fn eval(&self, s: f64) -> [f64; 3] {
+            let t = s / 0.1;
+            [0.05 * libm::cos(t), 0.05 * libm::sin(t), 0.04 * t]
+        }
+        fn tangent(&self, s: f64) -> [f64; 3] {
+            let t = s / 0.1;
+            let raw = [-0.05 * libm::sin(t), 0.05 * libm::cos(t), 0.04];
+            let l = libm::sqrt(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]);
+            [raw[0] / l, raw[1] / l, raw[2] / l]
+        }
+        fn surface_normal(&self, s: f64) -> Option<[f64; 3]> {
+            let twist = 1.6 * (s / 0.1);
+            Some([libm::cos(twist), libm::sin(twist), 0.0])
+        }
+        fn arc_length(&self) -> f64 {
+            0.1
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+    let twisted = HelicalCurve;
+    let st = curves::sample_curve_stations(&twisted, 4, 1.0);
+    let tw_sweep = build_sweep_frames(&twisted, [0.0, 0.0, 1.0], &st, 0.002).unwrap();
+    assert!(!tw_sweep.used_bishop_fallback);
+    assert!(tw_sweep.twist_subdivisions > 0);
+    assert!(tw_sweep.max_twist_deg <= MAX_TWIST_DEG + 1e-6 || tw_sweep.twist_subdivisions == MAX_TWIST_SUBDIVISIONS);
+}
+
+#[test]
+fn crack_block_tip_modes_and_exact_bernstein_factorization() {
+    let curve = quarter_elliptical_corner(0.01, 0.02, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+
+    // 1. CollapsedQuarterPoint -> exact u^3 multiplicity, distinct 20 IDs, emits <prefix>_tip_tied.
+    let qp_params = CrackBlockParams {
+        prefix: "qp".into(),
+        tip_mode: TipMode::CollapsedQuarterPoint,
+        r_tube: 0.002,
+        n_rings: 4,
+        n_sectors: 8,
+        n_phi: 6,
+        core_rings: 2,
+        halo_rings: 2,
+        ..Default::default()
+    };
+    let qp = generate_crack_block(&curve, &qp_params).unwrap();
+    assert_eq!(qp.diagnostics.collapsed_wedge_multiplicity, Some(3));
+    assert!(qp.sets.node_sets.contains_key("qp_tip_tied"));
+    assert!(qp.sets.node_sets.contains_key("qp_front"));
+    for conn in &qp.elements {
+        let mut sorted = *conn;
+        sorted.sort_unstable();
+        assert!(sorted.windows(2).all(|w| w[0] != w[1]), "Hex20 element must have 20 distinct node IDs");
+    }
+
+    // Verify derived crack_face indices match the seam corner IDs (no hardcoded face numbers),
+    // lie on the crack plane (y = 0) and strictly inside/on the ellipse (not out in the ligament),
+    // with exact count 2 * n_rings * n_phi_elems.
+    let qp_crack_faces = &qp.sets.face_sets["qp_crack_face"];
+    assert_eq!(qp_crack_faces.len(), 2 * qp_params.n_rings * qp_params.n_phi);
+    for &(eid, f1) in qp_crack_faces {
+        let fc = ElementKind::Hex20.faces()[(f1 - 1) as usize];
+        for &local_idx in fc.iter().take(4) {
+            let p = qp.points[qp.elements[eid as usize][local_idx] as usize];
+            assert!(p[1].abs() <= 1e-12, "crack_face corner must lie on y=0 plane, got y={}", p[1]);
+            let e = (p[0] / 0.02).powi(2) + (p[2] / 0.01).powi(2);
+            assert!(e <= 1.0 + 1e-9, "crack_face corner must lie inside/on ellipse (not in ligament), got e={e} at {p:?}");
+        }
+    }
+
+    // 2. CollapsedBluntingMidpoint -> multiplicity >= 1 (linear radial => k=1), no tip_tied set.
+    let bm_params = CrackBlockParams { prefix: "bm".into(), tip_mode: TipMode::CollapsedBluntingMidpoint, ..qp_params.clone() };
+    let bm = generate_crack_block(&curve, &bm_params).unwrap();
+    assert_eq!(bm.diagnostics.collapsed_wedge_multiplicity, Some(1));
+    assert!(!bm.sets.node_sets.contains_key("bm_tip_tied"));
+    // Verify curved crack-front mid-sides lie on the exact ellipse rather than straight chords.
+    let bm_front = &bm.sets.node_sets["bm_front"];
+    assert_eq!(bm_front.len(), 2 * qp_params.n_phi + 1);
+    for &nid in bm_front {
+        let p = bm.points[nid as usize];
+        let e = (p[0] / 0.02).powi(2) + (p[2] / 0.01).powi(2);
+        assert!((e - 1.0).abs() <= 1e-6, "curved front node must lie on exact ellipse, got e={e} at {p:?}");
+    }
+
+    // 3. KeyholeRootRadius(rho_0) -> uncollapsed notch, no collapsed multiplicity, no tip_tied set.
+    let kh_params = CrackBlockParams { prefix: "kh".into(), tip_mode: TipMode::KeyholeRootRadius(1e-4), ..qp_params };
+    let kh = generate_crack_block(&curve, &kh_params).unwrap();
+    assert_eq!(kh.diagnostics.collapsed_wedge_multiplicity, None);
+    assert!(!kh.sets.node_sets.contains_key("kh_tip_tied"));
+}
+
+#[test]
+fn crack_block_envelope_crease_dual_buffer_and_outer_shell_morph() {
+    let cavity = AnalyticSurface::Cylinder { origin: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], radius: 0.05 };
+    let bore = AnalyticSurface::Plane { normal: [0.0, 0.0, 1.0], point: [0.0, 0.0, 0.01] };
+    let crease = refine_intersection_crease(&cavity, &bore, [0.048, 0.012, 0.008], 24, 1e-12).unwrap();
+    let r = libm::hypot(crease[0], crease[1]);
+    assert!((r - 0.05).abs() < 1e-9);
+    assert!((crease[2] - 0.01).abs() < 1e-9);
+
+    let ok_buf = check_dual_buffer(6, 2, 0.01, 0.005);
+    assert!(ok_buf.satisfied);
+    let bad_buf = check_dual_buffer(3, 2, 0.01, 0.005);
+    assert!(!bad_buf.satisfied);
+
+    let bores = vec![BoreSurfaceSpec { name: "bore_z".into(), surface: bore }];
+    assert!(classify_opposite_wall_breakthrough(&[[0.05, 0.0, 0.01]], &bores, 1e-6));
+    assert!(!classify_opposite_wall_breakthrough(&[[0.05, 0.0, 0.02]], &bores, 1e-6));
+
+    // Closed embedded circular front with a slightly larger enclosing torus cavity and an
+    // intersecting bore plane exercises tie-skin corner/mid-side projection, crease snapping,
+    // smooth outer-transition interpolation, and outer-shell-only morph().
+    let curve = embedded_elliptical(0.01, 0.01, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+    let torus = AnalyticSurface::Torus { center: [0.0, 0.0, 0.0], axis: [0.0, 1.0, 0.0], major: 0.01, minor: 0.0021 };
+    let bore_trim =
+        vec![BoreSurfaceSpec { name: "bore_z".into(), surface: AnalyticSurface::Plane { normal: [0.0, 0.0, 1.0], point: [0.0, 0.0, 0.012] } }];
+    let params = CrackBlockParams {
+        prefix: "emb".into(),
+        tip_mode: TipMode::CollapsedQuarterPoint,
+        r_tube: 0.002,
+        n_rings: 4,
+        n_sectors: 8,
+        n_phi: 8,
+        core_rings: 2,
+        halo_rings: 2,
+        cavity_surface: Some(torus),
+        bore_faces: bore_trim,
+        ..Default::default()
+    };
+    let mesh = generate_crack_block(&curve, &params).unwrap();
+    assert_eq!(mesh.diagnostics.collapsed_wedge_multiplicity, Some(3));
+    assert!(mesh.diagnostics.min_jacobian_ratio > 0.0);
+    assert!(mesh.diagnostics.max_normal_gap_over_h <= 2e-5, "expected max_normal_gap_over_h <= 2e-5, got {}", mesh.diagnostics.max_normal_gap_over_h);
+    assert!(mesh.diagnostics.max_chord_separation_over_h.is_finite());
+    // Ensure closed-curve wrap-around stays near the circle (no across-ellipse midpoint jump);
+    // CollapsedQuarterPoint keeps Ring-1 tip axial mid-sides on straight chords (`r = 0.01 * cos(pi/8)`).
+    let front_nodes = &mesh.sets.node_sets["emb_front"];
+    assert!(front_nodes.iter().all(|&nid| {
+        let p = mesh.points[nid as usize];
+        let r = libm::hypot(p[0], p[2]);
+        (0.009..=0.0101).contains(&r)
+    }));
+    // Ensure inner core and outer shell sets are disjoint.
+    let inner: std::collections::BTreeSet<_> = mesh.sets.node_sets["emb_inner_core_nodes"].iter().copied().collect();
+    let outer: std::collections::BTreeSet<_> = mesh.sets.node_sets["emb_outer_shell_nodes"].iter().copied().collect();
+    assert!(inner.is_disjoint(&outer));
+}
+
+#[test]
+fn crack_block_hostile_params_never_panic() {
+    let curve = through_wall(0.02, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+    let base = CrackBlockParams::default();
+    assert!(generate_crack_block(&curve, &CrackBlockParams { prefix: "  ".into(), ..base.clone() }).is_err());
+    assert!(generate_crack_block(&curve, &CrackBlockParams { r_tube: f64::NAN, ..base.clone() }).is_err());
+    assert!(generate_crack_block(&curve, &CrackBlockParams { n_rings: 2, ..base.clone() }).is_err());
+    assert!(generate_crack_block(&curve, &CrackBlockParams { n_sectors: 5, ..base.clone() }).is_err());
+    assert!(generate_crack_block(&curve, &CrackBlockParams { n_phi: 3, ..base.clone() }).is_err());
+    assert!(generate_crack_block(&curve, &CrackBlockParams { ring_grading: 5.0, ..base.clone() }).is_err());
+    assert!(generate_crack_block(&curve, &CrackBlockParams { tip_mode: TipMode::KeyholeRootRadius(-1e-4), ..base.clone() }).is_err());
+    assert!(generate_crack_block(&curve, &CrackBlockParams { tip_mode: TipMode::KeyholeRootRadius(0.002), ..base.clone() }).is_err());
+    assert!(estimate_crack_block_elements(1000, 1000, 1000).is_err());
+    let too_many_bores = vec![
+        BoreSurfaceSpec { name: "b1".into(), surface: AnalyticSurface::Plane { normal: [0.0, 0.0, 1.0], point: [0.0; 3] } },
+        BoreSurfaceSpec { name: "b2".into(), surface: AnalyticSurface::Plane { normal: [1.0, 0.0, 0.0], point: [0.0; 3] } },
+        BoreSurfaceSpec { name: "b3".into(), surface: AnalyticSurface::Plane { normal: [0.0, 1.0, 0.0], point: [0.0; 3] } },
+    ];
+    assert!(generate_crack_block(&curve, &CrackBlockParams { bore_faces: too_many_bores, ..base }).is_err());
+}
+
+#[test]
+fn crack_block_coarse_n_phi_small_r_tube_never_inverts_ring2() {
+    // Regression test for Phase 4 Fix 3: capping Ring-2+ axial origin blend displacement at
+    // <= 0.25 * (r_{k+1} - r_k) prevents inversion when n_phi is coarse and r_tube is small.
+    let curve = quarter_elliptical_corner(0.010, 0.020, [0.240, 0.0, 0.4875], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+    let params = CrackBlockParams {
+        prefix: "coarse".into(),
+        tip_mode: TipMode::CollapsedQuarterPoint,
+        r_tube: 0.001,
+        n_rings: 5,
+        ring_grading: 1.8,
+        n_sectors: 8,
+        n_phi: 6,
+        phi_clustering: 1.0,
+        ..Default::default()
+    };
+    let mesh = generate_crack_block(&curve, &params).expect("coarse n_phi=6 with small r_tube must certify cleanly without inverting Ring 2");
+    assert_eq!(mesh.diagnostics.collapsed_wedge_multiplicity, Some(3));
+    assert!(mesh.diagnostics.min_jacobian_ratio > 0.0);
+}
+
+#[test]
+#[ignore = "heavy: cargo test --release --ignored -p fieldcraft-mesh --message-format=short"]
+fn curve_swept_four_template_parity_smoke() {
+    let cases = [
+        semi_elliptical_surface(0.01, 0.025, [0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).map(|c| Box::new(c) as Box<dyn CrackFrontCurve>),
+        quarter_elliptical_corner(0.01, 0.02, [0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).map(|c| Box::new(c) as Box<dyn CrackFrontCurve>),
+        embedded_elliptical(0.01, 0.02, [0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).map(|c| Box::new(c) as Box<dyn CrackFrontCurve>),
+        through_wall(0.025, [0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).map(|c| Box::new(c) as Box<dyn CrackFrontCurve>),
+    ];
+    for (idx, curve) in cases.into_iter().enumerate() {
+        let curve = curve.unwrap();
+        let params = CrackBlockParams {
+            prefix: format!("p{idx}"),
+            tip_mode: TipMode::CollapsedQuarterPoint,
+            r_tube: 0.0015,
+            n_rings: 6,
+            n_sectors: 8,
+            n_phi: 16,
+            ..Default::default()
+        };
+        let mesh = generate_crack_block(&*curve, &params).unwrap();
+        assert_eq!(mesh.diagnostics.collapsed_wedge_multiplicity, Some(3));
+        assert!(mesh.diagnostics.min_jacobian_ratio > 0.0);
     }
 }

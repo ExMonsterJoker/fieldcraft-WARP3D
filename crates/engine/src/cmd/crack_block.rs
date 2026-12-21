@@ -1,0 +1,1354 @@
+//! Curve-swept `Hex20`/`Hex20R` crack-block command (`mesh.crack_block`).
+//!
+//! Unlike the body-replacing parametric templates in [`super::crack`], `mesh.crack_block`
+//! appends a Darboux-framed crack block anchored to a host body/face (and optional pre-cut
+//! smooth analytic `FaceSurface` cavity wall with 0–2 intersecting bore faces), transfers
+//! supported host face loads and coplanar symmetry BCs onto exposed exterior `Quad8` faces,
+//! emits caller-prefixed sets (`<prefix>_front`, `<prefix>_ring_*`, `<prefix>_cavity_tie_*`,
+//! `<prefix>_tip_tied`), and records durable [`CrackBlockRecord`] metadata on [`Model`].
+//!
+//! `mesh.crack_block` is intentionally **not** registered in [`super::replace::MESHERS`];
+//! invalidation is handled via [`Session::mesh_outdated`] and prefix-scoped `replace: true`
+//! cleanup mirrors `remove_cut_ties` in [`super::cells`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fieldcraft_mesh::crack::{
+    AnalyticSurface, BoreSurfaceSpec, CrackBlockParams, MAX_BORE_FACES, embedded_elliptical, estimate_crack_block_elements, generate_crack_block,
+    max_crack_elements, quarter_elliptical_corner, semi_elliptical_surface, through_wall,
+};
+use fieldcraft_model::units::Quantity;
+use fieldcraft_model::{
+    BoundaryCondition, ClonedLoadRef, CrackBlockRecord, ElementFace, ElementKind, Entity, GeometryRef, Load, Model, Procedure, Set, Target, Tie,
+    TipMode, check_name, suggest_name,
+};
+use serde_json::{Value, json};
+
+use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
+
+use super::mesh::analytic_surface;
+use super::solve::analytic_in_model;
+
+/// B1/B2a failure gate for initial mortar-tie normal gap normalized by minimum element size.
+pub const MAX_NORMAL_GAP_OVER_H: f64 = 2.0e-5; // unit-factors: dimensionless ratio
+/// Collinearity sine threshold when projecting `tangent` into the anchor face tangent plane.
+const MIN_SIN_ANGLE: f64 = 1.0e-6; // unit-factors: dimensionless sine of angle
+/// Default explicit tie position tolerance fraction of `h_min` (within B1 guideline `0.01..0.05`).
+const DEFAULT_TIE_TOL_FRACTION: f64 = 0.02; // unit-factors: dimensionless ratio
+/// Angle threshold for the free-surface corner-singularity advisory (degrees).
+const CORNER_SINGULARITY_DEG: f64 = 5.0; // unit-factors: degrees
+
+pub const CRACK_BLOCK: CommandSpec = CommandSpec {
+    id: "mesh.crack_block",
+    label: "Curve-Swept Crack Block",
+    params: r#"{"prefix": "c1", "replace"?: false, "body"?: "Nozzle", "face"?: "F1", "point": [0, 0, 0], "tangent": [1, 0, 0], "crack_normal"?: [0, 1, 0], "cavity_face"?: "Cavity", "bore_faces"?: ["Bore1", "Bore2"], "constructor": "semi_elliptical_surface|quarter_elliptical_corner|embedded_elliptical|through_wall", "dimensions": {"a": length, "c"?: length, "t"?: length}, "tip_mode"?: "collapsed_quarter_point|collapsed_blunting_midpoint|keyhole_root_radius", "rho_0"?: length, "integration"?: "full|reduced", "r_tube"?: length, "n_rings"?: 6, "ring_grading"?: 1.8, "n_sectors"?: 8, "n_phi"?: 20, "phi_clustering"?: 1.75, "crack_face_pressure"?: pressure, "position_tolerance"?: length} — appends a Darboux-framed Hex20/Hex20R crack block anchored to a host body/face (and optional pre-cut analytic cavity with 0-2 intersecting bore faces). Enforces max_normal_gap_over_h <= 2e-5 when `cavity_face` is supplied, emits caller-prefixed sets and explicit mortar ties, transfers supported face loads (Pressure, Convection, Traction, SurfaceFlux, Radiation; warns on HydrostaticPressure/BearingLoad) and coplanar symmetry Displacement BCs, records `CrackBlockRecord` metadata, and supports prefix-scoped idempotent `replace: true` cleanup"#,
+    form: Some(super::forms::CRACK_BLOCK),
+    kind: CommandKind::Model,
+    requires: &[],
+    run: generate,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstructorKind {
+    SemiEllipticalSurface,
+    QuarterEllipticalCorner,
+    EmbeddedElliptical,
+    ThroughWall,
+}
+
+#[derive(Debug, Clone)]
+enum FaceRef {
+    Name(String),
+    Index(usize),
+}
+
+struct ParsedArgs {
+    prefix: String,
+    replace: bool,
+    body: Option<String>,
+    face: Option<FaceRef>,
+    point: [f64; 3],
+    tangent: [f64; 3],
+    crack_normal: Option<[f64; 3]>,
+    cavity_face: Option<FaceRef>,
+    bore_faces: Vec<FaceRef>,
+    constructor: ConstructorKind,
+    a: f64,
+    c: Option<f64>,
+    t: Option<f64>,
+    tip_mode: TipMode,
+    integration: &'static str,
+    r_tube: Option<f64>,
+    n_rings: usize,
+    ring_grading: f64,
+    n_sectors: usize,
+    n_phi: usize,
+    phi_clustering: f64,
+    crack_face_pressure: Option<f64>,
+    position_tolerance: Option<f64>,
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+fn unit3(a: [f64; 3]) -> Option<[f64; 3]> {
+    if !a.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let l = norm3(a);
+    (l > 0.0 && l.is_finite()).then(|| [a[0] / l, a[1] / l, a[2] / l])
+}
+
+fn parse_face_ref(v: &Value, key: &str) -> Result<FaceRef> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::invalid(key, "face name must not be empty"));
+        }
+        Ok(FaceRef::Name(trimmed.to_string()))
+    } else if let Some(u) = v.as_u64() {
+        let idx = usize::try_from(u).map_err(|_| EngineError::invalid(key, "face index out of range"))?;
+        Ok(FaceRef::Index(idx))
+    } else {
+        Err(EngineError::invalid(key, "must be a face name (string) or 0-based face index (integer)"))
+    }
+}
+
+fn parse_opt_finite(p: &Value, key: &str) -> Result<Option<f64>> {
+    let Some(v) = p.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let x = v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| EngineError::invalid(key, "must be a finite number"))?;
+    Ok(Some(x))
+}
+
+fn parse_usize(p: &Value, key: &str, default: usize) -> Result<usize> {
+    let Some(v) = p.get(key) else {
+        return Ok(default);
+    };
+    if v.is_null() {
+        return Ok(default);
+    }
+    let n = v.as_u64().ok_or_else(|| EngineError::invalid(key, "must be a positive integer"))?;
+    usize::try_from(n).map_err(|_| EngineError::invalid(key, "integer out of range"))
+}
+
+fn parse_xyz_finite(v: &Value, key: &str) -> Result<[f64; 3]> {
+    let Some(arr) = v.as_array() else {
+        return Err(EngineError::invalid(key, "must be [x, y, z]"));
+    };
+    let [x, y, z] = arr.as_slice() else {
+        return Err(EngineError::invalid(key, "must have exactly 3 coordinates"));
+    };
+    let out = [
+        x.as_f64().filter(|c| c.is_finite()).ok_or_else(|| EngineError::invalid(key, "coordinates must be finite numbers"))?,
+        y.as_f64().filter(|c| c.is_finite()).ok_or_else(|| EngineError::invalid(key, "coordinates must be finite numbers"))?,
+        z.as_f64().filter(|c| c.is_finite()).ok_or_else(|| EngineError::invalid(key, "coordinates must be finite numbers"))?,
+    ];
+    Ok(out)
+}
+
+fn parse_args(p: &Value) -> Result<ParsedArgs> {
+    let prefix_raw = p
+        .get("prefix")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| super::wrong(p, "prefix", crate::schema::ProblemKind::NotAName))?;
+    check_name("crack block", prefix_raw)?;
+    let prefix = prefix_raw.to_string();
+
+    let replace = match p.get("replace") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| EngineError::invalid("replace", "must be true or false"))?,
+    };
+
+    let body = match p.get("body") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| EngineError::invalid("body", "must be a non-empty name"))?;
+            Some(s.to_string())
+        }
+    };
+
+    let face = match p.get("face") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_face_ref(v, "face")?),
+    };
+
+    let point =
+        parse_xyz_finite(p.get("point").ok_or_else(|| super::wrong(p, "point", crate::schema::ProblemKind::NotAVector { len: 3 }))?, "point")?;
+    let tangent =
+        parse_xyz_finite(p.get("tangent").ok_or_else(|| super::wrong(p, "tangent", crate::schema::ProblemKind::NotAVector { len: 3 }))?, "tangent")?;
+    let crack_normal = match p.get("crack_normal") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_xyz_finite(v, "crack_normal")?),
+    };
+
+    let cavity_face = match p.get("cavity_face") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_face_ref(v, "cavity_face")?),
+    };
+
+    let bore_faces = match p.get("bore_faces") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| EngineError::invalid("bore_faces", "must be an array of face names or indices"))?;
+            if arr.len() > MAX_BORE_FACES {
+                return Err(EngineError::invalid("bore_faces", format!("Stage B2a supports at most {MAX_BORE_FACES} bore faces, got {}", arr.len())));
+            }
+            arr.iter().enumerate().map(|(i, item)| parse_face_ref(item, &format!("bore_faces/{i}"))).collect::<Result<Vec<_>>>()?
+        }
+    };
+
+    let constructor = match p.get("constructor").and_then(Value::as_str).unwrap_or("semi_elliptical_surface") {
+        "semi_elliptical_surface" => ConstructorKind::SemiEllipticalSurface,
+        "quarter_elliptical_corner" => ConstructorKind::QuarterEllipticalCorner,
+        "embedded_elliptical" => ConstructorKind::EmbeddedElliptical,
+        "through_wall" => ConstructorKind::ThroughWall,
+        other => {
+            return Err(EngineError::invalid(
+                "constructor",
+                format!(
+                    "unknown constructor `{other}`; expected semi_elliptical_surface, quarter_elliptical_corner, embedded_elliptical, or through_wall"
+                ),
+            ));
+        }
+    };
+
+    let dims = p.get("dimensions").and_then(Value::as_object).ok_or_else(|| super::wrong(p, "dimensions", crate::schema::ProblemKind::Required))?;
+    let a = dims.get("a").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| {
+        EngineError::param(
+            "dimensions/a",
+            if dims.get("a").is_none_or(Value::is_null) { crate::schema::ProblemKind::Required } else { crate::schema::ProblemKind::NotANumber },
+        )
+    })?;
+    let c = match dims.get("c") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| EngineError::invalid("dimensions/c", "must be a finite positive length"))?,
+        ),
+    };
+    let t = match dims.get("t") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| EngineError::invalid("dimensions/t", "must be a finite positive length"))?,
+        ),
+    };
+    if constructor != ConstructorKind::ThroughWall && c.is_none() {
+        return Err(EngineError::invalid("dimensions/c", "is required for elliptic crack constructors"));
+    }
+
+    let rho_0 = parse_opt_finite(p, "rho_0")?;
+    let tip_mode = match p.get("tip_mode").and_then(Value::as_str).unwrap_or("collapsed_quarter_point") {
+        "collapsed_quarter_point" => TipMode::CollapsedQuarterPoint,
+        "collapsed_blunting_midpoint" => TipMode::CollapsedBluntingMidpoint,
+        "keyhole_root_radius" => {
+            let r = rho_0.ok_or_else(|| EngineError::invalid("rho_0", "is required when `tip_mode` is `keyhole_root_radius`"))?;
+            let tm = TipMode::KeyholeRootRadius(r);
+            tm.validate()?;
+            tm
+        }
+        other => {
+            return Err(EngineError::invalid(
+                "tip_mode",
+                format!("unknown tip_mode `{other}`; expected collapsed_quarter_point, collapsed_blunting_midpoint, or keyhole_root_radius"),
+            ));
+        }
+    };
+
+    let default_integration = match tip_mode {
+        TipMode::CollapsedBluntingMidpoint => "reduced",
+        TipMode::CollapsedQuarterPoint | TipMode::KeyholeRootRadius(_) => "full",
+    };
+    let integration = match p.get("integration").and_then(Value::as_str).unwrap_or(default_integration) {
+        "full" => "full",
+        "reduced" => "reduced",
+        other => return Err(EngineError::invalid("integration", format!("unknown integration `{other}`; expected `full` or `reduced`"))),
+    };
+
+    let r_tube = parse_opt_finite(p, "r_tube")?;
+    if let Some(rt) = r_tube
+        && rt <= 0.0
+    {
+        return Err(EngineError::invalid("r_tube", "must be positive"));
+    }
+
+    let n_rings = parse_usize(p, "n_rings", 6)?;
+    let ring_grading = parse_opt_finite(p, "ring_grading")?.unwrap_or(1.8);
+    let n_sectors = parse_usize(p, "n_sectors", 8)?;
+    let n_phi = parse_usize(p, "n_phi", 20)?;
+    let phi_clustering = parse_opt_finite(p, "phi_clustering")?.unwrap_or(1.75);
+    let crack_face_pressure = parse_opt_finite(p, "crack_face_pressure")?;
+    let position_tolerance = parse_opt_finite(p, "position_tolerance")?;
+    if let Some(tol) = position_tolerance
+        && tol <= 0.0
+    {
+        return Err(EngineError::invalid("position_tolerance", "must be positive"));
+    }
+
+    Ok(ParsedArgs {
+        prefix,
+        replace,
+        body,
+        face,
+        point,
+        tangent,
+        crack_normal,
+        cavity_face,
+        bore_faces,
+        constructor,
+        a,
+        c,
+        t,
+        tip_mode,
+        integration,
+        r_tube,
+        n_rings,
+        ring_grading,
+        n_sectors,
+        n_phi,
+        phi_clustering,
+        crack_face_pressure,
+        position_tolerance,
+    })
+}
+
+fn resolve_body_face(s: &Session, body: &str, face_ref: &FaceRef) -> Result<(usize, String, Option<AnalyticSurface>)> {
+    let shape = s
+        .design
+        .as_ref()
+        .and_then(|d| d.body(body))
+        .ok_or_else(|| EngineError::Params(format!("host body `{body}` not found in the open design")))?;
+    let faces = shape.faces();
+    let idx = match face_ref {
+        FaceRef::Name(name) => {
+            faces.iter().position(|f| f.name == *name).ok_or_else(|| EngineError::Params(format!("face `{name}` not found on host body `{body}`")))?
+        }
+        FaceRef::Index(i) => {
+            if *i >= faces.len() {
+                return Err(EngineError::Params(format!("face index {i} out of range for host body `{body}` ({} faces)", faces.len())));
+            }
+            *i
+        }
+    };
+    let name = faces.get(idx).map(|f| f.name.clone()).ok_or_else(|| EngineError::Params(format!("face index {idx} missing on `{body}`")))?;
+    let surfaces = shape.face_surfaces()?;
+    let analytic = surfaces.get(idx).copied().flatten().map(analytic_surface).map(analytic_in_model);
+    Ok((idx, name, analytic))
+}
+
+fn derive_anchor_frame(s: &Session, args: &ParsedArgs) -> Result<([f64; 3], [f64; 3], Option<[f64; 3]>)> {
+    let t_raw = unit3(args.tangent).ok_or_else(|| EngineError::invalid("tangent", "must be finite and non-zero"))?;
+    let mut n_surf = None;
+    if let (Some(body), Some(face_ref)) = (args.body.as_deref(), args.face.as_ref()) {
+        let (_, face_name, analytic) = resolve_body_face(s, body, face_ref)?;
+        if let Some(surf) = analytic {
+            n_surf = surf.normal_at(args.point).and_then(unit3);
+            if n_surf.is_none() {
+                return Err(EngineError::Params(format!(
+                    "could not derive surface normal on face `{face_name}` of body `{body}` at {:?}",
+                    args.point
+                )));
+            }
+        } else if args.crack_normal.is_none() {
+            return Err(EngineError::Params(format!(
+                "anchor face `{face_name}` of body `{body}` has no analytic surface; pass `crack_normal` explicitly"
+            )));
+        }
+    }
+
+    let (t_in_plane, n_crack) = if let Some(ns) = n_surf {
+        let d = dot3(t_raw, ns);
+        let proj = [t_raw[0] - d * ns[0], t_raw[1] - d * ns[1], t_raw[2] - d * ns[2]];
+        let mag = norm3(proj);
+        if !mag.is_finite() || mag < MIN_SIN_ANGLE {
+            return Err(EngineError::invalid("tangent", "is collinear with the anchor face surface normal"));
+        }
+        let t_u = [proj[0] / mag, proj[1] / mag, proj[2] / mag];
+        let nc = if let Some(explicit) = args.crack_normal {
+            unit3(explicit).ok_or_else(|| EngineError::invalid("crack_normal", "must be finite and non-zero"))?
+        } else {
+            unit3(cross3(ns, t_u)).ok_or_else(|| EngineError::Params("failed to derive crack_normal = n_surf x tangent".into()))?
+        };
+        (t_u, nc)
+    } else {
+        let nc =
+            unit3(args.crack_normal.unwrap_or([0.0, 1.0, 0.0])).ok_or_else(|| EngineError::invalid("crack_normal", "must be finite and non-zero"))?;
+        let d = dot3(t_raw, nc);
+        let proj = [t_raw[0] - d * nc[0], t_raw[1] - d * nc[1], t_raw[2] - d * nc[2]];
+        let mag = norm3(proj);
+        if !mag.is_finite() || mag < MIN_SIN_ANGLE {
+            return Err(EngineError::invalid("tangent", "is collinear with crack_normal"));
+        }
+        ([proj[0] / mag, proj[1] / mag, proj[2] / mag], nc)
+    };
+
+    Ok((t_in_plane, n_crack, n_surf))
+}
+
+fn tip_mode_str(mode: TipMode) -> &'static str {
+    match mode {
+        TipMode::CollapsedQuarterPoint => "collapsed_quarter_point",
+        TipMode::CollapsedBluntingMidpoint => "collapsed_blunting_midpoint",
+        TipMode::KeyholeRootRadius(_) => "keyhole_root_radius",
+    }
+}
+
+/// Deterministic FNV-1a 64-bit hex fingerprint of a serialized [`Load`].
+fn load_fingerprint(load: &Load) -> String {
+    let bytes = serde_json::to_vec(load).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn prefix_matches(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('_'))
+}
+
+fn has_existing_prefix_entities(model: &Model, prefix: &str) -> bool {
+    model.crack_block(prefix).is_some()
+        || model.ties().keys().any(|n| prefix_matches(n, prefix))
+        || model.sets().keys().any(|n| prefix_matches(n, prefix))
+        || model.loads().keys().any(|n| prefix_matches(n, prefix))
+        || model.boundary_conditions().keys().any(|n| prefix_matches(n, prefix))
+}
+
+fn detach_load_from_steps(model: &mut Model, load_name: &str) -> Result<()> {
+    let updates: Vec<_> = model.steps().iter().filter(|st| st.loads.iter().any(|n| n == load_name)).cloned().collect();
+    for mut st in updates {
+        st.loads.retain(|n| n != load_name);
+        model.replace_step(st)?;
+    }
+    Ok(())
+}
+
+fn detach_bc_from_steps(model: &mut Model, bc_name: &str) -> Result<()> {
+    let updates: Vec<_> = model.steps().iter().filter(|st| st.boundary_conditions.iter().any(|n| n == bc_name)).cloned().collect();
+    for mut st in updates {
+        st.boundary_conditions.retain(|n| n != bc_name);
+        model.replace_step(st)?;
+    }
+    Ok(())
+}
+
+fn attach_load_to_steps(model: &mut Model, load_name: &str, pred: impl Fn(&fieldcraft_model::Step) -> bool) -> Result<()> {
+    let updates: Vec<_> = model.steps().iter().filter(|st| pred(st) && !st.loads.iter().any(|n| n == load_name)).cloned().collect();
+    for mut st in updates {
+        st.loads.insert(load_name.to_string());
+        model.replace_step(st)?;
+    }
+    Ok(())
+}
+
+fn attach_bc_to_steps(model: &mut Model, bc_name: &str, pred: impl Fn(&fieldcraft_model::Step) -> bool) -> Result<()> {
+    let updates: Vec<_> = model.steps().iter().filter(|st| pred(st) && !st.boundary_conditions.iter().any(|n| n == bc_name)).cloned().collect();
+    for mut st in updates {
+        st.boundary_conditions.insert(bc_name.to_string());
+        model.replace_step(st)?;
+    }
+    Ok(())
+}
+
+/// Prefix-scoped cleanup following the `remove_cut_ties` pattern in `cmd/cells.rs`:
+/// checks `CrackBlockRecord::cloned_loads` fingerprints for user edits, removes only
+/// `<prefix>_*` ties/loads/BCs/sets/elements/orphaned-nodes and the metadata record.
+fn cleanup_prefix(model: &mut Model, prefix: &str, warnings: &mut Vec<String>) -> Result<bool> {
+    let record = model.crack_block(prefix).cloned();
+    if let Some(rec) = &record {
+        for cloned in &rec.cloned_loads {
+            if let Some(cur) = model.load(&cloned.name)
+                && load_fingerprint(cur) != cloned.fingerprint
+            {
+                warnings.push(format!(
+                    "warning: cloned load `{}` for crack block `{prefix}` was modified since generation and will be overwritten",
+                    cloned.name
+                ));
+            }
+        }
+    }
+
+    let existed = record.is_some() || has_existing_prefix_entities(model, prefix);
+    if !existed {
+        return Ok(false);
+    }
+
+    // Collect elements and nodes belonging to this crack block before removing its sets.
+    let mut block_elements: BTreeSet<u32> = BTreeSet::new();
+    let mut block_nodes: BTreeSet<u32> = BTreeSet::new();
+    let ring_prefix = format!("{prefix}_ring_");
+    for (name, set) in model.sets() {
+        if !prefix_matches(name, prefix) {
+            continue;
+        }
+        if name.starts_with(&ring_prefix) {
+            block_elements.extend(set.elements.iter().copied());
+        }
+        block_nodes.extend(set.nodes.iter().copied());
+        for ef in &set.faces {
+            if name.starts_with(&ring_prefix) || name == &format!("{prefix}_crack_face") || name == &format!("{prefix}_cavity_tie_secondary") {
+                block_elements.insert(ef.element);
+            }
+        }
+    }
+    for &eid in &block_elements {
+        if let Some(elem) = model.element(eid) {
+            block_nodes.extend(elem.nodes.iter().copied());
+        }
+    }
+
+    // 1. Remove prefix-scoped ties first (like `remove_cut_ties`).
+    let stale_ties: Vec<String> = model.ties().keys().filter(|n| prefix_matches(n, prefix)).cloned().collect();
+    for tie in stale_ties {
+        model.remove_tie(&tie)?;
+    }
+
+    // 2. Remove prefix-scoped loads (and detach from steps).
+    let stale_loads: Vec<String> = model.loads().keys().filter(|n| prefix_matches(n, prefix)).cloned().collect();
+    for load in &stale_loads {
+        detach_load_from_steps(model, load)?;
+        let _ = model.remove_load(load);
+    }
+
+    // 3. Remove prefix-scoped boundary conditions (and detach from steps).
+    let stale_bcs: Vec<String> = model.boundary_conditions().keys().filter(|n| prefix_matches(n, prefix)).cloned().collect();
+    for bc in &stale_bcs {
+        detach_bc_from_steps(model, bc)?;
+        let _ = model.remove_boundary_condition(bc);
+    }
+
+    // 4. Remove prefix-scoped sets (only when no unrelated user entity references them).
+    let stale_sets: Vec<String> = model.sets().keys().filter(|n| prefix_matches(n, prefix)).cloned().collect();
+    for set_name in stale_sets {
+        let users = model.set_users(&set_name);
+        if users.is_empty() {
+            let _ = model.remove_set(&set_name);
+        } else {
+            return Err(EngineError::Params(format!(
+                "cannot replace crack block `{prefix}`: set `{set_name}` is referenced by {}",
+                users.join(", ")
+            )));
+        }
+    }
+
+    // 5. Remove crack-block elements and any nodes no longer used by remaining elements.
+    for eid in &block_elements {
+        let _ = model.remove_element(*eid);
+    }
+    let mut still_used: BTreeSet<u32> = BTreeSet::new();
+    for elem in model.elements().values() {
+        still_used.extend(elem.nodes.iter().copied());
+    }
+    for nid in block_nodes {
+        if !still_used.contains(&nid) {
+            let _ = model.remove_node(nid);
+        }
+    }
+
+    // 6. Remove durable metadata record.
+    if record.is_some() {
+        let _ = model.remove_crack_block(prefix);
+    }
+    Ok(true)
+}
+
+/// Collects host mesh element faces belonging to `(body, face_name)` from classification tags.
+fn host_faces_for_geometry_face(model: &Model, body: &str, face_name: &str) -> Vec<ElementFace> {
+    let target_ref = match GeometryRef::face(body, face_name) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let matching_tags: BTreeSet<u32> = model.classification().tags_selected_by(&target_ref).into_iter().collect();
+    if matching_tags.is_empty() {
+        return Vec::new();
+    }
+    let mut faces = Vec::new();
+    for (&eid, tags) in model.classification().elements() {
+        for (&face_no, &tag) in &tags.faces {
+            if matching_tags.contains(&tag) {
+                faces.push(ElementFace { element: eid, face: face_no });
+            }
+        }
+    }
+    faces.sort();
+    faces.dedup();
+    faces
+}
+
+fn minimum_face_edge_length(model: &Model, faces: &[ElementFace]) -> Option<f64> {
+    let mut min_sq = f64::INFINITY;
+    for ef in faces {
+        let Some(elem) = model.element(ef.element) else { continue };
+        let Some(face_idx) = usize::from(ef.face).checked_sub(1) else { continue };
+        let Some(local_face) = elem.kind.faces().get(face_idx) else { continue };
+        let corners = match local_face.len() {
+            6 => 3,
+            8 => 4,
+            n => n,
+        };
+        for i in 0..corners {
+            let (Some(&la), Some(&lb)) = (local_face.get(i), local_face.get((i + 1) % corners)) else { continue };
+            let (Some(&na), Some(&nb)) = (elem.nodes.get(la), elem.nodes.get(lb)) else { continue };
+            let (Some(pa), Some(pb)) = (model.node(na).map(|n| n.xyz), model.node(nb).map(|n| n.xyz)) else { continue };
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let dz = pb[2] - pa[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 > 0.0 && d2 < min_sq {
+                min_sq = d2;
+            }
+        }
+    }
+    min_sq.is_finite().then(|| min_sq.sqrt())
+}
+
+fn set_targets_any_patch(model: &Model, set_name: &str, patches: &[(String, String)], patch_faces: &BTreeSet<ElementFace>) -> bool {
+    let Some(set) = model.set(set_name) else { return false };
+    for g in &set.geometry {
+        if let Entity::Face(fname) = &g.entity
+            && patches.iter().any(|(b, f)| b == &g.body && (f == fname || g.selects(&GeometryRef::face(b, f).unwrap_or_else(|_| g.clone()))))
+        {
+            return true;
+        }
+    }
+    if !patch_faces.is_empty() && set.faces.iter().any(|ef| patch_faces.contains(ef)) {
+        return true;
+    }
+    false
+}
+
+/// Computes newly exposed exterior `Quad8` faces on the crack block near a bore surface or
+/// outer tie skin (used as the target for transferred host face loads).
+fn crack_block_faces_on_surface(
+    points: &[[f64; 3]],
+    elements: &[[u32; 20]],
+    elem_base: u32,
+    surface: &AnalyticSurface,
+    tol: f64,
+) -> Vec<ElementFace> {
+    let mut out = Vec::new();
+    let hex_faces = ElementKind::Hex20.faces();
+    for (ei, conn) in elements.iter().enumerate() {
+        for (fi, local) in hex_faces.iter().enumerate() {
+            let on_surf = local.iter().take(4).all(|&idx| {
+                let p = points[conn[idx] as usize];
+                surface.project(p).is_some_and(|q| norm3([p[0] - q[0], p[1] - q[1], p[2] - q[2]]) <= tol)
+            });
+            if on_surf {
+                out.push(ElementFace { element: elem_base + (ei as u32), face: (fi + 1) as u8 });
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn clone_load_for_set(load: &Load, target_set: &str) -> Option<Load> {
+    match load {
+        Load::Pressure { magnitude, .. } => Some(Load::Pressure { set: target_set.to_string(), magnitude: *magnitude }),
+        Load::Convection { film, sink, .. } => Some(Load::Convection { set: target_set.to_string(), film: *film, sink: *sink }),
+        Load::Traction { vector, .. } => Some(Load::Traction { set: target_set.to_string(), vector: *vector }),
+        Load::SurfaceFlux { flux, .. } => Some(Load::SurfaceFlux { set: target_set.to_string(), flux: *flux }),
+        Load::Radiation { emissivity, ambient, .. } => {
+            Some(Load::Radiation { set: target_set.to_string(), emissivity: *emissivity, ambient: *ambient })
+        }
+        _ => None,
+    }
+}
+
+fn unique_prefixed_name(prefix: &str, kind: &str, orig: &str, taken: &BTreeSet<String>) -> String {
+    let raw = format!("{prefix}_{kind}_{orig}");
+    let base = suggest_name(&raw).unwrap_or_else(|| format!("{prefix}_{kind}"));
+    if !taken.contains(&base) {
+        return base;
+    }
+    for i in 2..1000 {
+        let cand = format!("{base}_{i}");
+        if !taken.contains(&cand) {
+            return cand;
+        }
+    }
+    format!("{prefix}_{kind}_x")
+}
+
+fn transfer_host_loads(
+    model: &mut Model,
+    prefix: &str,
+    patches: &[(String, String)],
+    patch_faces: &BTreeSet<ElementFace>,
+    default_ext_set: &str,
+    bore_ext_sets: &[(String, String)],
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<String>, Vec<ClonedLoadRef>)> {
+    if patches.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let existing_loads: Vec<(String, Load)> =
+        model.loads().iter().filter(|(name, _)| !prefix_matches(name, prefix)).map(|(n, l)| (n.clone(), l.clone())).collect();
+
+    let mut taken: BTreeSet<String> = model.loads().keys().cloned().collect();
+    let mut transferred = Vec::new();
+    let mut cloned_refs = Vec::new();
+
+    for (orig_name, load) in existing_loads {
+        let Some(orig_set) = load.set() else { continue };
+        if !set_targets_any_patch(model, orig_set, patches, patch_faces) {
+            continue;
+        }
+        // Choose matching bore face set if the load targets a specific bore face, else default exterior set.
+        let mut target_set = default_ext_set;
+        if let Some(set) = model.set(orig_set) {
+            for (bore_name, ext_set_name) in bore_ext_sets {
+                let hits_bore = set.geometry.iter().any(|g| matches!(&g.entity, Entity::Face(f) if f == bore_name));
+                if hits_bore {
+                    target_set = ext_set_name.as_str();
+                    break;
+                }
+            }
+        }
+        if model.set(target_set).is_none_or(|s| s.faces.is_empty()) {
+            warnings.push(format!("warning: host load `{orig_name}` targets a cut patch, but no exposed crack-block faces matched `{target_set}`"));
+            continue;
+        }
+        match load {
+            Load::HydrostaticPressure { .. } => {
+                warnings.push(format!(
+                    "warning: Load::HydrostaticPressure `{orig_name}` targets the cut cavity/bore patch and is not automatically cloned in Stage B2a"
+                ));
+            }
+            Load::BearingLoad { .. } => {
+                warnings.push(format!(
+                    "warning: Load::BearingLoad `{orig_name}` targets the cut cavity/bore patch and is not automatically cloned in Stage B2a"
+                ));
+            }
+            _ => {
+                if let Some(cloned) = clone_load_for_set(&load, target_set) {
+                    let new_name = unique_prefixed_name(prefix, "load", &orig_name, &taken);
+                    taken.insert(new_name.clone());
+                    let fp = load_fingerprint(&cloned);
+                    model.add_load(&new_name, cloned)?;
+                    attach_load_to_steps(model, &new_name, |st| st.loads.iter().any(|n| n == &orig_name))?;
+                    transferred.push(new_name.clone());
+                    cloned_refs.push(ClonedLoadRef { name: new_name, fingerprint: fp });
+                }
+            }
+        }
+    }
+    Ok((transferred, cloned_refs))
+}
+
+/// Transfers coplanar symmetry `Displacement` BCs onto matching crack-block exterior nodes
+/// (respecting B1 Puso–Laursen precedence: symmetry BCs override mortar ties on shared nodes).
+fn transfer_symmetry_bcs(model: &mut Model, prefix: &str, crack_node_labels: &[u32], char_len: f64) -> Result<Vec<String>> {
+    let tol = 1.0e-5 * char_len.max(1.0e-6);
+    let existing_bcs: Vec<(String, BoundaryCondition)> =
+        model.boundary_conditions().iter().filter(|(n, _)| !prefix_matches(n, prefix)).map(|(n, bc)| (n.clone(), bc.clone())).collect();
+
+    let mut taken_bcs: BTreeSet<String> = model.boundary_conditions().keys().cloned().collect();
+    let mut taken_sets: BTreeSet<String> = model.sets().keys().cloned().collect();
+    let mut created = Vec::new();
+
+    for (orig_name, bc) in existing_bcs {
+        let BoundaryCondition::Displacement { target: Target::Set(set_name), values } = bc else {
+            continue;
+        };
+        // Only transfer zero-valued single-axis translational symmetry Displacement BCs.
+        let fixed_axes: Vec<usize> = (0..3).filter(|&k| values[k] == Some(0.0)).collect();
+        let has_nonzero_or_rot = (0..3).any(|k| values[k].is_some_and(|v| v != 0.0)) || (3..6).any(|k| values[k].is_some());
+        if fixed_axes.len() != 1 || has_nonzero_or_rot {
+            continue;
+        }
+        let axis = fixed_axes[0];
+        let Some(rset) = model.resolve_set_partial(&set_name) else {
+            continue;
+        };
+        let host_coords: Vec<f64> = rset.nodes.iter().filter_map(|&nid| model.node(nid).map(|n| n.xyz[axis])).collect();
+        if host_coords.is_empty() {
+            continue;
+        }
+        let min_c = host_coords.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_c = host_coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if (max_c - min_c).abs() > tol {
+            continue;
+        }
+        let plane_val = 0.5 * (min_c + max_c);
+        let mut matched_nodes: Vec<u32> =
+            crack_node_labels.iter().copied().filter(|&nid| model.node(nid).is_some_and(|n| (n.xyz[axis] - plane_val).abs() <= tol)).collect();
+        matched_nodes.sort_unstable();
+        matched_nodes.dedup();
+        if matched_nodes.is_empty() {
+            continue;
+        }
+        let bc_set_name = unique_prefixed_name(prefix, "sym_nodes", &orig_name, &taken_sets);
+        taken_sets.insert(bc_set_name.clone());
+        model.add_set(&bc_set_name, Set { nodes: matched_nodes, ..Set::default() })?;
+
+        let new_bc_name = unique_prefixed_name(prefix, "sym", &orig_name, &taken_bcs);
+        taken_bcs.insert(new_bc_name.clone());
+        model.add_boundary_condition(&new_bc_name, BoundaryCondition::Displacement { target: Target::Set(bc_set_name), values })?;
+        attach_bc_to_steps(model, &new_bc_name, |st| st.boundary_conditions.iter().any(|n| n == &orig_name))?;
+        created.push(new_bc_name);
+    }
+    Ok(created)
+}
+
+fn front_end_grazing_angle_lt_deg(
+    constructor: ConstructorKind,
+    a: f64,
+    c: f64,
+    point: [f64; 3],
+    crack_plane_normal: [f64; 3],
+    anchor_tangent: [f64; 3],
+    anchor_surface_normal: Option<[f64; 3]>,
+    bore_specs: &[BoreSurfaceSpec],
+    r_tube_used: f64,
+    limit_deg: f64,
+) -> bool {
+    use fieldcraft_mesh::crack::CrackFrontCurve;
+    let check_curve = |curve: &dyn CrackFrontCurve| -> bool {
+        let len = curve.arc_length();
+        let near_tol = r_tube_used.max(0.01 * a.min(c)).max(1.0e-6);
+        for s_end in [0.0, len] {
+            let p_end = curve.eval(s_end);
+            let Some(t_end) = unit3(curve.tangent(s_end)) else { continue };
+            for bore in bore_specs {
+                let Some(proj) = bore.surface.project(p_end) else { continue };
+                let dist = norm3([p_end[0] - proj[0], p_end[1] - proj[1], p_end[2] - proj[2]]);
+                if dist <= near_tol
+                    && let Some(n_free) = bore.surface.normal_at(proj).and_then(unit3)
+                {
+                    let grazing_deg = dot3(t_end, n_free).abs().clamp(0.0, 1.0).asin().to_degrees();
+                    if grazing_deg < limit_deg {
+                        return true;
+                    }
+                }
+            }
+            if bore_specs.is_empty()
+                && let Some(n_free) = anchor_surface_normal
+            {
+                let grazing_deg = dot3(t_end, n_free).abs().clamp(0.0, 1.0).asin().to_degrees();
+                if grazing_deg < limit_deg {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    match constructor {
+        ConstructorKind::SemiEllipticalSurface => {
+            semi_elliptical_surface(a, c, point, crack_plane_normal, anchor_tangent).is_ok_and(|cv| check_curve(&cv))
+        }
+        ConstructorKind::QuarterEllipticalCorner => {
+            quarter_elliptical_corner(a, c, point, crack_plane_normal, anchor_tangent).is_ok_and(|cv| check_curve(&cv))
+        }
+        ConstructorKind::EmbeddedElliptical | ConstructorKind::ThroughWall => false,
+    }
+}
+
+fn generate(s: &mut Session, p: &Value) -> Result<Value> {
+    let args = parse_args(p)?;
+    let prefix = args.prefix.clone();
+
+    // Check prefix collision before doing work (deferring mutation until mesh generation succeeds).
+    if !args.replace && has_existing_prefix_entities(&s.model, &prefix) {
+        return Err(EngineError::Params(format!("crack block prefix `{prefix}` already exists; choose another prefix or pass `replace: true`")));
+    }
+
+    // Derive anchor tangent & crack-plane normal from host CAD face (if supplied).
+    let (anchor_tangent, crack_plane_normal, anchor_surface_normal) = derive_anchor_frame(s, &args)?;
+
+    // Resolve optional pre-cut smooth analytic cavity wall & 0–2 intersecting bore faces (mm -> SI m).
+    let mut cavity_face_name = args.body.clone().unwrap_or_else(|| "standalone".into());
+    let mut cavity_surface: Option<AnalyticSurface> = None;
+    let mut host_cavity_faces: Vec<ElementFace> = Vec::new();
+    let mut host_cavity_edge_size: Option<f64> = None;
+    let mut patch_refs: Vec<(String, String)> = Vec::new();
+    let mut patch_faces: BTreeSet<ElementFace> = BTreeSet::new();
+
+    if let Some(cf) = &args.cavity_face {
+        let body = args.body.as_deref().ok_or_else(|| EngineError::invalid("body", "is required when `cavity_face` is specified"))?;
+        let (_, resolved_name, surf) = resolve_body_face(s, body, cf)?;
+        let analytic =
+            surf.ok_or_else(|| EngineError::Params(format!("cavity face `{resolved_name}` on body `{body}` has no analytic FaceSurface")))?;
+        cavity_face_name = resolved_name.clone();
+        cavity_surface = Some(analytic);
+        host_cavity_faces = host_faces_for_geometry_face(&s.model, body, &resolved_name);
+        host_cavity_edge_size = minimum_face_edge_length(&s.model, &host_cavity_faces);
+        patch_refs.push((body.to_string(), resolved_name));
+        patch_faces.extend(host_cavity_faces.iter().copied());
+    }
+
+    let mut bore_specs: Vec<BoreSurfaceSpec> = Vec::with_capacity(args.bore_faces.len());
+    for bf in &args.bore_faces {
+        let body = args.body.as_deref().ok_or_else(|| EngineError::invalid("body", "is required when `bore_faces` is specified"))?;
+        let (_, resolved_name, surf) = resolve_body_face(s, body, bf)?;
+        let analytic =
+            surf.ok_or_else(|| EngineError::Params(format!("bore face `{resolved_name}` on body `{body}` has no analytic FaceSurface")))?;
+        let bf_host_faces = host_faces_for_geometry_face(&s.model, body, &resolved_name);
+        patch_refs.push((body.to_string(), resolved_name.clone()));
+        patch_faces.extend(bf_host_faces.iter().copied());
+        bore_specs.push(BoreSurfaceSpec { name: resolved_name, surface: analytic });
+    }
+
+    // Pre-allocation element cap check.
+    let est = estimate_crack_block_elements(args.n_rings, args.n_sectors, args.n_phi).map_err(|e| EngineError::Params(e.to_string()))?;
+    let cap = max_crack_elements().min(s.limits.max_import_elements);
+    if est > cap {
+        return Err(EngineError::Params(format!("crack block `{prefix}` requires ~{est} elements, exceeding session limit {cap}")));
+    }
+
+    let default_r_tube = (0.05 * args.a.min(args.t.unwrap_or(args.a))).max(1.0e-5);
+    let r_tube = args.r_tube.unwrap_or(default_r_tube);
+    let params = CrackBlockParams {
+        prefix: prefix.clone(),
+        crack_plane_normal,
+        tip_mode: args.tip_mode,
+        r_tube,
+        n_rings: args.n_rings,
+        ring_grading: args.ring_grading,
+        n_sectors: args.n_sectors,
+        n_phi: args.n_phi,
+        phi_clustering: args.phi_clustering,
+        core_rings: 2,
+        halo_rings: 2,
+        host_cavity_edge_size,
+        cavity_surface,
+        bore_faces: bore_specs.clone(),
+    };
+
+    let c_val = args.c.unwrap_or(args.a);
+    let mesh = match args.constructor {
+        ConstructorKind::SemiEllipticalSurface => {
+            let curve = semi_elliptical_surface(args.a, c_val, args.point, crack_plane_normal, anchor_tangent)
+                .map_err(|e| EngineError::Params(e.to_string()))?;
+            generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+        }
+        ConstructorKind::QuarterEllipticalCorner => {
+            let curve = quarter_elliptical_corner(args.a, c_val, args.point, crack_plane_normal, anchor_tangent)
+                .map_err(|e| EngineError::Params(e.to_string()))?;
+            generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+        }
+        ConstructorKind::EmbeddedElliptical => {
+            let curve =
+                embedded_elliptical(args.a, c_val, args.point, crack_plane_normal, anchor_tangent).map_err(|e| EngineError::Params(e.to_string()))?;
+            generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+        }
+        ConstructorKind::ThroughWall => {
+            let thickness = args.t.unwrap_or(args.a);
+            let curve = through_wall(thickness, args.point, crack_plane_normal, anchor_tangent).map_err(|e| EngineError::Params(e.to_string()))?;
+            generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+        }
+    };
+
+    // Enforce Doc B2 §5 / B2.1 normal-gap failure gate when a smooth analytic cavity wall is bound.
+    if cavity_surface.is_some()
+        && (!mesh.diagnostics.max_normal_gap_over_h.is_finite() || mesh.diagnostics.max_normal_gap_over_h > MAX_NORMAL_GAP_OVER_H)
+    {
+        return Err(EngineError::Params(format!(
+            "crack block `{prefix}` failed cavity tie gap gate: max_normal_gap_over_h ({:.3e}) > {:.3e}",
+            mesh.diagnostics.max_normal_gap_over_h, MAX_NORMAL_GAP_OVER_H
+        )));
+    }
+
+    // Clone model so any error leaves Session untouched.
+    let mut model = s.model.clone();
+    let mut warnings: Vec<String> = Vec::new();
+    let replaced = if args.replace { cleanup_prefix(&mut model, &prefix, &mut warnings)? } else { false };
+
+    let (node_base, elem_base) = super::fresh_labels(&model, mesh.points.len(), mesh.elements.len())?;
+    let mut crack_node_labels = Vec::with_capacity(mesh.points.len());
+    for (idx, &xyz) in mesh.points.iter().enumerate() {
+        let label = node_base + (idx as u32);
+        model.set_node(label, xyz)?;
+        crack_node_labels.push(label);
+    }
+    for (idx, conn) in mesh.elements.iter().enumerate() {
+        let label = elem_base + (idx as u32);
+        let nodes: Vec<u32> = conn.iter().map(|&nid| node_base + nid).collect();
+        model.set_element(label, ElementKind::Hex20, nodes)?;
+    }
+
+    // Install caller-prefixed sets deterministically.
+    let mut all_sets: BTreeMap<String, Set> = BTreeMap::new();
+    for (name, nodes) in &mesh.sets.node_sets {
+        all_sets.entry(name.clone()).or_default().nodes = nodes.iter().map(|&id| node_base + id).collect();
+    }
+    for (name, elems) in &mesh.sets.element_sets {
+        all_sets.entry(name.clone()).or_default().elements = elems.iter().map(|&id| elem_base + id).collect();
+    }
+    for (name, faces) in &mesh.sets.face_sets {
+        all_sets.entry(name.clone()).or_default().faces = faces.iter().map(|&(eid, face)| ElementFace { element: elem_base + eid, face }).collect();
+    }
+
+    let tie_faces_key = format!("{prefix}_cavity_tie_faces");
+    let exterior_faces_key = format!("{prefix}_exterior_faces");
+    let mut ext_faces: Vec<ElementFace> = Vec::new();
+    let mut bore_ext_sets: Vec<(String, String)> = Vec::new();
+    let h_ref = host_cavity_edge_size.unwrap_or_else(|| mesh.r_tube_used / (args.n_rings as f64));
+    for (bi, bore) in bore_specs.iter().enumerate() {
+        let matched = crack_block_faces_on_surface(&mesh.points, &mesh.elements, elem_base, &bore.surface, 0.25 * h_ref.max(1.0e-6));
+        if !matched.is_empty() {
+            let bkey = format!("{prefix}_bore_{bi}_faces");
+            ext_faces.extend(matched.iter().copied());
+            all_sets.entry(bkey.clone()).or_default().faces = matched;
+            bore_ext_sets.push((bore.name.clone(), bkey));
+        }
+    }
+    if ext_faces.is_empty()
+        && let Some(tie_set) = all_sets.get(&tie_faces_key)
+    {
+        ext_faces.extend(tie_set.faces.iter().copied());
+    }
+    ext_faces.sort();
+    ext_faces.dedup();
+    all_sets.entry(exterior_faces_key.clone()).or_default().faces = ext_faces;
+
+    let mut sets_summary = Vec::with_capacity(all_sets.len());
+    for (name, set) in all_sets {
+        let entry = json!({"name": name, "nodes": set.nodes.len(), "elements": set.elements.len(), "faces": set.faces.len()});
+        model.add_set(&name, set)?;
+        sets_summary.push(entry);
+    }
+
+    // Create explicit mortar tie when cavity face has host mesh faces.
+    let mut ties_created = Vec::new();
+    if cavity_surface.is_some() {
+        let main_set_name = format!("{prefix}_cavity_tie_main");
+        let sec_set_name = format!("{prefix}_cavity_tie_secondary");
+        let tie_name = format!("{prefix}_cavity_tie");
+        if !host_cavity_faces.is_empty() {
+            let tie_sec_faces = model.set(&tie_faces_key).map(|s| s.faces.clone()).unwrap_or_default();
+            if !tie_sec_faces.is_empty() {
+                let h_min = host_cavity_edge_size.or_else(|| minimum_face_edge_length(&model, &tie_sec_faces)).unwrap_or(h_ref);
+                let explicit_tol = args.position_tolerance.unwrap_or((DEFAULT_TIE_TOL_FRACTION * h_min).max(1.0e-12));
+                model.add_set(&main_set_name, Set { faces: host_cavity_faces.clone(), ..Set::default() })?;
+                model.add_set(&sec_set_name, Set { faces: tie_sec_faces, ..Set::default() })?;
+                model.add_tie(&tie_name, Tie { main: main_set_name, secondary: sec_set_name, position_tolerance: Some(explicit_tol) })?;
+                ties_created.push(tie_name);
+            }
+        } else {
+            warnings.push(format!("warning: cavity face `{cavity_face_name}` has no tagged host mesh faces yet; tie `{tie_name}` was skipped"));
+        }
+    }
+
+    // Transfer supported host face loads and coplanar symmetry Displacement BCs.
+    let (transferred_loads, cloned_load_refs) =
+        transfer_host_loads(&mut model, &prefix, &patch_refs, &patch_faces, &exterior_faces_key, &bore_ext_sets, &mut warnings)?;
+    let transferred_bcs = transfer_symmetry_bcs(&mut model, &prefix, &crack_node_labels, mesh.r_tube_used)?;
+
+    // Optional crack-face pressure load on `<prefix>_crack_face`.
+    let crack_face_load = if let Some(press) = args.crack_face_pressure {
+        let cf_set = format!("{prefix}_crack_face");
+        let load_name = format!("{prefix}_crack_face_pressure");
+        model.add_load(&load_name, Load::Pressure { set: cf_set, magnitude: press })?;
+        attach_load_to_steps(&mut model, &load_name, |st| {
+            matches!(st.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_) | Procedure::CoupledTemperatureDisplacement {})
+        })?;
+        Some(load_name)
+    } else {
+        None
+    };
+
+    // Persist durable CrackBlockRecord metadata (FORMAT_VERSION = 7 compatible).
+    let host_body = args.body.clone().unwrap_or_else(|| "standalone".into());
+    model.add_crack_block(CrackBlockRecord {
+        prefix: prefix.clone(),
+        host_body,
+        tip_mode: args.tip_mode,
+        cavity_face: cavity_face_name,
+        cloned_loads: cloned_load_refs,
+    })?;
+
+    // Advisories (Doc B2 §5).
+    let api579_a_over_t_gt_0_8 = args.t.is_some_and(|t| args.a / t > 0.8);
+    let corner_singularity_phi_lt_5deg = match args.constructor {
+        ConstructorKind::SemiEllipticalSurface | ConstructorKind::QuarterEllipticalCorner => front_end_grazing_angle_lt_deg(
+            args.constructor,
+            args.a,
+            c_val,
+            args.point,
+            crack_plane_normal,
+            anchor_tangent,
+            anchor_surface_normal,
+            &bore_specs,
+            mesh.r_tube_used,
+            CORNER_SINGULARITY_DEG,
+        ),
+        ConstructorKind::EmbeddedElliptical | ConstructorKind::ThroughWall => false,
+    };
+    let opposite_wall_breakthrough = mesh.diagnostics.opposite_wall_breakthrough;
+    let non_planar_crack_surface_unsupported = !mesh.diagnostics.used_bishop_fallback || mesh.diagnostics.max_twist_deg > 1.0e-6;
+
+    s.model = model;
+
+    let length_unit = s.units().symbol(Quantity::Length).to_string();
+    Ok(json!({
+        "prefix": prefix,
+        "replaced": replaced,
+        "nodes": mesh.points.len(),
+        "elements": mesh.elements.len(),
+        "sets": sets_summary,
+        "ties": ties_created,
+        "bcs": transferred_bcs,
+        "crack_face_load": crack_face_load,
+        "tip_mode": tip_mode_str(args.tip_mode),
+        "integration": args.integration,
+        "r_tube_used": mesh.r_tube_used,
+        "length_unit": length_unit,
+        "min_jacobian_ratio": mesh.diagnostics.min_jacobian_ratio,
+        "collapsed_wedge_multiplicity": mesh.diagnostics.collapsed_wedge_multiplicity,
+        "curvature_clamped": mesh.diagnostics.curvature_clamped,
+        "max_kappa_r": mesh.diagnostics.max_kappa_r,
+        "max_twist_deg": mesh.diagnostics.max_twist_deg,
+        "used_bishop_fallback": mesh.diagnostics.used_bishop_fallback,
+        "cavity_straightened": mesh.diagnostics.cavity_straightened,
+        "max_normal_gap_over_h": mesh.diagnostics.max_normal_gap_over_h,
+        "max_chord_separation_over_h": mesh.diagnostics.max_chord_separation_over_h,
+        "min_ring_distance_to_tie": mesh.diagnostics.min_ring_distance_to_tie,
+        "transferred_loads": transferred_loads,
+        "api579_a_over_t_gt_0_8": api579_a_over_t_gt_0_8,
+        "corner_singularity_phi_lt_5deg": corner_singularity_phi_lt_5deg,
+        "opposite_wall_breakthrough": opposite_wall_breakthrough,
+        "non_planar_crack_surface_unsupported": non_planar_crack_surface_unsupported,
+        "warnings": warnings,
+    }))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use fieldcraft_model::{BoundaryCondition, NonlinearStatic, Step, Target};
+
+    fn base_params(prefix: &str) -> Value {
+        json!({
+            "prefix": prefix,
+            "point": [0.0, 0.0, 0.0],
+            "tangent": [1.0, 0.0, 0.0],
+            "crack_normal": [0.0, 1.0, 0.0],
+            "constructor": "semi_elliptical_surface",
+            "dimensions": {"a": 10.0, "c": 20.0, "t": 25.0},
+            "tip_mode": "collapsed_quarter_point",
+            "n_rings": 4,
+            "n_sectors": 6,
+            "n_phi": 20,
+            "crack_face_pressure": 15.0,
+        })
+    }
+
+    #[test]
+    fn generates_prefixed_crack_block_with_all_doc_b2_keys_and_display_units() {
+        let mut s = Session::default();
+        s.execute("model.units", &json!({"system": "in-lbf-s-psi"})).unwrap();
+        let params = json!({
+            "prefix": "c1",
+            "point": [0.0, 0.0, 0.0],
+            "tangent": [1.0, 0.0, 0.0],
+            "crack_normal": [0.0, 1.0, 0.0],
+            "constructor": "semi_elliptical_surface",
+            "dimensions": {"a": 0.9, "c": 1.2, "t": 1.0},
+            "tip_mode": "collapsed_quarter_point",
+            "n_rings": 4,
+            "n_sectors": 6,
+            "n_phi": 20,
+            "crack_face_pressure": 100.0,
+        });
+        let res = s.execute("mesh.crack_block", &params).unwrap();
+        assert_eq!(res["prefix"], "c1");
+        assert_eq!(res["length_unit"], "in");
+        assert_eq!(res["api579_a_over_t_gt_0_8"], true);
+        assert!(res["nodes"].as_u64().unwrap() > 0);
+        assert!(res["elements"].as_u64().unwrap() > 0);
+        for key in [
+            "min_jacobian_ratio",
+            "collapsed_wedge_multiplicity",
+            "curvature_clamped",
+            "max_kappa_r",
+            "max_twist_deg",
+            "cavity_straightened",
+            "max_normal_gap_over_h",
+            "max_chord_separation_over_h",
+            "min_ring_distance_to_tie",
+            "transferred_loads",
+            "api579_a_over_t_gt_0_8",
+            "corner_singularity_phi_lt_5deg",
+            "opposite_wall_breakthrough",
+            "non_planar_crack_surface_unsupported",
+        ] {
+            assert!(res.get(key).is_some(), "missing Doc B2 §5 key `{key}` in {res}");
+        }
+        assert!(s.model.set("c1_front").is_some());
+        assert!(s.model.set("c1_tip_tied").is_some());
+        assert!(s.model.set("c1_ring_1").is_some());
+        assert!(s.model.set("c1_crack_face").is_some());
+        assert!(s.model.load("c1_crack_face_pressure").is_some());
+        assert_eq!(s.model.crack_block("c1").map(|r| r.tip_mode), Some(TipMode::CollapsedQuarterPoint));
+    }
+
+    #[test]
+    fn prefix_collision_refuses_and_replace_cleans_only_matching_prefix() {
+        let mut s = Session::default();
+        s.execute("mesh.crack_block", &base_params("c1")).unwrap();
+        s.model.add_set("user_keep", Set { nodes: vec![1], ..Set::default() }).unwrap();
+
+        // Collision refused when replace: false.
+        let err = s.execute("mesh.crack_block", &base_params("c1")).unwrap_err();
+        assert!(err.to_string().contains("c1"), "{err}");
+
+        // Second block with different prefix stays untouched when replacing `c1`.
+        s.execute("mesh.crack_block", &base_params("c2")).unwrap();
+        let c2_nodes_before = s.model.set("c2_front").unwrap().nodes.clone();
+
+        // Replace `c1` cleanly.
+        let mut rep = base_params("c1");
+        rep["replace"] = json!(true);
+        let res = s.execute("mesh.crack_block", &rep).unwrap();
+        assert_eq!(res["replaced"], true);
+        assert!(s.model.set("user_keep").is_some());
+        assert_eq!(s.model.set("c2_front").unwrap().nodes, c2_nodes_before);
+    }
+
+    #[test]
+    fn replace_warns_when_cloned_load_was_user_edited() {
+        let mut s = Session::default();
+        s.execute("mesh.crack_block", &base_params("c1")).unwrap();
+        // Inject a ClonedLoadRef fingerprint mismatch to simulate user edit on a cloned load.
+        let fp_mismatch = ClonedLoadRef { name: "c1_crack_face_pressure".into(), fingerprint: "0000000000000000".into() };
+        let mut rec = s.model.crack_block("c1").unwrap().clone();
+        rec.cloned_loads.push(fp_mismatch);
+        s.model.replace_crack_block(rec).unwrap();
+
+        let mut warnings = Vec::new();
+        let existed = cleanup_prefix(&mut s.model, "c1", &mut warnings).unwrap();
+        assert!(existed);
+        assert!(warnings.iter().any(|w| w.contains("modified since generation")), "{warnings:?}");
+    }
+
+    #[test]
+    fn transfers_supported_face_loads_warns_on_unsupported_and_transfers_symmetry_bc() {
+        let mut model = Model::default();
+        // Create minimal host node + hex8 element tagged on face 1 of ("Nozzle", "Cavity").
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        for (i, xyz) in coords.iter().enumerate() {
+            model.set_node((i + 1) as u32, *xyz).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let tag = model.geometry_tag(&GeometryRef::face("Nozzle", "Cavity").unwrap()).unwrap();
+        model.tag_element_face(1, 1, tag).unwrap();
+
+        let cavity_set = Set { geometry: vec![GeometryRef::face("Nozzle", "Cavity").unwrap()], ..Set::default() };
+        model.add_set("host_cavity", cavity_set).unwrap();
+        model.add_set("c1_ext", Set { faces: vec![ElementFace { element: 1, face: 1 }], ..Set::default() }).unwrap();
+
+        model.add_load("p_in", Load::Pressure { set: "host_cavity".into(), magnitude: 1e6 }).unwrap();
+        model.add_load("conv", Load::Convection { set: "host_cavity".into(), film: 500.0, sink: 300.0 }).unwrap();
+        model.add_load("trac", Load::Traction { set: "host_cavity".into(), vector: [0.0, 1e5, 0.0] }).unwrap();
+        model.add_load("flux", Load::SurfaceFlux { set: "host_cavity".into(), flux: 1000.0 }).unwrap();
+        model.add_load("rad", Load::Radiation { set: "host_cavity".into(), emissivity: 0.8, ambient: 300.0 }).unwrap();
+        model
+            .add_load(
+                "hydro",
+                Load::HydrostaticPressure { set: "host_cavity".into(), density: 1000.0, level: 2.0, gravity: Some(9.81), up: Some([0.0, 0.0, 1.0]) },
+            )
+            .unwrap();
+        model
+            .add_load("bearing", Load::BearingLoad { set: "host_cavity".into(), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], force: [100.0, 0.0, 0.0] })
+            .unwrap();
+
+        let patches = vec![("Nozzle".to_string(), "Cavity".to_string())];
+        let mut warnings = Vec::new();
+        let (names, refs) = transfer_host_loads(&mut model, "c1", &patches, &BTreeSet::new(), "c1_ext", &[], &mut warnings).unwrap();
+        assert_eq!(names.len(), 5, "{names:?}");
+        assert_eq!(refs.len(), 5);
+        assert!(warnings.iter().any(|w| w.contains("HydrostaticPressure")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("BearingLoad")), "{warnings:?}");
+
+        // Coplanar symmetry Displacement BC on y = 0 transfers to nodes at y = 0.
+        model.add_set("sym_y", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model
+            .add_boundary_condition(
+                "bc_sym_y",
+                BoundaryCondition::Displacement { target: Target::Set("sym_y".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        let bcs = transfer_symmetry_bcs(&mut model, "c1", &[1, 2, 5, 6], 1.0).unwrap();
+        assert_eq!(bcs.len(), 1);
+    }
+
+    #[test]
+    fn disambiguates_multiple_fronts_and_validates_tip_modes() {
+        let mut s = Session::default();
+        s.execute("mesh.crack_block", &base_params("c1")).unwrap();
+        s.execute("mesh.crack_block", &base_params("c2")).unwrap();
+
+        // Ambiguous without explicit front_set.
+        let err = crate::native_fracture::resolve_crack_front_set_name(&s.model, None).unwrap_err();
+        assert!(err.contains("c1_front") && err.contains("c2_front"), "{err}");
+        assert!(!crate::native_fracture_eligible(&s, None));
+        assert_eq!(crate::native_fracture::resolve_crack_front_set_name(&s.model, Some("c1_front")).unwrap().as_deref(), Some("c1_front"));
+
+        // TipMode regime checks.
+        let static_step = Step::new("S", Procedure::Static {});
+        let nl_small = Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic { nonlinear_geometry: false, ..NonlinearStatic::default() }));
+        let nl_large = Step::new("NLG", Procedure::NonlinearStatic(NonlinearStatic { nonlinear_geometry: true, ..NonlinearStatic::default() }));
+
+        assert!(crate::native_fracture::validate_tip_mode_for_step(TipMode::CollapsedQuarterPoint, &static_step).unwrap().is_empty());
+        assert!(crate::native_fracture::validate_tip_mode_for_step(TipMode::CollapsedQuarterPoint, &nl_small).is_err());
+
+        assert!(crate::native_fracture::validate_tip_mode_for_step(TipMode::CollapsedBluntingMidpoint, &nl_small).unwrap().is_empty());
+        assert!(crate::native_fracture::validate_tip_mode_for_step(TipMode::CollapsedBluntingMidpoint, &nl_large).is_err());
+        assert!(!crate::native_fracture::validate_tip_mode_for_step(TipMode::CollapsedBluntingMidpoint, &static_step).unwrap().is_empty());
+
+        let kh_err = crate::native_fracture::validate_tip_mode_for_step(TipMode::KeyholeRootRadius(1e-4), &nl_large).unwrap_err();
+        assert!(kh_err.contains("finite-strain keyhole"), "{kh_err}");
+    }
+
+    #[test]
+    fn mesh_outdated_flags_stale_crack_block_after_size_or_host_change() {
+        let mut s = Session::default();
+        s.execute("mesh.crack_block", &base_params("c1")).unwrap();
+        assert!(s.mesh_outdated().is_none());
+        s.execute("mesh.size.global", &json!({"size": 5.0})).unwrap();
+        let why = s.mesh_outdated().expect("crack block should be outdated after global size change");
+        assert!(why.contains("c1"), "{why}");
+    }
+
+    #[test]
+    fn hostile_params_never_panic() {
+        let mut s = Session::default();
+        for bad in [
+            json!({"point": [0, 0, 0], "tangent": [1, 0, 0], "constructor": "semi_elliptical_surface", "dimensions": {"a": 10.0, "c": 20.0}}),
+            json!({"prefix": "bad", "point": [0, 0, 0], "tangent": [0, 0, 0], "constructor": "semi_elliptical_surface", "dimensions": {"a": 10.0, "c": 20.0}}),
+            json!({"prefix": "bad", "point": [0, 0, 0], "tangent": [0, 1, 0], "crack_normal": [0, 1, 0], "constructor": "semi_elliptical_surface", "dimensions": {"a": 10.0, "c": 20.0}}),
+            json!({"prefix": "bad", "point": [0, 0, 0], "tangent": [1, 0, 0], "constructor": "semi_elliptical_surface", "dimensions": {"a": -1.0, "c": 20.0}}),
+            json!({"prefix": "bad", "point": [0, 0, 0], "tangent": [1, 0, 0], "constructor": "semi_elliptical_surface", "dimensions": {"a": 10.0, "c": 20.0}, "tip_mode": "keyhole_root_radius"}),
+            json!({"prefix": "bad", "point": [0, 0, 0], "tangent": [1, 0, 0], "constructor": "semi_elliptical_surface", "dimensions": {"a": 10.0, "c": 20.0}, "bore_faces": ["a", "b", "c"]}),
+            json!({"prefix": "bad", "point": [0, 0, 0], "tangent": [1, 0, 0], "constructor": "bogus", "dimensions": {"a": 10.0, "c": 20.0}}),
+        ] {
+            assert!(s.execute("mesh.crack_block", &bad).is_err(), "expected error for {bad}");
+        }
+        assert!(s.model.crack_blocks().is_empty());
+    }
+}

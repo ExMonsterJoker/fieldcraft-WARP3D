@@ -2,29 +2,34 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use model::{ElementKind, Model};
+use model::{ElementKind, Model, TipMode};
 
-use crate::frame::front::DEFAULT_BOX_TOL_RELAT;
+use crate::frame::front::{DEFAULT_BOX_TOL_RELAT, coincident_tip_tolerance, should_cluster_coincident_tips};
 use crate::{FractureError, Result};
 
 /// Safety cap on BFS expansion when flood-filling a crack-block hex component.
 const MAX_COMPONENT_ELEMENTS: usize = 10_000_000;
 
-/// Expand `front_nodes` to include all coincident hex-element nodes within the same relative box
-/// tolerance used by `frame::front::cluster_coincident_tips`, so `TipConnectivity::Untied`
-/// crack-tip wedges (distinct node IDs sharing the same coordinate) seed BFS together across
-/// every angular sector around the front.
-fn expand_coincident_tip_nodes(model: &Model, front_nodes: &[u32]) -> BTreeSet<u32> {
+/// Expand `front_nodes` to include all coincident hex-element nodes within the shared
+/// `frame::front::coincident_tip_tolerance`, so collapsed untied crack-tip wedges (distinct node
+/// IDs sharing the same coordinate) seed BFS together across every angular sector around the front.
+///
+/// Explicitly skips expansion when `tip_mode` is `TipMode::KeyholeRootRadius(rho_0)` with
+/// `rho_0 > 0.0` so distinct notch-root nodes are never clustered together.
+fn expand_coincident_tip_nodes(model: &Model, front_nodes: &[u32], tip_mode: Option<TipMode>) -> BTreeSet<u32> {
     let mut seeds: BTreeSet<u32> = front_nodes.iter().copied().collect();
+    if !should_cluster_coincident_tips(tip_mode) {
+        return seeds;
+    }
     let mut coords: Vec<[f64; 3]> = Vec::with_capacity(front_nodes.len());
     for &nid in front_nodes {
         if let Some(n) = model.node(nid) {
             coords.push(n.xyz);
         }
     }
-    if coords.len() < 2 {
+    let Some(box_tol) = coincident_tip_tolerance(&coords, DEFAULT_BOX_TOL_RELAT, tip_mode) else {
         return seeds;
-    }
+    };
     let mut raw_min = [f64::INFINITY; 3];
     let mut raw_max = [f64::NEG_INFINITY; 3];
     for &p in &coords {
@@ -33,14 +38,6 @@ fn expand_coincident_tip_nodes(model: &Model, front_nodes: &[u32]) -> BTreeSet<u
             raw_max[k] = raw_max[k].max(p[k]);
         }
     }
-    let dx = raw_max[0] - raw_min[0];
-    let dy = raw_max[1] - raw_min[1];
-    let dz = raw_max[2] - raw_min[2];
-    let ref_dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    if !ref_dist.is_finite() || ref_dist <= 0.0 {
-        return seeds;
-    }
-    let box_tol = DEFAULT_BOX_TOL_RELAT * ref_dist;
 
     let min_p = [raw_min[0] - box_tol, raw_min[1] - box_tol, raw_min[2] - box_tol];
     let max_p = [raw_max[0] + box_tol, raw_max[1] + box_tol, raw_max[2] + box_tol];
@@ -75,10 +72,16 @@ pub struct HexHalo {
 /// Return the number of complete topological element rings reachable from `front_nodes`,
 /// bounded by `max_depth`. Traversal is deterministic (`BTreeSet`-ordered).
 pub fn topological_ring_depth(model: &Model, front_nodes: &[u32], max_depth: usize) -> usize {
+    topological_ring_depth_with_tip_mode(model, front_nodes, max_depth, None)
+}
+
+/// Variant of [`topological_ring_depth`] that gates coincident-tip seed expansion on `tip_mode`
+/// (`TipMode::KeyholeRootRadius(rho_0)` with `rho_0 > 0` disables expansion).
+pub fn topological_ring_depth_with_tip_mode(model: &Model, front_nodes: &[u32], max_depth: usize, tip_mode: Option<TipMode>) -> usize {
     if front_nodes.is_empty() || max_depth == 0 {
         return 0;
     }
-    let mut visited_nodes = expand_coincident_tip_nodes(model, front_nodes);
+    let mut visited_nodes = expand_coincident_tip_nodes(model, front_nodes, tip_mode);
     let elems: Vec<&model::Element> = model.elements().values().collect();
     let mut visited_elems = vec![false; elems.len()];
     for depth in 1..=max_depth {
@@ -111,12 +114,18 @@ pub fn topological_ring_depth(model: &Model, front_nodes: &[u32], max_depth: usi
 /// 2. Zero nodes anywhere in the connected hex crack-block component are referenced by any
 ///    non-hex element in `model` (preventing conforming mixed-mesh coupling without a tie).
 pub fn extract_hex_halo(model: &Model, front_nodes: &[u32], max_ring: usize) -> Result<HexHalo> {
+    extract_hex_halo_with_tip_mode(model, front_nodes, max_ring, None)
+}
+
+/// Variant of [`extract_hex_halo`] that gates coincident-tip seed expansion on `tip_mode`
+/// (`TipMode::KeyholeRootRadius(rho_0)` with `rho_0 > 0` disables expansion).
+pub fn extract_hex_halo_with_tip_mode(model: &Model, front_nodes: &[u32], max_ring: usize, tip_mode: Option<TipMode>) -> Result<HexHalo> {
     if front_nodes.is_empty() {
         return Err(FractureError::InvalidInput("extract_hex_halo requires at least one front node".into()));
     }
     let total_rings = max_ring.checked_add(1).ok_or_else(|| FractureError::InvalidInput("max_ring overflow in extract_hex_halo".into()))?;
 
-    let mut visited_nodes = expand_coincident_tip_nodes(model, front_nodes);
+    let mut visited_nodes = expand_coincident_tip_nodes(model, front_nodes, tip_mode);
     let mut halo_elements: BTreeSet<u32> = BTreeSet::new();
     let mut halo_nodes: BTreeSet<u32> = visited_nodes.clone();
 
@@ -354,7 +363,31 @@ mod tests {
         assert_eq!(topological_ring_depth(&model, &[1, 5], 2), 1);
 
         // Leading coincident untied tip nodes (coords[0] == coords[1]) must not skip expansion.
-        let expanded = expand_coincident_tip_nodes(&model, &[1, 12, 5]);
+        let expanded = expand_coincident_tip_nodes(&model, &[1, 12, 5], None);
         assert!(expanded.contains(&16), "expansion must use full front extent when leading nodes coincide");
+    }
+
+    #[test]
+    fn keyhole_root_radius_skips_coincident_tip_expansion() {
+        let mut model = Model::default();
+        add_unit_hex8(&mut model, 1, [1, 2, 3, 4, 5, 6, 7, 8], 0.0, 0.0);
+        add_unit_hex8(&mut model, 2, [11, 12, 13, 14, 15, 16, 17, 18], -1.0, 0.0);
+        // Place elem 2's nodes 12 and 16 within 3e-4 * bbox_diagonal (= 3e-4) of front nodes 1 and 5.
+        model.set_node(12, [0.0, 1.0e-4, 0.0]).unwrap();
+        model.set_node(16, [0.0, 1.0e-4, 1.0]).unwrap();
+
+        let keyhole = Some(TipMode::KeyholeRootRadius(1.0e-4));
+        let expanded = expand_coincident_tip_nodes(&model, &[1, 5], keyhole);
+        assert_eq!(expanded, BTreeSet::from([1, 5]), "keyhole mode must not cluster distinct notch nodes");
+
+        let halo = extract_hex_halo_with_tip_mode(&model, &[1, 5], 0, keyhole).unwrap();
+        assert!(halo.elements.contains(&1));
+        assert!(!halo.elements.contains(&2), "keyhole mode must not pull separate notch sector into halo");
+
+        // Collapsed modes still expand using the shared bbox-diagonal tolerance.
+        for mode in [None, Some(TipMode::CollapsedQuarterPoint), Some(TipMode::CollapsedBluntingMidpoint)] {
+            let expanded_c = expand_coincident_tip_nodes(&model, &[1, 5], mode);
+            assert!(expanded_c.contains(&12) && expanded_c.contains(&16), "expected expansion for {mode:?}");
+        }
     }
 }

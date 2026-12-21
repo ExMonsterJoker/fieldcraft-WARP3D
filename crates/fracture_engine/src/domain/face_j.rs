@@ -622,4 +622,295 @@ mod tests {
         assert!(matches!(err_deg, Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))));
         Ok(())
     }
+
+    fn quarter_elliptical_hex20_ctx(
+        a: f64,
+        c: f64,
+        rho_in: f64,
+        theta0: f64,
+        theta1: f64,
+        h: f64,
+        traction: TractionSpec,
+        collapse_quarter_point: bool,
+    ) -> FractureContext {
+        let mut ctx = FractureContext::default();
+        let rho_m = if collapse_quarter_point { 0.75 * 1.0 + 0.25 * rho_in } else { 0.5 * (rho_in + 1.0) };
+        let theta_m = 0.5 * (theta0 + theta1);
+        let pt = |rho: f64, y: f64, th: f64| [a * rho * th.cos(), y, c * rho * th.sin()];
+        // For CollapsedQuarterPoint wedges, keep the outer circumferential mid-side at the
+        // straight chord midpoint (delta = 0) per Doc B2's Ring-1 rule.
+        let inner_mid = if collapse_quarter_point {
+            let p0 = pt(rho_in, 0.0, theta0);
+            let p1 = pt(rho_in, 0.0, theta1);
+            [0.5 * (p0[0] + p1[0]), 0.0, 0.5 * (p0[2] + p1[2])]
+        } else {
+            pt(rho_in, 0.0, theta_m)
+        };
+        let inner_mid_top = [inner_mid[0], h, inner_mid[2]];
+
+        let coords = [
+            pt(rho_in, 0.0, theta0),  // 0
+            pt(1.0, 0.0, theta0),     // 1
+            pt(1.0, h, theta0),       // 2
+            pt(rho_in, h, theta0),    // 3
+            pt(rho_in, 0.0, theta1),  // 4
+            pt(1.0, 0.0, theta1),     // 5
+            pt(1.0, h, theta1),       // 6
+            pt(rho_in, h, theta1),    // 7
+            pt(rho_m, 0.0, theta0),   // 8
+            pt(1.0, 0.5 * h, theta0), // 9
+            pt(rho_m, h, theta0),     // 10
+            pt(rho_in, 0.5 * h, theta0),
+            pt(rho_m, 0.0, theta1),   // 12
+            pt(1.0, 0.5 * h, theta1), // 13
+            pt(rho_m, h, theta1),     // 14
+            pt(rho_in, 0.5 * h, theta1),
+            inner_mid,             // 16
+            pt(1.0, 0.0, theta_m), // 17
+            pt(1.0, h, theta_m),   // 18
+            inner_mid_top,         // 19
+        ];
+        for (i, &xyz) in coords.iter().enumerate() {
+            ctx.nodes.insert((i + 1) as u32, xyz);
+        }
+        ctx.elements
+            .insert(1, ElementEntry { kind: ElementKind::Hex20, nodes: (1..=20).collect(), rule: Rule::Hex(3), young: 200_000.0, poisson: 0.3 });
+        ctx.crack_faces.push(CrackFaceLoad {
+            elem_label: 1,
+            face_idx: 2,
+            traction,
+            schedule: LoadSchedule::GlobalLoadFactor,
+            kinematics: FaceLoadKinematics::ReferenceDead,
+        });
+        ctx
+    }
+
+    fn reference_curved_face_j_bar(
+        ctx: &FractureContext,
+        triad: &LocalTriad,
+        curvature: &CurvatureFit,
+        front_local_segments: &[([f64; 3], [f64; 3])],
+        q_face: &[f64],
+        pressure: impl Fn([f64; 3]) -> f64,
+        grad_u_y_global: [f64; 3],
+    ) -> Result<f64> {
+        let local_face = ElementKind::Hex20.faces()[2];
+        let face_xyz_g: Vec<[f64; 3]> = local_face.iter().map(|&li| ctx.nodes[&(li as u32 + 1)]).collect();
+        let g4 = gauss_legendre(4);
+        let mut total = 0.0_f64;
+        for &(eta_f, w_eta) in g4 {
+            for &(xi_f, w_xi) in g4 {
+                let gp = face_gp_interpolation(&face_xyz_g, local_face.len(), xi_f, eta_f, q_face)?;
+                let cross_g = cross(gp.t_xi_g, gp.t_eta_g);
+                let area_jac = norm(cross_g);
+                let n_hat_g = cross_g.map(|v| v / area_jac);
+                // Traction pushes into element: t_g = -p * n_hat_g.
+                let p = pressure(gp.xyz_g);
+                let t_g = n_hat_g.map(|v| -p * v);
+                let xyz_l = triad.point_to_local(gp.xyz_g);
+                let (_, phi, _) = curvature.project_local(xyz_l, front_local_segments);
+                let (s_phi, c_phi) = phi.sin_cos();
+                let e1_tilde_g = [0, 1, 2].map(|k| c_phi * triad.axes[0][k] + s_phi * triad.axes[2][k]);
+                let du_y_dx1_tilde = grad_u_y_global[0] * e1_tilde_g[0] + grad_u_y_global[1] * e1_tilde_g[1] + grad_u_y_global[2] * e1_tilde_g[2];
+                // u = [0, u_y, 0] in global coordinates, crack plane normal is +Y.
+                let t_dot_du = t_g[1] * du_y_dx1_tilde;
+                total += -t_dot_du * area_jac * gp.gp_q * w_xi * w_eta;
+            }
+        }
+        Ok(total)
+    }
+
+    #[test]
+    fn small_strain_j_face_bar_curved_quarter_elliptical_b21_faces() -> Result<()> {
+        use crate::frame::curvature::{CurvatureMode, fit_station_curvature};
+        use crate::frame::triad::compute_station_tangent;
+
+        // B2.1-style quarter-elliptical front (a = 10 mm, c = 20 mm -> non-constant curvature).
+        let a = 0.010;
+        let c = 0.020;
+        let theta0 = 0.35;
+        let theta1 = 0.85;
+        let theta_m = 0.5 * (theta0 + theta1);
+        let h = 0.002;
+        let grad_u = [0.03, 0.0, 0.02];
+
+        let p_fn = |xyz: [f64; 3]| 1.0e6 * (1.0 + 40.0 * xyz[0] + 25.0 * xyz[2]);
+
+        for (collapse_qp, rho_in, front_q_order) in [
+            (false, 0.75, FrontQOrder::Linear),
+            (false, 0.75, FrontQOrder::Quadratic),
+            (true, 0.80, FrontQOrder::Linear),
+            (true, 0.80, FrontQOrder::Quadratic),
+        ] {
+            let ctx =
+                quarter_elliptical_hex20_ctx(a, c, rho_in, theta0, theta1, h, TractionSpec::Field(FaceTractionField::pressure(p_fn)), collapse_qp);
+            let snap = AnalyticalSnapshot::from_fields(
+                &ctx,
+                1.0,
+                1,
+                |xyz| GaussPointData {
+                    xyz_ref: xyz,
+                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    sigma: [0.0; 6],
+                    w_elastic_0: 0.0,
+                    w_plastic_0: 0.0,
+                    plastic_strain: 0.0,
+                    eps_thermal: [0.0; 6],
+                    eps_initial: [0.0; 6],
+                },
+                |xyz| [0.0, grad_u[0] * xyz[0] + grad_u[2] * xyz[2], 0.0],
+            )?;
+            let cache = DomainSubsetCache::populate(&ctx, &[1], &snap)?;
+
+            let front =
+                CrackFront::build(&ctx, vec![2, 18, 6], false, FrontOrder::Quadratic, [0.0, 1.0, 0.0], SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
+            let origin = ctx.node_coords(18)?;
+            let t_raw = compute_station_tangent(&front, &ctx, 1, None)?;
+            let hint = [a * theta_m.cos(), 0.0, c * theta_m.sin()];
+            let triad = LocalTriad::from_normal_and_tangent(origin, [0.0, 1.0, 0.0], t_raw, hint)?;
+
+            let local_xz: Vec<[f64; 2]> = [2_u32, 18, 6]
+                .into_iter()
+                .map(|nid| {
+                    let p_l = triad.point_to_local(ctx.nodes[&nid]);
+                    [p_l[0], p_l[2]]
+                })
+                .collect();
+            let curvature = fit_station_curvature(&local_xz, front.total_length, CurvatureMode::Auto);
+            assert!(!matches!(curvature, CurvatureFit::Straight), "quarter-elliptical front must yield curved fit");
+
+            let front_local_segments = vec![
+                (triad.point_to_local(ctx.nodes[&2]), triad.point_to_local(ctx.nodes[&18])),
+                (triad.point_to_local(ctx.nodes[&18]), triad.point_to_local(ctx.nodes[&6])),
+            ];
+            let ring_plan = RingPlan { ring: 1, elements: vec![1], peak_nodes: BTreeSet::from([2, 6]), zero_sheet_nodes: BTreeSet::new() };
+            let ring1 = if collapse_qp { BTreeSet::from([1]) } else { BTreeSet::new() };
+            let mut by_elem = BTreeMap::new();
+            by_elem.insert(1, vec![0]);
+
+            let j_face = evaluate_j_face_bar(
+                &ctx,
+                &cache,
+                &triad,
+                &front,
+                &curvature,
+                &front_local_segments,
+                &ring_plan,
+                &ring1,
+                front_q_order,
+                &by_elem,
+                KinematicsMode::SmallStrain,
+            )?;
+
+            let entry = &ctx.elements[&1];
+            let xyz_local: Vec<[f64; 3]> = entry.nodes.iter().map(|n| triad.point_to_local(ctx.nodes[n])).collect();
+            let q_elem = element_q_values(entry, &xyz_local, &ring_plan, &front, collapse_qp, front_q_order);
+            if collapse_qp {
+                assert!((q_elem[8] - 0.75).abs() < 1e-12, "quarter-point radial mid-side 8 must have q=0.75");
+                assert!((q_elem[12] - 0.75).abs() < 1e-12, "quarter-point radial mid-side 12 must have q=0.75");
+            }
+            let local_face = ElementKind::Hex20.faces()[2];
+            let q_face: Vec<f64> = local_face.iter().map(|&li| q_elem[li]).collect();
+
+            let expected = reference_curved_face_j_bar(&ctx, &triad, &curvature, &front_local_segments, &q_face, p_fn, grad_u)?;
+            let rel_err = (j_face - expected).abs() / expected.abs().max(1e-30);
+            assert!(
+                rel_err < 1e-12,
+                "collapse_qp={collapse_qp} order={front_q_order:?}: j_face={j_face:.15e}, expected={expected:.15e}, rel_err={rel_err:.3e}"
+            );
+            assert!(j_face.is_finite() && j_face.abs() > 0.0);
+        }
+
+        // Uniform pressure in an inclined 3D crack plane verifies triad rotation invariance.
+        let p0 = 2.5e6;
+        let rot_axis = [1.0_f64, 0.0, 0.0];
+        let angle = 0.6_f64;
+        let (sa, ca) = angle.sin_cos();
+        let rot = |v: [f64; 3]| {
+            let k = rot_axis;
+            let k_dot_v = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+            let k_cross_v = cross(k, v);
+            [
+                v[0] * ca + k_cross_v[0] * sa + k[0] * k_dot_v * (1.0 - ca),
+                v[1] * ca + k_cross_v[1] * sa + k[1] * k_dot_v * (1.0 - ca),
+                v[2] * ca + k_cross_v[2] * sa + k[2] * k_dot_v * (1.0 - ca),
+            ]
+        };
+
+        let ctx_flat = quarter_elliptical_hex20_ctx(a, c, 0.75, theta0, theta1, h, TractionSpec::UniformPressure(p0), false);
+        let mut ctx_rot = quarter_elliptical_hex20_ctx(a, c, 0.75, theta0, theta1, h, TractionSpec::UniformPressure(p0), false);
+        for xyz in ctx_rot.nodes.values_mut() {
+            *xyz = rot(*xyz);
+        }
+        let inv_rot = |v: [f64; 3]| {
+            let k = rot_axis;
+            let k_dot_v = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+            let k_cross_v = cross(k, v);
+            [
+                v[0] * ca - k_cross_v[0] * sa + k[0] * k_dot_v * (1.0 - ca),
+                v[1] * ca - k_cross_v[1] * sa + k[1] * k_dot_v * (1.0 - ca),
+                v[2] * ca - k_cross_v[2] * sa + k[2] * k_dot_v * (1.0 - ca),
+            ]
+        };
+        let eval_ctx = |ctx_in: &FractureContext, n_plane: [f64; 3], u_fn: &dyn Fn([f64; 3]) -> [f64; 3]| -> Result<f64> {
+            let snap = AnalyticalSnapshot::from_fields(
+                ctx_in,
+                1.0,
+                1,
+                |xyz| GaussPointData {
+                    xyz_ref: xyz,
+                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    sigma: [0.0; 6],
+                    w_elastic_0: 0.0,
+                    w_plastic_0: 0.0,
+                    plastic_strain: 0.0,
+                    eps_thermal: [0.0; 6],
+                    eps_initial: [0.0; 6],
+                },
+                u_fn,
+            )?;
+            let cache = DomainSubsetCache::populate(ctx_in, &[1], &snap)?;
+            let front = CrackFront::build(ctx_in, vec![2, 18, 6], false, FrontOrder::Quadratic, n_plane, SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
+            let origin = ctx_in.node_coords(18)?;
+            let t_raw = compute_station_tangent(&front, ctx_in, 1, None)?;
+            let hint_l = [a * theta_m.cos(), 0.0, c * theta_m.sin()];
+            let hint = if n_plane[1] == 1.0 { hint_l } else { rot(hint_l) };
+            let triad = LocalTriad::from_normal_and_tangent(origin, n_plane, t_raw, hint)?;
+            let local_xz: Vec<[f64; 2]> = [2_u32, 18, 6]
+                .into_iter()
+                .map(|nid| {
+                    let p_l = triad.point_to_local(ctx_in.nodes[&nid]);
+                    [p_l[0], p_l[2]]
+                })
+                .collect();
+            let curvature = fit_station_curvature(&local_xz, front.total_length, CurvatureMode::Auto);
+            let front_local_segments = vec![
+                (triad.point_to_local(ctx_in.nodes[&2]), triad.point_to_local(ctx_in.nodes[&18])),
+                (triad.point_to_local(ctx_in.nodes[&18]), triad.point_to_local(ctx_in.nodes[&6])),
+            ];
+            let ring_plan = RingPlan { ring: 1, elements: vec![1], peak_nodes: BTreeSet::from([2, 6]), zero_sheet_nodes: BTreeSet::new() };
+            let mut by_elem = BTreeMap::new();
+            by_elem.insert(1, vec![0]);
+            evaluate_j_face_bar(
+                ctx_in,
+                &cache,
+                &triad,
+                &front,
+                &curvature,
+                &front_local_segments,
+                &ring_plan,
+                &BTreeSet::new(),
+                FrontQOrder::Quadratic,
+                &by_elem,
+                KinematicsMode::SmallStrain,
+            )
+        };
+        let u_flat = |xyz: [f64; 3]| [0.0, grad_u[0] * xyz[0] + grad_u[2] * xyz[2], 0.0];
+        let u_rot = |xyz: [f64; 3]| rot(u_flat(inv_rot(xyz)));
+        let j_flat = eval_ctx(&ctx_flat, [0.0, 1.0, 0.0], &u_flat)?;
+        let j_rot = eval_ctx(&ctx_rot, rot([0.0, 1.0, 0.0]), &u_rot)?;
+        let rot_rel = (j_flat - j_rot).abs() / j_flat.abs().max(1e-30);
+        assert!(rot_rel < 1e-12, "inclined crack-plane rotation mismatch: j_flat={j_flat:.15e}, j_rot={j_rot:.15e}, rel={rot_rel:.3e}");
+        Ok(())
+    }
 }

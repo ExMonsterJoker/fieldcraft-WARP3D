@@ -517,26 +517,36 @@ pub(super) fn resolve_auto_crack_front(
         None | Some(Value::Null) => default_auto,
         Some(v) => v.as_bool().ok_or_else(|| EngineError::invalid("auto_crack_front", "must be true or false"))?,
     };
+    let explicit_front_set = match p.get("front_set") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::invalid("front_set", "must be a non-empty set name"))?;
+            Some(s.to_string())
+        }
+    };
     if explicit.is_some() {
         return Ok((explicit, false));
     }
-    if !auto_crack_front {
+    if !auto_crack_front && explicit_front_set.is_none() {
         return Ok((None, false));
     }
-    let Some(front_set) = s.model.set("crack_front") else {
+    let resolved_name = crate::native_fracture::resolve_crack_front_set_name(&s.model, explicit_front_set.as_deref()).map_err(EngineError::Params)?;
+    let Some(front_name) = resolved_name else {
         return Ok((None, false));
     };
-    if front_set.nodes.is_empty() {
-        return Ok((None, false));
-    }
 
+    let ring_prefix = front_name.strip_suffix("_front").map_or_else(|| "crack_ring_".to_string(), |pfx| format!("{pfx}_ring_"));
     let ring_count = s
         .model
         .sets()
         .iter()
         .filter(|(name, set)| {
             !set.elements.is_empty()
-                && name.strip_prefix("crack_ring_").is_some_and(|rest| !rest.is_empty() && rest.parse::<usize>().is_ok_and(|n| n >= 1))
+                && name.strip_prefix(&ring_prefix).is_some_and(|rest| !rest.is_empty() && rest.parse::<usize>().is_ok_and(|n| n >= 1))
         })
         .count();
     let target_step_name = p
@@ -563,7 +573,7 @@ pub(super) fn resolve_auto_crack_front(
 
     Ok((
         Some(fracture_engine::CrackFrontSpec {
-            set: "crack_front".to_string(),
+            set: front_name,
             normal: None,
             symmetric: Some(symmetric),
             rings,

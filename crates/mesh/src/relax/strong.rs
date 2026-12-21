@@ -214,11 +214,12 @@ fn jacobian_sample(col: [P; 3]) -> (f64, f64) {
 }
 
 /// A hexahedron's Jacobian samples ([`hex8_scaled_jacobian`], [`hex20_scaled_jacobian`]); `None`
-/// for another kind.
+/// for another kind or for a collapsed `Hex20` crack-tip wedge (whose collapsed corners give
+/// `det J = 0` and must go through the factorized Bernstein certifier instead).
 fn hex_scaled_jacobian(kind: fieldcraft_model::ElementKind, x: &[P]) -> Option<(f64, [f64; 9])> {
     match kind {
         fieldcraft_model::ElementKind::Hex8 => Some(hex8_scaled_jacobian(x)),
-        fieldcraft_model::ElementKind::Hex20 => Some(hex20_scaled_jacobian(x)),
+        fieldcraft_model::ElementKind::Hex20 if !crate::quality::is_collapsed_hex20_wedge(x) => Some(hex20_scaled_jacobian(x)),
         _ => None,
     }
 }

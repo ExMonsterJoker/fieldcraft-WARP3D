@@ -2647,9 +2647,9 @@ fn bm01a_curved_front_eigenstrain_i_therm_and_i_init() {
             let [x, _, z] = fem::rotation::apply(&r_inv, &gp.xyz_ref);
             let eps_star_unrot = [c * (x + cap_r), 0.0, c * (x + cap_r), 0.0, 2.0 * c * z, 0.0];
             let eps_star_glob = fem::rotation::rotate_strain(&rot_3d, &eps_star_unrot);
-            for k in 0..6 {
-                gp.eps_thermal[k] = 0.6 * eps_star_glob[k];
-                gp.eps_initial[k] = 0.4 * eps_star_glob[k];
+            for (k, &val) in eps_star_glob.iter().enumerate() {
+                gp.eps_thermal[k] = 0.6 * val;
+                gp.eps_initial[k] = 0.4 * val;
             }
         }
         snap.insert_element(elem_label, pts);
