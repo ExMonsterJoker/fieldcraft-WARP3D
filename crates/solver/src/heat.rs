@@ -65,7 +65,7 @@ use fieldcraft_model::{
 };
 
 use crate::cholesky::{Factor, FactorError, UpperColumns};
-use crate::constraints::{Budget, Reduction, Row};
+use crate::constraints::{Budget, Reduction, Row, Source, tip_tie_pairs};
 use crate::contact::thickness;
 use crate::ordering::fill_reducing_order;
 use crate::sparse::{Csr, ElementMatrix, NodeGraph, Scatter, add_block};
@@ -685,6 +685,22 @@ pub(crate) fn tie_faces(model: &Model, resolved: &Resolved, mesh: &HeatMesh, own
         .collect()
 }
 
+/// Scalar temperature equality rows tying each coincident crack-tip cluster in resolved
+/// `*_tip_tied` sets to its lowest sorted node ID (`1e-12 * L_char` tolerance).
+fn tip_tie_rows<'m>(resolved: &'m Resolved, mesh: &HeatMesh, fallback_scale: f64) -> Result<Vec<Row<'m>>> {
+    let pairs = tip_tie_pairs(resolved, &mesh.xyz, |label| mesh.layout.node(label), fallback_scale);
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::with_capacity(pairs.len());
+    for (name, rep_slot, sec_slot) in pairs {
+        let rep_dof = mesh.layout.dof(rep_slot, DofKind::T).ok_or_else(|| Error::Internal("node temperature".into()))?;
+        let sec_dof = mesh.layout.dof(sec_slot, DofKind::T).ok_or_else(|| Error::Internal("node temperature".into()))?;
+        rows.push(Row { terms: vec![(sec_dof, 1.0), (rep_dof, -1.0)], pivot: sec_dof, value: 0.0, coupling: name, source: Source::TipTie });
+    }
+    Ok(rows)
+}
+
 /// The temperature constraint rows of the model's ties: each secondary node's temperature
 /// follows the main nodes' with the displacement tie's mortar weights ([`crate::tie`]).
 fn tie_rows<'m>(model: &'m Model, resolved: &Resolved, mesh: &HeatMesh, warnings: &mut Vec<String>) -> Result<Vec<Row<'m>>> {
@@ -709,7 +725,8 @@ fn run(model: &Model, resolved: &Resolved, step: &Step, limits: &Limits) -> Resu
     let mut mesh = HeatMesh::new(model, resolved, limits.max_dofs)?;
     let graph = NodeGraph::new(mesh.labels.len(), mesh.elements.iter().map(|e| e.nodes.as_slice()));
     let mut warnings = Vec::new();
-    let rows = tie_rows(model, resolved, &mesh, &mut warnings)?;
+    let mut rows = tip_tie_rows(resolved, &mesh, model.coordinate_scale())?;
+    rows.extend(tie_rows(model, resolved, &mesh, &mut warnings)?);
     let fixed = prescribed(model, resolved, &mesh, step)?;
     let followed = prescribed_amplitudes(model, resolved, &mesh, step)?;
     // The prescribed values, rescaled at every increment when some follow an amplitude.
@@ -1099,4 +1116,107 @@ fn fluxes(mesh: &HeatMesh, t: &[f64]) -> Result<(Vec<[f64; 3]>, Vec<ElementFlux>
     }
     let flux = sum.iter().zip(&count).map(|(s, c)| s.map(|v| if *c > 0 { v / f64::from(*c) } else { 0.0 })).collect();
     Ok((flux, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fieldcraft_model::{BoundaryCondition, Directional, Formulation, Material, Section, Set, Target, Thermal};
+
+    fn two_cube_tip_tie_model(conflict_bc: bool) -> Model {
+        let mut model = Model::default();
+        let xyz_a = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+        for (i, p) in xyz_a.into_iter().enumerate() {
+            model.set_node((i + 1) as u32, p).unwrap();
+        }
+        let xyz_b = [
+            [1.0 + 3e-13, 0., 0.], // 9: coincident with 2 (within 1e-12 * L)
+            [2., 0., 0.],
+            [2., 1., 0.],
+            [1.0 + 1e-6, 1., 0.], // 12: distinct from 3 (1e-6 > 1e-12 * L)
+            [1.0 + 1e-6, 0., 1.],
+            [2., 0., 1.],
+            [2., 1., 1.],
+            [1.0 + 1e-6, 1., 1.],
+        ];
+        for (i, p) in xyz_b.into_iter().enumerate() {
+            model.set_node((i + 9) as u32, p).unwrap();
+        }
+        model.set_element(1, ElementKind::Hex8, (1..=8).collect()).unwrap();
+        model.set_element(2, ElementKind::Hex8, (9..=16).collect()).unwrap();
+        model.add_set("all", Set { elements: vec![1, 2], ..Set::default() }).unwrap();
+        model.add_set("cold", Set { nodes: vec![1, 4, 5, 8], ..Set::default() }).unwrap();
+        model.add_set("hot", Set { nodes: vec![10, 11, 14, 15], ..Set::default() }).unwrap();
+        model.add_set("c1_tip_tied", Set { nodes: vec![9, 2, 3, 12], ..Set::default() }).unwrap();
+        model
+            .add_material(
+                "Mat",
+                Material { thermal: Some(Thermal { conductivity: Some(Directional::Isotropic(45.0)), ..Thermal::default() }), ..Material::default() },
+            )
+            .unwrap();
+        model
+            .add_section(
+                "solid",
+                Section {
+                    set: "all".into(),
+                    material: "Mat".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model.add_boundary_condition("t_cold", BoundaryCondition::Temperature { target: Target::Set("cold".into()), value: 300.0 }).unwrap();
+        model.add_boundary_condition("t_hot", BoundaryCondition::Temperature { target: Target::Set("hot".into()), value: 500.0 }).unwrap();
+        let mut step = Step::new("Heat", Procedure::HeatTransfer { transient: None });
+        step.boundary_conditions.insert("t_cold".into());
+        step.boundary_conditions.insert("t_hot".into());
+        if conflict_bc {
+            model.add_set("tip_a", Set { nodes: vec![2], ..Set::default() }).unwrap();
+            model.add_set("tip_b", Set { nodes: vec![9], ..Set::default() }).unwrap();
+            model.add_boundary_condition("t_tip_a", BoundaryCondition::Temperature { target: Target::Set("tip_a".into()), value: 350.0 }).unwrap();
+            model.add_boundary_condition("t_tip_b", BoundaryCondition::Temperature { target: Target::Set("tip_b".into()), value: 450.0 }).unwrap();
+            step.boundary_conditions.insert("t_tip_a".into());
+            step.boundary_conditions.insert("t_tip_b".into());
+        }
+        model.add_step(step, None).unwrap();
+        model
+    }
+
+    #[test]
+    fn tip_tie_rows_clusters_scalar_temperature_strictly_at_1e12() {
+        let model = two_cube_tip_tie_model(false);
+        let resolved = model.resolve().unwrap();
+        let mesh = HeatMesh::new(&model, &resolved, Limits::default().max_dofs).unwrap();
+        let rows = tip_tie_rows(&resolved, &mesh, model.coordinate_scale()).unwrap();
+        // Only {2, 9} cluster; {3, 12} (1e-6 apart) remain distinct.
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.source, Source::TipTie);
+        assert_eq!(row.coupling, "c1_tip_tied");
+        assert_eq!(row.value, 0.0);
+        let d2 = mesh.layout.dof(mesh.layout.node(2).unwrap(), DofKind::T).unwrap();
+        let d9 = mesh.layout.dof(mesh.layout.node(9).unwrap(), DofKind::T).unwrap();
+        assert_eq!(row.pivot, d9, "higher node ID 9 must be eliminated against lowest ID 2");
+        assert_eq!(row.terms, vec![(d9, 1.0), (d2, -1.0)]);
+
+        let res = solve_heat(&model, Some("Heat"), &Limits::default()).unwrap();
+        let t = res.temperature();
+        let t2 = t[res.nodes.binary_search(&2).unwrap()];
+        let t9 = t[res.nodes.binary_search(&9).unwrap()];
+        let t3 = t[res.nodes.binary_search(&3).unwrap()];
+        let t12 = t[res.nodes.binary_search(&12).unwrap()];
+        assert!((t2 - t9).abs() < 1e-12, "collapsed tip must share temperature: {t2} vs {t9}");
+        assert!((t2 - 400.0).abs() < 1e-4, "bridge midpoint temperature expected ~400 (with 1e-6 offset on cube B), got {t2}");
+        assert!((t12 - t3).abs() > 1.0, "distinct nodes 3 and 12 must not be tied: {t3} vs {t12}");
+        // 16 DOFs - 8 prescribed (cold + hot) - 1 tip tie = 7 equations.
+        assert_eq!(res.stats.equations, 7);
+    }
+
+    #[test]
+    fn tip_tie_refuses_conflicting_prescribed_temperatures() {
+        let model = two_cube_tip_tie_model(true);
+        let err = solve_heat(&model, Some("Heat"), &Limits::default()).expect_err("conflicting tip temperatures must fail").to_string();
+        assert!(err.contains("tip tie") && err.contains("contradicts"), "unexpected error: {err}");
+    }
 }

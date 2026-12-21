@@ -70,7 +70,7 @@
 //! against the factorization's memory budget before anything is built, and every other reduction
 //! counts its entries (stopping at the budget) before it allocates them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_fem::dense::inverse3;
 use fieldcraft_fem::{DofKind, DofLayout, DofSet};
@@ -105,6 +105,9 @@ pub enum Source {
     Symmetry,
     /// A tie: its secondary node follows a weighted average of main nodes.
     Tie,
+    /// A coincident crack-tip tie (`<prefix>_tip_tied`): each duplicate tip node follows the
+    /// cluster's lowest sorted node ID.
+    TipTie,
     /// A frictionless or cylindrical support: d · u = value along a direction of its own at a
     /// node ([`support_rows`]).
     Support,
@@ -120,6 +123,7 @@ impl Source {
             Source::Coupling => "coupling",
             Source::Symmetry | Source::Support => "boundary condition",
             Source::Tie => "tie",
+            Source::TipTie => "tip tie",
             Source::Connector { .. } => "connector",
         }
     }
@@ -147,6 +151,134 @@ const CONSISTENT: f64 = 1e-9; // unit-factors: relative to the row's terms
 
 /// Bytes in a gigabyte, for messages.
 const GIGABYTE: f64 = 1e9; // unit-factors: bytes of memory, not a physical quantity
+
+/// Relative coincidence tolerance for `<prefix>_tip_tied` clustering, scaled by the
+/// characteristic length `L_char` (strictly tighter than the `3e-4` front-matching tolerance so
+/// aggressive `phi_clustering` never merges adjacent front stations).
+pub(crate) const TIP_TIE_REL_TOL: f64 = 1.0e-12; // unit-factors: relative coincidence tolerance scaled by L_char
+
+/// Characteristic length `L_char` from the bounding-box diagonal of `xyz` over finite points
+/// (floored by `fallback_scale` so tiny/single-point roundoff clouds still scale properly),
+/// falling back to `1.0`.
+fn tip_tie_char_length(xyz: &[[f64; 3]], fallback_scale: f64) -> f64 {
+    let mut diag = 0.0_f64;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for p in xyz {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            continue;
+        }
+        any = true;
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    }
+    if any {
+        let d = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).hypot(hi[2] - lo[2]);
+        if d.is_finite() && d > 0.0 {
+            diag = d;
+        }
+    }
+    let scale = if fallback_scale.is_finite() && fallback_scale > 0.0 { diag.max(fallback_scale) } else { diag };
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while let Some(&p) = parent.get(x) {
+        if p == x {
+            return x;
+        }
+        let gp = parent.get(p).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(x) {
+            *slot = gp;
+        }
+        x = gp;
+    }
+    x
+}
+
+fn uf_union_min(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra == rb {
+        return;
+    }
+    let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+    if let Some(slot) = parent.get_mut(hi) {
+        *slot = lo;
+    }
+}
+
+/// Deterministic coincident-tip node clusters from every resolved `*_tip_tied` set.
+///
+/// Groups nodes within `TIP_TIE_REL_TOL * L_char` (`1e-12 * L_char`) using an `x`-sorted sweep
+/// and min-root union-find, so the representative of each cluster is always its lowest sorted
+/// node ID. Returns `(set_name, rep_slot, secondary_slot)` tuples in deterministic order.
+pub(crate) fn tip_tie_pairs<'m>(
+    resolved: &'m Resolved,
+    xyz: &[[f64; 3]],
+    slot_of: impl Fn(u32) -> Option<usize>,
+    fallback_scale: f64,
+) -> Vec<(&'m str, usize, usize)> {
+    let mut matching = resolved.sets.iter().filter(|(name, set)| name.ends_with("_tip_tied") && !set.nodes.is_empty()).peekable();
+    if matching.peek().is_none() {
+        return Vec::new();
+    }
+    let tol = TIP_TIE_REL_TOL * tip_tie_char_length(xyz, fallback_scale);
+    let mut emitted: BTreeSet<usize> = BTreeSet::new();
+    let mut pairs: Vec<(&'m str, usize, usize)> = Vec::new();
+    for (name, set) in matching {
+        // `BTreeSet` yields ascending, deduplicated node labels.
+        let unique: BTreeSet<u32> = set.nodes.iter().copied().collect();
+        let mut nodes: Vec<(u32, usize, [f64; 3])> = Vec::with_capacity(unique.len());
+        for label in unique {
+            let Some(slot) = slot_of(label) else { continue };
+            let Some(&p) = xyz.get(slot) else { continue };
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                nodes.push((label, slot, p));
+            }
+        }
+        if nodes.len() < 2 {
+            continue;
+        }
+        let mut by_x: Vec<usize> = (0..nodes.len()).collect();
+        by_x.sort_by(|&a, &b| {
+            let pa = nodes.get(a).map(|n| n.2[0]).unwrap_or(0.0);
+            let pb = nodes.get(b).map(|n| n.2[0]).unwrap_or(0.0);
+            pa.total_cmp(&pb).then(a.cmp(&b))
+        });
+        let mut parent: Vec<usize> = (0..nodes.len()).collect();
+        for pos in 0..by_x.len() {
+            let Some(&i) = by_x.get(pos) else { continue };
+            let Some(&(_, _, xi)) = nodes.get(i) else { continue };
+            for &j in by_x.iter().skip(pos + 1) {
+                let Some(&(_, _, xj)) = nodes.get(j) else { continue };
+                let dx = xj[0] - xi[0];
+                if dx > tol {
+                    break;
+                }
+                let dist = dx.hypot(xj[1] - xi[1]).hypot(xj[2] - xi[2]);
+                if dist <= tol {
+                    uf_union_min(&mut parent, i, j);
+                }
+            }
+        }
+        for i in 0..nodes.len() {
+            let rep = uf_find(&mut parent, i);
+            if rep == i {
+                continue;
+            }
+            if let (Some(&(_, rep_slot, _)), Some(&(_, sec_slot, _))) = (nodes.get(rep), nodes.get(i))
+                && emitted.insert(sec_slot)
+            {
+                pairs.push((name.as_str(), rep_slot, sec_slot));
+            }
+        }
+    }
+    pairs
+}
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -1067,11 +1199,12 @@ pub(crate) fn gigabytes(bytes: usize) -> String {
     format!("{:.2} GB", bytes as f64 / GIGABYTE)
 }
 
-/// Project Cartesian `Source::Tie` rows at secondary nodes that also sit on one or more
-/// inclined `Source::Symmetry` or `Source::Support` planes (plus any axis-aligned `State::Fixed`
-/// translation DOFs on the same node) onto the orthonormal complement of the active plane normals
-/// (`3 - k` projected rows for `1 <= k <= 3` linearly independent homogeneous planes; Puso & Laursen
-/// 2003). Returns `None` when no tie node touches an inclined plane (zero allocation fast path).
+/// Project Cartesian `Source::Tie` and `Source::TipTie` rows at secondary nodes that also sit on
+/// one or more inclined `Source::Symmetry` or `Source::Support` planes (plus any axis-aligned
+/// `State::Fixed` translation DOFs on the same node) onto the orthonormal complement of the active
+/// plane normals (`3 - k` projected rows for `1 <= k <= 3` linearly independent homogeneous planes;
+/// Puso & Laursen 2003). Returns `None` when no tie/tip-tie node touches an inclined plane (zero
+/// allocation fast path).
 fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[State], values: &[f64]) -> Option<Vec<Row<'m>>> {
     let trans_axis = |kind: DofKind| -> Option<usize> {
         match kind {
@@ -1139,18 +1272,22 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
         return None;
     }
 
-    // Group Source::Tie row indices for slots that have at least one inclined plane.
-    let mut tie_rows_by_slot: BTreeMap<usize, [Option<usize>; 3]> = BTreeMap::new();
+    // Group Source::Tie / Source::TipTie row indices for slots that have at least one inclined
+    // plane, keeping each source in its own bucket so neither overwrites the other.
+    let source_bucket = |s: Source| match s {
+        Source::Tie => Some(0u8),
+        Source::TipTie => Some(1u8),
+        _ => None,
+    };
+    let mut tie_rows_by_slot: BTreeMap<(usize, u8), [Option<usize>; 3]> = BTreeMap::new();
     for (idx, row) in rows.iter().enumerate() {
-        if row.source != Source::Tie {
-            continue;
-        }
+        let Some(bucket) = source_bucket(row.source) else { continue };
         let Some((slot, pkind)) = layout.locate(row.pivot) else { continue };
         let Some(axis) = trans_axis(pkind) else { continue };
         if !inclined_planes.contains_key(&slot) {
             continue;
         }
-        let entry = tie_rows_by_slot.entry(slot).or_insert([None, None, None]);
+        let entry = tie_rows_by_slot.entry((slot, bucket)).or_insert([None, None, None]);
         entry[axis] = Some(idx);
     }
     if tie_rows_by_slot.is_empty() {
@@ -1161,7 +1298,7 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
     let mut replacements: BTreeMap<usize, Vec<Row<'m>>> = BTreeMap::new();
     let mut any_changed = false;
 
-    for (slot, slot_rows) in tie_rows_by_slot {
+    for ((slot, _bucket), slot_rows) in tie_rows_by_slot {
         let [Some(i0), Some(i1), Some(i2)] = slot_rows else { continue };
         let Some((planes, plane_pivots, has_nonzero_plane)) = inclined_planes.get(&slot) else { continue };
         // Skip projection if any active plane or fixed DOF at this node has a non-zero RHS;
@@ -1281,7 +1418,7 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
                 break;
             };
             claimed_pivots.push(pivot);
-            projected.push(Row { terms, pivot, value, coupling: r0.coupling, source: Source::Tie });
+            projected.push(Row { terms, pivot, value, coupling: r0.coupling, source: r0.source });
         }
         if !valid {
             continue;
@@ -3311,5 +3448,175 @@ mod tests {
             mirror_mat.idx.len(),
             csr_checksum(&mirror_mat)
         );
+    }
+
+    fn tip_tie_row_pair(rep: usize, sec: usize, coupling: &'static str) -> Vec<Row<'static>> {
+        (0..3)
+            .map(|axis| Row {
+                terms: vec![(sec * 3 + axis, 1.0), (rep * 3 + axis, -1.0)],
+                pivot: sec * 3 + axis,
+                value: 0.0,
+                coupling,
+                source: Source::TipTie,
+            })
+            .collect()
+    }
+
+    fn sym_plane_row(slot: usize, normal: [f64; 3], coupling: &'static str) -> Row<'static> {
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        let n = normal.map(|c| c / len);
+        let mut terms = Vec::with_capacity(3);
+        let mut pivot = slot * 3;
+        let mut max_abs = -1.0_f64;
+        for (axis, c) in n.into_iter().enumerate() {
+            if c != 0.0 {
+                let d = slot * 3 + axis;
+                terms.push((d, c));
+                if c.abs() > max_abs {
+                    max_abs = c.abs();
+                    pivot = d;
+                }
+            }
+        }
+        Row { terms, pivot, value: 0.0, coupling, source: Source::Symmetry }
+    }
+
+    #[test]
+    fn source_tip_tie_what_label() {
+        assert_eq!(Source::TipTie.what(), "tip tie");
+    }
+
+    #[test]
+    fn tip_tie_pairs_clusters_strictly_at_1e12_and_picks_lowest_id() {
+        let mut resolved = Resolved::default();
+        // Unsorted and duplicated labels; 10, 30, 50 are within 0.5e-12 * L_char of [0, 0, 0].
+        // Node 60 is 1e-6 * L_char away (inside legacy 3e-4, strictly outside 1e-12).
+        resolved.sets.insert("c1_tip_tied".into(), ResolvedSet { nodes: vec![50, 10, 30, 10, 60], ..ResolvedSet::default() });
+        // Second prefixed set with an overlapping node 50 (must not emit duplicate secondary row)
+        // and a distinct cluster {70, 80} near [1, 0, 0].
+        resolved.sets.insert("c2_tip_tied".into(), ResolvedSet { nodes: vec![80, 70, 50, 10], ..ResolvedSet::default() });
+        // Unrelated sets must be ignored.
+        resolved.sets.insert("c1_front".into(), ResolvedSet { nodes: vec![10, 60], ..ResolvedSet::default() });
+        resolved.sets.insert("c1_tip_tied_backup".into(), ResolvedSet { nodes: vec![60, 70], ..ResolvedSet::default() });
+
+        let labels = [10u32, 30, 50, 60, 70, 80];
+        let xyz = [
+            [0.0, 0.0, 0.0],      // 10 (slot 0, rep of cluster A)
+            [4.0e-13, 0.0, 0.0],  // 30 (slot 1, coincident with 10)
+            [0.0, 3.0e-13, 0.0],  // 50 (slot 2, coincident with 10)
+            [1.0e-6, 0.0, 0.0],   // 60 (slot 3, distinct station: 1e-6 > 1e-12 * 1.0)
+            [1.0, 0.0, 0.0],      // 70 (slot 4, rep of cluster B)
+            [1.0, -5.0e-13, 0.0], // 80 (slot 5, coincident with 70)
+        ];
+        let slot_of = |label: u32| labels.binary_search(&label).ok();
+        let pairs = tip_tie_pairs(&resolved, &xyz, slot_of, 1.0);
+        assert_eq!(pairs, vec![("c1_tip_tied", 0, 1), ("c1_tip_tied", 0, 2), ("c2_tip_tied", 4, 5)]);
+
+        // Single-point mesh (zero bbox diagonal) falls back to fallback_scale.
+        let mut single = Resolved::default();
+        single.sets.insert("crack_tip_tied".into(), ResolvedSet { nodes: vec![9, 3], ..ResolvedSet::default() });
+        let s_labels = [3u32, 9];
+        let s_xyz = [[10.0, 0.0, 0.0], [10.0 + 5.0e-12, 0.0, 0.0]];
+        let s_pairs = tip_tie_pairs(&single, &s_xyz, |l| s_labels.binary_search(&l).ok(), 10.0);
+        assert_eq!(s_pairs, vec![("crack_tip_tied", 0, 1)]);
+    }
+
+    #[test]
+    fn tip_tie_equality_reduction_ties_displacement_dofs() {
+        // Cluster of 3 coincident nodes {rep=0, sec1=1, sec2=2}.
+        let layout = DofLayout::uniform(0..3, DofSet::TRANSLATIONS);
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
+        let mut rows = tip_tie_row_pair(0, 1, "c1_tip_tied");
+        rows.extend(tip_tie_row_pair(0, 2, "c1_tip_tied"));
+
+        let red = Reduction::new(&layout, std::iter::empty(), &[0, 1, 2], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
+        assert_eq!(red.neq(), 3, "only representative node 0 remains free");
+        let q = [1.25, -2.5, 3.75];
+        let u = red.expand(&q, false);
+        assert_eq!(&u[0..3], &q);
+        assert_eq!(&u[3..6], &q);
+        assert_eq!(&u[6..9], &q);
+    }
+
+    #[test]
+    fn tip_tie_on_inclined_symmetry_crosspoints_k_1_2_3() {
+        let layout = DofLayout::uniform(0..2, DofSet::TRANSLATIONS);
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let unit = |v: [f64; 3]| {
+            let l = dot(v, v).sqrt();
+            v.map(|c| c / l)
+        };
+
+        let cases: &[(&str, Vec<[f64; 3]>, Option<usize>)] = &[
+            ("k=1 inclined", vec![[1.0, 1.0, 0.0]], None),
+            ("k=2 non-orthogonal inclined", vec![[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]], None),
+            ("k=2 same-axis-pivot inclined", vec![[0.8, 0.6, 0.0], [0.8, 0.3, 0.27_f64.sqrt()]], None),
+            ("k=3 inclined", vec![[1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0]], None),
+            ("k=2 inclined + fixed z", vec![[1.0, 1.0, 0.0]], Some(2)),
+            ("k=3 two inclined + fixed z", vec![[1.0, 1.0, 0.0], [0.5, -0.8, 0.2]], Some(2)),
+        ];
+
+        for (label, raw_planes, fixed_axis) in cases {
+            let normals: Vec<[f64; 3]> = raw_planes.iter().map(|&n| unit(n)).collect();
+            let k = normals.len() + usize::from(fixed_axis.is_some());
+            let mut rows = Vec::new();
+            for &n in &normals {
+                rows.push(sym_plane_row(0, n, "sym"));
+                rows.push(sym_plane_row(1, n, "sym"));
+            }
+            rows.extend(tip_tie_row_pair(0, 1, "c1_tip_tied"));
+
+            let state: Vec<State> =
+                (0..6).map(|d| if fixed_axis.is_some_and(|ax| d == ax || d == 3 + ax) { State::Fixed } else { State::Free }).collect();
+            let values = vec![0.0; 6];
+            let projected = project_tie_crosspoints(&layout, &rows, &state, &values).expect("must project TipTie rows");
+            let proj_tip_count = projected.iter().filter(|r| r.source == Source::TipTie).count();
+            assert_eq!(proj_tip_count, 3 - k, "{label}: expected {} projected TipTie rows, got {proj_tip_count}", 3 - k);
+
+            let red = Reduction::new(
+                &layout,
+                std::iter::empty(),
+                &[0, 1],
+                &rows,
+                |a| Ok((0..a.len()).map(|d| fixed_axis.filter(|&ax| d == ax || d == 3 + ax).map(|_| 0.0)).collect()),
+                budget,
+            )
+            .unwrap_or_else(|e| panic!("{label}: Reduction::new failed: {e}"));
+            assert_eq!(red.neq(), 3 - k, "{label}: expected {} free DOFs", 3 - k);
+
+            let q: Vec<f64> = (0..red.neq()).map(|i| (i + 1) as f64 * 0.37).collect();
+            let u = red.expand(&q, false);
+            for axis in 0..3 {
+                assert!((u[axis] - u[3 + axis]).abs() < 1e-12, "{label}: axis {axis} mismatch: {} vs {}", u[axis], u[3 + axis]);
+            }
+            let u_rep = [u[0], u[1], u[2]];
+            let u_sec = [u[3], u[4], u[5]];
+            for &n in &normals {
+                assert!(dot(n, u_rep).abs() < 1e-12, "{label}: rep violates symmetry plane");
+                assert!(dot(n, u_sec).abs() < 1e-12, "{label}: sec violates symmetry plane");
+            }
+            if let Some(ax) = *fixed_axis {
+                assert!(u[ax].abs() < 1e-12 && u[3 + ax].abs() < 1e-12, "{label}: fixed axis {ax} nonzero");
+            }
+        }
+    }
+
+    #[test]
+    fn tip_tie_and_tie_on_same_slot_project_independently() {
+        let layout = DofLayout::uniform(0..3, DofSet::TRANSLATIONS);
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
+        let mut rows = vec![sym_plane_row(0, [1.0, 1.0, 0.0], "sym"), sym_plane_row(1, [1.0, 1.0, 0.0], "sym")];
+        rows.extend(tip_tie_row_pair(0, 1, "c1_tip_tied"));
+        // Also attach a Source::Tie on slot 1 referencing slot 2 along the same plane.
+        for axis in 0..3 {
+            rows.push(Row { terms: vec![(3 + axis, 1.0), (6 + axis, -1.0)], pivot: 3 + axis, value: 0.0, coupling: "glue", source: Source::Tie });
+        }
+        let state = vec![State::Free; 9];
+        let values = vec![0.0; 9];
+        let projected = project_tie_crosspoints(&layout, &rows, &state, &values).expect("must project both sources");
+        assert_eq!(projected.iter().filter(|r| r.source == Source::TipTie).count(), 2);
+        assert_eq!(projected.iter().filter(|r| r.source == Source::Tie).count(), 2);
+        let _ = Reduction::new(&layout, std::iter::empty(), &[0, 1, 2], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
     }
 }
