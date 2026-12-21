@@ -133,6 +133,14 @@ const NEGLIGIBLE: f64 = 1e-10;
 /// constraints: eliminating it would divide by round-off (#389), so it is a conflict.
 const NEARLY_REPEATED: f64 = 1e-4;
 
+/// A tie row whose intended secondary degree of freedom is already prescribed by a boundary
+/// condition and whose coefficient sum grew past this multiple of its initial row sum during
+/// substitution (two orders of magnitude growth) is dropped after checking compatibility with the
+/// prescribed values, preventing quadratic dual-basis negative-lobe chains from amplifying
+/// rounding/quadrature residuals across Dirichlet crosspoints while keeping lower-growth
+/// crosspoint rows (e.g. graded outer-boundary patches) active.
+const FIXED_TIE_GROWTH_LIMIT: f64 = 100.0; // unit-factors: relative to initial_gross
+
 /// A row held by prescribed values alone is consistent with them when its residual is below this
 /// fraction of the size of its terms.
 const CONSISTENT: f64 = 1e-9; // unit-factors: relative to the row's terms
@@ -751,26 +759,46 @@ struct Dropped {
     /// The row's right-hand side as `new` used it: the row's value less the constants of the
     /// dependent degrees of freedom it names (a support holding a component at a value).
     rhs: f64,
+    /// Sum of `|c_j|` over omitted free degrees of freedom (nonzero only for a `nearly_repeated`
+    /// or growth-capped fixed-pivot tie row dropped at a prescribed crosspoint).
+    free_coeff_sum: f64,
+    /// Pre-cancellation coefficient sum of the expanded row (`gross`), bounding the
+    /// backward-error cancellation scale `gross * max |u_fixed|` (Higham, *Accuracy and Stability
+    /// of Numerical Algorithms*, §9.4).
+    gross: f64,
 }
 
 impl Dropped {
-    fn new(row: &Row<'_>, terms: &[(usize, f64)], rhs: f64, state: &[State]) -> Dropped {
+    fn new(row: &Row<'_>, terms: &[(usize, f64)], rhs: f64, state: &[State], free_coeff_sum: f64, gross: f64) -> Dropped {
         Dropped {
             what: row.source.what(),
             coupling: row.coupling.to_string(),
             terms: terms.iter().filter(|t| state.get(t.0) == Some(&State::Fixed)).copied().collect(),
             rhs,
+            free_coeff_sum,
+            gross,
         }
     }
 
-    /// Whether `value` (per degree of freedom) breaks the row beyond round-off: Σ c·value − rhs
-    /// against the size of its terms and of rhs, as `new` checked it.
+    /// Whether `value` (per degree of freedom) breaks the row beyond round-off (scaled by
+    /// `size.max(gross * max_fixed |value|)`) plus any omitted free-DOF tail
+    /// (`free_coeff_sum * max_fixed |value|`), matching the check in `new`.
     fn broken_by(&self, value: impl Fn(usize) -> f64) -> bool {
-        let part = |t: &(usize, f64)| t.1 * value(t.0);
-        let residual: f64 = self.terms.iter().map(part).sum::<f64>() - self.rhs;
-        let size: f64 = self.terms.iter().map(|t| part(t).abs()).sum::<f64>() + self.rhs.abs();
-        residual.abs() > CONSISTENT * size.max(f64::MIN_POSITIVE) && residual.abs() > 0.0
+        contradicts_prescribed(&self.terms, self.rhs, self.free_coeff_sum, self.gross, value)
     }
+}
+
+/// Whether the fixed terms of a constraint row contradict `rhs` beyond round-off
+/// (`CONSISTENT * size.max(gross * max |u_fixed|)`) plus the bound on any omitted free-DOF tail
+/// (`free_coeff_sum * max |u_fixed|`).
+fn contradicts_prescribed(fixed_terms: &[(usize, f64)], rhs: f64, free_coeff_sum: f64, gross: f64, value: impl Fn(usize) -> f64) -> bool {
+    let part = |t: &(usize, f64)| t.1 * value(t.0);
+    let residual: f64 = fixed_terms.iter().map(part).sum::<f64>() - rhs;
+    let size: f64 = fixed_terms.iter().map(|t| part(t).abs()).sum::<f64>() + rhs.abs();
+    let u_scale: f64 = fixed_terms.iter().fold(0.0f64, |m, t| m.max(value(t.0).abs()));
+    let scale = size.max(gross * u_scale);
+    let tol = CONSISTENT * scale.max(f64::MIN_POSITIVE) + free_coeff_sum * u_scale;
+    residual.abs() > tol && residual.abs() > 0.0
 }
 
 /// The map from the free equations and prescribed values to every degree of freedom.
@@ -1345,6 +1373,10 @@ impl Reduction {
         // Dependent expressions in free and prescribed degrees of freedom, and for each free
         // degree of freedom the expressions that use it (possibly listed twice).
         let mut exprs: Vec<Vec<(usize, f64)>> = Vec::new();
+        // Per-expression backward-error scale (Higham, *Accuracy and Stability of Numerical
+        // Algorithms*, §9.4): `Σ |c_j| * scale_j / |c_pivot|` so later cancellation checks remember
+        // amplification accumulated through eliminated intermediates.
+        let mut expr_scale: Vec<f64> = Vec::new();
         // Reaction-transfer expressions keeping support/grounded pivots as leaves so reactions at
         // free endpoints held through grounded connectors transfer back to the grounded endpoint.
         let mut react_exprs: Vec<Vec<(usize, f64)>> = Vec::new();
@@ -1380,16 +1412,19 @@ impl Reduction {
             let mut rhs = row.value;
             let mut by_support = is_support_source;
             let mut by_grounded = matches!(row.source, Source::Connector { grounded: true });
+            let mut backward_gross = 0.0f64;
             for &(dof, c) in &row.terms {
                 match state.get(dof).copied() {
                     Some(State::Free | State::Fixed) => {
                         expanded.push((dof, c));
+                        backward_gross += c.abs();
                         if !react_leaf {
                             react_expanded.push((dof, c));
                         }
                     }
                     Some(State::Dependent(e)) => {
                         expanded.extend(exprs.get(e).into_iter().flatten().map(|t| (t.0, c * t.1)));
+                        backward_gross += c.abs() * expr_scale.get(e).copied().unwrap_or(1.0);
                         if !react_leaf {
                             react_expanded.extend(react_exprs.get(e).into_iter().flatten().map(|t| (t.0, c * t.1)));
                         }
@@ -1400,6 +1435,7 @@ impl Reduction {
                     Some(State::Inactive) | None => return Err(Error::Internal("a constraint on a missing degree of freedom".into())),
                 }
             }
+            let initial_gross: f64 = row.terms.iter().map(|t| t.1.abs()).sum();
             let gross: f64 = expanded.iter().filter(|t| t.0 < n).map(|t| t.1.abs()).sum();
             if row.source == Source::Symmetry {
                 expanded.push((n + support_rows.len(), -1.0));
@@ -1415,31 +1451,32 @@ impl Reduction {
             // A tie whose secondary node is held already: what is left of the row must be a
             // constraint of its own, not the difference of two near copies of one.
             let nearly_repeated = row.source == Source::Tie && intended.is_none() && largest.is_some_and(|t| t.1.abs() < NEARLY_REPEATED * gross);
-            // Held by a prescribed value (the secondary surface meeting a boundary condition or an
-            // axis-aligned symmetry plane: a crosspoint), the row can only constrain main degrees
-            // of freedom, and nearly repeated, what it adds is the mortar condition of a node
-            // whose motion is already given: its weights on main nodes off the boundary do not
-            // vanish (the dual basis spreads over the node's faces), so after the substitutions
-            // a small but real constraint is left, not round-off (1.3e-6 of the coefficients that
-            // cancelled to give it where a tet face meets a symmetry plane, #540; round-off would
-            // be ~1e-14 there). Eliminating it divides by that smallness; dropping it leaves the
-            // tie off by that fraction at the crosspoint, below the discretization error. So it
-            // is dropped, with the same threshold that calls it a near repeat. A secondary degree
-            // of freedom another constraint already eliminated (a node secondary in two ties, a
-            // tie and a coupling) is a real conflict and still refused (#389).
-            if nearly_repeated && state.get(row.pivot) == Some(&State::Fixed) {
-                // Still consistent with the prescribed values, or a contradiction.
-                let value = |t: &(usize, f64)| t.1 * values.get(t.0).copied().unwrap_or(0.0);
-                let residual = terms.iter().filter(|t| state.get(t.0) == Some(&State::Fixed)).map(value).sum::<f64>() - rhs;
-                let size = terms.iter().map(|t| value(t).abs()).sum::<f64>() + rhs.abs();
-                if residual.abs() > CONSISTENT * size.max(f64::MIN_POSITIVE) && residual.abs() > 0.0 {
+            // A tie whose secondary degree of freedom is already prescribed by a boundary condition
+            // (a crosspoint, e.g. a tied surface meeting a Dirichlet cap or an axis-aligned
+            // symmetry plane): when nearly repeated (#540), or when prior substitutions have
+            // already amplified its coefficient sum past `FIXED_TIE_GROWTH_LIMIT * initial_gross`
+            // (quadratic dual-basis negative-lobe chains), check compatibility against the
+            // prescribed values (bounding any omitted free-DOF tail by
+            // `Σ |c_free| * max |u_fixed|`) and record it in `dropped` so `set_values` re-checks
+            // it. Unamplified fixed-pivot rows (such as outer-boundary rows constraining interior
+            // graded main nodes) are still eliminated normally. A secondary degree of freedom
+            // another constraint already eliminated (a node secondary in two ties, a tie and a
+            // coupling) is a real conflict and still refused below (#389).
+            let fixed_tie_growth = row.source == Source::Tie
+                && state.get(row.pivot) == Some(&State::Fixed)
+                && largest.is_some()
+                && gross > FIXED_TIE_GROWTH_LIMIT * initial_gross;
+            if (nearly_repeated && state.get(row.pivot) == Some(&State::Fixed)) || fixed_tie_growth {
+                let free_coeff_sum: f64 = terms.iter().filter(|t| state.get(t.0) == Some(&State::Free)).map(|t| t.1.abs()).sum();
+                let entry = Dropped::new(row, &terms, rhs, &state, free_coeff_sum, gross.max(backward_gross));
+                if entry.broken_by(|d| values.get(d).copied().unwrap_or(0.0)) {
                     return Err(Error::Invalid(format!(
                         "{} `{}` contradicts the prescribed values (boundary conditions or couplings hold its nodes in a way it cannot follow)",
                         row.source.what(),
                         row.coupling
                     )));
                 }
-                dropped.push(Dropped::new(row, &terms, rhs, &state));
+                dropped.push(entry);
                 continue;
             }
             if nearly_repeated {
@@ -1462,17 +1499,15 @@ impl Reduction {
             }
             let Some(&(pivot, cp)) = intended.or(largest) else {
                 // Only prescribed degrees of freedom (or round-off) are left.
-                let value = |t: &(usize, f64)| t.1 * values.get(t.0).copied().unwrap_or(0.0);
-                let residual = terms.iter().filter(|t| state.get(t.0) == Some(&State::Fixed)).map(value).sum::<f64>() - rhs;
-                let size = terms.iter().map(|t| value(t).abs()).sum::<f64>() + rhs.abs();
-                if residual.abs() > CONSISTENT * size.max(f64::MIN_POSITIVE) && residual.abs() > 0.0 {
+                let entry = Dropped::new(row, &terms, rhs, &state, 0.0, gross.max(backward_gross));
+                if entry.broken_by(|d| values.get(d).copied().unwrap_or(0.0)) {
                     return Err(Error::Invalid(format!(
                         "{} `{}` contradicts the prescribed values (boundary conditions or couplings hold its nodes in a way it cannot follow)",
                         row.source.what(),
                         row.coupling
                     )));
                 }
-                dropped.push(Dropped::new(row, &terms, rhs, &state));
+                dropped.push(entry);
                 continue;
             };
             let expr: Vec<(usize, f64)> = terms.iter().filter(|t| t.0 != pivot).map(|t| (t.0, -t.1 / cp)).collect();
@@ -1483,6 +1518,7 @@ impl Reduction {
                 react_terms.iter().filter(|t| t.0 != pivot).map(|t| (t.0, -t.1 / cp)).collect()
             };
             let constant = rhs / cp;
+            let pivot_scale = (backward_gross / cp.abs()).max(1.0);
             let free_terms: Vec<usize> = expr.iter().filter(|t| state.get(t.0) == Some(&State::Free)).map(|t| t.0).collect();
             let react_free_terms: Vec<usize> = react_expr.iter().filter(|t| state.get(t.0) == Some(&State::Free)).map(|t| t.0).collect();
             // Substitute the pivot in the expressions that use it.
@@ -1495,6 +1531,9 @@ impl Reduction {
                     let a = e.remove(at).1;
                     let merged = combine(e.drain(..).chain(expr.iter().map(|t| (t.0, a * t.1))).collect());
                     *e = merged;
+                    if let Some(s) = expr_scale.get_mut(u) {
+                        *s += a.abs() * pivot_scale;
+                    }
                     if by_support && let Some(h) = held_by_support.get_mut(u) {
                         *h = true;
                     }
@@ -1533,6 +1572,7 @@ impl Reduction {
                 react_users.entry(dof).or_default().push(index);
             }
             exprs.push(expr);
+            expr_scale.push(pivot_scale);
             react_exprs.push(react_expr);
             constants.push(constant);
             held_by_support.push(by_support);
@@ -2312,6 +2352,52 @@ mod tests {
         let rows = [tie(vec![(0, 1.0), (2, -0.5), (3, -0.5)], 0), tie(vec![(1, 1.0), (0, -1.0), (2, 0.5), (3, 0.5 - 1e-7)], 1)];
         let e = reduce(&rows, &[1, 2], 1.0).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("contradicts"), "{e}");
+    }
+
+    /// A `nearly_repeated` tie row at a prescribed crosspoint accounts for the bound on its
+    /// omitted off-boundary free-DOF tail (`Σ |c_free| * max |u_fixed|`): consistent uniform
+    /// prescribed values are accepted (both in `new` and in `set_values`), while a genuinely
+    /// conflicting fixed-value row with a tiny free term (1e-12) is still refused.
+    #[test]
+    fn nearly_repeated_crosspoint_row_bounds_the_free_dof_tail() {
+        let layout = DofLayout::uniform(0..2, DofSet::TRANSLATIONS);
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
+        // After substituting row 0 (u_0 = 0.5 u_2 + 0.5 u_3), row 1 is:
+        // u_1 - (1 - 1e-6) u_2 - 1e-6 u_3 = 0 (u_1, u_2 fixed; u_3 free).
+        let rows = [tie(vec![(0, 1.0), (2, -0.5), (3, -0.5)], 0), tie(vec![(1, 1.0), (0, -1.0), (2, -0.5 + 1e-6), (3, 0.5 - 1e-6)], 1)];
+        let both_400 = |active: &[bool]| Ok((0..active.len()).map(|d| (d == 1 || d == 2).then_some(400.0)).collect());
+        let mut r = Reduction::new(&layout, std::iter::empty(), &[0, 1], &rows, both_400, budget)
+            .expect("consistent nearly_repeated crosspoint with free tail");
+        let mut vals = vec![0.0; 6];
+        vals[1] = 300.0;
+        vals[2] = 300.0;
+        assert!(r.set_values(&vals).is_ok(), "set_values with matching prescribed values should pass");
+        vals[1] = 300.1;
+        let e = r.set_values(&vals).unwrap_err().to_string();
+        assert!(e.contains("contradicts"), "conflicting set_values should still fail: {e}");
+
+        // Conflicting fixed values with a tiny 1e-12 free term must still error.
+        let conflict = [tie(vec![(0, 1.0), (2, -0.5), (3, -0.5)], 0), tie(vec![(1, 1.0), (0, -1.0), (2, -0.5 + 1e-12), (3, 0.5 - 1e-12)], 1)];
+        let held = |active: &[bool]| {
+            Ok((0..active.len())
+                .map(|d| match d {
+                    1 => Some(400.0),
+                    2 => Some(400.1),
+                    _ => None,
+                })
+                .collect())
+        };
+        let e = Reduction::new(&layout, std::iter::empty(), &[0, 1], &conflict, held, budget).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("contradicts"), "tiny 1e-12 free term must not mask contradiction: {e}");
+
+        // A chained fixed-pivot tie row whose substitution amplifies `gross` past
+        // `FIXED_TIE_GROWTH_LIMIT * initial_gross` (here 402.0 > 100.0 * 2.0) is checked and
+        // dropped rather than pivoting onto the remaining free main DOF (dof 4).
+        let chain = [tie(vec![(0, 0.005), (2, -1.005), (3, 1.0), (4, -0.000_005)], 0), tie(vec![(1, 1.0), (0, -1.0)], 1)];
+        let triple_400 = |active: &[bool]| Ok((0..active.len()).map(|d| matches!(d, 1..=3).then_some(400.0)).collect());
+        let r = Reduction::new(&layout, std::iter::empty(), &[0, 1], &chain, triple_400, budget)
+            .expect("amplified fixed-pivot tie chain should drop cleanly");
+        assert!(r.eq_dof.contains(&4), "free main dof 4 must remain free after amplified chain row is dropped");
     }
 
     /// Node A (dofs 0–2) on the inclined plane normal to n = (1, 1, 0)/√2, its x coupled to a point
