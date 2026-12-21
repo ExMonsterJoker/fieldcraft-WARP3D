@@ -49,8 +49,9 @@ impl Default for ImproveOptions {
     }
 }
 
-/// The least rise of a thresholded mean that is progress (Klingner's thesis §4.3); any rise of
-/// the worst quality is progress too, as he counts it.
+/// The least rise of the worst quality or a thresholded mean that is progress (Klingner's thesis
+/// §4.3). Requiring `PROGRESS` on `now[0]` as well prevents ULP-level drift (e.g. +1.7e-16) from
+/// resetting the stall counter forever.
 pub const PROGRESS: f64 = 1e-4;
 
 /// Most passes: a bound on the work for hostile input, not a quality setting; the schedule ends
@@ -107,7 +108,7 @@ fn indicators(cx: &TetComplex) -> Result<[f64; 8]> {
 }
 
 fn progressed(now: &[f64; 8], before: &[f64; 8]) -> bool {
-    now[0] > before[0] || now.iter().zip(before).skip(1).any(|(a, b)| *a >= b + PROGRESS)
+    now.iter().zip(before).any(|(a, b)| *a >= b + PROGRESS)
 }
 
 /// Smooth every movable vertex of a tetrahedron below `good`. Returns the moves.
@@ -181,7 +182,9 @@ fn collapse_into_crease(cx: &mut TetComplex, t: u32) -> Result<bool> {
             continue;
         }
         for &e in &ex {
-            if ops::collapse(cx, apex, e, 2.0 * longest, 0.0)? {
+            // Pass floor = 1.0 (dihedral sine maximum) so `ops::collapse` uses `before.min(1.0) ==
+            // before` and never drops the star's worst quality.
+            if ops::collapse(cx, apex, e, 2.0 * longest, 1.0)? {
                 return Ok(true);
             }
         }
@@ -486,6 +489,7 @@ pub fn improve(cx: &mut TetComplex, ctx: &Context, o: &ImproveOptions) -> Result
         // Insertion when smoothing and flips did not make enough progress (§4.2), or left a
         // tetrahedron below the target.
         let mid = indicators(cx)?;
+        let desperation = failed == 1;
         if (!progressed(&mid, &before) || mid[0] < o.target) && stats.inserted < o.max_insertions {
             // The worst 3.5% of the tetrahedra, or (desperation pass, §4.2) every one with a
             // dihedral angle below 40° or above 140° (sine below sin 40°).
@@ -494,7 +498,7 @@ pub fn improve(cx: &mut TetComplex, ctx: &Context, o: &ImproveOptions) -> Result
                 scored.push((tet_quality(cx, vs)?, t));
             }
             scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            let list: Vec<u32> = if failed == 1 {
+            let list: Vec<u32> = if desperation {
                 scored.iter().filter(|s| s.0 < SIN_40).take(MAX_INSERTION_LIST).map(|s| s.1).collect()
             } else {
                 let n = (scored.len() * 35).div_ceil(1000).clamp(1, MAX_INSERTION_LIST);
@@ -506,7 +510,11 @@ pub fn improve(cx: &mut TetComplex, ctx: &Context, o: &ImproveOptions) -> Result
         let now = indicators(cx)?;
         carried = Some(now);
         stats.worst.push(now[0]);
-        if progressed(&now, &before) {
+        // Once a pass has stalled (`failed >= 1`, including desperation passes), require `PROGRESS`
+        // on the worst quality itself so bulk interior insertion cannot pump thresholded means and
+        // reset the stall counter indefinitely.
+        let improved = if failed >= 1 { now[0] >= before[0] + PROGRESS } else { progressed(&now, &before) };
+        if improved {
             failed = 0;
         } else {
             failed += 1;
@@ -566,5 +574,129 @@ mod tests {
         assert!(tried > 0);
         assert_eq!((cx.point_count(), cx.live_count()), (points, live));
         cx.validate().unwrap();
+    }
+
+    #[test]
+    fn progressed_requires_minimum_delta_on_worst_quality() {
+        let base = [0.12960504346936771, 0.2, 0.3, 0.4, 0.5, 0.6, 0.65, 0.7];
+        let mut ulp = base;
+        ulp[0] = 0.12960504346936788;
+        assert!(!progressed(&ulp, &base), "ULP bump on worst quality must not reset stall counter");
+        let mut tiny = base;
+        tiny[0] = base[0] + 0.5 * PROGRESS;
+        assert!(!progressed(&tiny, &base), "sub-PROGRESS bump on worst quality must not count");
+        let mut real_worst = base;
+        real_worst[0] = base[0] + PROGRESS;
+        assert!(progressed(&real_worst, &base));
+        let mut real_mean = base;
+        real_mean[3] = base[3] + PROGRESS;
+        assert!(progressed(&real_mean, &base));
+    }
+
+    /// Curved hollow half-pipe host with `n_rad = 4` radial subdivision and `frozen_faces = [0]`:
+    /// `improve: true` must terminate cleanly well before `MAX_PASSES` (without stalling on ULP
+    /// progress or crease-collapse regressions) and produce `straightened == 0` on `Tet10`.
+    #[test]
+    fn improve_terminates_cleanly_on_curved_pipe_host() {
+        use crate::tet::geometry::AnalyticSurface;
+        use crate::tet::{Order, quality_mesh};
+        use std::f64::consts::PI;
+
+        let t = 0.0254_f64;
+        let r_in = 10.0 * t;
+        let r_out = r_in + t;
+        let z0 = 3.5 * t;
+        let z1 = 4.0 * r_in;
+        let tilt = 37.0_f64.to_radians();
+        let (n_theta, nz, n_rad) = (24usize, 4usize, 4usize);
+        let rot_z = |p: [f64; 3]| {
+            let (s, c) = tilt.sin_cos();
+            [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+        };
+        let map_pt = |z_ax: f64, r: f64, psi: f64| rot_z([z_ax, r * psi.sin(), r * psi.cos()]);
+        let append_quad = |tris: &mut Vec<[u32; 3]>, tags: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32, tag: u32| {
+            tris.push([a, b, c]);
+            tris.push([a, c, d]);
+            tags.extend([tag, tag]);
+        };
+
+        let mut pts = Vec::new();
+        let mut tris = Vec::new();
+        let mut tags = Vec::new();
+        let mut grid = vec![vec![vec![0u32; n_rad + 1]; n_theta + 1]; nz + 1];
+        for (iz, row) in grid.iter_mut().enumerate() {
+            let z_ax = z0 + (z1 - z0) * (iz as f64) / (nz as f64);
+            for (it, col) in row.iter_mut().enumerate() {
+                let psi = PI * (it as f64) / (n_theta as f64);
+                for (ir, slot) in col.iter_mut().enumerate() {
+                    let r = r_in + (r_out - r_in) * (ir as f64) / (n_rad as f64);
+                    *slot = pts.len() as u32;
+                    pts.push(map_pt(z_ax, r, psi));
+                }
+            }
+        }
+        for it in 0..n_theta {
+            for ir in 0..n_rad {
+                append_quad(&mut tris, &mut tags, grid[0][it][ir], grid[0][it][ir + 1], grid[0][it + 1][ir + 1], grid[0][it + 1][ir], 0);
+                append_quad(&mut tris, &mut tags, grid[nz][it][ir], grid[nz][it + 1][ir], grid[nz][it + 1][ir + 1], grid[nz][it][ir + 1], 1);
+            }
+        }
+        for iz in 0..nz {
+            for it in 0..n_theta {
+                append_quad(
+                    &mut tris,
+                    &mut tags,
+                    grid[iz][it][n_rad],
+                    grid[iz + 1][it][n_rad],
+                    grid[iz + 1][it + 1][n_rad],
+                    grid[iz][it + 1][n_rad],
+                    2,
+                );
+                append_quad(&mut tris, &mut tags, grid[iz][it][0], grid[iz][it + 1][0], grid[iz + 1][it + 1][0], grid[iz + 1][it][0], 3);
+            }
+            for ir in 0..n_rad {
+                append_quad(&mut tris, &mut tags, grid[iz][0][ir], grid[iz + 1][0][ir], grid[iz + 1][0][ir + 1], grid[iz][0][ir + 1], 4);
+                append_quad(
+                    &mut tris,
+                    &mut tags,
+                    grid[iz][n_theta][ir],
+                    grid[iz][n_theta][ir + 1],
+                    grid[iz + 1][n_theta][ir + 1],
+                    grid[iz + 1][n_theta][ir],
+                    5,
+                );
+            }
+        }
+        let surf = BoundarySurface::new(&pts, &tris, &tags, &SurfaceOptions::default()).unwrap();
+        let axis = rot_z([1.0, 0.0, 0.0]);
+        let n_sym = rot_z([0.0, -1.0, 0.0]);
+        let analytic = vec![
+            Some(AnalyticSurface::Plane { normal: rot_z([-1.0, 0.0, 0.0]), point: rot_z([z0, 0.0, 0.0]) }),
+            Some(AnalyticSurface::Plane { normal: rot_z([1.0, 0.0, 0.0]), point: rot_z([z1, 0.0, 0.0]) }),
+            Some(AnalyticSurface::Cylinder { origin: [0.0; 3], axis, radius: r_out }),
+            Some(AnalyticSurface::Cylinder { origin: [0.0; 3], axis, radius: r_in }),
+            Some(AnalyticSurface::Plane { normal: n_sym, point: [0.0; 3] }),
+            Some(AnalyticSurface::Plane { normal: n_sym, point: [0.0; 3] }),
+        ];
+        let cdt = tetrahedralize(&surf, &CdtOptions::default()).unwrap();
+        let opts = QualityOptions {
+            size: Some(1.6 * t),
+            curvature_angle: 0.0,
+            proximity: 0.0,
+            rounds: 0,
+            odt_passes: 0,
+            improve: true,
+            order: Order::Quadratic,
+            frozen_faces: vec![0],
+            ..QualityOptions::default()
+        };
+        let qm = quality_mesh(&surf, &cdt, analytic, &opts).unwrap();
+        assert!(qm.report.improve.passes < MAX_PASSES, "improve stalled at MAX_PASSES={MAX_PASSES}: {:?}", qm.report.improve);
+        assert!(qm.report.improve.stopped.is_none(), "unexpected early stop: {:?}", qm.report.improve.stopped);
+        assert_eq!(qm.report.straightened, 0, "expected straightened == 0, got {:?}", qm.report);
+        // Check non-regression across passes once the schedule runs.
+        for w in qm.report.improve.worst.windows(2) {
+            assert!(w[1] + 1e-12 >= w[0], "improve worst quality regressed: {} -> {}", w[0], w[1]);
+        }
     }
 }
