@@ -3712,6 +3712,70 @@ pub const CRACK: &[Field] = &[
         .help("Create default symmetry boundary conditions respecting the single-node Ring-1 ang_slot == 0 rule."),
 ];
 
+const CRACK_FACE_NAME: Field = text("face", "Face name").help("Persistent face name on the host body.");
+const CRACK_FACE_INDEX: Field = int("face_index", "Face index", 0, 1_000_000).help("0-based face index on the host body.");
+const CRACK_FACE_REF: Field = name_or_value("", "Face", &CRACK_FACE_NAME, &CRACK_FACE_INDEX);
+const CRACK_BLOCK_DIMENSIONS: &[Field] = &[
+    greater_than("a", "Crack depth / half-length a", D::Length, 0.0).req().help("Crack depth (surface/corner/embedded) or through-wall length."),
+    greater_than("c", "Crack half-length c", D::Length, 0.0).help("Elliptic half-length along the tangent direction (unused for through_wall)."),
+    greater_than("t", "Wall / plate thickness t", D::Length, 0.0)
+        .help("Wall thickness used for through_wall length fallback and API 579 a/t > 0.8 advisory."),
+];
+
+pub const CRACK_BLOCK: &[Field] = &[
+    text("prefix", "Prefix").req().help("Unique identifier prefix for generated sets, ties, loads, and metadata records."),
+    flag("replace", "Replace existing").def("false").help("Remove existing `<prefix>_*` entities and regenerate when true."),
+    text("body", "Host body").help("Host CAD body name in the open design."),
+    name_or_value("face", "Anchor face", &CRACK_FACE_NAME, &CRACK_FACE_INDEX)
+        .help("Anchor face on `body` (persistent face name or 0-based face index)."),
+    xyz("point", "Anchor point", D::Length).req().help("Crack origin/center point in active DisplaySystem length units."),
+    xyz("tangent", "Crack tangent", D::None).req().help("In-plane reference tangent vector (projected into anchor face tangent plane)."),
+    xyz("crack_normal", "Crack plane normal", D::None).help("Optional explicit crack-plane normal; derived as n_surf x tangent when omitted."),
+    name_or_value("cavity_face", "Cavity face", &CRACK_FACE_NAME, &CRACK_FACE_INDEX)
+        .help("Optional pre-cut smooth analytic cavity face on `body` (name or 0-based index)."),
+    list("bore_faces", "Bore faces", &CRACK_FACE_REF, fieldcraft_mesh::crack::MAX_BORE_FACES)
+        .help("Optional 0-2 intersecting analytic free exterior bore faces on `body`."),
+    choice(
+        "constructor",
+        "Front constructor",
+        &[
+            ("semi_elliptical_surface", "Semi-elliptical surface"),
+            ("quarter_elliptical_corner", "Quarter-elliptical corner"),
+            ("embedded_elliptical", "Embedded elliptical"),
+            ("through_wall", "Through-wall"),
+        ],
+    )
+    .req()
+    .def("\"semi_elliptical_surface\"")
+    .help("Parametric CrackFrontCurve constructor."),
+    group("dimensions", "Crack dimensions", CRACK_BLOCK_DIMENSIONS)
+        .req()
+        .help("Crack dimensions (a, optional c and t) in DisplaySystem length units."),
+    choice(
+        "tip_mode",
+        "Tip mode",
+        &[
+            ("collapsed_quarter_point", "Collapsed quarter-point (LEFM)"),
+            ("collapsed_blunting_midpoint", "Collapsed blunting midpoint (EPFM)"),
+            ("keyhole_root_radius", "Keyhole root radius"),
+        ],
+    )
+    .def("\"collapsed_quarter_point\"")
+    .help("Ring-1 crack-tip topology and singularity mode."),
+    greater_than("rho_0", "Keyhole root radius", D::Length, 0.0).help("Root notch radius rho_0 (required for keyhole_root_radius)."),
+    choice("integration", "Integration", &[("full", "Full (Hex20)"), ("reduced", "Reduced (Hex20R)")])
+        .help("Hex20 integration rule (defaults to full for quarter-point, reduced for blunting midpoint)."),
+    greater_than("r_tube", "Tube radius", D::Length, 0.0).help("Optional polar-core outer radius override."),
+    int("n_rings", "Concentric rings", 3, 24).def("6").help("Concentric hex rings from the tip/notch outward (>= 3)."),
+    range("ring_grading", "Ring grading ratio", D::None, 1.0, 3.0).def("1.8").help("Geometric radial ring expansion ratio."),
+    int("n_sectors", "Angular sectors", 4, 32).def("8").help("Even angular sectors around the full 2*pi crack-tip tube."),
+    int("n_phi", "Front divisions", 4, 80).def("20").help("Even element count along the crack front."),
+    range("phi_clustering", "Front clustering", D::None, 1.0, 3.0).def("1.75").help("Free-surface front station grading exponent."),
+    num("crack_face_pressure", "Crack-face pressure", D::Stress).help("Optional uniform pressure applied to `<prefix>_crack_face`."),
+    greater_than("position_tolerance", "Tie position tolerance", D::Length, 0.0)
+        .help("Optional explicit mortar-tie search tolerance (always written explicitly on generated Tie records)."),
+];
+
 pub const CRACK_FRONT: &[Field] = &[
     reference("set", "Crack front set", C::Set).req().help("Ordered or unordered node set lying along the 3D Hex8/Hex20/Wedge6 crack front."),
     xyz("normal", "Crack plane normal", D::None)
@@ -3963,6 +4027,8 @@ pub const WARP3D_CHECK: &[Field] = &[
 
 pub const SOLVE_RUN: &[Field] = &[AUTO_CRACK_FRONT];
 pub const SOLVE_HEAT: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
+const FRONT_SET_FIELD: Field = reference("front_set", "Crack front set", C::Set)
+    .help("Explicit crack-front node set to disambiguate when multiple crack fronts (`crack_front` or `*_front`) exist.");
 pub const SOLVE_STATIC: &[Field] = &[
     STEP,
     MAX_DOFS,
@@ -3971,6 +4037,7 @@ pub const SOLVE_STATIC: &[Field] = &[
     SOLVER_BACKEND,
     DECK_PATH,
     CRACK_FRONT_FIELD,
+    FRONT_SET_FIELD,
     AUTO_CRACK_FRONT,
     HEAT_STEP_FIELD,
     HEAT_FRAMES_FIELD,
@@ -3988,6 +4055,7 @@ pub const SOLVE_NONLINEAR: &[Field] = &[
     SOLVER_BACKEND,
     DECK_PATH,
     CRACK_FRONT_FIELD,
+    FRONT_SET_FIELD,
     AUTO_CRACK_FRONT,
     HEAT_STEP_FIELD,
     HEAT_FRAMES_FIELD,

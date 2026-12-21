@@ -16,6 +16,7 @@ use fieldcraft_io::results::{
 };
 use fieldcraft_model::{
     BoundaryCondition, Directional, ElementKind, InitialField, Integration, Load, Model, Plastic, Procedure, Resolved, SectionKind, Step, Target,
+    TipMode,
 };
 use fieldcraft_solver::{
     HeatResult, Limits, NonlinearOptions, SplitBatchFrame, SplitBatchSpec, StaticResult, ThermalFieldFrames, solve_nonlinear_chain_with,
@@ -25,8 +26,8 @@ use fracture_engine::{
     AdvanceHint, CrackFrontSpec, CrackFunctionType, DEFAULT_ELASTIC_DOMAIN_RINGS, DEFAULT_EPFM_DOMAIN_RINGS, DomainConfig, DomainIntegralResult,
     FieldCraftContext, FractureError, FractureStepResult, FrontOrder, FrontQOrder, HexHalo, InteractionOutcome, InteractionStressState,
     KinematicsMode, MAX_RINGS_PER_DOMAIN, MechanicalOnlyReason, PlaneConstraint, PointwiseStyle, PreparedDomain, QProfile, ResidualFormulation,
-    RingIntegral, StepMetadata, SymmetryPlane, check_dual_buffer_invariant, crack_block_hex_component, extract_hex_halo, order_crack_front,
-    resolve_crack_normal_and_symmetry, topological_ring_depth,
+    RingIntegral, StepMetadata, SymmetryPlane, check_dual_buffer_invariant, crack_block_hex_component, extract_hex_halo_with_tip_mode,
+    order_crack_front, resolve_crack_normal_and_symmetry, topological_ring_depth_with_tip_mode,
 };
 
 use crate::{EngineError, Result, Session};
@@ -69,13 +70,24 @@ pub struct NativeFractureSolution {
 /// Single source of truth for whether `session` (and optional `step`) is eligible for
 /// native pure-Rust fracture evaluation.
 ///
-/// When a non-empty canonical `"crack_front"` set exists, mixed `Tet10`/`Hex20` assemblies are
-/// accepted provided the extracted hex halo and its entire connected hex crack-block component
-/// contain only `Hex8`/`Hex20` elements with zero shared nodes touching non-hex elements.
+/// When a non-empty canonical `"crack_front"`, `model.crack_blocks` `<prefix>_front`, or prefixed
+/// `*_front` set exists (uniquely, or selected via `native_fracture_eligible_for`), mixed
+/// `Tet10`/`Hex20` assemblies are accepted provided the extracted hex halo and its entire connected
+/// hex crack-block component contain only `Hex8`/`Hex20` elements with zero shared nodes touching
+/// non-hex elements, and any recorded `TipMode` is valid for the candidate step procedure.
 /// Otherwise, the whole-model `Hex8`/`Hex20` check applies.
 pub fn native_fracture_eligible(session: &Session, step: Option<&str>) -> bool {
+    native_fracture_eligible_for(session, step, None)
+}
+
+/// As [`native_fracture_eligible`], allowing explicit `front_set` disambiguation when multiple
+/// crack fronts exist in the model.
+pub fn native_fracture_eligible_for(session: &Session, step: Option<&str>, explicit_front_set: Option<&str>) -> bool {
     let model = &session.model;
-    let crack_front_nodes = canonical_crack_front_nodes(model);
+    let crack_front = match canonical_crack_front_nodes(model, explicit_front_set) {
+        Ok(cf) => cf,
+        Err(_) => return false,
+    };
     let candidate_steps: Vec<&Step> = match step {
         Some(name) => match model.step(name) {
             Some(st) => vec![st],
@@ -93,29 +105,143 @@ pub fn native_fracture_eligible(session: &Session, step: Option<&str>) -> bool {
     if candidate_steps.iter().any(|st| classify_native_fracture_step(model, st).is_err()) {
         return false;
     }
-    if let Some(front_nodes) = crack_front_nodes {
+    if let Some((front_name, front_nodes)) = crack_front {
+        let tip_mode = resolve_tip_mode_for_front(model, &front_name);
+        if let Some(tm) = tip_mode
+            && candidate_steps.iter().any(|st| validate_tip_mode_for_step(tm, st).is_err())
+        {
+            return false;
+        }
         if candidate_steps.is_empty() {
-            return extract_hex_halo(model, &front_nodes, DEFAULT_ELASTIC_DOMAIN_RINGS.1).is_ok();
+            return extract_hex_halo_with_tip_mode(model, &front_nodes, DEFAULT_ELASTIC_DOMAIN_RINGS.1, tip_mode).is_ok();
         }
         return candidate_steps.iter().all(|st| {
-            let max_ring = resolve_max_ring(model, st, &front_nodes, None);
-            extract_hex_halo(model, &front_nodes, max_ring).is_ok()
+            let max_ring = resolve_max_ring(model, st, &front_nodes, None, tip_mode);
+            extract_hex_halo_with_tip_mode(model, &front_nodes, max_ring, tip_mode).is_ok()
         });
     }
     !model.elements().values().any(|e| !matches!(e.kind, ElementKind::Hex8 | ElementKind::Hex20))
 }
 
-fn canonical_crack_front_nodes(model: &Model) -> Option<Vec<u32>> {
-    let resolved = model.resolve().ok()?;
-    let set = resolved.sets.get("crack_front")?;
-    (!set.nodes.is_empty()).then(|| set.nodes.clone())
+/// Deterministic lookup of candidate crack-front set names across `"crack_front"`,
+/// `model.crack_blocks` (`<prefix>_front`), and any non-empty resolved `*_front` set.
+pub(crate) fn crack_front_candidates(model: &Model) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    let resolved = model.resolve().ok();
+    let non_empty = |name: &str| -> bool {
+        if let Some(r) = &resolved
+            && let Some(rs) = r.sets.get(name)
+        {
+            return !rs.nodes.is_empty();
+        }
+        model.set(name).is_some_and(|s| !s.nodes.is_empty())
+    };
+    if non_empty("crack_front") {
+        names.insert("crack_front".to_string());
+    }
+    for cb in model.crack_blocks() {
+        let front = format!("{}_front", cb.prefix);
+        if non_empty(&front) {
+            names.insert(front);
+        }
+    }
+    if let Some(r) = &resolved {
+        for (name, set) in &r.sets {
+            if name.ends_with("_front") && !set.nodes.is_empty() {
+                names.insert(name.clone());
+            }
+        }
+    } else {
+        for (name, set) in model.sets() {
+            if name.ends_with("_front") && !set.nodes.is_empty() {
+                names.insert(name.clone());
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
-fn resolve_max_ring(model: &Model, step: &Step, front_nodes: &[u32], explicit_rings: Option<usize>) -> usize {
+/// Resolves the crack-front set name explicitly (`explicit_front_set`) or deterministically when
+/// a single candidate exists; returns a disambiguation error listing candidate sets when `> 1`
+/// exist and no `explicit_front_set` is passed.
+pub(crate) fn resolve_crack_front_set_name(model: &Model, explicit_front_set: Option<&str>) -> std::result::Result<Option<String>, String> {
+    if let Some(explicit) = explicit_front_set {
+        let resolved = model.resolve().ok();
+        let exists_non_empty = resolved.as_ref().and_then(|r| r.sets.get(explicit)).is_some_and(|s| !s.nodes.is_empty())
+            || model.set(explicit).is_some_and(|s| !s.nodes.is_empty());
+        if exists_non_empty {
+            return Ok(Some(explicit.to_string()));
+        }
+        return Err(format!("explicit `front_set` `{explicit}` does not exist or has no nodes"));
+    }
+    let candidates = crack_front_candidates(model);
+    match candidates.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.clone())),
+        many => {
+            Err(format!("multiple crack front sets found ({}); pass `front_set` (or `crack_front.set`) explicitly to disambiguate", many.join(", ")))
+        }
+    }
+}
+
+fn canonical_crack_front_nodes(model: &Model, explicit_front_set: Option<&str>) -> std::result::Result<Option<(String, Vec<u32>)>, String> {
+    let Some(name) = resolve_crack_front_set_name(model, explicit_front_set)? else {
+        return Ok(None);
+    };
+    let resolved = model.resolve().map_err(|e| e.to_string())?;
+    let Some(set) = resolved.sets.get(&name) else {
+        return Ok(None);
+    };
+    if set.nodes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((name, set.nodes.clone())))
+}
+
+/// Looks up durable [`TipMode`] metadata for a crack front set `<prefix>_front`.
+pub(crate) fn resolve_tip_mode_for_front(model: &Model, front_set: &str) -> Option<TipMode> {
+    let prefix = front_set.strip_suffix("_front")?;
+    model.crack_block(prefix).map(|cb| cb.tip_mode)
+}
+
+/// Validates a crack block's [`TipMode`] against the active step procedure pre-solve.
+///
+/// Returns non-fatal advisory warnings on `Ok(warnings)`, or a rejection message on `Err(msg)`.
+pub(crate) fn validate_tip_mode_for_step(tip_mode: TipMode, step: &Step) -> std::result::Result<Vec<String>, String> {
+    match tip_mode {
+        TipMode::CollapsedQuarterPoint => match &step.procedure {
+            Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => Ok(Vec::new()),
+            Procedure::NonlinearStatic(_) => Err(format!(
+                "step `{}`: TipMode::CollapsedQuarterPoint is rejected in NonlinearStatic/plasticity steps; use CollapsedBluntingMidpoint (Hex20R) or a linear Static step",
+                step.name
+            )),
+            other => Err(format!("step `{}` ({}): unsupported procedure for TipMode::CollapsedQuarterPoint", step.name, other.name())),
+        },
+        TipMode::CollapsedBluntingMidpoint => match &step.procedure {
+            Procedure::NonlinearStatic(nl) if !nl.nonlinear_geometry => Ok(Vec::new()),
+            Procedure::NonlinearStatic(_) => Err(format!(
+                "step `{}`: TipMode::CollapsedBluntingMidpoint requires small-strain NonlinearStatic (`nonlinear_geometry: false`)",
+                step.name
+            )),
+            Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => Ok(vec![format!(
+                "advisory: step `{}` pairs TipMode::CollapsedBluntingMidpoint with linear `{}`; CollapsedQuarterPoint is recommended for LEFM",
+                step.name,
+                step.procedure.name()
+            )]),
+            other => Err(format!("step `{}` ({}): unsupported procedure for TipMode::CollapsedBluntingMidpoint", step.name, other.name())),
+        },
+        TipMode::KeyholeRootRadius(rho_0) => Err(format!(
+            "step `{}`: TipMode::KeyholeRootRadius({rho_0:.3e} m) is rejected in native_fracture pending finite-strain keyhole q-field V&V",
+            step.name
+        )),
+    }
+}
+
+fn resolve_max_ring(model: &Model, step: &Step, front_nodes: &[u32], explicit_rings: Option<usize>, tip_mode: Option<TipMode>) -> usize {
     match explicit_rings {
         Some(r) => r,
         None if matches!(step.procedure, Procedure::NonlinearStatic(_)) => {
-            if topological_ring_depth(model, front_nodes, DEFAULT_EPFM_DOMAIN_RINGS.1) >= DEFAULT_EPFM_DOMAIN_RINGS.1 {
+            if topological_ring_depth_with_tip_mode(model, front_nodes, DEFAULT_EPFM_DOMAIN_RINGS.1, tip_mode) >= DEFAULT_EPFM_DOMAIN_RINGS.1 {
                 DEFAULT_EPFM_DOMAIN_RINGS.1
             } else {
                 DEFAULT_ELASTIC_DOMAIN_RINGS.1
@@ -1898,6 +2024,11 @@ fn prepare_domain(
         return Err(EngineError::Params("crack front `interaction_stress_state` requires `interaction_integral: true`".into()));
     }
 
+    let tip_mode = resolve_tip_mode_for_front(model, &spec.set);
+    if let Some(tm) = tip_mode {
+        validate_tip_mode_for_step(tm, step).map_err(EngineError::Params)?;
+    }
+
     let rset = resolved.sets.get(&spec.set).ok_or_else(|| EngineError::Params(format!("crack front node set `{}` not found", spec.set)))?;
     let ordered = order_crack_front(model, &spec.set, &rset.nodes, false).map_err(fracture_to_engine)?;
     let (normal, symmetric) = resolve_crack_normal_and_symmetry(model, resolved, step, spec, &ordered.corners).map_err(fracture_to_engine)?;
@@ -1918,7 +2049,7 @@ fn prepare_domain(
         (ordered.corners.clone(), FrontOrder::Linear)
     };
 
-    let max_ring = resolve_max_ring(model, step, &ordered.corners, spec.rings);
+    let max_ring = resolve_max_ring(model, step, &ordered.corners, spec.rings, tip_mode);
     if !(2..=MAX_RINGS_PER_DOMAIN).contains(&max_ring) {
         return Err(EngineError::Params(format!("crack front domain `rings` must be in 2..={MAX_RINGS_PER_DOMAIN}, got {max_ring}")));
     }
@@ -1956,7 +2087,7 @@ fn prepare_domain(
 
     let crack_face_loads = detect_crack_face_loads(model, resolved, step, &ordered.corners, normal);
     let crack_face_refs: Vec<&str> = crack_face_loads.iter().map(String::as_str).collect();
-    let halo = extract_hex_halo(model, &ordered.corners, max_ring).map_err(fracture_to_engine)?;
+    let halo = extract_hex_halo_with_tip_mode(model, &ordered.corners, max_ring, tip_mode).map_err(fracture_to_engine)?;
     let ctx = FieldCraftContext::from_model_halo(model, &step.name, &halo, &crack_face_refs, has_initial_stress).map_err(fracture_to_engine)?;
 
     let residual = if has_initial_stress {
@@ -1983,7 +2114,7 @@ fn prepare_domain(
         ..DomainConfig::default()
     };
 
-    let domain = PreparedDomain::new(&ctx, config).map_err(fracture_to_engine)?;
+    let domain = PreparedDomain::new_with_tip_mode(&ctx, config, tip_mode).map_err(fracture_to_engine)?;
     check_crack_zone_materials(model, resolved, domain.halo_elements())?;
     let young = domain.young();
     let poisson = domain.poisson();

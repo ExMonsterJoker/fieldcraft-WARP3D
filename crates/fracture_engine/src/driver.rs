@@ -128,10 +128,17 @@ impl PreparedDomain {
     /// Validate `ctx` and `config`, enforce static physical guards, and precompute
     /// `Ring 1..=N+1`, local triads, curvature, `q`-fields, and `A_q`.
     pub fn new(ctx: &FractureContext, config: DomainConfig) -> Result<Self> {
+        Self::new_with_tip_mode(ctx, config, None)
+    }
+
+    /// As [`PreparedDomain::new`], passing an optional [`model::TipMode`] to
+    /// [`CrackFront::build_with_tip_mode`] (so `KeyholeRootRadius(rho_0)` skips coincident-tip
+    /// clustering).
+    pub fn new_with_tip_mode(ctx: &FractureContext, config: DomainConfig, tip_mode: Option<model::TipMode>) -> Result<Self> {
         ctx.validate()?;
         validate_domain_config(&config)?;
 
-        let front = CrackFront::build(
+        let front = CrackFront::build_with_tip_mode(
             ctx,
             config.front_nodes.clone(),
             config.closed_loop,
@@ -139,6 +146,7 @@ impl PreparedDomain {
             config.crack_plane_normal,
             config.symmetry,
             config.box_tol_relat,
+            tip_mode,
         )?;
 
         let node_to_elems = ctx.node_to_elements();

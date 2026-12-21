@@ -183,6 +183,9 @@ impl Session {
     /// by changed after the last mesher ran (the journal says what ran when). `None` when it
     /// matches, or no mesher made it.
     pub fn mesh_outdated(&self) -> Option<String> {
+        if let Some(why) = self.crack_block_outdated() {
+            return Some(why);
+        }
         let mesher = self.last_mesher_index()?;
         let (command, _) = self.journal.get(mesher)?;
         let mut changed = Vec::new();
@@ -207,6 +210,58 @@ impl Session {
             [first @ .., last] => format!("{} and {}", first.join(", "), last.to_lowercase()),
         };
         Some(format!("{what} changed since this mesh was made — {place} to remesh"))
+    }
+
+    fn crack_block_outdated(&self) -> Option<String> {
+        for cb in self.model.crack_blocks() {
+            let Some(cb_idx) = self
+                .journal
+                .iter()
+                .rposition(|(c, p)| c == "mesh.crack_block" && p.get("prefix").and_then(Value::as_str) == Some(cb.prefix.as_str()))
+            else {
+                continue;
+            };
+            let mut reasons: Vec<String> = Vec::new();
+            for (c, p) in self.journal.get(cb_idx + 1..).unwrap_or_default() {
+                let what = match c.as_str() {
+                    "mesh.seed.edge" | "mesh.seed.face" | "mesh.seed.clear" => Some("Seeds".to_string()),
+                    "mesh.size.global" | "mesh.size.global.clear" => Some("The global size".to_string()),
+                    "mesh.size.set" | "mesh.size.clear" => Some("Local sizes".to_string()),
+                    "mesh.size.growth" => Some("The size growth".to_string()),
+                    "geometry.partition" | "geometry.partition.delete" | "geometry.partition.suppress" => Some("Partitions".to_string()),
+                    "geometry.datum.edit" | "geometry.datum.suppress" => Some("Datum planes".to_string()),
+                    _ if crate::MESHERS.iter().any(|(m, _)| m == c) => {
+                        let targets_host = cb.host_body != "standalone"
+                            && match p.get("body").and_then(Value::as_str) {
+                                Some(b) => b == cb.host_body,
+                                None => match p.get("bodies").and_then(Value::as_array) {
+                                    Some(arr) => arr.iter().any(|v| v.as_str() == Some(cb.host_body.as_str())),
+                                    None => true,
+                                },
+                            };
+                        targets_host.then(|| format!("Host body `{}` was remeshed", cb.host_body))
+                    }
+                    _ => None,
+                };
+                if let Some(w) = what
+                    && !reasons.contains(&w)
+                {
+                    reasons.push(w);
+                }
+            }
+            if !reasons.is_empty() {
+                let what = match reasons.as_slice() {
+                    [] => continue,
+                    [one] => one.clone(),
+                    [first @ .., last] => format!("{} and {}", first.join(", "), last.to_lowercase()),
+                };
+                return Some(format!(
+                    "Crack block `{}` is outdated: {what} since it was generated — re-run `mesh.crack_block` with `replace: true`",
+                    cb.prefix
+                ));
+            }
+        }
+        None
     }
 
     /// The last mesher run, as its journal entry with every bare number given the unit the

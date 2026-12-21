@@ -6,7 +6,7 @@ Every entry is a toolbar button. **Ready** entries run their command; **coming s
 shown greyed with the roadmap milestone that brings them (ROADMAP.md). Scripts, the command line,
 the control channel and AI agents over MCP (docs/mcp.md) run the same commands.
 
-133 ready, 49 coming soon.
+134 ready, 49 coming soon.
 
 ## Geometry
 
@@ -45,6 +45,7 @@ the control channel and AI agents over MCP (docs/mcp.md) run the same commands.
 | Volume | Tet Mesh — Quality tet4 or tet10 mesh of a body: refined, smoothed and improved, boundary on the B-rep faces, faces tagged | ready | `mesh.tet.generate` |
 | Volume | Partitioned Mesh — One mesh of a partitioned part, a method per cell (hex, tet, or all hex as conforming blocks); cells joined across partitions, tet cells to hex cells through conforming pyramids | ready | `mesh.cells`, (`mesh.hex.blocks`) |
 | Volume | Crack Mesh Template — Curvature-safe 20-node hexahedral (Hex20) crack-tube mesh for plate and pipe cracks | ready | `mesh.crack` |
+| Volume | Curve-Swept Crack Block — Host-anchored Darboux-framed Hex20/Hex20R crack block tied to a pre-cut analytic cavity with load/BC transfer | ready | `mesh.crack_block` |
 | Volume | Octree Hex — Unstructured all-hex mesh of any part: adaptive grid, boundary layers on every sharp edge, untangled and proven valid | ready | `mesh.hex.octree` |
 | Volume | Sweep Hex — Structured hex mesh of a body swept from a source face to a target face: Hex Mesh with the Sweep method | ready | `mesh.hex.generate {"method":"sweep"}` |
 | Volume | Revolve Hex — Structured hex mesh of a body revolved about an axis: Hex Mesh with the Revolve method | ready | `mesh.hex.generate {"method":"revolve"}` |
