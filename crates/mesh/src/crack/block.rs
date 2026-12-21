@@ -451,7 +451,10 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
     let mut tip_registry = TipRegistry::new();
     let mut tip_mid_registry = TipRegistry::new();
 
-    let theta_at = |t_idx: usize| -> f64 { -PI + 2.0 * PI * (t_idx as f64) / (n_t as f64) };
+    // Place the crack-face seam (j = 0 / j = n_t, theta = 0 / 2*PI) along `+b = n x t`,
+    // which points inward toward the ellipse center for CCW `EllipticFrontCurve` fronts
+    // (`semi_elliptical_surface`, `quarter_elliptical_corner`, `embedded_elliptical`).
+    let theta_at = |t_idx: usize| -> f64 { 2.0 * PI * (t_idx as f64) / (n_t as f64) };
     let frame_at = |i: usize| -> &SweepFrame { &sweep.frames[i % n_f] };
 
     let mut elements = Vec::with_capacity(estimated_elements);
@@ -517,6 +520,21 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
         let fm = interpolate_frame(curve, f0, f1, 0.5);
         let chord_origin = lerp3(f0.origin, f1.origin, 0.5);
         let r_blend_span = r_tube_used - radii[1];
+        let sagitta = norm3(sub3(fm.origin, chord_origin));
+        // Ring-by-ring axial origin blend fractions, keeping Ring 1 straight-chord (`blend[0..=1] = 0`)
+        // and capping each outer ring's blend displacement at `<= 0.25 * (r_{k+1} - r_k)` so coarse
+        // `n_phi` with small `r_tube` never inverts Ring 2+ while preserving exact inter-ring conformity.
+        let mut ring_origin_blend = vec![0.0_f64; n_r + 1];
+        if straight_ring1 && r_blend_span > 0.0 && sagitta > 0.0 {
+            let mut disp = 0.0_f64;
+            for k in 1..n_r {
+                let dr = radii[k + 1] - radii[k];
+                let raw_step = (dr / r_blend_span) * sagitta;
+                let max_step = 0.25 * dr;
+                disp = (disp + raw_step.min(max_step)).min(sagitta);
+                ring_origin_blend[k + 1] = disp / sagitta;
+            }
+        }
 
         for j in 0..n_t {
             let th0 = theta_at(j);
@@ -549,13 +567,13 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
                 let m122 = lerp3(c022, c222, if is_ring1 { rad_frac } else { 0.5 });
 
                 let fm_outer = if straight_ring1 && r_blend_span > 0.0 {
-                    let blend = ((r1 - radii[1]) / r_blend_span).clamp(0.0, 1.0);
+                    let blend = ring_origin_blend[k + 1];
                     SweepFrame { origin: lerp3(chord_origin, fm.origin, blend), ..fm }
                 } else {
                     fm
                 };
                 let fm_inner = if straight_ring1 && r_blend_span > 0.0 {
-                    let blend = ((r0 - radii[1]) / r_blend_span).clamp(0.0, 1.0);
+                    let blend = ring_origin_blend[k];
                     SweepFrame { origin: lerp3(chord_origin, fm.origin, blend), ..fm }
                 } else {
                     fm

@@ -813,6 +813,59 @@ fn transfer_symmetry_bcs(model: &mut Model, prefix: &str, crack_node_labels: &[u
     Ok(created)
 }
 
+fn front_end_grazing_angle_lt_deg(
+    constructor: ConstructorKind,
+    a: f64,
+    c: f64,
+    point: [f64; 3],
+    crack_plane_normal: [f64; 3],
+    anchor_tangent: [f64; 3],
+    anchor_surface_normal: Option<[f64; 3]>,
+    bore_specs: &[BoreSurfaceSpec],
+    r_tube_used: f64,
+    limit_deg: f64,
+) -> bool {
+    use fieldcraft_mesh::crack::CrackFrontCurve;
+    let check_curve = |curve: &dyn CrackFrontCurve| -> bool {
+        let len = curve.arc_length();
+        let near_tol = r_tube_used.max(0.01 * a.min(c)).max(1.0e-6);
+        for s_end in [0.0, len] {
+            let p_end = curve.eval(s_end);
+            let Some(t_end) = unit3(curve.tangent(s_end)) else { continue };
+            for bore in bore_specs {
+                let Some(proj) = bore.surface.project(p_end) else { continue };
+                let dist = norm3([p_end[0] - proj[0], p_end[1] - proj[1], p_end[2] - proj[2]]);
+                if dist <= near_tol
+                    && let Some(n_free) = bore.surface.normal_at(proj).and_then(unit3)
+                {
+                    let grazing_deg = dot3(t_end, n_free).abs().clamp(0.0, 1.0).asin().to_degrees();
+                    if grazing_deg < limit_deg {
+                        return true;
+                    }
+                }
+            }
+            if bore_specs.is_empty()
+                && let Some(n_free) = anchor_surface_normal
+            {
+                let grazing_deg = dot3(t_end, n_free).abs().clamp(0.0, 1.0).asin().to_degrees();
+                if grazing_deg < limit_deg {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    match constructor {
+        ConstructorKind::SemiEllipticalSurface => {
+            semi_elliptical_surface(a, c, point, crack_plane_normal, anchor_tangent).is_ok_and(|cv| check_curve(&cv))
+        }
+        ConstructorKind::QuarterEllipticalCorner => {
+            quarter_elliptical_corner(a, c, point, crack_plane_normal, anchor_tangent).is_ok_and(|cv| check_curve(&cv))
+        }
+        ConstructorKind::EmbeddedElliptical | ConstructorKind::ThroughWall => false,
+    }
+}
+
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let args = parse_args(p)?;
     let prefix = args.prefix.clone();
@@ -1030,19 +1083,22 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     // Advisories (Doc B2 §5).
     let api579_a_over_t_gt_0_8 = args.t.is_some_and(|t| args.a / t > 0.8);
     let corner_singularity_phi_lt_5deg = match args.constructor {
-        ConstructorKind::SemiEllipticalSurface | ConstructorKind::QuarterEllipticalCorner => {
-            if let Some(ns) = anchor_surface_normal {
-                let cos_ang = dot3(crack_plane_normal, ns).abs().clamp(0.0, 1.0);
-                let ang_deg = cos_ang.acos().to_degrees();
-                ang_deg < CORNER_SINGULARITY_DEG
-            } else {
-                false
-            }
-        }
+        ConstructorKind::SemiEllipticalSurface | ConstructorKind::QuarterEllipticalCorner => front_end_grazing_angle_lt_deg(
+            args.constructor,
+            args.a,
+            c_val,
+            args.point,
+            crack_plane_normal,
+            anchor_tangent,
+            anchor_surface_normal,
+            &bore_specs,
+            mesh.r_tube_used,
+            CORNER_SINGULARITY_DEG,
+        ),
         ConstructorKind::EmbeddedElliptical | ConstructorKind::ThroughWall => false,
     };
     let opposite_wall_breakthrough = mesh.diagnostics.opposite_wall_breakthrough;
-    let non_planar_crack_surface_unsupported = mesh.diagnostics.used_bishop_fallback && mesh.diagnostics.max_twist_deg > 1.0e-6;
+    let non_planar_crack_surface_unsupported = !mesh.diagnostics.used_bishop_fallback || mesh.diagnostics.max_twist_deg > 1.0e-6;
 
     s.model = model;
 

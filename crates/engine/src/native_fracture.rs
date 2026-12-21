@@ -2073,7 +2073,9 @@ fn prepare_domain(
         InteractionStressState::PlaneStress => PlaneConstraint::PlaneStress,
     };
 
-    let hints = infer_advance_hints(model, resolved, step, &ordered.corners, &front_nodes, ordered.is_closed, normal)?;
+    let crack_face_loads = detect_crack_face_loads(model, resolved, step, &ordered.corners, normal);
+    let crack_face_refs: Vec<&str> = crack_face_loads.iter().map(String::as_str).collect();
+    let hints = infer_advance_hints(model, resolved, step, &ordered.corners, &front_nodes, ordered.is_closed, normal, &spec.set, &crack_face_loads)?;
     let advance_hint = match q_profile {
         QProfile::UniformFrontAdvance => AdvanceHint::Direction(hints.first().copied().unwrap_or([1.0, 0.0, 0.0])),
         QProfile::PointwiseStation { .. } => AdvanceHint::PerStation(hints),
@@ -2085,8 +2087,6 @@ fn prepare_domain(
     let front_normal_sym = detect_front_normal_symmetry(model, resolved, step, &ordered.corners, ordered.is_closed, normal);
     let symmetry = resolve_symmetry_plane(symmetric, front_normal_sym);
 
-    let crack_face_loads = detect_crack_face_loads(model, resolved, step, &ordered.corners, normal);
-    let crack_face_refs: Vec<&str> = crack_face_loads.iter().map(String::as_str).collect();
     let halo = extract_hex_halo_with_tip_mode(model, &ordered.corners, max_ring, tip_mode).map_err(fracture_to_engine)?;
     let ctx = FieldCraftContext::from_model_halo(model, &step.name, &halo, &crack_face_refs, has_initial_stress).map_err(fracture_to_engine)?;
 
@@ -2138,8 +2138,41 @@ fn infer_advance_hints(
     all_front: &[u32],
     is_closed: bool,
     normal: [f64; 3],
+    front_set_name: &str,
+    crack_face_loads: &[String],
 ) -> Result<Vec<[f64; 3]>> {
     let front_set: BTreeSet<u32> = all_front.iter().copied().collect();
+    // Collect crack-face nodes (from `<prefix>_crack_face`, `crack_face`, or active crack-face loads)
+    // so full-tube open fronts orient `x1` strictly away from the crack face into the ligament.
+    let mut crack_face_nodes = BTreeSet::new();
+    let add_face_set_nodes = |name: &str, out: &mut BTreeSet<u32>| {
+        if let Some(rset) = resolved.sets.get(name) {
+            for ef in &rset.faces {
+                if let Some(elem) = model.element(ef.element)
+                    && let Some(local) = elem.kind.faces().get(usize::from(ef.face.saturating_sub(1)))
+                {
+                    for &li in *local {
+                        if let Some(&nid) = elem.nodes.get(li) {
+                            out.insert(nid);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if let Some(prefix) = front_set_name.strip_suffix("_front") {
+        add_face_set_nodes(&format!("{prefix}_crack_face"), &mut crack_face_nodes);
+    }
+    if crack_face_nodes.is_empty() {
+        add_face_set_nodes("crack_face", &mut crack_face_nodes);
+    }
+    if crack_face_nodes.is_empty() {
+        for load_name in crack_face_loads {
+            if let Some(Load::Pressure { set, .. }) = model.load(load_name) {
+                add_face_set_nodes(set, &mut crack_face_nodes);
+            }
+        }
+    }
     let mut sym_nodes = BTreeSet::new();
     for bc_name in &step.boundary_conditions {
         let Some(BoundaryCondition::Symmetry { target: Target::Set(bc_set), plane }) = model.boundary_condition(bc_name) else {
@@ -2212,6 +2245,41 @@ fn infer_advance_hints(
         if is_closed {
             let radial = [p[0] - front_centroid[0], p[1] - front_centroid[1], p[2] - front_centroid[2]];
             if let Some(u) = normalize_nonzero(project_onto_plane(radial, normal)) {
+                hints.push(u);
+                continue;
+            }
+        }
+
+        // For full-tube open fronts (no crack-plane Symmetry BC), orient the advance direction
+        // strictly away from adjacent crack-face nodes (`p - q`) so `J` and `K_I` stay positive.
+        if !crack_face_nodes.is_empty() {
+            let mut away = [0.0_f64; 3];
+            for elem in model.elements().values() {
+                if !elem.nodes.contains(&c) {
+                    continue;
+                }
+                for edge in elem.kind.edges() {
+                    let edge_nodes: Vec<u32> = edge.iter().filter_map(|&idx| elem.nodes.get(idx).copied()).collect();
+                    if !edge_nodes.contains(&c) {
+                        continue;
+                    }
+                    for nid in edge_nodes {
+                        if nid != c
+                            && !front_set.contains(&nid)
+                            && crack_face_nodes.contains(&nid)
+                            && let Some(q) = model.node(nid)
+                        {
+                            let v = [p[0] - q.xyz[0], p[1] - q.xyz[1], p[2] - q.xyz[2]];
+                            if let Some(u) = normalize_nonzero(project_onto_plane(v, normal)) {
+                                for k in 0..3 {
+                                    away[k] += u[k];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(u) = normalize_nonzero(project_onto_plane(away, normal)) {
                 hints.push(u);
                 continue;
             }

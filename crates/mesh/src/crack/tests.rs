@@ -705,15 +705,18 @@ fn crack_block_tip_modes_and_exact_bernstein_factorization() {
         assert!(sorted.windows(2).all(|w| w[0] != w[1]), "Hex20 element must have 20 distinct node IDs");
     }
 
-    // Verify derived crack_face indices match the seam corner IDs (no hardcoded face numbers)
-    // and lie on the crack plane (y = 0) with exact count 2 * n_rings * n_phi_elems.
+    // Verify derived crack_face indices match the seam corner IDs (no hardcoded face numbers),
+    // lie on the crack plane (y = 0) and strictly inside/on the ellipse (not out in the ligament),
+    // with exact count 2 * n_rings * n_phi_elems.
     let qp_crack_faces = &qp.sets.face_sets["qp_crack_face"];
     assert_eq!(qp_crack_faces.len(), 2 * qp_params.n_rings * qp_params.n_phi);
     for &(eid, f1) in qp_crack_faces {
         let fc = ElementKind::Hex20.faces()[(f1 - 1) as usize];
         for &local_idx in fc.iter().take(4) {
-            let y = qp.points[qp.elements[eid as usize][local_idx] as usize][1];
-            assert!(y.abs() <= 1e-12, "crack_face corner must lie on y=0 plane, got y={y}");
+            let p = qp.points[qp.elements[eid as usize][local_idx] as usize];
+            assert!(p[1].abs() <= 1e-12, "crack_face corner must lie on y=0 plane, got y={}", p[1]);
+            let e = (p[0] / 0.02).powi(2) + (p[2] / 0.01).powi(2);
+            assert!(e <= 1.0 + 1e-9, "crack_face corner must lie inside/on ellipse (not in ligament), got e={e} at {p:?}");
         }
     }
 
@@ -814,6 +817,27 @@ fn crack_block_hostile_params_never_panic() {
         BoreSurfaceSpec { name: "b3".into(), surface: AnalyticSurface::Plane { normal: [0.0, 1.0, 0.0], point: [0.0; 3] } },
     ];
     assert!(generate_crack_block(&curve, &CrackBlockParams { bore_faces: too_many_bores, ..base }).is_err());
+}
+
+#[test]
+fn crack_block_coarse_n_phi_small_r_tube_never_inverts_ring2() {
+    // Regression test for Phase 4 Fix 3: capping Ring-2+ axial origin blend displacement at
+    // <= 0.25 * (r_{k+1} - r_k) prevents inversion when n_phi is coarse and r_tube is small.
+    let curve = quarter_elliptical_corner(0.010, 0.020, [0.240, 0.0, 0.4875], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+    let params = CrackBlockParams {
+        prefix: "coarse".into(),
+        tip_mode: TipMode::CollapsedQuarterPoint,
+        r_tube: 0.001,
+        n_rings: 5,
+        ring_grading: 1.8,
+        n_sectors: 8,
+        n_phi: 6,
+        phi_clustering: 1.0,
+        ..Default::default()
+    };
+    let mesh = generate_crack_block(&curve, &params).expect("coarse n_phi=6 with small r_tube must certify cleanly without inverting Ring 2");
+    assert_eq!(mesh.diagnostics.collapsed_wedge_multiplicity, Some(3));
+    assert!(mesh.diagnostics.min_jacobian_ratio > 0.0);
 }
 
 #[test]

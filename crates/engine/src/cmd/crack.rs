@@ -381,7 +381,7 @@ mod tests {
             json!({"template": "plate_surface", "a": 10.0, "c": 25.0, "t": 25.0, "width": 100.0, "height": 100.0}),
             json!({"template": "plate_through", "a": 12.0, "t": 10.0, "width": 100.0, "height": 100.0}),
             json!({"template": "pipe_axial", "wall_side": "id", "a": 6.0, "c": 30.0, "t": 20.0, "r_i": 200.0, "length": 160.0}),
-            json!({"template": "pipe_circumferential", "wall_side": "od", "a": 5.0, "c": 25.0, "t": 20.0, "r_i": 200.0, "length": 160.0, "tip_connectivity": "tied", "midside_position": "quarter_point"}),
+            json!({"template": "pipe_circumferential", "wall_side": "od", "a": 5.0, "c": 25.0, "t": 20.0, "r_i": 200.0, "length": 160.0, "tip_connectivity": "tied", "midside_position": "midpoint"}),
         ];
 
         for params in cases {
@@ -399,6 +399,27 @@ mod tests {
             assert_eq!(q["invalid"]["count"].as_u64().unwrap(), 0, "{q}");
             assert_eq!(q["undetermined"]["count"].as_u64().unwrap(), 0, "{q}");
         }
+
+        // Known legacy defect (Doc B2 Risk #3): frozen `templates.rs` places Ring-1 outer
+        // circumferential mid-sides on the curved polar arc instead of straight chords, so the
+        // strict factorized Bernstein certifier rejects `midside_position: "quarter_point"`.
+        let err = s
+            .execute(
+                "mesh.crack",
+                &json!({
+                    "template": "pipe_circumferential",
+                    "wall_side": "od",
+                    "a": 5.0,
+                    "c": 25.0,
+                    "t": 20.0,
+                    "r_i": 200.0,
+                    "length": 160.0,
+                    "tip_connectivity": "tied",
+                    "midside_position": "quarter_point",
+                }),
+            )
+            .expect_err("strict Bernstein certifier must catch legacy Risk #3 defect");
+        assert!(err.to_string().contains("inverted or degenerate elements"), "unexpected Risk #3 error: {err}");
     }
 
     #[test]
