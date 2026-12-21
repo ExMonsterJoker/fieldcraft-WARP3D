@@ -180,9 +180,9 @@ pub(crate) fn hex8(p: &[[f64; 3]; 8]) -> Option<(JacobianCheck, f64, f64)> {
     let tol = (RELATIVE_TOLERANCE * scale).max(floor);
     let ratio_of = |v: f64| if scale > 0.0 { v / scale } else { 0.0 };
     let check = if HEX_CORNERS.iter().any(|v| !(det.at_vertex(*v) > tol)) {
-        JacobianCheck { validity: Validity::Invalid, ratio: ratio_of(lo), volume }
+        JacobianCheck { validity: Validity::Invalid, ratio: ratio_of(lo), volume, collapsed_wedge_multiplicity: None }
     } else if lo > tol {
-        JacobianCheck { validity: Validity::Valid, ratio: ratio_of(f64::INFINITY.min(lo)), volume }
+        JacobianCheck { validity: Validity::Valid, ratio: ratio_of(f64::INFINITY.min(lo)), volume, collapsed_wedge_multiplicity: None }
     } else {
         return None;
     };

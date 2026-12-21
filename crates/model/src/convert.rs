@@ -828,6 +828,7 @@ impl Model {
             defeatures: _,
             midsurfaces,
             instances,
+            crack_blocks,
         } = self;
         for n in nodes.values_mut() {
             each(&mut n.xyz, Q::Length, f);
@@ -887,6 +888,11 @@ impl Model {
             f(Q::Length, &mut inst.transform[3]);
             f(Q::Length, &mut inst.transform[7]);
             f(Q::Length, &mut inst.transform[11]);
+        }
+        for cb in crack_blocks {
+            if let crate::TipMode::KeyholeRootRadius(rho_0) = &mut cb.tip_mode {
+                f(Q::Length, rho_0);
+            }
         }
     }
 
@@ -984,6 +990,7 @@ impl Model {
         keep_list(&self.stitches, &c.stitches, &b.stitches, &mut out.stitches);
         keep_list(&self.midsurfaces, &c.midsurfaces, &b.midsurfaces, &mut out.midsurfaces);
         keep_by_id(&self.instances, &c.instances, &b.instances, &mut out.instances, |inst| inst.id.as_str());
+        keep_by_id(&self.crack_blocks, &c.crack_blocks, &b.crack_blocks, &mut out.crack_blocks, |cb| cb.prefix.as_str());
         Ok(out)
     }
 }
