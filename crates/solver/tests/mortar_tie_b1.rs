@@ -1221,3 +1221,36 @@ fn b1b_steady_heat_patch_quad8_to_tri6() {
 fn b1b_steady_heat_patch_tri6_to_quad8() {
     run_b1b_steady_heat_patch_test(true);
 }
+
+#[test]
+fn b1b_steady_heat_dirichlet_both_sides_tri6_to_quad8() {
+    let (mut m, cap_nodes, _h_min, _r_out) = build_b1_1_cylinder_model(32, 1, 32, true);
+    attach_conductivity(&mut m, 40.0);
+    let r_tie = 0.050_f64;
+    let h = 2.0 * r_tie * (TAU / 64.0).sin();
+    let (t0, dt) = (300.0_f64, 100.0_f64);
+
+    let mut st = Step::new("B1b_HeatLinearDirichletBoth", Procedure::HeatTransfer { transient: None });
+    let bot_cap: Vec<u32> = cap_nodes.iter().copied().filter(|&nid| m.node(nid).unwrap().xyz[2].abs() < 1e-9).collect();
+    let top_cap: Vec<u32> = cap_nodes.iter().copied().filter(|&nid| (m.node(nid).unwrap().xyz[2] - h).abs() < 1e-7).collect();
+    assert!(!bot_cap.is_empty() && !top_cap.is_empty());
+    m.add_set("cap_bot", Set { nodes: bot_cap, ..Set::default() }).unwrap();
+    m.add_set("cap_top", Set { nodes: top_cap, ..Set::default() }).unwrap();
+    m.add_boundary_condition("cap_bot_t", BoundaryCondition::Temperature { target: Target::Set("cap_bot".into()), value: t0 }).unwrap();
+    m.add_boundary_condition("cap_top_t", BoundaryCondition::Temperature { target: Target::Set("cap_top".into()), value: t0 + dt }).unwrap();
+    st.boundary_conditions.insert("cap_bot_t".into());
+    st.boundary_conditions.insert("cap_top_t".into());
+    m.add_step(st, None).unwrap();
+
+    let res = solve_heat(&m, Some("B1b_HeatLinearDirichletBoth"), &Limits::default()).expect("both-sides Dirichlet steady heat");
+    let (mut num, mut den) = (0.0_f64, 0.0_f64);
+    for (&nid, &t_val) in res.nodes.iter().zip(res.temperature()) {
+        let p = m.node(nid).unwrap().xyz;
+        let t_ex = t0 + dt * (p[2] / h);
+        num += (t_val - t_ex).powi(2);
+        den += t_ex * t_ex;
+    }
+    let rel_l2 = (num / den.max(1e-30)).sqrt();
+    eprintln!("[B1b steady_heat_dirichlet_both Tri6->Quad8] rel_l2_T={rel_l2:.3e}");
+    assert!(rel_l2 < 1e-5, "both-sides Dirichlet axial linear heat rel_l2_T={rel_l2:.3e} >= 1e-5");
+}
