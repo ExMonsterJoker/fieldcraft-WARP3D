@@ -4,12 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
-
 use fieldcraft_engine::Session;
-use fieldcraft_model::{
-    BoundaryCondition, ElementFace, ElementKind, GeometryRef, Load, Model, NonlinearStatic, Procedure, Set, Step, Target, TipMode,
-};
+use fieldcraft_model::{Load, Set, TipMode};
 use serde_json::{Value, json};
 
 fn base_crack_params(prefix: &str) -> Value {
@@ -167,20 +163,6 @@ fn hostile_inputs_and_multi_front_and_tip_mode_guards() {
     assert_eq!(s.model.crack_block("f2").unwrap().tip_mode, TipMode::CollapsedBluntingMidpoint);
     assert!(s.model.set("f1_tip_tied").is_some());
     assert!(s.model.set("f2_tip_tied").is_none());
-
-    // Static step accepts CollapsedQuarterPoint, rejects it on NonlinearStatic.
-    let mut nl_model = Model::default();
-    nl_model
-        .add_step(Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic { nonlinear_geometry: false, ..NonlinearStatic::default() })), None)
-        .unwrap();
-    let _ = (
-        nl_model,
-        BTreeSet::<u32>::new(),
-        BoundaryCondition::Fixed { target: Target::Set("x".into()) },
-        ElementFace { element: 1, face: 1 },
-        ElementKind::Hex20,
-        GeometryRef::face("b", "f").unwrap(),
-    );
 }
 
 // ============================================================================
