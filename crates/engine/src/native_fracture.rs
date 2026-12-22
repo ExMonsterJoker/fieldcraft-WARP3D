@@ -292,6 +292,32 @@ fn halo_has_full_hex20(model: &Model, resolved: &Resolved, halo_elements: &BTree
         .any(|&eid| model.element(eid).is_some_and(|e| e.kind == ElementKind::Hex20) && elem_to_int.get(&eid).copied() != Some(Integration::Reduced))
 }
 
+fn format_tie_witness(stats: &fieldcraft_solver::tie::TieStats) -> String {
+    let mut parts = Vec::new();
+    if let Some(node) = stats.worst_normal_gap_node {
+        parts.push(format!("node={node}"));
+    }
+    if let Some(face) = stats.worst_normal_gap_face {
+        parts.push(format!("face={face}"));
+    }
+    if let Some(xyz) = stats.worst_normal_gap_xyz {
+        parts.push(format!("xyz=[{:.6e}, {:.6e}, {:.6e}]", xyz[0], xyz[1], xyz[2]));
+    }
+    if let Some(h_min) = stats.worst_normal_gap_h_min {
+        let ratio = if h_min.is_finite() && h_min > 0.0 {
+            format!("{:.3e}", stats.max_normal_gap / h_min)
+        } else {
+            "n/a".into()
+        };
+        parts.push(format!("h_min={h_min:.3e} m, g_0/h_min={ratio}"));
+    }
+    if parts.is_empty() {
+        format!("g_0={:.3e} m", stats.max_normal_gap)
+    } else {
+        format!("g_0={:.3e} m ({})", stats.max_normal_gap, parts.join(", "))
+    }
+}
+
 /// Shared pre-solve mortar-tie and `Hex20R` crack-block gate invoked before all six structural
 /// solver call sites in this module.
 fn gate_crack_block_ties(
@@ -390,23 +416,30 @@ fn gate_crack_block_ties(
                 "tie `{name}` touches the crack-block hex component and must specify an explicit `position_tolerance` (guideline: 0.01..0.05 * h_min)"
             )));
         }
+        let witness = format_tie_witness(stats);
         if stats.untied_nodes > 0 {
             return Err(EngineError::Params(format!(
-                "tie `{name}` rejected pre-solve: {} secondary node(s) are untied (`untied_nodes` must be 0)",
+                "tie `{name}` rejected pre-solve: {} secondary node(s) are untied (`untied_nodes` must be 0); worst {witness}",
                 stats.untied_nodes
             )));
         }
         if stats.negative_total_nodes > 0 {
             return Err(EngineError::Params(format!(
-                "tie `{name}` rejected pre-solve: {} secondary node(s) had non-positive or non-finite mortar total (`negative_total_nodes` must be 0)",
+                "tie `{name}` rejected pre-solve: {} secondary node(s) had non-positive or non-finite mortar total (`negative_total_nodes` must be 0); worst {witness}",
                 stats.negative_total_nodes
             )));
         }
         if !stats.min_coverage_ratio.is_finite() || stats.min_coverage_ratio < 0.99 {
-            return Err(EngineError::Params(format!("tie `{name}` rejected pre-solve: min_coverage_ratio {:.6} < 0.99", stats.min_coverage_ratio)));
+            return Err(EngineError::Params(format!(
+                "tie `{name}` rejected pre-solve: min_coverage_ratio {:.6} < 0.99; worst {witness}",
+                stats.min_coverage_ratio
+            )));
         }
         if !stats.max_coverage_ratio.is_finite() || stats.max_coverage_ratio > 1.05 {
-            return Err(EngineError::Params(format!("tie `{name}` rejected pre-solve: max_coverage_ratio {:.6} > 1.05", stats.max_coverage_ratio)));
+            return Err(EngineError::Params(format!(
+                "tie `{name}` rejected pre-solve: max_coverage_ratio {:.6} > 1.05; worst {witness}",
+                stats.max_coverage_ratio
+            )));
         }
         let Some(h_edge) = h_host else {
             return Err(EngineError::Params(format!(
@@ -415,7 +448,7 @@ fn gate_crack_block_ties(
         };
         check_dual_buffer_invariant(model, &prep.halo, &block_tie_nodes, h_edge).map_err(fracture_to_engine)?;
         warnings.push(format!(
-            "info: tie `{name}` diagnostics: max_normal_gap={:.3e} m, max_chord_separation={:.3e} m, coverage=[{:.4}, {:.4}], max_stencil_width={}",
+            "info: tie `{name}` diagnostics: max_normal_gap={:.3e} m, worst {witness}, max_chord_separation={:.3e} m, coverage=[{:.4}, {:.4}], max_stencil_width={}",
             stats.max_normal_gap, stats.max_chord_separation, stats.min_coverage_ratio, stats.max_coverage_ratio, stats.max_stencil_width
         ));
     }

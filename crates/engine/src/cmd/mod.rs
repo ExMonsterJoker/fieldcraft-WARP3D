@@ -6,6 +6,7 @@ mod cells;
 mod contact;
 mod crack;
 mod crack_block;
+mod crack_cavity;
 mod cyclic;
 pub(crate) mod datum;
 pub(crate) mod deck;
@@ -226,6 +227,8 @@ pub static ALL: &[CommandSpec] = &[
     hex::HEX_GENERATE,
     crack::CRACK,
     crack_block::CRACK_BLOCK,
+    crack_cavity::CRACK_CAVITY,
+    crack_cavity::CRACK_CAVITY_DELETE,
     hex::HEX_DETECT,
     hex::HEX_SWEEP,
     hex::HEX_MAPPED,

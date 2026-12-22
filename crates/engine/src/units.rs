@@ -184,6 +184,8 @@ pub fn frame(id: &str) -> Frame {
         "mesh.tag.clear",
         "mesh.crack",
         "mesh.crack_block",
+        "geometry.crack_cavity",
+        "geometry.crack_cavity.delete",
     ];
     if INPUT.contains(&id) {
         Frame::Input

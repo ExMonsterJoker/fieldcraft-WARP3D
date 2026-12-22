@@ -3776,6 +3776,61 @@ pub const CRACK_BLOCK: &[Field] = &[
         .help("Optional explicit mortar-tie search tolerance (always written explicitly on generated Tie records)."),
 ];
 
+const CRACK_CAVITY_POINT3: Field = xyz("", "Point", D::Length).help("3D point in SI metres or tagged length string.");
+const CRACK_CAVITY_POINT2: Field = vector("", "Point", D::Length, &["u", "v"]).help("2D crack-plane point in SI metres or tagged length string.");
+
+const CRACK_CAVITY_CONSTRUCTOR_FIELDS: &[Field] = &[
+    choice(
+        "curve_kind",
+        "Constructor",
+        &[
+            ("quarter_elliptical_corner", "Quarter-elliptical corner"),
+            ("semi_elliptical_surface", "Semi-elliptical surface"),
+            ("embedded_elliptical", "Embedded elliptical"),
+            ("through_wall", "Through-wall"),
+        ],
+    )
+    .req()
+    .help("Analytic crack-front constructor kind."),
+    greater_than("a", "Depth a", D::Length, 0.0).req().help("Crack depth in SI metres or tagged length string."),
+    greater_than("c", "Half-length c", D::Length, 0.0).help("Crack half-length (defaults to `a`)."),
+    greater_than("t", "Thickness t", D::Length, 0.0).help("Wall thickness (defaults to `a`)."),
+    xyz("point", "Anchor point", D::Length).req().help("Origin/center point in SI metres or tagged length string."),
+    xyz("tangent", "Tangent", D::None).req().help("In-plane reference tangent vector."),
+    xyz("crack_normal", "Crack plane normal", D::None).req().help("Crack-plane normal vector."),
+];
+
+const CRACK_CAVITY_POINTS_FIELDS: &[Field] = &[
+    list("points", "Points", &CRACK_CAVITY_POINT3, fieldcraft_model::MAX_CRACK_CURVE_POINTS)
+        .req()
+        .help("Ordered 3D crack-front points in SI metres or tagged length strings."),
+    xyz("start_tangent", "Start tangent", D::None).help("Optional start tangent direction."),
+    xyz("end_tangent", "End tangent", D::None).help("Optional end tangent direction."),
+    flag("closed", "Closed").def("false").help("Treat the crack front as a closed loop."),
+    list("wake_polygon", "Wake polygon", &CRACK_CAVITY_POINT2, fieldcraft_model::MAX_CRACK_CURVE_POINTS)
+        .help("Optional explicit 2D wake polygon in the crack plane."),
+];
+
+const CRACK_CAVITY_CURVE_VARIANTS: &[Variant] = &[
+    variant("constructor", "Constructor", CRACK_CAVITY_CONSTRUCTOR_FIELDS),
+    variant("points", "Points", CRACK_CAVITY_POINTS_FIELDS),
+];
+
+pub const CRACK_CAVITY: &[Field] = &[
+    text("prefix", "Prefix").req().help("Unique identifier prefix for the crack cavity and tagged wall faces."),
+    text("host_body", "Host body").req().help("Uncut host CAD body name in the open design."),
+    tagged("curve", "Crack curve", "kind", CRACK_CAVITY_CURVE_VARIANTS)
+        .req()
+        .help("Planar crack curve (analytic constructor or ordered 3D points)."),
+    greater_than("r_box", "Cavity box half-width", D::Length, 0.0).help("Optional outer cavity box half-width override."),
+    greater_than("delta_out", "Wake extension", D::Length, 0.0).help("Optional outward tangent wake extension override."),
+    flag("replace", "Replace existing").def("false").help("Replace an existing cavity record for `prefix` atomically when true."),
+];
+
+pub const CRACK_CAVITY_DELETE: &[Field] = &[
+    text("prefix", "Prefix").req().help("Prefix of the recorded crack cavity to remove."),
+];
+
 pub const CRACK_FRONT: &[Field] = &[
     reference("set", "Crack front set", C::Set).req().help("Ordered or unordered node set lying along the 3D Hex8/Hex20/Wedge6 crack front."),
     xyz("normal", "Crack plane normal", D::None)

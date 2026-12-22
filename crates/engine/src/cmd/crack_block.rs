@@ -13,14 +13,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fieldcraft_geometry::cavity::matches_cavity_face;
 use fieldcraft_mesh::crack::{
-    AnalyticSurface, BoreSurfaceSpec, CrackBlockParams, MAX_BORE_FACES, embedded_elliptical, estimate_crack_block_elements, generate_crack_block,
+    AnalyticSurface, BoreSurfaceSpec, CavityBoxSpec, CrackBlockParams, CrackFrontCurve, MAX_BORE_FACES, MAX_CORE_TO_BOX_RATIO,
+    MAX_CRACK_ELEMENTS_WASM, MIN_TRANSITION_RINGS, embedded_elliptical, estimate_crack_block_elements, full_box_sector_split, generate_crack_block,
     max_crack_elements, quarter_elliptical_corner, semi_elliptical_surface, through_wall,
 };
 use fieldcraft_model::units::Quantity;
 use fieldcraft_model::{
-    BoundaryCondition, ClonedLoadRef, CrackBlockRecord, ElementFace, ElementKind, Entity, GeometryRef, Load, Model, Procedure, Set, Target, Tie,
-    TipMode, check_name, suggest_name,
+    BiarcSeg2, BoundaryCondition, ClonedLoadRef, CrackBlockRecord, CrackCavityRecord, ElementFace, ElementKind, Entity, GeometryRef, Load, Model,
+    Procedure, Set, Target, Tie, TipMode, check_name, suggest_name,
 };
 use serde_json::{Value, json};
 
@@ -134,6 +136,22 @@ fn parse_opt_finite(p: &Value, key: &str) -> Result<Option<f64>> {
     Ok(Some(x))
 }
 
+fn parse_opt_si_quantity(p: &Value, key: &str, q: Quantity) -> Result<Option<f64>> {
+    let Some(v) = p.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let si = crate::units::read(v, q, crate::units::si())
+        .ok_or_else(|| EngineError::invalid(key, "must be a finite number or unit-tagged string"))?
+        .map_err(|e| EngineError::invalid(key, e.to_string()))?;
+    if !si.is_finite() {
+        return Err(EngineError::invalid(key, "must be finite"));
+    }
+    Ok(Some(si))
+}
+
 fn parse_usize(p: &Value, key: &str, default: usize) -> Result<usize> {
     let Some(v) = p.get(key) else {
         return Ok(default);
@@ -160,7 +178,7 @@ fn parse_xyz_finite(v: &Value, key: &str) -> Result<[f64; 3]> {
     Ok(out)
 }
 
-fn parse_args(p: &Value) -> Result<ParsedArgs> {
+fn parse_args(p: &Value, cavity: Option<&CrackCavityRecord>) -> Result<ParsedArgs> {
     let prefix_raw = p
         .get("prefix")
         .and_then(Value::as_str)
@@ -176,7 +194,7 @@ fn parse_args(p: &Value) -> Result<ParsedArgs> {
     };
 
     let body = match p.get("body") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => cavity.map(|c| c.host_body.clone()),
         Some(v) => {
             let s = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| EngineError::invalid("body", "must be a non-empty name"))?;
             Some(s.to_string())
@@ -188,12 +206,18 @@ fn parse_args(p: &Value) -> Result<ParsedArgs> {
         Some(v) => Some(parse_face_ref(v, "face")?),
     };
 
-    let point =
-        parse_xyz_finite(p.get("point").ok_or_else(|| super::wrong(p, "point", crate::schema::ProblemKind::NotAVector { len: 3 }))?, "point")?;
-    let tangent =
-        parse_xyz_finite(p.get("tangent").ok_or_else(|| super::wrong(p, "tangent", crate::schema::ProblemKind::NotAVector { len: 3 }))?, "tangent")?;
+    let point = match (p.get("point"), cavity) {
+        (Some(v), _) if !v.is_null() => parse_xyz_finite(v, "point")?,
+        (_, Some(c)) => c.plane_origin,
+        _ => return Err(super::wrong(p, "point", crate::schema::ProblemKind::NotAVector { len: 3 })),
+    };
+    let tangent = match (p.get("tangent"), cavity) {
+        (Some(v), _) if !v.is_null() => parse_xyz_finite(v, "tangent")?,
+        (_, Some(c)) => c.plane_u,
+        _ => return Err(super::wrong(p, "tangent", crate::schema::ProblemKind::NotAVector { len: 3 })),
+    };
     let crack_normal = match p.get("crack_normal") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => cavity.map(|c| c.plane_normal),
         Some(v) => Some(parse_xyz_finite(v, "crack_normal")?),
     };
 
@@ -228,34 +252,40 @@ fn parse_args(p: &Value) -> Result<ParsedArgs> {
         }
     };
 
-    let dims = p.get("dimensions").and_then(Value::as_object).ok_or_else(|| super::wrong(p, "dimensions", crate::schema::ProblemKind::Required))?;
-    let a = dims.get("a").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| {
-        EngineError::param(
-            "dimensions/a",
-            if dims.get("a").is_none_or(Value::is_null) { crate::schema::ProblemKind::Required } else { crate::schema::ProblemKind::NotANumber },
-        )
-    })?;
-    let c = match dims.get("c") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_f64()
-                .filter(|x| x.is_finite() && *x > 0.0)
-                .ok_or_else(|| EngineError::invalid("dimensions/c", "must be a finite positive length"))?,
-        ),
+    let (a, c, t) = if let Some(dims) = p.get("dimensions").and_then(Value::as_object) {
+        let a = dims.get("a").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| {
+            EngineError::param(
+                "dimensions/a",
+                if dims.get("a").is_none_or(Value::is_null) { crate::schema::ProblemKind::Required } else { crate::schema::ProblemKind::NotANumber },
+            )
+        })?;
+        let c = match dims.get("c") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| EngineError::invalid("dimensions/c", "must be a finite positive length"))?,
+            ),
+        };
+        let t = match dims.get("t") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| EngineError::invalid("dimensions/t", "must be a finite positive length"))?,
+            ),
+        };
+        if constructor != ConstructorKind::ThroughWall && c.is_none() {
+            return Err(EngineError::invalid("dimensions/c", "is required for elliptic crack constructors"));
+        }
+        (a, c, t)
+    } else if let Some(cav) = cavity {
+        (cav.r_box, Some(cav.r_box), None)
+    } else {
+        return Err(super::wrong(p, "dimensions", crate::schema::ProblemKind::Required));
     };
-    let t = match dims.get("t") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_f64()
-                .filter(|x| x.is_finite() && *x > 0.0)
-                .ok_or_else(|| EngineError::invalid("dimensions/t", "must be a finite positive length"))?,
-        ),
-    };
-    if constructor != ConstructorKind::ThroughWall && c.is_none() {
-        return Err(EngineError::invalid("dimensions/c", "is required for elliptic crack constructors"));
-    }
 
-    let rho_0 = parse_opt_finite(p, "rho_0")?;
+    let rho_0 = parse_opt_si_quantity(p, "rho_0", Quantity::Length)?;
     let tip_mode = match p.get("tip_mode").and_then(Value::as_str).unwrap_or("collapsed_quarter_point") {
         "collapsed_quarter_point" => TipMode::CollapsedQuarterPoint,
         "collapsed_blunting_midpoint" => TipMode::CollapsedBluntingMidpoint,
@@ -283,7 +313,7 @@ fn parse_args(p: &Value) -> Result<ParsedArgs> {
         other => return Err(EngineError::invalid("integration", format!("unknown integration `{other}`; expected `full` or `reduced`"))),
     };
 
-    let r_tube = parse_opt_finite(p, "r_tube")?;
+    let r_tube = parse_opt_si_quantity(p, "r_tube", Quantity::Length)?;
     if let Some(rt) = r_tube
         && rt <= 0.0
     {
@@ -295,8 +325,8 @@ fn parse_args(p: &Value) -> Result<ParsedArgs> {
     let n_sectors = parse_usize(p, "n_sectors", 8)?;
     let n_phi = parse_usize(p, "n_phi", 20)?;
     let phi_clustering = parse_opt_finite(p, "phi_clustering")?.unwrap_or(1.75);
-    let crack_face_pressure = parse_opt_finite(p, "crack_face_pressure")?;
-    let position_tolerance = parse_opt_finite(p, "position_tolerance")?;
+    let crack_face_pressure = parse_opt_si_quantity(p, "crack_face_pressure", Quantity::Pressure)?;
+    let position_tolerance = parse_opt_si_quantity(p, "position_tolerance", Quantity::Length)?;
     if let Some(tol) = position_tolerance
         && tol <= 0.0
     {
@@ -866,8 +896,134 @@ fn front_end_grazing_angle_lt_deg(
     }
 }
 
+struct BiarcFrontCurve {
+    origin: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    normal: [f64; 3],
+    biarcs: Vec<BiarcSeg2>,
+    total_len: f64,
+    closed: bool,
+}
+
+impl BiarcFrontCurve {
+    fn from_record(rec: &CrackCavityRecord) -> Result<Self> {
+        if rec.biarcs.is_empty() {
+            return Err(EngineError::invalid("prefix", "curve_validation: crack cavity has no biarc segments"));
+        }
+        let s0 = rec.biarcs.first().map_or(0.0, BiarcSeg2::s0);
+        let s1 = rec.biarcs.last().map_or(0.0, BiarcSeg2::s1);
+        let total_len = s1 - s0;
+        if !total_len.is_finite() || total_len <= 0.0 {
+            return Err(EngineError::invalid("prefix", "curve_validation: crack cavity biarc arc length must be positive"));
+        }
+        let closed = matches!(rec.curve_input, fieldcraft_model::CrackCurveInput::Points { closed: true, .. })
+            || matches!(
+                &rec.curve_input,
+                fieldcraft_model::CrackCurveInput::Constructor { curve_kind, .. }
+                    if matches!(curve_kind.as_str(), "embedded_elliptical" | "embedded_ellipse")
+            );
+        Ok(Self {
+            origin: rec.plane_origin,
+            u: rec.plane_u,
+            v: rec.plane_v,
+            normal: rec.plane_normal,
+            biarcs: rec.biarcs.clone(),
+            total_len,
+            closed,
+        })
+    }
+
+    fn lift(&self, p2: [f64; 2]) -> [f64; 3] {
+        [
+            self.origin[0] + p2[0] * self.u[0] + p2[1] * self.v[0],
+            self.origin[1] + p2[0] * self.u[1] + p2[1] * self.v[1],
+            self.origin[2] + p2[0] * self.u[2] + p2[1] * self.v[2],
+        ]
+    }
+
+    fn lift_dir(&self, d2: [f64; 2]) -> [f64; 3] {
+        let d3 = [
+            d2[0] * self.u[0] + d2[1] * self.v[0],
+            d2[0] * self.u[1] + d2[1] * self.v[1],
+            d2[0] * self.u[2] + d2[1] * self.v[2],
+        ];
+        unit3(d3).unwrap_or(self.u)
+    }
+
+    fn segment_at(&self, s: f64) -> Option<(&BiarcSeg2, f64)> {
+        let first = self.biarcs.first()?;
+        let last = self.biarcs.last()?;
+        let sq = first.s0() + s.clamp(0.0, self.total_len);
+        for seg in &self.biarcs {
+            if sq <= seg.s1() {
+                let span = (seg.s1() - seg.s0()).max(1.0e-30);
+                return Some((seg, ((sq - seg.s0()) / span).clamp(0.0, 1.0)));
+            }
+        }
+        Some((last, 1.0))
+    }
+}
+
+impl CrackFrontCurve for BiarcFrontCurve {
+    fn eval(&self, s: f64) -> [f64; 3] {
+        let Some((seg, f)) = self.segment_at(s) else {
+            return self.origin;
+        };
+        let p2 = match *seg {
+            BiarcSeg2::Line { start, end, .. } => [start[0] + f * (end[0] - start[0]), start[1] + f * (end[1] - start[1])],
+            BiarcSeg2::Arc { start, center, sweep_rad, .. } => {
+                let ang = f * sweep_rad;
+                let (sn, cs) = ang.sin_cos();
+                let rx = start[0] - center[0];
+                let ry = start[1] - center[1];
+                [center[0] + rx * cs - ry * sn, center[1] + rx * sn + ry * cs]
+            }
+        };
+        self.lift(p2)
+    }
+
+    fn tangent(&self, s: f64) -> [f64; 3] {
+        let Some((seg, f)) = self.segment_at(s) else {
+            return self.u;
+        };
+        let d2 = match *seg {
+            BiarcSeg2::Line { start, end, .. } => [end[0] - start[0], end[1] - start[1]],
+            BiarcSeg2::Arc { start, center, sweep_rad, .. } => {
+                let ang = f * sweep_rad;
+                let (sn, cs) = ang.sin_cos();
+                let rx = start[0] - center[0];
+                let ry = start[1] - center[1];
+                let vx = rx * cs - ry * sn;
+                let vy = rx * sn + ry * cs;
+                let sign = if sweep_rad >= 0.0 { 1.0 } else { -1.0 };
+                [-vy * sign, vx * sign]
+            }
+        };
+        self.lift_dir(d2)
+    }
+
+    fn surface_normal(&self, _s: f64) -> Option<[f64; 3]> {
+        Some(self.normal)
+    }
+
+    fn arc_length(&self) -> f64 {
+        self.total_len
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
-    let args = parse_args(p)?;
+    let cavity = p
+        .get("prefix")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .and_then(|pfx| s.model.crack_cavity(pfx).cloned());
+    let args = parse_args(p, cavity.as_ref())?;
     let prefix = args.prefix.clone();
 
     // Check prefix collision before doing work (deferring mutation until mesh generation succeeds).
@@ -875,29 +1031,120 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Params(format!("crack block prefix `{prefix}` already exists; choose another prefix or pass `replace: true`")));
     }
 
-    // Derive anchor tangent & crack-plane normal from host CAD face (if supplied).
-    let (anchor_tangent, crack_plane_normal, anchor_surface_normal) = derive_anchor_frame(s, &args)?;
-
     // Resolve optional pre-cut smooth analytic cavity wall & 0–2 intersecting bore faces (mm -> SI m).
     let mut cavity_face_name = args.body.clone().unwrap_or_else(|| "standalone".into());
+    let mut cavity_face_names: Vec<String> = Vec::new();
+    let mut cavity_fingerprint = None;
     let mut cavity_surface: Option<AnalyticSurface> = None;
+    let mut cavity_box: Option<CavityBoxSpec> = None;
     let mut host_cavity_faces: Vec<ElementFace> = Vec::new();
     let mut host_cavity_edge_size: Option<f64> = None;
     let mut patch_refs: Vec<(String, String)> = Vec::new();
     let mut patch_faces: BTreeSet<ElementFace> = BTreeSet::new();
 
-    if let Some(cf) = &args.cavity_face {
-        let body = args.body.as_deref().ok_or_else(|| EngineError::invalid("body", "is required when `cavity_face` is specified"))?;
-        let (_, resolved_name, surf) = resolve_body_face(s, body, cf)?;
-        let analytic =
-            surf.ok_or_else(|| EngineError::Params(format!("cavity face `{resolved_name}` on body `{body}` has no analytic FaceSurface")))?;
-        cavity_face_name = resolved_name.clone();
-        cavity_surface = Some(analytic);
-        host_cavity_faces = host_faces_for_geometry_face(&s.model, body, &resolved_name);
+    let (anchor_tangent, crack_plane_normal, anchor_surface_normal) = if let Some(cav) = &cavity {
+        // 1. Validate record and verify cavity_fingerprint freshness first.
+        cav.validate().map_err(|e| EngineError::invalid("prefix", format!("cavity_fingerprint: {e}")))?;
+        if let Some(design) = &s.design {
+            let report = design.cavity_cuts.iter().find(|r| r.prefix == prefix).ok_or_else(|| {
+                EngineError::invalid(
+                    "prefix",
+                    format!("cavity_fingerprint: crack cavity `{prefix}` is missing from the open design; re-run `geometry.crack_cavity` with `replace: true`"),
+                )
+            })?;
+            if report.fingerprint != cav.fingerprint {
+                return Err(EngineError::invalid(
+                    "prefix",
+                    format!("cavity_fingerprint: crack cavity `{prefix}` is stale relative to the open design; re-run `geometry.crack_cavity` with `replace: true`"),
+                ));
+            }
+            // Resolve `crack_cavity:<prefix>*` faces from the host body.
+            let body = design.body(&cav.host_body).ok_or_else(|| {
+                EngineError::invalid("prefix", format!("host_surface_check: host body `{}` not found in the open design", cav.host_body))
+            })?;
+            cavity_face_names = body
+                .faces()
+                .iter()
+                .map(|f| f.name.clone())
+                .filter(|name| matches_cavity_face(name, &prefix))
+                .collect();
+            cavity_face_names.sort();
+            cavity_face_names.dedup();
+            if cavity_face_names.is_empty() {
+                return Err(EngineError::invalid(
+                    "prefix",
+                    format!("cavity_face_naming: no faces matching `crack_cavity:{prefix}*` found on host body `{}`", cav.host_body),
+                ));
+            }
+        } else {
+            // Headless mesh-only model without an open design: derive face names from descriptors.
+            cavity_face_names = cav.wall_descriptors.iter().map(|w| w.face_label.clone()).collect();
+            cavity_face_names.sort();
+            cavity_face_names.dedup();
+        }
+        cavity_face_name = cavity_face_names.first().cloned().unwrap_or_else(|| format!("crack_cavity:{prefix}"));
+        cavity_fingerprint = Some(cav.fingerprint);
+        for fname in &cavity_face_names {
+            let faces = host_faces_for_geometry_face(&s.model, &cav.host_body, fname);
+            host_cavity_faces.extend(faces.iter().copied());
+            patch_refs.push((cav.host_body.clone(), fname.clone()));
+            patch_faces.extend(faces);
+        }
+        host_cavity_faces.sort();
+        host_cavity_faces.dedup();
         host_cavity_edge_size = minimum_face_edge_length(&s.model, &host_cavity_faces);
-        patch_refs.push((body.to_string(), resolved_name));
-        patch_faces.extend(host_cavity_faces.iter().copied());
-    }
+
+        // 2. Enforce dual-buffer invariant d_buf >= h_host before meshing.
+        if let Some(h_host) = host_cavity_edge_size
+            && cav.d_buf < h_host
+        {
+            return Err(EngineError::invalid(
+                "prefix",
+                format!(
+                    "cavity_dual_buffer: crack cavity `{prefix}` has d_buf ({:.3e} m) < h_host ({h_host:.3e} m); increase `r_box` or refine the host mesh",
+                    cav.d_buf
+                ),
+            ));
+        }
+
+        // 3. Validate full-box sector split & combined <= 50_000 element budget.
+        full_box_sector_split(args.n_sectors).map_err(|e| EngineError::invalid("n_sectors", e.to_string()))?;
+        let n_r_total = args.n_rings.saturating_add(MIN_TRANSITION_RINGS);
+        let est = estimate_crack_block_elements(n_r_total, args.n_sectors, args.n_phi).map_err(|e| EngineError::Params(e.to_string()))?;
+        let combined = s.model.elements().len().saturating_add(est);
+        if combined > MAX_CRACK_ELEMENTS_WASM {
+            return Err(EngineError::Params(format!(
+                "cavity crack block `{prefix}` combined element count ({combined}) exceeds budget {MAX_CRACK_ELEMENTS_WASM} (host={}, block≈{est})",
+                s.model.elements().len()
+            )));
+        }
+
+        cavity_box = Some(CavityBoxSpec {
+            wall_descriptors: cav.wall_descriptors.clone(),
+            biarcs: cav.biarcs.clone(),
+            r_box: cav.r_box,
+            r_core: MAX_CORE_TO_BOX_RATIO * cav.r_box,
+            n_trans: MIN_TRANSITION_RINGS,
+            eps_slit: cav.eps_slit,
+        });
+        (cav.plane_u, cav.plane_normal, Some(cav.plane_normal))
+    } else {
+        // Stage B2a standalone / single-face analytic cavity mode (unchanged).
+        let (anchor_tangent, crack_plane_normal, anchor_surface_normal) = derive_anchor_frame(s, &args)?;
+        if let Some(cf) = &args.cavity_face {
+            let body = args.body.as_deref().ok_or_else(|| EngineError::invalid("body", "is required when `cavity_face` is specified"))?;
+            let (_, resolved_name, surf) = resolve_body_face(s, body, cf)?;
+            let analytic =
+                surf.ok_or_else(|| EngineError::Params(format!("cavity face `{resolved_name}` on body `{body}` has no analytic FaceSurface")))?;
+            cavity_face_name = resolved_name.clone();
+            cavity_surface = Some(analytic);
+            host_cavity_faces = host_faces_for_geometry_face(&s.model, body, &resolved_name);
+            host_cavity_edge_size = minimum_face_edge_length(&s.model, &host_cavity_faces);
+            patch_refs.push((body.to_string(), resolved_name));
+            patch_faces.extend(host_cavity_faces.iter().copied());
+        }
+        (anchor_tangent, crack_plane_normal, anchor_surface_normal)
+    };
 
     let mut bore_specs: Vec<BoreSurfaceSpec> = Vec::with_capacity(args.bore_faces.len());
     for bf in &args.bore_faces {
@@ -912,14 +1159,22 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // Pre-allocation element cap check.
-    let est = estimate_crack_block_elements(args.n_rings, args.n_sectors, args.n_phi).map_err(|e| EngineError::Params(e.to_string()))?;
+    let est = estimate_crack_block_elements(
+        args.n_rings.saturating_add(cavity_box.as_ref().map_or(0, |b| b.n_trans)),
+        args.n_sectors,
+        args.n_phi,
+    )
+    .map_err(|e| EngineError::Params(e.to_string()))?;
     let cap = max_crack_elements().min(s.limits.max_import_elements);
     if est > cap {
         return Err(EngineError::Params(format!("crack block `{prefix}` requires ~{est} elements, exceeding session limit {cap}")));
     }
 
-    let default_r_tube = (0.05 * args.a.min(args.t.unwrap_or(args.a))).max(1.0e-5);
+    let default_r_tube = cavity
+        .as_ref()
+        .map_or_else(|| (0.05 * args.a.min(args.t.unwrap_or(args.a))).max(1.0e-5), |cav| cav.r_box);
     let r_tube = args.r_tube.unwrap_or(default_r_tube);
+    let has_cavity = cavity_surface.is_some() || cavity_box.is_some();
     let params = CrackBlockParams {
         prefix: prefix.clone(),
         crack_plane_normal,
@@ -934,37 +1189,42 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         halo_rings: 2,
         host_cavity_edge_size,
         cavity_surface,
+        cavity_box,
         bore_faces: bore_specs.clone(),
     };
 
     let c_val = args.c.unwrap_or(args.a);
-    let mesh = match args.constructor {
-        ConstructorKind::SemiEllipticalSurface => {
-            let curve = semi_elliptical_surface(args.a, c_val, args.point, crack_plane_normal, anchor_tangent)
-                .map_err(|e| EngineError::Params(e.to_string()))?;
-            generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
-        }
-        ConstructorKind::QuarterEllipticalCorner => {
-            let curve = quarter_elliptical_corner(args.a, c_val, args.point, crack_plane_normal, anchor_tangent)
-                .map_err(|e| EngineError::Params(e.to_string()))?;
-            generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
-        }
-        ConstructorKind::EmbeddedElliptical => {
-            let curve =
-                embedded_elliptical(args.a, c_val, args.point, crack_plane_normal, anchor_tangent).map_err(|e| EngineError::Params(e.to_string()))?;
-            generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
-        }
-        ConstructorKind::ThroughWall => {
-            let thickness = args.t.unwrap_or(args.a);
-            let curve = through_wall(thickness, args.point, crack_plane_normal, anchor_tangent).map_err(|e| EngineError::Params(e.to_string()))?;
-            generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+    let mesh = if let Some(cav) = &cavity {
+        let curve = BiarcFrontCurve::from_record(cav)?;
+        generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+    } else {
+        match args.constructor {
+            ConstructorKind::SemiEllipticalSurface => {
+                let curve = semi_elliptical_surface(args.a, c_val, args.point, crack_plane_normal, anchor_tangent)
+                    .map_err(|e| EngineError::Params(e.to_string()))?;
+                generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+            }
+            ConstructorKind::QuarterEllipticalCorner => {
+                let curve = quarter_elliptical_corner(args.a, c_val, args.point, crack_plane_normal, anchor_tangent)
+                    .map_err(|e| EngineError::Params(e.to_string()))?;
+                generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+            }
+            ConstructorKind::EmbeddedElliptical => {
+                let curve = embedded_elliptical(args.a, c_val, args.point, crack_plane_normal, anchor_tangent)
+                    .map_err(|e| EngineError::Params(e.to_string()))?;
+                generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+            }
+            ConstructorKind::ThroughWall => {
+                let thickness = args.t.unwrap_or(args.a);
+                let curve =
+                    through_wall(thickness, args.point, crack_plane_normal, anchor_tangent).map_err(|e| EngineError::Params(e.to_string()))?;
+                generate_crack_block(&curve, &params).map_err(|e| EngineError::Params(e.to_string()))?
+            }
         }
     };
 
     // Enforce Doc B2 §5 / B2.1 normal-gap failure gate when a smooth analytic cavity wall is bound.
-    if cavity_surface.is_some()
-        && (!mesh.diagnostics.max_normal_gap_over_h.is_finite() || mesh.diagnostics.max_normal_gap_over_h > MAX_NORMAL_GAP_OVER_H)
-    {
+    if has_cavity && (!mesh.diagnostics.max_normal_gap_over_h.is_finite() || mesh.diagnostics.max_normal_gap_over_h > MAX_NORMAL_GAP_OVER_H) {
         return Err(EngineError::Params(format!(
             "crack block `{prefix}` failed cavity tie gap gate: max_normal_gap_over_h ({:.3e}) > {:.3e}",
             mesh.diagnostics.max_normal_gap_over_h, MAX_NORMAL_GAP_OVER_H
@@ -1033,7 +1293,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Create explicit mortar tie when cavity face has host mesh faces.
     let mut ties_created = Vec::new();
-    if cavity_surface.is_some() {
+    if has_cavity {
         let main_set_name = format!("{prefix}_cavity_tie_main");
         let sec_set_name = format!("{prefix}_cavity_tie_secondary");
         let tie_name = format!("{prefix}_cavity_tie");
@@ -1071,14 +1331,14 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     // Persist durable CrackBlockRecord metadata (FORMAT_VERSION = 7 compatible).
-    let host_body = args.body.clone().unwrap_or_else(|| "standalone".into());
+    let host_body = cavity.as_ref().map_or_else(|| args.body.clone().unwrap_or_else(|| "standalone".into()), |c| c.host_body.clone());
     model.add_crack_block(CrackBlockRecord {
         prefix: prefix.clone(),
         host_body,
         tip_mode: args.tip_mode,
         cavity_face: cavity_face_name,
-        cavity_faces: Vec::new(),
-        cavity_fingerprint: None,
+        cavity_faces: cavity_face_names,
+        cavity_fingerprint,
         cloned_loads: cloned_load_refs,
     })?;
 

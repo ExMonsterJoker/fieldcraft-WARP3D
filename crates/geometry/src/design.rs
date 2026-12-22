@@ -136,6 +136,10 @@ impl Design {
     pub fn cavity_cut(&self, cavities: &[fieldcraft_model::CrackCavityRecord]) -> Result<Design> {
         if cavities.is_empty() {
             let mut out = self.clone();
+            if !self.cavity_cuts.is_empty() && self.cuts.is_empty() {
+                out.bodies = self.source.as_ref().clone();
+                out.cavity_snapshot = std::sync::Arc::new(None);
+            }
             out.cavity_cuts.clear();
             return Ok(out);
         }

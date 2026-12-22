@@ -461,6 +461,7 @@ mod b2_1 {
             halo_rings: 2,
             host_cavity_edge_size: None,
             cavity_surface: None,
+            cavity_box: None,
             bore_faces: Vec::new(),
         };
         let cb = generate_crack_block(&curve, &cb_params).expect("B2.1 crack block generation");

@@ -380,13 +380,14 @@ fn check_clearance_and_delta_out(
     let delta_min = (DELTA_OUT_MIN_FRACTION * r_box_mm).max(DELTA_OUT_TOL_MULTIPLE * tol_kernel);
     if !delta_max.is_finite() || delta_max < delta_min {
         return Err(Error::Invalid(format!(
-            "cavity_cutter: delta_out bounds infeasible for `{prefix}` (delta_max={delta_max:.6e} mm < delta_min={delta_min:.6e} mm, d_clear={d_clear:.6e} mm, r_fillet_min={r_fillet_min:.6e} mm)"
+            "cavity_cutter: delta_out bounds infeasible for `{prefix}` (delta_max={delta_max:.6e} < delta_min={delta_min:.6e}, d_clear={d_clear:.6e}, r_fillet_min={r_fillet_min:.6e})"
         )));
     }
     let effective = if requested_delta_out_mm.is_finite() && requested_delta_out_mm > 0.0 {
         if requested_delta_out_mm < delta_min {
             return Err(Error::Invalid(format!(
-                "cavity_cutter: requested delta_out={requested_delta_out_mm:.6e} mm < min bound {delta_min:.6e} mm for `{prefix}`"
+                "cavity_cutter: requested delta_out={:.6e} < min bound {delta_min:.6e} for `{prefix}`",
+                requested_delta_out_mm
             )));
         }
         requested_delta_out_mm.min(delta_max)
@@ -473,7 +474,7 @@ fn offset_biarc_seg(seg: &BiarcSeg2, d: f64, tol: f64) -> Result<(Seg2, [f64; 2]
             // For CCW (sweep > 0), left normal points inward toward center.
             let new_r = if sweep_rad >= 0.0 { radius - d } else { radius + d };
             if !(new_r > tol && new_r.is_finite()) {
-                return Err(Error::Invalid(format!("cavity_cutter: offset radius {new_r:.6e} mm collapsed (source radius={radius:.6e}, offset={d:.6e})")));
+                return Err(Error::Invalid(format!("cavity_cutter: offset radius {new_r:.6e} collapsed (source radius={radius:.6e}, offset={d:.6e})")));
             }
             let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
             let a1 = (end[1] - center[1]).atan2(end[0] - center[0]);
@@ -749,6 +750,22 @@ fn face_centroids(mesh: &SurfaceMesh, count: usize) -> Vec<[f64; 3]> {
     sums.into_iter().map(|(s, w)| if w > 0.0 && w.is_finite() { s.map(|x| x / w) } else { s }).collect()
 }
 
+/// Computes a deterministic point lying directly on each face (centroid of its largest triangle),
+/// avoiding hole interiors where a face's area-weighted centroid can fall off the face.
+fn face_sample_points(mesh: &SurfaceMesh, count: usize) -> Vec<[f64; 3]> {
+    let mut best = vec![([0.0; 3], -1.0_f64); count];
+    for (tri, &f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let Some(slot) = best.get_mut(f as usize) else { continue };
+        let q = |k: usize| tri.get(k).and_then(|&i| mesh.positions.get(i as usize)).copied().unwrap_or([0.0; 3]);
+        let (a, b, c) = (q(0), q(1), q(2));
+        let area = 0.5 * norm3(cross3(sub3(b, a), sub3(c, a)));
+        if area > slot.1 {
+            *slot = ([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0], area);
+        }
+    }
+    best.into_iter().map(|(p, _)| p).collect()
+}
+
 /// Minimum distance from `p` to any triangle of `face_idx` in `mesh`.
 fn min_dist_to_face(p: [f64; 3], face_idx: usize, mesh: &SurfaceMesh) -> f64 {
     let mut best = f64::INFINITY;
@@ -850,6 +867,7 @@ pub fn apply_cavity_cuts(body: &Shape, spec: &CrackCavityRecord) -> Result<(Shap
     let result_mesh = result_shape.tessellate(host_tess_tol)?;
     let count = result_surfaces.len();
     let centroids = face_centroids(&result_mesh, count);
+    let sample_points = face_sample_points(&result_mesh, count);
 
     // 4. Cutter-local face tagging with strict negated-normal `Plane` matching and no silent fallback.
     let match_tol = (0.1 * eps_slit_mm).min(1e-4 * r_box_mm).max(tol_kernel);
@@ -859,12 +877,13 @@ pub fn apply_cavity_cuts(body: &Shape, spec: &CrackCavityRecord) -> Result<(Shap
     for i in 0..count {
         let surf = result_surfaces.get(i).copied().flatten();
         let centroid = centroids.get(i).copied().unwrap_or([0.0; 3]);
+        let probe = sample_points.get(i).copied().unwrap_or(centroid);
 
-        // (a) Try matching a host face by surface + proximity.
+        // (a) Try matching a host face by surface + proximity using an on-face sample point.
         let mut best_host: Option<(f64, usize)> = None;
         for (h, &hs) in host_surfaces.iter().enumerate() {
             if same_surface_with_orientation(surf, hs, match_tol, false) {
-                let d = min_dist_to_face(centroid, h, &host_mesh);
+                let d = min_dist_to_face(probe, h, &host_mesh);
                 if best_host.is_none_or(|(bd, _)| d < bd) {
                     best_host = Some((d, h));
                 }
@@ -919,7 +938,7 @@ pub fn apply_cavity_cuts(body: &Shape, spec: &CrackCavityRecord) -> Result<(Shap
             }
         }
         return Err(Error::Failed(format!(
-            "cavity_face_naming: unmatched face {i} on body `{}` (centroid={centroid:?}, surface={surf:?}, nearest_host_dist={nearest_d:.6e} mm)",
+            "cavity_face_naming: unmatched face {i} on body `{}` (centroid={centroid:?}, surface={surf:?}, nearest_host_dist={nearest_d:.6e})",
             body.name
         )));
     }
