@@ -17,6 +17,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod cavity;
 pub mod check;
 pub mod defeature;
 mod design;
@@ -89,7 +90,8 @@ fn tess_error(e: solidcore_tess::TessError) -> KernelError {
 }
 
 /// SolidCraft's linear modelling tolerance (mm): points closer than this are the same point.
-const LINEAR_TOLERANCE: f64 = solidcraft_geom::LINEAR_TOL;
+/// Kernel linear tolerance in millimetres (re-exported for SI conversion at engine boundaries).
+pub const LINEAR_TOLERANCE: f64 = solidcraft_geom::LINEAR_TOL;
 
 /// The smallest triangle angle the analysis mesh of the B-rep faces is shaped to (degrees; at
 /// most `solidcore_tess::MAX_MESH_MIN_ANGLE`, 30). Ruppert refinement is guaranteed to end for

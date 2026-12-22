@@ -829,6 +829,7 @@ impl Model {
             midsurfaces,
             instances,
             crack_blocks,
+            crack_cavities,
         } = self;
         for n in nodes.values_mut() {
             each(&mut n.xyz, Q::Length, f);
@@ -893,6 +894,84 @@ impl Model {
             if let crate::TipMode::KeyholeRootRadius(rho_0) = &mut cb.tip_mode {
                 f(Q::Length, rho_0);
             }
+            if let Some(fp) = &mut cb.cavity_fingerprint {
+                f(Q::Volume, &mut fp.volume_delta);
+            }
+        }
+        for cc in crack_cavities {
+            let CrackCavityRecord {
+                prefix: _,
+                host_body: _,
+                plane_origin,
+                plane_u: _,
+                plane_v: _,
+                plane_normal: _,
+                curve_input,
+                biarcs,
+                r_box,
+                eps_slit,
+                delta_out,
+                d_buf,
+                wake_polygon,
+                wall_descriptors,
+                fingerprint,
+            } = cc;
+            each(plane_origin, Q::Length, f);
+            match curve_input {
+                CrackCurveInput::Constructor { curve_kind: _, a, c, t, point, tangent: _, crack_normal: _ } => {
+                    f(Q::Length, a);
+                    f(Q::Length, c);
+                    f(Q::Length, t);
+                    each(point, Q::Length, f);
+                }
+                CrackCurveInput::Points { points, start_tangent: _, end_tangent: _, closed: _, wake_polygon } => {
+                    for p in points {
+                        each(p, Q::Length, f);
+                    }
+                    if let Some(poly) = wake_polygon {
+                        for p in poly {
+                            each(p, Q::Length, f);
+                        }
+                    }
+                }
+            }
+            for seg in biarcs {
+                match seg {
+                    BiarcSeg2::Line { start, end, s0, s1 } => {
+                        each(start, Q::Length, f);
+                        each(end, Q::Length, f);
+                        f(Q::Length, s0);
+                        f(Q::Length, s1);
+                    }
+                    BiarcSeg2::Arc { start, end, center, radius, sweep_rad: _, s0, s1 } => {
+                        each(start, Q::Length, f);
+                        each(end, Q::Length, f);
+                        each(center, Q::Length, f);
+                        f(Q::Length, radius);
+                        f(Q::Length, s0);
+                        f(Q::Length, s1);
+                    }
+                }
+            }
+            f(Q::Length, r_box);
+            f(Q::Length, eps_slit);
+            f(Q::Length, delta_out);
+            f(Q::Length, d_buf);
+            for p in wake_polygon {
+                each(p, Q::Length, f);
+            }
+            for desc in wall_descriptors {
+                f(Q::Length, &mut desc.s0);
+                f(Q::Length, &mut desc.s1);
+                match &mut desc.geometry {
+                    CavityWallGeometry::Plane { origin, normal: _ } => each(origin, Q::Length, f),
+                    CavityWallGeometry::Cylinder { axis_origin, axis_dir: _, radius } => {
+                        each(axis_origin, Q::Length, f);
+                        f(Q::Length, radius);
+                    }
+                }
+            }
+            f(Q::Volume, &mut fingerprint.volume_delta);
         }
     }
 

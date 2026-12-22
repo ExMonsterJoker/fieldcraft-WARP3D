@@ -28,6 +28,8 @@ pub struct Design {
     pub errors: Vec<FeatureError>,
     /// The partitions applied ([`Design::partitioned`]), in order; empty for the design as opened.
     pub cuts: Vec<crate::partition::CutReport>,
+    /// The stepped crack cavities applied ([`Design::cavity_cut`]), in order.
+    pub cavity_cuts: Vec<crate::cavity::CavityCutReport>,
     /// Part and sub-assembly instances placed from the design's occurrences or STEP tree.
     pub instances: Vec<crate::PartInstance>,
     /// Occurrences left out of [`Design::instances`] (a non-rigid placement), one message each.
@@ -48,6 +50,9 @@ pub struct Design {
     /// The midsurfaces last built from [`Design::source`], which partitions and merges do not
     /// change: built once, not at every cut.
     pub(crate) built: std::sync::Arc<Vec<crate::midsurface::Built>>,
+    /// Single-entry FNV-1a 64-bit snapshot cache of `(digest, bodies, reports)` after
+    /// [`Design::cavity_cut`], mirroring [`Design::built`].
+    pub(crate) cavity_snapshot: std::sync::Arc<Option<(u64, Vec<Shape>, Vec<crate::cavity::CavityCutReport>)>>,
 }
 
 /// A feature of the design that failed to rebuild.
@@ -122,6 +127,155 @@ impl Design {
         let path = name.strip_prefix(source)?;
         path.split('/').skip(1).all(fieldcraft_model::virtual_faces::cell_like).then_some(source)
     }
+
+    /// Replays stepped crack-cavity cuts (`source -> partitioned -> cavity_cut -> midsurfaced ->
+    /// merged -> split`) using a single-entry deterministic FNV-1a 64-bit snapshot cache.
+    ///
+    /// Returns an error if a target host body already has active partitions or midsurfaces
+    /// (deferred to Stage B3).
+    pub fn cavity_cut(&self, cavities: &[fieldcraft_model::CrackCavityRecord]) -> Result<Design> {
+        if cavities.is_empty() {
+            let mut out = self.clone();
+            if !self.cavity_cuts.is_empty() && self.cuts.is_empty() {
+                out.bodies = self.source.as_ref().clone();
+                out.cavity_snapshot = std::sync::Arc::new(None);
+            }
+            out.cavity_cuts.clear();
+            return Ok(out);
+        }
+        // Reject targets with active partitions or midsurfaces (Stage B3).
+        for spec in cavities {
+            let cell_prefix = format!("{}/", spec.host_body);
+            let has_partitioned_cells =
+                self.bodies.iter().any(|b| b.name.starts_with(&cell_prefix) && self.cell_source(&b.name) == Some(spec.host_body.as_str()));
+            if has_partitioned_cells || self.cuts.iter().any(|c| c.split.iter().any(|s| s == &spec.host_body)) {
+                return Err(crate::Error::Unsupported(format!(
+                    "cavity_cut: cavity `{}` targets body `{}` which has active partitions (partitioned hosts are deferred to Stage B3)",
+                    spec.prefix, spec.host_body
+                )));
+            }
+            if self.midsurface_stands_for(&spec.host_body) {
+                return Err(crate::Error::Unsupported(format!(
+                    "cavity_cut: cavity `{}` targets body `{}` which has an active midsurface (midsurfaced hosts are deferred to Stage B3)",
+                    spec.prefix, spec.host_body
+                )));
+            }
+        }
+
+        let digest = cavity_snapshot_digest(&self.source, &self.cuts, cavities);
+        if let Some((cached_digest, cached_bodies, cached_reports)) = self.cavity_snapshot.as_ref()
+            && *cached_digest == digest
+        {
+            let mut out = self.clone();
+            out.bodies = cached_bodies.clone();
+            out.cavity_cuts = cached_reports.clone();
+            return Ok(out);
+        }
+
+        // Guard against double-cutting when re-invoked with a new cavity list on an already-cut Design.
+        let mut bodies = if !self.cavity_cuts.is_empty() {
+            if !self.cuts.is_empty() {
+                return Err(crate::Error::Invalid(
+                    "cavity_cut: cannot re-apply cavities on an already-cavity-cut Design with partitions".into(),
+                ));
+            }
+            self.source.as_ref().clone()
+        } else {
+            self.bodies.clone()
+        };
+        let mut reports = Vec::with_capacity(cavities.len());
+        for spec in cavities {
+            let idx = bodies.iter().position(|b| b.name == spec.host_body).ok_or_else(|| {
+                crate::Error::Invalid(format!("cavity_cut: no host body `{}` for cavity `{}`", spec.host_body, spec.prefix))
+            })?;
+            let Some(target) = bodies.get(idx) else { continue };
+            let (cut_shape, report) = crate::cavity::apply_cavity_cuts(target, spec)?;
+            if let Some(slot) = bodies.get_mut(idx) {
+                *slot = cut_shape;
+            }
+            reports.push(report);
+        }
+
+        let mut out = self.clone();
+        out.bodies = bodies.clone();
+        out.cavity_cuts = reports.clone();
+        out.cavity_snapshot = std::sync::Arc::new(Some((digest, bodies, reports)));
+        Ok(out)
+    }
+}
+
+/// Deterministic FNV-1a 64-bit digest of `(source, partitions, cavities)` for the single-entry
+/// [`Design::cavity_snapshot`] cache.
+fn cavity_snapshot_digest(
+    source: &[Shape],
+    cuts: &[crate::partition::CutReport],
+    cavities: &[fieldcraft_model::CrackCavityRecord],
+) -> u64 {
+    let mut h = crate::cavity::FNV_OFFSET;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(crate::cavity::FNV_PRIME);
+        }
+    };
+    let feed_f64 = |h: &mut u64, v: f64| {
+        let bits = if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() };
+        feed(h, &bits.to_le_bytes());
+    };
+    feed(&mut h, b"source");
+    feed(&mut h, &source.len().to_le_bytes());
+    for s in source {
+        feed(&mut h, s.name.as_bytes());
+        feed(&mut h, &s.faces.len().to_le_bytes());
+        for f in &s.faces {
+            feed(&mut h, f.name.as_bytes());
+        }
+    }
+    feed(&mut h, b"cuts");
+    feed(&mut h, &cuts.len().to_le_bytes());
+    for c in cuts {
+        feed(&mut h, c.name.as_bytes());
+        feed(&mut h, &c.faces.to_le_bytes());
+        for sp in &c.split {
+            feed(&mut h, sp.as_bytes());
+        }
+    }
+    feed(&mut h, b"cavities");
+    feed(&mut h, &cavities.len().to_le_bytes());
+    for c in cavities {
+        feed(&mut h, c.prefix.as_bytes());
+        feed(&mut h, c.host_body.as_bytes());
+        for v in c.plane_origin.into_iter().chain(c.plane_u).chain(c.plane_v).chain(c.plane_normal) {
+            feed_f64(&mut h, v);
+        }
+        feed_f64(&mut h, c.r_box);
+        feed_f64(&mut h, c.eps_slit);
+        feed_f64(&mut h, c.delta_out);
+        feed_f64(&mut h, c.d_buf);
+        feed(&mut h, &c.biarcs.len().to_le_bytes());
+        for seg in &c.biarcs {
+            match *seg {
+                fieldcraft_model::BiarcSeg2::Line { start, end, s0, s1 } => {
+                    feed(&mut h, b"L");
+                    for v in [start[0], start[1], end[0], end[1], s0, s1] {
+                        feed_f64(&mut h, v);
+                    }
+                }
+                fieldcraft_model::BiarcSeg2::Arc { start, end, center, radius, sweep_rad, s0, s1 } => {
+                    feed(&mut h, b"A");
+                    for v in [start[0], start[1], end[0], end[1], center[0], center[1], radius, sweep_rad, s0, s1] {
+                        feed_f64(&mut h, v);
+                    }
+                }
+            }
+        }
+        feed(&mut h, &c.wake_polygon.len().to_le_bytes());
+        for p in &c.wake_polygon {
+            feed_f64(&mut h, p[0]);
+            feed_f64(&mut h, p[1]);
+        }
+    }
+    h
 }
 
 /// The newest design format the pinned SolidCraft reads (and the one it writes).
@@ -302,6 +456,7 @@ fn rebuild_with_body_names(doc: &Document, naming: BodyNames) -> Result<Design> 
         bodies,
         errors,
         cuts: Vec::new(),
+        cavity_cuts: Vec::new(),
         source_instances: std::sync::Arc::new(extracted.instances.clone()),
         instances: extracted.instances,
         instance_warnings: extracted.warnings,
@@ -309,6 +464,7 @@ fn rebuild_with_body_names(doc: &Document, naming: BodyNames) -> Result<Design> 
         defeat: None,
         mids: Vec::new(),
         built: Default::default(),
+        cavity_snapshot: std::sync::Arc::new(None),
     })
 }
 
@@ -592,5 +748,69 @@ mod tests {
             assert!(open_design(bytes).is_err(), "{bytes:?}");
         }
         assert!(open_design(&vec![b' '; MAX_DESIGN_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn cavity_cut_reuses_snapshot_and_rejects_partitioned_host() {
+        let mut host = crate::block([0.0, 0.0, -20.0], [60.0, 40.0, 20.0]).unwrap();
+        host.faces = (0..host.body.face_count())
+            .map(|i| Face { name: format!("host_f{i}"), exact: true, members: Vec::new(), kept_surface: None })
+            .collect();
+        let d = Design {
+            name: "Block".into(),
+            source: std::sync::Arc::new(vec![host.clone()]),
+            opened: std::sync::Arc::new(vec![host.clone()]),
+            bodies: vec![host.clone()],
+            errors: Vec::new(),
+            cuts: Vec::new(),
+            cavity_cuts: Vec::new(),
+            source_instances: std::sync::Arc::new(Vec::new()),
+            instances: Vec::new(),
+            instance_warnings: Vec::new(),
+            history: None,
+            defeat: None,
+            mids: Vec::new(),
+            built: Default::default(),
+            cavity_snapshot: std::sync::Arc::new(None),
+        };
+        let spec = fieldcraft_model::CrackCavityRecord {
+            prefix: "c1".into(),
+            host_body: host.name.clone(),
+            plane_origin: [0.0, 0.020, 0.0],
+            plane_u: [1.0, 0.0, 0.0],
+            plane_v: [0.0, 0.0, 1.0],
+            plane_normal: [0.0, -1.0, 0.0],
+            curve_input: fieldcraft_model::CrackCurveInput::Points {
+                points: vec![[0.020, 0.020, 0.0], [0.040, 0.020, 0.0]],
+                start_tangent: None,
+                end_tangent: None,
+                closed: false,
+                wake_polygon: None,
+            },
+            biarcs: vec![fieldcraft_model::BiarcSeg2::Line { start: [0.020, 0.0], end: [0.040, 0.0], s0: 0.0, s1: 0.020 }],
+            r_box: 0.002,
+            eps_slit: 0.0001,
+            delta_out: 0.001,
+            d_buf: 0.0015,
+            wake_polygon: vec![[0.020, 0.0], [0.040, 0.0], [0.040, 0.022], [0.020, 0.022]],
+            wall_descriptors: Vec::new(),
+            fingerprint: fieldcraft_model::CavityFingerprint {
+                volume_delta: 0.0,
+                cavity_face_count: 0,
+                wake_face_count: 0,
+                surface_checksum: 0,
+            },
+        };
+        let first = d.cavity_cut(std::slice::from_ref(&spec)).unwrap();
+        let second = first.cavity_cut(std::slice::from_ref(&spec)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first.cavity_snapshot, &second.cavity_snapshot));
+        assert_eq!(first.cavity_cuts, second.cavity_cuts);
+        assert!(crate::virtual_faces::derived("cavity_cut c1"));
+
+        let partitioned =
+            d.partitioned(&[crate::partition::Cut { name: "Mid".into(), point: [30.0, 0.0, 0.0], normal: [1.0, 0.0, 0.0], bodies: Vec::new() }])
+                .unwrap();
+        let err = partitioned.cavity_cut(&[spec]).unwrap_err();
+        assert!(matches!(err, crate::Error::Unsupported(_)), "expected Unsupported, got {err}");
     }
 }

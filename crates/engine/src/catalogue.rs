@@ -476,12 +476,13 @@ pub static CATALOGUE: &[Capability] = &[
         "Volume",
         "Curvature-safe 20-node hexahedral (Hex20) crack-tube mesh for plate and pipe cracks",
     ).short("Crack"),
-    ready(
+    covering(
         "mesh.crack_block",
         "Curve-Swept Crack Block",
         Mesh,
         "Volume",
         "Host-anchored Darboux-framed Hex20/Hex20R crack block tied to a pre-cut analytic cavity with load/BC transfer",
+        &["geometry.crack_cavity", "geometry.crack_cavity.delete"],
     ).short("Crack Block"),
     ready(
         "mesh.hex.octree",

@@ -196,6 +196,7 @@ impl Session {
                 "mesh.size.set" | "mesh.size.clear" => "Local sizes",
                 "mesh.size.growth" => "The size growth",
                 "geometry.partition" | "geometry.partition.delete" | "geometry.partition.suppress" => "Partitions",
+                "geometry.crack_cavity" | "geometry.crack_cavity.delete" => "Crack cavities",
                 "geometry.datum.edit" | "geometry.datum.suppress" => "Datum planes",
                 _ => continue,
             };
@@ -229,6 +230,7 @@ impl Session {
                     "mesh.size.set" | "mesh.size.clear" => Some("Local sizes".to_string()),
                     "mesh.size.growth" => Some("The size growth".to_string()),
                     "geometry.partition" | "geometry.partition.delete" | "geometry.partition.suppress" => Some("Partitions".to_string()),
+                    "geometry.crack_cavity" | "geometry.crack_cavity.delete" => Some("Crack cavities".to_string()),
                     "geometry.datum.edit" | "geometry.datum.suppress" => Some("Datum planes".to_string()),
                     _ if crate::MESHERS.iter().any(|(m, _)| m == c) => {
                         let targets_host = cb.host_body != "standalone"

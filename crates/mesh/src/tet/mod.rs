@@ -541,6 +541,11 @@ pub fn complex_from_cdt(
 const SNAP_SWEEPS: usize = 16;
 /// The fractions of its way to the geometry a vertex tries when the whole way is refused.
 const SNAP_STEPS: [f64; 3] = [0.5, 0.25, 0.125];
+/// Relative quality floor used by the second snap pass in [`quality_mesh`] when strict
+/// quality-preserving snapping leaves vertices off their exact B-rep surface by a small chordal
+/// gap: allows at most a 5% drop in the star's worst dihedral sine (still keeping elements valid
+/// and admissible via [`TetComplex::try_move`]).
+const SNAP_SOFT_FLOOR_SCALE: f64 = 0.95;
 /// A vertex this close to its projection, relative to its coordinates, is on its geometry
 /// (projecting again only moves it by rounding). Scaled by `1 + |x|`, as the projections' own
 /// round-off test in `geometry.rs` is: relative away from the origin, with a floor of this much
@@ -569,12 +574,16 @@ struct Snapped {
 /// together, a step at a time (#674). Returns the vertices left off their geometry, and the
 /// largest distance of one from it.
 fn snap_to_geometry(cx: &mut TetComplex, ctx: &Context, guarded: bool) -> Result<Snapped> {
+    snap_to_geometry_with_floor(cx, ctx, guarded.then_some(1.0))
+}
+
+fn snap_to_geometry_with_floor(cx: &mut TetComplex, ctx: &Context, floor_scale: Option<f64>) -> Result<Snapped> {
     // Only the vertices a sweep did not put on their geometry go into the next one.
     let mut off: Vec<u32> =
         (0..cx.point_count() as u32).filter(|&v| cx.is_used(v) && matches!(cx.kind(v), VertexKind::Face(_) | VertexKind::Curve(_))).collect();
     let mut capped = true;
     for sweep in 0..SNAP_SWEEPS {
-        if snap_sweep(cx, ctx, guarded, &mut off, sweep == 0)? == 0 {
+        if snap_sweep(cx, ctx, floor_scale, &mut off, sweep == 0)? == 0 {
             capped = false;
             break;
         }
@@ -604,7 +613,7 @@ fn off_by(cx: &TetComplex, ctx: &Context, v: u32) -> Result<Option<(Point3, f64,
 /// One sweep of [`snap_to_geometry`] over the vertices `off` its geometry: moves each that is
 /// (the `first` sweep also by rounding) all the way or part of it, and keeps in `off` those it
 /// did not put on it. Returns how many moved.
-fn snap_sweep(cx: &mut TetComplex, ctx: &Context, guarded: bool, off: &mut Vec<u32>, first: bool) -> Result<usize> {
+fn snap_sweep(cx: &mut TetComplex, ctx: &Context, floor_scale: Option<f64>, off: &mut Vec<u32>, first: bool) -> Result<usize> {
     let (mut moved, mut still) = (0, Vec::new());
     for &v in off.iter() {
         let Some((p, gap, on)) = off_by(cx, ctx, v)? else { continue };
@@ -613,7 +622,10 @@ fn snap_sweep(cx: &mut TetComplex, ctx: &Context, guarded: bool, off: &mut Vec<u
         }
         let x = cx.xyz(v)?;
         let star = cx.star(v)?;
-        let floor = if guarded { ops::worst(cx, &star)?.min(smooth::ODT_FLOOR) } else { f64::NEG_INFINITY };
+        let floor = match floor_scale {
+            Some(scale) => scale * ops::worst(cx, &star)?.min(smooth::ODT_FLOOR),
+            None => f64::NEG_INFINITY,
+        };
         let partial = SNAP_STEPS.iter().filter_map(|&s| Point3::try_from(measure::lerp(x, p.coords(), s).map(snap_to_domain)).ok());
         let mut whole = false;
         for (i, q) in std::iter::once(p).chain(partial).enumerate() {
@@ -733,7 +745,10 @@ pub fn quality_mesh(surface: &BoundarySurface, cdt: &TetMesh, analytic: Vec<Opti
     // tolerance of them).
     progress::check()?;
     progress::stage("Snapping to the geometry", None, "");
-    let snapped = snap_to_geometry(&mut cx, &exact, true)?;
+    let mut snapped = snap_to_geometry(&mut cx, &exact, true)?;
+    if snapped.off > 0 {
+        snapped = snap_to_geometry_with_floor(&mut cx, &exact, Some(SNAP_SOFT_FLOOR_SCALE))?;
+    }
     (report.unsnapped, report.snap_gap) = (snapped.off, snapped.gap);
     report.stopped.extend(snapped.stopped);
     let c = cx.compact()?;

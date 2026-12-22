@@ -117,6 +117,14 @@ pub struct TieStats {
     pub max_coverage_ratio: f64,
     /// Maximum normal gap `|(x_m - x_s) · n|` over integrated overlap samples (SI metres).
     pub max_normal_gap: f64,
+    /// Secondary node label associated with [`TieStats::max_normal_gap`], if any overlap was recorded.
+    pub worst_normal_gap_node: Option<u32>,
+    /// Coordinates of the overlap sample associated with [`TieStats::max_normal_gap`].
+    pub worst_normal_gap_xyz: Option<[f64; 3]>,
+    /// Secondary face index (0-based within the tie's secondary surface) for [`TieStats::max_normal_gap`].
+    pub worst_normal_gap_face: Option<u32>,
+    /// Minimum edge length `h_min` (SI metres) of the secondary face for [`TieStats::max_normal_gap`].
+    pub worst_normal_gap_h_min: Option<f64>,
     /// Maximum full Euclidean separation `||x_m - x_s||` over integrated overlap samples (SI metres).
     pub max_chord_separation: f64,
     /// Maximum expanded constraint row term count per secondary node (including the pivot term).
@@ -191,6 +199,24 @@ struct PairedTies<'m> {
     diagnostics: TieDiagnostics,
 }
 
+/// Minimum corner-to-corner edge length of a secondary mortar face (`tri3`/`quad4`/`tri6`/`quad8`).
+fn secondary_face_min_edge(xs: &[Vec3]) -> Option<f64> {
+    let corners = match xs.len() {
+        3 | 6 => 3,
+        4 | 8 => 4,
+        _ => return None,
+    };
+    let mut h_min = f64::INFINITY;
+    for k in 0..corners {
+        let (Some(a), Some(b)) = (xs.get(k), xs.get((k + 1) % corners)) else { continue };
+        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        if len.is_finite() && len > 0.0 {
+            h_min = h_min.min(len);
+        }
+    }
+    (h_min.is_finite() && h_min > 0.0).then_some(h_min)
+}
+
 /// Shared mortar pairing kernel used by both [`rows_of`] and [`diagnose_structural`] so the
 /// pre-solve gate and solved constraint system cannot drift.
 fn pair_ties<'m, F>(model: &'m Model, nodes: &TieNodes<'_, F>) -> Result<PairedTies<'m>>
@@ -223,6 +249,10 @@ where
                 min_coverage_ratio: f64::INFINITY,
                 max_coverage_ratio: f64::NEG_INFINITY,
                 max_normal_gap: 0.0,
+                worst_normal_gap_node: None,
+                worst_normal_gap_xyz: None,
+                worst_normal_gap_face: None,
+                worst_normal_gap_h_min: None,
                 max_chord_separation: 0.0,
                 max_stencil_width: 0,
                 has_explicit_position_tolerance: tie.position_tolerance.is_some(),
@@ -263,10 +293,14 @@ where
         let boxes: Vec<Aabb> = main.iter().zip(&main_x).map(|(f, x)| bounds(x, reach(f))).collect();
         let grid = Grid::new(&boxes, GRID_CELLS_PER_FACE * boxes.len() + 64);
         let mut candidates = Vec::new();
-        for f in &secondary {
+        for (sec_face_idx, f) in secondary.iter().enumerate() {
             let xs = corners(f);
+            let face_h_min = secondary_face_min_edge(&xs);
             let first = f.nodes.first().map_or(0, |n| label(*n));
             let (coefficients, diag) = dual(&xs).ok_or_else(|| Error::Invalid(format!("{owner}: a secondary face at node {first} has no area")))?;
+            // Partition of unity: sum(diag) == secondary face area. Ignore sub-picometer clipping dust
+            // (e.g. two perpendicular faces touching at a corner) matching mortar's `NEGLIGIBLE = 1e-12`.
+            let min_overlap_area = 1.0e-12 * diag.iter().sum::<f64>().abs();
             for (a, n) in f.nodes.iter().enumerate() {
                 let (ties, _) = held.entry(*n).or_default();
                 if ties.last() != Some(&name_ref) {
@@ -286,12 +320,14 @@ where
                 let mut local = [[0.0; FACE_NODES]; FACE_NODES];
                 let (mut area, mut gap) = (0.0, 0.0);
                 let (mut pair_max_normal_gap, mut pair_max_chord_sep) = (0.0_f64, 0.0_f64);
+                let mut pair_worst_xyz: Option<[f64; 3]> = None;
                 integrate_faces(&xs, xm, |p| {
                     area += p.weight;
                     let n_gap = p.gap().abs();
                     gap += p.weight * n_gap;
-                    if n_gap.is_finite() {
-                        pair_max_normal_gap = pair_max_normal_gap.max(n_gap);
+                    if n_gap.is_finite() && (pair_worst_xyz.is_none() || n_gap > pair_max_normal_gap) {
+                        pair_max_normal_gap = n_gap;
+                        pair_worst_xyz = Some(p.xs);
                     }
                     let dx = p.xm[0] - p.xs[0];
                     let dy = p.xm[1] - p.xs[1];
@@ -307,11 +343,30 @@ where
                         }
                     }
                 });
-                if !(area > 0.0) || gap / area > reach(m) {
+                if !(area > min_overlap_area) || gap / area > reach(m) {
                     continue;
                 }
                 if let Some(st) = stats_map.get_mut(name_ref) {
-                    st.max_normal_gap = st.max_normal_gap.max(pair_max_normal_gap);
+                    if let Some(xyz) = pair_worst_xyz
+                        && (st.worst_normal_gap_node.is_none() || pair_max_normal_gap > st.max_normal_gap)
+                    {
+                        st.max_normal_gap = pair_max_normal_gap;
+                        st.worst_normal_gap_xyz = Some(xyz);
+                        st.worst_normal_gap_face = u32::try_from(sec_face_idx).ok();
+                        st.worst_normal_gap_h_min = face_h_min;
+                        st.worst_normal_gap_node = f
+                            .nodes
+                            .iter()
+                            .zip(&xs)
+                            .min_by(|(_, a), (_, b)| {
+                                let da = (a[0] - xyz[0]).powi(2) + (a[1] - xyz[1]).powi(2) + (a[2] - xyz[2]).powi(2);
+                                let db = (b[0] - xyz[0]).powi(2) + (b[1] - xyz[1]).powi(2) + (b[2] - xyz[2]).powi(2);
+                                da.total_cmp(&db)
+                            })
+                            .map(|(&n, _)| label(n));
+                    } else {
+                        st.max_normal_gap = st.max_normal_gap.max(pair_max_normal_gap);
+                    }
                     st.max_chord_separation = st.max_chord_separation.max(pair_max_chord_sep);
                 }
                 for (a, s) in f.nodes.iter().enumerate() {

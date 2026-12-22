@@ -87,7 +87,10 @@ pub use check::{Diagnostic, Resolved, ResolvedSet, Severity};
 pub use connector::{Connector, ConnectorKind, ResolvedConnector};
 pub use constraints::{Coupling, CouplingKind, ReferencePoint};
 pub use contact::{Contact, ContactSurfaces, Friction, InitialPenetration};
-pub use crack_block::{ClonedLoadRef, CrackBlockRecord, TipMode};
+pub use crack_block::{
+    BiarcSeg2, CavityFingerprint, CavityWallDescriptor, CavityWallGeometry, ClonedLoadRef, CrackBlockRecord, CrackCavityRecord, CrackCurveInput,
+    MAX_BIARC_SEGMENTS, MAX_CRACK_CURVE_POINTS, TipMode,
+};
 pub use curves::{TableRange, TemperatureDependent, TemperatureTable};
 pub use cyclic::CyclicSymmetry;
 pub use datums::{Datum, Partition};
@@ -307,6 +310,9 @@ pub struct Model {
     /// Metadata records for generated curve-swept crack blocks (`mesh.crack_block`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     crack_blocks: Vec<CrackBlockRecord>,
+    /// Compiled CAD cavity cuts (`geometry.crack_cavity`), sorted by prefix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    crack_cavities: Vec<CrackCavityRecord>,
 }
 
 /// A [`Model`] as stored, before it is checked.
@@ -395,6 +401,8 @@ struct ModelData {
     instances: Vec<PartInstance>,
     #[serde(default)]
     crack_blocks: Vec<CrackBlockRecord>,
+    #[serde(default)]
+    crack_cavities: Vec<CrackCavityRecord>,
 }
 
 impl TryFrom<ModelData> for Model {
@@ -534,6 +542,9 @@ impl TryFrom<ModelData> for Model {
         }
         for cb in d.crack_blocks {
             m.add_crack_block(cb)?;
+        }
+        for cc in d.crack_cavities {
+            m.add_crack_cavity(cc)?;
         }
         Ok(m)
     }
@@ -691,6 +702,7 @@ impl Model {
             midsurfaces: self.midsurfaces.clone(),
             instances: self.instances.clone(),
             crack_blocks: self.crack_blocks.clone(),
+            crack_cavities: self.crack_cavities.clone(),
         }
     }
 
@@ -741,7 +753,7 @@ impl Model {
     }
 
     /// Counts of each kind of definition, for summaries.
-    pub fn definition_counts(&self) -> [(&'static str, usize); 28] {
+    pub fn definition_counts(&self) -> [(&'static str, usize); 29] {
         [
             ("sets", self.sets.len()),
             ("materials", self.materials.len()),
@@ -771,6 +783,7 @@ impl Model {
             ("defeatures", self.defeatures.len()),
             ("midsurfaces", self.midsurfaces.len()),
             ("crack_blocks", self.crack_blocks.len()),
+            ("crack_cavities", self.crack_cavities.len()),
         ]
     }
 }
