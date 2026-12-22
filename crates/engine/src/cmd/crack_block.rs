@@ -1077,6 +1077,8 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         host_body,
         tip_mode: args.tip_mode,
         cavity_face: cavity_face_name,
+        cavity_faces: Vec::new(),
+        cavity_fingerprint: None,
         cloned_loads: cloned_load_refs,
     })?;
 
