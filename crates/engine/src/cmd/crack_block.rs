@@ -32,13 +32,13 @@ use super::mesh::analytic_surface;
 use super::solve::analytic_in_model;
 
 /// B1/B2a failure gate for initial mortar-tie normal gap normalized by minimum element size.
-pub const MAX_NORMAL_GAP_OVER_H: f64 = 2.0e-5; // unit-factors: dimensionless ratio
+pub const MAX_NORMAL_GAP_OVER_H: f64 = 2.0e-5;
 /// Collinearity sine threshold when projecting `tangent` into the anchor face tangent plane.
 const MIN_SIN_ANGLE: f64 = 1.0e-6; // unit-factors: dimensionless sine of angle
 /// Default explicit tie position tolerance fraction of `h_min` (within B1 guideline `0.01..0.05`).
-const DEFAULT_TIE_TOL_FRACTION: f64 = 0.02; // unit-factors: dimensionless ratio
+const DEFAULT_TIE_TOL_FRACTION: f64 = 0.02;
 /// Angle threshold for the free-surface corner-singularity advisory (degrees).
-const CORNER_SINGULARITY_DEG: f64 = 5.0; // unit-factors: degrees
+const CORNER_SINGULARITY_DEG: f64 = 5.0;
 
 pub const CRACK_BLOCK: CommandSpec = CommandSpec {
     id: "mesh.crack_block",
@@ -1052,7 +1052,12 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
                     format!("cavity_fingerprint: crack cavity `{prefix}` is missing from the open design; re-run `geometry.crack_cavity` with `replace: true`"),
                 )
             })?;
-            if report.fingerprint != cav.fingerprint {
+            let vol_scale = report.fingerprint.volume_delta.abs().max(cav.fingerprint.volume_delta.abs()).max(1.0e-30);
+            let fp_matches = report.fingerprint.cavity_face_count == cav.fingerprint.cavity_face_count
+                && report.fingerprint.wake_face_count == cav.fingerprint.wake_face_count
+                && report.fingerprint.surface_checksum == cav.fingerprint.surface_checksum
+                && (report.fingerprint.volume_delta - cav.fingerprint.volume_delta).abs() <= 1.0e-12 * vol_scale;
+            if !fp_matches {
                 return Err(EngineError::invalid(
                     "prefix",
                     format!("cavity_fingerprint: crack cavity `{prefix}` is stale relative to the open design; re-run `geometry.crack_cavity` with `replace: true`"),
@@ -1300,7 +1305,14 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         if !host_cavity_faces.is_empty() {
             let tie_sec_faces = model.set(&tie_faces_key).map(|s| s.faces.clone()).unwrap_or_default();
             if !tie_sec_faces.is_empty() {
-                let h_min = host_cavity_edge_size.or_else(|| minimum_face_edge_length(&model, &tie_sec_faces)).unwrap_or(h_ref);
+                // In cavity-box mode, tiny bore-intersection sliver faces on the host cavity can have
+                // sub-micron edges that collapse `DEFAULT_TIE_TOL_FRACTION * host_h_min` below the
+                // curved-element quadrature gap; use the secondary crack-block `h_min` first.
+                let h_min = if cavity.is_some() {
+                    minimum_face_edge_length(&model, &tie_sec_faces).or(host_cavity_edge_size).unwrap_or(h_ref)
+                } else {
+                    host_cavity_edge_size.or_else(|| minimum_face_edge_length(&model, &tie_sec_faces)).unwrap_or(h_ref)
+                };
                 let explicit_tol = args.position_tolerance.unwrap_or((DEFAULT_TIE_TOL_FRACTION * h_min).max(1.0e-12));
                 model.add_set(&main_set_name, Set { faces: host_cavity_faces.clone(), ..Set::default() })?;
                 model.add_set(&sec_set_name, Set { faces: tie_sec_faces, ..Set::default() })?;

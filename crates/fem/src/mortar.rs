@@ -567,14 +567,143 @@ impl<T: Real> FaceSample<T> {
     }
 }
 
-/// The parent coordinates of a facet sample's point from the facet's own shape functions `n`.
-fn parent_at<T: Real>(count: usize, facet: &[usize], n: &[T; 4]) -> [T; 2] {
+/// The parent coordinates of a sub-facet sample's point from the sub-facet's vertex parent
+/// coordinates `parents` and its own linear shape functions `n`.
+fn parent_at_coords<T: Real>(parents: &[[f64; 2]], n: &[T; 4]) -> [T; 2] {
     let mut c = [T::cst(0.0); 2];
-    for (v, w) in facet.iter().zip(n) {
-        let p = parent(count, *v);
+    for (p, w) in parents.iter().zip(n) {
         c = [c[0] + *w * p[0], c[1] + *w * p[1]];
     }
     c
+}
+
+/// Relative edge sagitta above which a quadratic face (`Tri6` or `Quad8`) is treated as curved
+/// and subdivided with more chords per edge in [`integrate_faces_curved`]. Flat faces (even with
+/// floating-point rounding noise) stay below this threshold and incur no extra sub-facets.
+const CURVED_SAGITTA_TOL: f64 = 1e-6; // unit-factors: dimensionless ratio relative to edge length
+
+/// Returns `true` when any edge of quadratic face `face` (`Tri6` or `Quad8`) deviates from the
+/// straight chord between its corners by more than [`CURVED_SAGITTA_TOL`] times the edge length.
+fn is_curved_quadratic<T: Real>(face: &[Point<T>]) -> bool {
+    const TRI6_EDGES: [(usize, usize, usize); 3] = [(0, 1, 3), (1, 2, 4), (2, 0, 5)];
+    const QUAD8_EDGES: [(usize, usize, usize); 4] = [(0, 1, 4), (1, 2, 5), (2, 3, 6), (3, 0, 7)];
+    let edges: &[(usize, usize, usize)] = match face.len() {
+        6 => &TRI6_EDGES,
+        8 => &QUAD8_EDGES,
+        _ => return false,
+    };
+    let tol_sq = CURVED_SAGITTA_TOL * CURVED_SAGITTA_TOL;
+    for &(a, b, m) in edges {
+        let (Some(pa), Some(pb), Some(pm)) = (face.get(a), face.get(b), face.get(m)) else { continue };
+        let ex = pb[0].val() - pa[0].val();
+        let ey = pb[1].val() - pa[1].val();
+        let ez = pb[2].val() - pa[2].val();
+        let edge_len_sq = ex * ex + ey * ey + ez * ez;
+        if !(edge_len_sq > 0.0 && edge_len_sq.is_finite()) {
+            continue;
+        }
+        let sx = pm[0].val() - 0.5 * (pa[0].val() + pb[0].val());
+        let sy = pm[1].val() - 0.5 * (pa[1].val() + pb[1].val());
+        let sz = pm[2].val() - 0.5 * (pa[2].val() + pb[2].val());
+        let sag_sq = sx * sx + sy * sy + sz * sz;
+        if sag_sq > tol_sq * edge_len_sq {
+            return true;
+        }
+    }
+    false
+}
+
+/// Number of chords per edge used to tessellate curved `Tri6`/`Quad8` faces in
+/// [`integrate_faces_curved`] (vs. 2 chords per edge on flat faces).
+const CURVED_EDGE_SUBDIVISIONS: usize = 4;
+
+/// A flat sub-facet of a quadratic face together with the parent coordinates of its vertices.
+struct SubFacet<T> {
+    verts: Vec<Point<T>>,
+    parents: Vec<[f64; 2]>,
+}
+
+/// Build the flat sub-facets of a face for [`integrate_faces_curved`]: uses the standard 4-facet
+/// split (2 chords per edge) on flat faces and linear faces, and subdivides curved quadratic faces
+/// into `CURVED_EDGE_SUBDIVISIONS` chords per edge evaluated directly on the quadratic surface.
+fn curved_subfacets<T: Real>(face: &[Point<T>]) -> Option<Vec<SubFacet<T>>> {
+    let n = face.len();
+    if n <= 4 || !is_curved_quadratic(face) {
+        let pts = facet_points(face)?;
+        let out = facets(n)?
+            .iter()
+            .map(|f| SubFacet {
+                verts: facet_vertices(&pts, f),
+                parents: f.iter().map(|&v| parent(n, v)).collect(),
+            })
+            .collect();
+        return Some(out);
+    }
+    let div = CURVED_EDGE_SUBDIVISIONS;
+    let mut out = Vec::with_capacity(div * div);
+    let eval_pt = |c: [f64; 2]| -> Point<T> {
+        let w = shape(n, c.map(T::cst));
+        interpolate(face, &w)
+    };
+    match n {
+        6 => {
+            let inv = 1.0 / (div as f64);
+            let mut grid_c = Vec::with_capacity((div + 1) * (div + 2) / 2);
+            let mut grid_p = Vec::with_capacity((div + 1) * (div + 2) / 2);
+            let mut row_start = Vec::with_capacity(div + 1);
+            for j in 0..=div {
+                row_start.push(grid_c.len());
+                for i in 0..=(div - j) {
+                    let c = [i as f64 * inv, j as f64 * inv];
+                    grid_p.push(eval_pt(c));
+                    grid_c.push(c);
+                }
+            }
+            for j in 0..div {
+                let r0 = *row_start.get(j)?;
+                let r1 = *row_start.get(j + 1)?;
+                for i in 0..(div - j) {
+                    let (a, b, d) = (r0 + i, r0 + i + 1, r1 + i);
+                    out.push(SubFacet {
+                        verts: vec![*grid_p.get(a)?, *grid_p.get(b)?, *grid_p.get(d)?],
+                        parents: vec![*grid_c.get(a)?, *grid_c.get(b)?, *grid_c.get(d)?],
+                    });
+                    if i + j + 1 < div {
+                        let e = r1 + i + 1;
+                        out.push(SubFacet {
+                            verts: vec![*grid_p.get(b)?, *grid_p.get(e)?, *grid_p.get(d)?],
+                            parents: vec![*grid_c.get(b)?, *grid_c.get(e)?, *grid_c.get(d)?],
+                        });
+                    }
+                }
+            }
+        }
+        8 => {
+            let step = 2.0 / (div as f64);
+            let stride = div + 1;
+            let mut grid_c = Vec::with_capacity(stride * stride);
+            let mut grid_p = Vec::with_capacity(stride * stride);
+            for j in 0..=div {
+                for i in 0..=div {
+                    let c = [-1.0 + i as f64 * step, -1.0 + j as f64 * step];
+                    grid_p.push(eval_pt(c));
+                    grid_c.push(c);
+                }
+            }
+            for j in 0..div {
+                for i in 0..div {
+                    let (a, b) = (j * stride + i, j * stride + i + 1);
+                    let (d, e) = ((j + 1) * stride + i + 1, (j + 1) * stride + i);
+                    out.push(SubFacet {
+                        verts: vec![*grid_p.get(a)?, *grid_p.get(b)?, *grid_p.get(d)?, *grid_p.get(e)?],
+                        parents: vec![*grid_c.get(a)?, *grid_c.get(b)?, *grid_c.get(d)?, *grid_c.get(e)?],
+                    });
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
 }
 
 /// Integrate over the overlap of facet `fs` of a secondary face of `ns` nodes (its vertices
@@ -757,20 +886,19 @@ fn refine_curved_sample<T: Real>(secondary: &[Point<T>], cs: [T; 2], main: &[Poi
     }
 }
 
-fn integrate_facet_with_parents<T: Real>(
-    (ns, fs): (usize, usize),
-    xs: &[Point<T>],
-    (nm, fm): (usize, usize),
-    xm: &[Point<T>],
+fn integrate_subfacet_with_parents<T: Real>(
+    ns: usize,
+    sf_s: &SubFacet<T>,
+    nm: usize,
+    sf_m: &SubFacet<T>,
     proj_normal: Option<Point<T>>,
     mut f: impl FnMut(&FaceSample<T>, [T; 2], [T; 2]),
 ) -> Option<()> {
-    let (facet_s, facet_m) = (facets(ns)?.get(fs)?, facets(nm)?.get(fm)?);
     let zero = T::cst(0.0);
-    integrate_with_normal(xs, xm, proj_normal, |p| {
+    integrate_with_normal(&sf_s.verts, &sf_m.verts, proj_normal, |p| {
         let mut q = FaceSample::linear(p);
         let cs = if ns > 4 {
-            let c = parent_at(ns, facet_s, &p.secondary);
+            let c = parent_at_coords(&sf_s.parents, &p.secondary);
             q.secondary = shape(ns, c);
             q.multiplier = multiplier(ns, &q.secondary);
             c
@@ -778,7 +906,7 @@ fn integrate_facet_with_parents<T: Real>(
             [zero, zero]
         };
         let cm = if nm > 4 {
-            let c = parent_at(nm, facet_m, &p.main);
+            let c = parent_at_coords(&sf_m.parents, &p.main);
             q.main = shape(nm, c);
             c
         } else {
@@ -795,19 +923,21 @@ pub fn integrate_facet<T: Real>(
     xm: &[Point<T>],
     mut f: impl FnMut(&FaceSample<T>),
 ) -> Option<()> {
-    integrate_facet_with_parents((ns, fs), xs, (nm, fm), xm, None, |q, _, _| f(q))
+    let (facet_s, facet_m) = (facets(ns)?.get(fs)?, facets(nm)?.get(fm)?);
+    let sf_s = SubFacet { verts: xs.to_vec(), parents: facet_s.iter().map(|&v| parent(ns, v)).collect() };
+    let sf_m = SubFacet { verts: xm.to_vec(), parents: facet_m.iter().map(|&v| parent(nm, v)).collect() };
+    integrate_subfacet_with_parents(ns, &sf_s, nm, &sf_m, None, |q, _, _| f(q))
 }
 
-/// Exact unit normal of quadratic face `face` at the centroid of sub-facet `facet_idx`.
-fn subfacet_smooth_normal<T: Real>(face: &[Point<T>], facet: &[usize], flat_facet: &[Point<T>]) -> Option<Point<T>> {
+/// Exact unit normal of quadratic face `face` at the centroid of sub-facet `sf`.
+fn subfacet_smooth_normal<T: Real>(face: &[Point<T>], sf: &SubFacet<T>) -> Option<Point<T>> {
     let n = face.len();
-    if n <= 4 || facet.is_empty() {
+    if n <= 4 || sf.parents.is_empty() {
         return None;
     }
-    let inv = T::cst(1.0 / (facet.len() as f64));
+    let inv = T::cst(1.0 / (sf.parents.len() as f64));
     let mut c = [T::cst(0.0); 2];
-    for &v in facet {
-        let p = parent(n, v);
+    for p in &sf.parents {
         c[0] = c[0] + inv * p[0];
         c[1] = c[1] + inv * p[1];
     }
@@ -818,7 +948,7 @@ fn subfacet_smooth_normal<T: Real>(face: &[Point<T>], facet: &[usize], flat_face
         return None;
     }
     let unit = scale(cr, T::cst(1.0) / len);
-    let flat_area = area_vector(flat_facet)?;
+    let flat_area = area_vector(&sf.verts)?;
     let oriented = if dot(unit, flat_area).val() < 0.0 { scale(unit, T::cst(-1.0)) } else { unit };
     Some(oriented)
 }
@@ -875,13 +1005,12 @@ pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>]
     if ns <= 4 && nm <= 4 {
         return integrate(secondary, main, |p| f(&FaceSample::linear(p)));
     }
-    let (ps, pm) = (facet_points(secondary)?, facet_points(main)?);
-    let mains: Vec<Vec<Point<T>>> = facets(nm)?.iter().map(|m| facet_vertices(&pm, m)).collect();
-    for (i, s) in facets(ns)?.iter().enumerate() {
-        let xs = facet_vertices(&ps, s);
-        let smooth_n = subfacet_smooth_normal(secondary, s, &xs);
-        for (j, xm) in mains.iter().enumerate() {
-            integrate_facet_with_parents((ns, i), &xs, (nm, j), xm, smooth_n, |p, cs, cm| {
+    let sec_facets = curved_subfacets(secondary)?;
+    let main_facets = curved_subfacets(main)?;
+    for sf_s in &sec_facets {
+        let smooth_n = subfacet_smooth_normal(secondary, sf_s);
+        for sf_m in &main_facets {
+            integrate_subfacet_with_parents(ns, sf_s, nm, sf_m, smooth_n, |p, cs, cm| {
                 // The points of the quadratic faces themselves (on a facet's plane only where the
                 // face is flat), then refined onto the curved main surface along the secondary
                 // normal so tangential offset from flat-sub-facet projection is eliminated.

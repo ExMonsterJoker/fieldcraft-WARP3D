@@ -21,9 +21,9 @@ pub const MAX_PROJECTION_BACKOFF_STEPS: usize = 8;
 /// Minimum outer transfinite transition rings required in cavity-conformal box mode.
 pub const MIN_TRANSITION_RINGS: usize = 2;
 /// Minimum `r_core / r_box` ratio in cavity-conformal box mode.
-pub const MIN_CORE_TO_BOX_RATIO: f64 = 0.70; // unit-factors: dimensionless ratio
+pub const MIN_CORE_TO_BOX_RATIO: f64 = 0.70;
 /// Maximum `r_core / r_box` ratio in cavity-conformal box mode.
-pub const MAX_CORE_TO_BOX_RATIO: f64 = 0.75; // unit-factors: dimensionless ratio
+pub const MAX_CORE_TO_BOX_RATIO: f64 = 0.75;
 
 /// Optional multi-surface cavity-conformal outer box specification (Stage B2b).
 ///

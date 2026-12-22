@@ -15,39 +15,39 @@ use super::curves::{add3, build_plane_basis, cross3, dot3, norm3, scale3, sub3, 
 use crate::{Error, Result};
 
 /// Maximum permitted out-of-plane deviation relative to total curve length.
-const PLANARITY_REL_TOL: f64 = 1e-4; // unit-factors: dimensionless ratio
+const PLANARITY_REL_TOL: f64 = 1e-4;
 /// Maximum permitted radial deviation of a compiled biarc segment relative to `r_box`.
 const BIARC_DEV_REL_TOL: f64 = 1e-3; // unit-factors: dimensionless ratio
 /// Maximum angular sweep of a single compiled biarc arc segment, in radians (`22.5°`).
-const MAX_BIARC_SWEEP_RAD: f64 = PI / 8.0; // unit-factors: angle in radians
+const MAX_BIARC_SWEEP_RAD: f64 = PI / 8.0;
 /// Collinearity threshold (`|sin theta|`) for detecting straight point chains.
 const COLLINEAR_SIN_TOL: f64 = 1e-6; // unit-factors: dimensionless sine of angle
 /// Default `r_box / min(a, t)` ratio for analytic constructor curves.
-const CONSTRUCTOR_R_BOX_RATIO: f64 = 0.20; // unit-factors: dimensionless ratio
+const CONSTRUCTOR_R_BOX_RATIO: f64 = 0.20;
 /// Default `r_box / total_arc_length` ratio for `Points` curves when `r_box_override` is `None`.
-const POINTS_R_BOX_RATIO: f64 = 0.10; // unit-factors: dimensionless ratio
+const POINTS_R_BOX_RATIO: f64 = 0.10;
 /// Default curvature cap `r_box <= 0.45 * R_min` for auto-sized cavity boxes.
-const AUTO_R_BOX_CURV_CAP: f64 = 0.45; // unit-factors: dimensionless ratio
+const AUTO_R_BOX_CURV_CAP: f64 = 0.45;
 /// Hard curvature validity limit `r_box < 0.50 * R_min`.
-const HARD_R_BOX_CURV_LIMIT: f64 = 0.50; // unit-factors: dimensionless ratio
+const HARD_R_BOX_CURV_LIMIT: f64 = 0.50;
 /// Default wake slit half-thickness ratio `eps_slit / r_box`.
-const DEFAULT_EPS_SLIT_RATIO: f64 = 0.025; // unit-factors: dimensionless ratio
+const DEFAULT_EPS_SLIT_RATIO: f64 = 0.025;
 /// Lower wake slit half-thickness bound ratio `min_slit >= 0.01 * r_box`.
-const MIN_EPS_SLIT_RATIO: f64 = 0.01; // unit-factors: dimensionless ratio
+const MIN_EPS_SLIT_RATIO: f64 = 0.01;
 /// Upper wake slit half-thickness bound ratio `max_slit <= 0.05 * r_box`.
-const MAX_EPS_SLIT_RATIO: f64 = 0.05; // unit-factors: dimensionless ratio
+const MAX_EPS_SLIT_RATIO: f64 = 0.05;
 /// Minimum weld-distance multiplier for `min_slit = max(10 * weld_distance, 0.01 * r_box)`.
-const WELD_SLIT_FACTOR: f64 = 10.0; // unit-factors: dimensionless multiplier
+const WELD_SLIT_FACTOR: f64 = 10.0;
 /// Default outward tangent extension ratio `delta_out / r_box`.
-const DEFAULT_DELTA_OUT_RATIO: f64 = 0.50; // unit-factors: dimensionless ratio
+const DEFAULT_DELTA_OUT_RATIO: f64 = 0.50;
 /// Conservative core-radius fraction (`r_core = 0.75 * r_box`) used to estimate default `d_buf`.
-const DEFAULT_CORE_RATIO: f64 = 0.75; // unit-factors: dimensionless ratio
+const DEFAULT_CORE_RATIO: f64 = 0.75;
 /// Default total core ring count matching [`super::block::CrackBlockParams::default`].
 const DEFAULT_CORE_RINGS: usize = 6;
 /// Default halo ring count matching [`super::block::CrackBlockParams::default`].
 const DEFAULT_HALO_RINGS: usize = 2;
 /// Default geometric radial ring grading ratio matching [`super::block::CrackBlockParams::default`].
-const DEFAULT_RING_GRADING: f64 = 1.8; // unit-factors: dimensionless ratio
+const DEFAULT_RING_GRADING: f64 = 1.8;
 /// Maximum samples per curve span when checking planarity, curvature, and self-intersection.
 const DENSE_SAMPLES_PER_SPAN: usize = 8;
 /// Maximum adaptive bisection depth per polyline/curve span before failing `MAX_BIARC_SEGMENTS`.

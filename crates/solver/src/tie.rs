@@ -298,6 +298,9 @@ where
             let face_h_min = secondary_face_min_edge(&xs);
             let first = f.nodes.first().map_or(0, |n| label(*n));
             let (coefficients, diag) = dual(&xs).ok_or_else(|| Error::Invalid(format!("{owner}: a secondary face at node {first} has no area")))?;
+            // Partition of unity: sum(diag) == secondary face area. Ignore sub-picometer clipping dust
+            // (e.g. two perpendicular faces touching at a corner) matching mortar's `NEGLIGIBLE = 1e-12`.
+            let min_overlap_area = 1.0e-12 * diag.iter().sum::<f64>().abs();
             for (a, n) in f.nodes.iter().enumerate() {
                 let (ties, _) = held.entry(*n).or_default();
                 if ties.last() != Some(&name_ref) {
@@ -340,7 +343,7 @@ where
                         }
                     }
                 });
-                if !(area > 0.0) || gap / area > reach(m) {
+                if !(area > min_overlap_area) || gap / area > reach(m) {
                     continue;
                 }
                 if let Some(st) = stats_map.get_mut(name_ref) {
