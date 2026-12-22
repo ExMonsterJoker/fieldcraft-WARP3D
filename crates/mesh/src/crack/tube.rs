@@ -45,6 +45,66 @@ pub(crate) fn sector_split(n_sectors: usize) -> (usize, usize) {
     (n_v, n_h)
 }
 
+/// Splits `n_sectors` for the full `2π` cavity-conformal box (`[-r_box, +r_box]²` with `±ε_slit`
+/// rear-wall wake seam corners at `j = 0` and `j = n_sectors`).
+///
+/// Scoped strictly to cavity-conformal mode so legacy Stage B2a `n_sectors >= 4` (e.g., `6`)
+/// remains unchanged. Enforces `n_sectors >= 8 && n_sectors % 4 == 0` and returns `(n_h, n_v)`
+/// where:
+/// - `n_h = n_sectors / 4` segments on each horizontal wall (top `+n` and bottom `-n`)
+/// - `n_r = ((n_sectors - 2 * n_h) / 4).max(1)` segments on each half-rear wall (`+b`)
+/// - `n_v = n_sectors - 2 * n_h - 2 * n_r` segments on the front wall (`-b`)
+///
+/// Every box corner `(±r_box, ±r_box)` lands on an exact integer sector index for all valid
+/// `n_sectors` (e.g., `8 -> 1+2+2+2+1`, `12 -> 1+3+4+3+1`, `16 -> 2+4+4+4+2`).
+pub fn full_box_sector_split(n_sectors: usize) -> crate::Result<(usize, usize)> {
+    if n_sectors < 8 || !n_sectors.is_multiple_of(4) {
+        return Err(crate::Error::Invalid(format!("cavity-conformal crack block requires n_sectors >= 8 and divisible by 4, got {n_sectors}")));
+    }
+    let n_h = n_sectors / 4;
+    let rem = n_sectors - 2 * n_h;
+    let n_r = (rem / 4).max(1);
+    let n_v = rem - 2 * n_r;
+    Ok((n_h, n_v))
+}
+
+/// Local `(b, n)` coordinates on the full `2π` cavity box `[-r_box, +r_box] x [-r_box, +r_box]`
+/// at sector coordinate `s_pos in [0.0, n_sectors as f64]`, with rear-wall wake seam corners
+/// offset to `(+r_box, +eps_slit)` at `s_pos = 0` and `(+r_box, -eps_slit)` at `s_pos = n_sectors`.
+///
+/// Traverses counter-clockwise matching `polar_point` (`+b, +n, -b, -n`), placing all four box
+/// corners `(±r_box, ±r_box)` on exact integer sector indices.
+pub(crate) fn full_box_boundary_point(r_box: f64, eps_slit: f64, n_sectors: usize, s_pos: f64) -> [f64; 2] {
+    let n_h = n_sectors / 4;
+    let rem = n_sectors - 2 * n_h;
+    let n_r = (rem / 4).max(1);
+    let n_v = rem - 2 * n_r;
+
+    let s0 = n_r as f64;
+    let s1 = (n_r + n_h) as f64;
+    let s2 = (n_r + n_h + n_v) as f64;
+    let s3 = (n_r + 2 * n_h + n_v) as f64;
+    let s4 = n_sectors as f64;
+    let s = s_pos.clamp(0.0, s4);
+
+    if s <= s0 {
+        let t = s / s0;
+        [r_box, eps_slit + t * (r_box - eps_slit)]
+    } else if s <= s1 {
+        let t = (s - s0) / (n_h as f64);
+        [r_box * (1.0 - 2.0 * t), r_box]
+    } else if s <= s2 {
+        let t = (s - s1) / (n_v as f64);
+        [-r_box, r_box * (1.0 - 2.0 * t)]
+    } else if s <= s3 {
+        let t = (s - s2) / (n_h as f64);
+        [-r_box + 2.0 * r_box * t, -r_box]
+    } else {
+        let t = (s - s3) / (n_r as f64);
+        [r_box, -r_box + t * (r_box - eps_slit)]
+    }
+}
+
 /// Point `(xi, eta)` on the outer square boundary `[-r_box, +r_box] x [0, +r_box]` at
 /// fractional sector coordinate `s_pos in [0.0, n_sectors as f64]`.
 pub(crate) fn outer_square_point(r_box: f64, n_sectors: usize, s_pos: f64) -> [f64; 2] {

@@ -12,6 +12,7 @@
 //! selected, the canonical `crack_tip_tied` node set is emitted for WARP3D Fig. 4.8b export
 //! collapse).
 
+pub mod biarc;
 pub mod block;
 pub mod curves;
 pub mod envelope;
@@ -19,8 +20,10 @@ pub mod sweep;
 mod templates;
 mod tube;
 
+pub use biarc::{CompiledCavityCurve, compile_crack_cavity_curve, compile_crack_cavity_curve_with_prefix};
 pub use block::{
-    CrackBlockDiagnostics, CrackBlockMesh, CrackBlockParams, MAX_PROJECTION_BACKOFF_STEPS, estimate_crack_block_elements, generate_crack_block,
+    CavityBoxSpec, CrackBlockDiagnostics, CrackBlockMesh, CrackBlockParams, MAX_CORE_TO_BOX_RATIO, MAX_PROJECTION_BACKOFF_STEPS,
+    MIN_CORE_TO_BOX_RATIO, MIN_TRANSITION_RINGS, estimate_crack_block_elements, generate_crack_block,
 };
 pub use curves::{
     AnalyticSurface, CrackFrontCurve, EllipticFrontCurve, ThroughWallFrontCurve, embedded_elliptical, quarter_elliptical_corner,
@@ -32,6 +35,7 @@ pub use envelope::{
 };
 pub use fieldcraft_model::TipMode;
 pub use sweep::{MAX_KAPPA_R, MAX_TWIST_DEG, MAX_TWIST_SUBDIVISIONS, SweepFrame, SweepResult, build_sweep_frames};
+pub use tube::full_box_sector_split;
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;

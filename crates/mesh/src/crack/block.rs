@@ -5,12 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
-use fieldcraft_model::{ElementKind, MAX_COORD, Model, TipMode};
+use fieldcraft_model::{BiarcSeg2, CavityWallDescriptor, CavityWallGeometry, ElementKind, MAX_COORD, Model, TipMode};
 
-use super::curves::{AnalyticSurface, CrackFrontCurve, add3, norm3, sample_curve_stations, scale3, sub3};
+use super::curves::{AnalyticSurface, CrackFrontCurve, add3, dot3, norm3, sample_curve_stations, scale3, sub3};
 use super::envelope::{BoreSurfaceSpec, check_dual_buffer, classify_opposite_wall_breakthrough, normal_gap, project_onto_cavity_and_creases};
 use super::sweep::{SweepFrame, build_sweep_frames};
-use super::tube::{NodeInterner, TipRegistry, hex20_from_3x3x3};
+use super::tube::{NodeInterner, TipRegistry, full_box_boundary_point, full_box_sector_split, hex20_from_3x3x3};
 use super::{CrackSets, max_crack_elements};
 use crate::quality::{Validity, certify_collapsed_hex20_wedge, element_validity};
 use crate::relax::{Constraints, Freedom, MorphOptions, morph};
@@ -18,6 +18,35 @@ use crate::{Error, Result};
 
 /// Maximum halving steps during post-morph mid-side analytic surface projection backoff.
 pub const MAX_PROJECTION_BACKOFF_STEPS: usize = 8;
+/// Minimum outer transfinite transition rings required in cavity-conformal box mode.
+pub const MIN_TRANSITION_RINGS: usize = 2;
+/// Minimum `r_core / r_box` ratio in cavity-conformal box mode.
+pub const MIN_CORE_TO_BOX_RATIO: f64 = 0.70; // unit-factors: dimensionless ratio
+/// Maximum `r_core / r_box` ratio in cavity-conformal box mode.
+pub const MAX_CORE_TO_BOX_RATIO: f64 = 0.75; // unit-factors: dimensionless ratio
+
+/// Optional multi-surface cavity-conformal outer box specification (Stage B2b).
+///
+/// When present on [`CrackBlockParams`], the inner `J`-integral rings stay circular inside
+/// `r_core ∈ [0.70, 0.75] * r_box`, and `n_trans >= 2` linear transfinite transition rings map
+/// outward to the full `2π` cavity box `[-r_box, +r_box]²` with `±eps_slit` rear-wall wake seam
+/// corners at `j = 0` and `j = n_t`. Longitudinal stations are pinned at biarc knot arc-lengths
+/// `{s_k}` so `relax::strong::morph()` cannot slide tie nodes across vertical cutter seams.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CavityBoxSpec {
+    /// Exact analytic wall descriptors for the stepped cavity walls.
+    pub wall_descriptors: Vec<CavityWallDescriptor>,
+    /// Compiled `G1` biarc segments defining axial knot planes `{s_k}`.
+    pub biarcs: Vec<BiarcSeg2>,
+    /// Outer cavity box half-width `r_box` (SI metres).
+    pub r_box: f64,
+    /// Inner circular `J`-integral core radius `r_core ∈ [0.70, 0.75] * r_box` (SI metres).
+    pub r_core: f64,
+    /// Number of linear transfinite transition rings from `r_core` to `r_box` (`>= 2`).
+    pub n_trans: usize,
+    /// Wake slit half-thickness `eps_slit` (SI metres), offsetting rear seam corners at `j = 0, n_t`.
+    pub eps_slit: f64,
+}
 
 /// Input parameters for [`generate_crack_block`] (all lengths in SI metres).
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +74,8 @@ pub struct CrackBlockParams {
     pub host_cavity_edge_size: Option<f64>,
     /// Optional smooth analytic tied cavity wall for outer tie-skin projection & `morph()`.
     pub cavity_surface: Option<AnalyticSurface>,
+    /// Optional multi-surface cavity-conformal outer box specification (Stage B2b).
+    pub cavity_box: Option<CavityBoxSpec>,
     /// Optional 0–2 intersecting analytic free exterior bore surfaces.
     pub bore_faces: Vec<BoreSurfaceSpec>,
 }
@@ -65,6 +96,7 @@ impl Default for CrackBlockParams {
             halo_rings: 2,
             host_cavity_edge_size: None,
             cavity_surface: None,
+            cavity_box: None,
             bore_faces: Vec::new(),
         }
     }
@@ -152,11 +184,211 @@ fn validate_block_params(curve: &dyn CrackFrontCurve, params: &CrackBlockParams)
     if !curve.arc_length().is_finite() || curve.arc_length() <= 0.0 {
         return Err(Error::Invalid("crack front curve arc_length must be finite and positive".into()));
     }
+    if let Some(spec) = &params.cavity_box {
+        full_box_sector_split(params.n_sectors)?;
+        if spec.n_trans < MIN_TRANSITION_RINGS {
+            return Err(Error::Invalid(format!("cavity_box n_trans ({}) must be >= {MIN_TRANSITION_RINGS}", spec.n_trans)));
+        }
+        if !spec.r_box.is_finite() || spec.r_box <= 0.0 || spec.r_box > MAX_COORD {
+            return Err(Error::Invalid(format!("cavity_box r_box must be finite, positive, and <= {MAX_COORD}, got {}", spec.r_box)));
+        }
+        let min_core = MIN_CORE_TO_BOX_RATIO * spec.r_box;
+        let max_core = MAX_CORE_TO_BOX_RATIO * spec.r_box;
+        let tol = 1e-12 * spec.r_box;
+        if !spec.r_core.is_finite() || spec.r_core < min_core - tol || spec.r_core > max_core + tol {
+            return Err(Error::Invalid(format!(
+                "cavity_box r_core ({:.3e}) must be in [{min_core:.3e}, {max_core:.3e}] ([0.70, 0.75] * r_box)",
+                spec.r_core
+            )));
+        }
+        if !spec.eps_slit.is_finite() || spec.eps_slit <= 0.0 || spec.eps_slit >= 0.5 * spec.r_box {
+            return Err(Error::Invalid(format!(
+                "cavity_box eps_slit ({:.3e}) must be finite, positive, and < 0.5 * r_box ({:.3e})",
+                spec.eps_slit,
+                0.5 * spec.r_box
+            )));
+        }
+        if spec.biarcs.is_empty() {
+            return Err(Error::Invalid("cavity_box biarcs must not be empty".into()));
+        }
+        for seg in &spec.biarcs {
+            seg.validate().map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+        for desc in &spec.wall_descriptors {
+            desc.validate().map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+    }
     Ok(())
 }
 
+/// Converts a pure L0 [`CavityWallGeometry`] descriptor into an [`AnalyticSurface`].
+fn wall_geometry_to_surface(geom: CavityWallGeometry) -> AnalyticSurface {
+    match geom {
+        CavityWallGeometry::Plane { origin, normal } => AnalyticSurface::Plane { normal, point: origin },
+        CavityWallGeometry::Cylinder { axis_origin, axis_dir, radius } => AnalyticSurface::Cylinder { origin: axis_origin, axis: axis_dir, radius },
+    }
+}
+
+/// Merges biarc knot arc-lengths `{s_k}` into `base_stations`, returning the sorted station
+/// vector and the set of indices that sit exactly on biarc knot planes.
+fn merge_biarc_knot_stations(base_stations: &[f64], biarcs: &[BiarcSeg2], curve_len: f64, closed: bool) -> (Vec<f64>, BTreeSet<usize>) {
+    let biarc_s0 = biarcs.first().map_or(0.0, BiarcSeg2::s0);
+    let biarc_len = biarcs.last().map_or(0.0, BiarcSeg2::s1) - biarc_s0;
+    let scale = if biarc_len > 0.0 { curve_len / biarc_len } else { 1.0 };
+    let tol = 1e-9 * curve_len.max(1e-15);
+
+    let mut raw_knots = Vec::with_capacity(biarcs.len() + 1);
+    raw_knots.push(0.0);
+    for seg in biarcs {
+        let s_mapped = (seg.s1() - biarc_s0) * scale;
+        if closed && (s_mapped - curve_len).abs() <= tol {
+            continue;
+        }
+        raw_knots.push(s_mapped.clamp(0.0, curve_len));
+    }
+
+    let mut merged: Vec<(f64, bool)> = base_stations.iter().map(|&s| (s, false)).collect();
+    for k in raw_knots {
+        if let Some(entry) = merged.iter_mut().find(|(s, _)| (*s - k).abs() <= tol) {
+            entry.0 = k;
+            entry.1 = true;
+        } else {
+            merged.push((k, true));
+        }
+    }
+    merged.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut stations: Vec<f64> = Vec::with_capacity(merged.len());
+    let mut knot_indices = BTreeSet::new();
+    for (s, is_knot) in merged {
+        if let Some(&last) = stations.last()
+            && (s - last).abs() <= tol
+        {
+            if is_knot {
+                knot_indices.insert(stations.len() - 1);
+            }
+            continue;
+        }
+        if is_knot {
+            knot_indices.insert(stations.len());
+        }
+        stations.push(s);
+    }
+    (stations, knot_indices)
+}
+
+/// Maps local cavity-box `(b, n)` coordinates into 3D space using `frame`.
+fn cavity_box_point(frame: &SweepFrame, r_box: f64, eps_slit: f64, n_sectors: usize, s_pos: f64) -> [f64; 3] {
+    let [b_coord, n_coord] = full_box_boundary_point(r_box, eps_slit, n_sectors, s_pos);
+    add3(frame.origin, add3(scale3(frame.b, b_coord), scale3(frame.n, n_coord)))
+}
+
+/// Role of an outer tie-skin node or mid-side on the full `2π` cavity box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoxWallRole {
+    /// Side wall (`+b` rear or `-b` front), matched against non-cap, non-wake descriptors.
+    Side,
+    /// Planar cap wall (`+n` top or `-n` bottom), matched against `:cap_pos` / `:cap_neg`.
+    Cap,
+    /// Longitudinal corner where a side wall intersects a planar cap wall.
+    Corner,
+}
+
+/// Classifies fractional sector coordinate `s_pos` on the full `2π` cavity box into a wall role.
+fn box_wall_role(n_sectors: usize, s_pos: f64) -> BoxWallRole {
+    let n_h = n_sectors / 4;
+    let rem = n_sectors - 2 * n_h;
+    let n_r = (rem / 4).max(1);
+    let n_v = rem - 2 * n_r;
+    let s0 = n_r as f64;
+    let s1 = (n_r + n_h) as f64;
+    let s2 = (n_r + n_h + n_v) as f64;
+    let s3 = (n_r + 2 * n_h + n_v) as f64;
+    let eps = 1e-9;
+    if (s_pos - s0).abs() <= eps || (s_pos - s1).abs() <= eps || (s_pos - s2).abs() <= eps || (s_pos - s3).abs() <= eps {
+        BoxWallRole::Corner
+    } else if (s_pos > s0 && s_pos < s1) || (s_pos > s2 && s_pos < s3) {
+        BoxWallRole::Cap
+    } else {
+        BoxWallRole::Side
+    }
+}
+
+/// Finds the closest side (`:pos`/`:neg`) and/or cap (`:cap_pos`/`:cap_neg`) [`AnalyticSurface`]
+/// in `wall_descriptors` whose station span covers `s_biarc`.
+fn match_cavity_box_surfaces(
+    wall_descriptors: &[CavityWallDescriptor],
+    s_biarc: f64,
+    role: BoxWallRole,
+    p: [f64; 3],
+    tol: f64,
+) -> (Option<AnalyticSurface>, Option<AnalyticSurface>) {
+    let mut best_side: Option<(f64, AnalyticSurface)> = None;
+    let mut best_cap: Option<(f64, AnalyticSurface)> = None;
+    for desc in wall_descriptors {
+        if desc.face_label.starts_with("crack_wake_") {
+            continue;
+        }
+        let is_cap = desc.face_label.ends_with(":cap_pos") || desc.face_label.ends_with(":cap_neg");
+        if is_cap {
+            if role == BoxWallRole::Side {
+                continue;
+            }
+            let surf = wall_geometry_to_surface(desc.geometry);
+            if let Some(d) = normal_gap(p, &surf)
+                && best_cap.is_none_or(|(bd, _)| d < bd)
+            {
+                best_cap = Some((d, surf));
+            }
+        } else {
+            if role == BoxWallRole::Cap || s_biarc + tol < desc.s0 || s_biarc - tol > desc.s1 {
+                continue;
+            }
+            let surf = wall_geometry_to_surface(desc.geometry);
+            if let Some(d) = normal_gap(p, &surf)
+                && best_side.is_none_or(|(bd, _)| d < bd)
+            {
+                best_side = Some((d, surf));
+            }
+        }
+    }
+    (best_side.map(|(_, s)| s), best_cap.map(|(_, s)| s))
+}
+
+/// Projects `p` onto the matched cavity-box wall(s) for `role`.
+///
+/// For longitudinal box corners (`BoxWallRole::Corner`), projects orthogonally onto the planar
+/// cap wall first and then onto the extruded side wall; because the side-wall axis is parallel
+/// to the cap normal, this lands on the exact intersection line/curve of both walls.
+fn project_onto_cavity_box_wall(wall_descriptors: &[CavityWallDescriptor], s_biarc: f64, role: BoxWallRole, p: [f64; 3], tol: f64) -> Option<[f64; 3]> {
+    let (side_surf, cap_surf) = match_cavity_box_surfaces(wall_descriptors, s_biarc, role, p, tol);
+    match role {
+        BoxWallRole::Side => side_surf.and_then(|s| s.project(p)),
+        BoxWallRole::Cap => cap_surf.and_then(|c| c.project(p)),
+        BoxWallRole::Corner => {
+            let on_cap = cap_surf.and_then(|c| c.project(p)).unwrap_or(p);
+            side_surf.and_then(|s| s.project(on_cap)).or_else(|| cap_surf.and_then(|c| c.project(p)))
+        }
+    }
+}
+
+/// Computes the maximum normal gap of `p` against its matched cavity-box wall(s) for `role`.
+fn cavity_box_normal_gap(wall_descriptors: &[CavityWallDescriptor], s_biarc: f64, role: BoxWallRole, p: [f64; 3], tol: f64) -> Option<f64> {
+    let (side_surf, cap_surf) = match_cavity_box_surfaces(wall_descriptors, s_biarc, role, p, tol);
+    match role {
+        BoxWallRole::Side => side_surf.and_then(|s| normal_gap(p, &s)),
+        BoxWallRole::Cap => cap_surf.and_then(|c| normal_gap(p, &c)),
+        BoxWallRole::Corner => match (side_surf.and_then(|s| normal_gap(p, &s)), cap_surf.and_then(|c| normal_gap(p, &c))) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
+    }
+}
+
 /// Computes strictly increasing radial node positions `[r_0, r_1, ..., r_n]` for `n_rings`.
-fn compute_ring_radii(r_start: f64, r_end: f64, n_rings: usize, ring_grading: f64) -> Vec<f64> {
+pub(crate) fn compute_ring_radii(r_start: f64, r_end: f64, n_rings: usize, ring_grading: f64) -> Vec<f64> {
     let span = r_end - r_start;
     let mut widths = Vec::with_capacity(n_rings);
     let mut sum = 0.0;
@@ -325,11 +557,13 @@ impl Constraints for CavityConstraints<'_> {
 ///
 /// Returns `cavity_straightened = true` if any tie-skin mid-side remained at projection factor
 /// `alpha < 1.0`.
+#[allow(clippy::too_many_arguments)]
 fn morph_outer_shell_and_project_midsides(
     points: &mut [[f64; 3]],
     elements: &[[u32; 20]],
     outer_shell_corners: &BTreeSet<u32>,
     tie_skin_corners: &BTreeSet<u32>,
+    pinned_axial_nodes: &BTreeSet<u32>,
     tie_skin_midsides: &[(u32, u32, u32)],
     cavity: &AnalyticSurface,
     bores: &[BoreSurfaceSpec],
@@ -357,10 +591,10 @@ fn morph_outer_shell_and_project_midsides(
             let labels: Vec<u32> = conn.iter().map(|n| n + 1).collect();
             model.set_element((*ei as u32) + 1, ElementKind::Hex20, labels)?;
         }
-        let movers: BTreeSet<u32> = outer_shell_corners.iter().map(|n| n + 1).collect();
+        let movers: BTreeSet<u32> = outer_shell_corners.iter().filter(|n| !pinned_axial_nodes.contains(n)).map(|n| n + 1).collect();
         let mut node_freedom = BTreeMap::new();
         for &nid in &needed_nodes {
-            if tie_skin_corners.contains(&nid) {
+            if tie_skin_corners.contains(&nid) || pinned_axial_nodes.contains(&nid) {
                 node_freedom.insert(nid + 1, Freedom::Fixed);
             } else if outer_shell_corners.contains(&nid) {
                 node_freedom.insert(nid + 1, Freedom::Free);
@@ -429,19 +663,33 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
     validate_block_params(curve, params)?;
     let initial_est = estimate_crack_block_elements(params.n_rings, params.n_sectors, params.n_phi)?;
 
-    let stations = sample_curve_stations(curve, params.n_phi, params.phi_clustering);
+    let base_stations = sample_curve_stations(curve, params.n_phi, params.phi_clustering);
+    let (stations, knot_station_indices) = if let Some(spec) = &params.cavity_box {
+        merge_biarc_knot_stations(&base_stations, &spec.biarcs, curve.arc_length(), curve.is_closed())
+    } else {
+        (base_stations, BTreeSet::new())
+    };
     let sweep = build_sweep_frames(curve, params.crack_plane_normal, &stations, params.r_tube)?;
     let n_elem_phi = if curve.is_closed() { sweep.frames.len() } else { sweep.frames.len() - 1 };
-    let estimated_elements = estimate_crack_block_elements(params.n_rings, params.n_sectors, n_elem_phi)?;
+    let n_core_rings = params.n_rings;
+    let n_trans = params.cavity_box.as_ref().map_or(0, |s| s.n_trans);
+    let n_r = n_core_rings + n_trans;
+    let estimated_elements = estimate_crack_block_elements(n_r, params.n_sectors, n_elem_phi)?;
     let _ = initial_est;
 
     let r_start = params.tip_mode.keyhole_radius().unwrap_or(0.0);
-    let r_tube_used = sweep.r_tube;
-    let radii = compute_ring_radii(r_start, r_tube_used, params.n_rings, params.ring_grading);
+    let r_tube_used = if let Some(spec) = &params.cavity_box { spec.r_box } else { sweep.r_tube };
+    let r_core_end = if let Some(spec) = &params.cavity_box { spec.r_core } else { r_tube_used };
+    let mut radii = compute_ring_radii(r_start, r_core_end, n_core_rings, params.ring_grading);
+    if let Some(spec) = &params.cavity_box {
+        for t_idx in 1..=n_trans {
+            let frac = (t_idx as f64) / (n_trans as f64);
+            radii.push(r_core_end + frac * (spec.r_box - r_core_end));
+        }
+    }
     let rad_frac = params.tip_mode.radial_midside_fraction();
     let straight_ring1 = params.tip_mode == TipMode::CollapsedQuarterPoint;
 
-    let n_r = params.n_rings;
     let n_t = params.n_sectors;
     let n_f = sweep.frames.len();
     let closed = curve.is_closed();
@@ -454,7 +702,6 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
     // Place the crack-face seam (j = 0 / j = n_t, theta = 0 / 2*PI) along `+b = n x t`,
     // which points inward toward the ellipse center for CCW `EllipticFrontCurve` fronts
     // (`semi_elliptical_surface`, `quarter_elliptical_corner`, `embedded_elliptical`).
-    let theta_at = |t_idx: usize| -> f64 { 2.0 * PI * (t_idx as f64) / (n_t as f64) };
     let frame_at = |i: usize| -> &SweepFrame { &sweep.frames[i % n_f] };
 
     let mut elements = Vec::with_capacity(estimated_elements);
@@ -471,7 +718,12 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
     let mut inner_core_corners = BTreeSet::new();
     let mut outer_shell_corners = BTreeSet::new();
     let mut tie_skin_corners = BTreeSet::new();
+    let mut pinned_axial_nodes = BTreeSet::new();
     let mut tie_skin_midsides_map: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut tie_corner_stations: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut tie_corner_tangents: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
+    let mut tie_corner_roles: BTreeMap<u32, BoxWallRole> = BTreeMap::new();
+    let mut tie_mid_roles: BTreeMap<u32, BoxWallRole> = BTreeMap::new();
     let mut front_nodes = BTreeSet::new();
     let mut tip_tied_nodes = BTreeSet::new();
     let mut ring1_elements = Vec::new();
@@ -519,7 +771,7 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
         let f1 = frame_at(i1);
         let fm = interpolate_frame(curve, f0, f1, 0.5);
         let chord_origin = lerp3(f0.origin, f1.origin, 0.5);
-        let r_blend_span = r_tube_used - radii[1];
+        let r_blend_span = r_core_end - radii[1];
         let sagitta = norm3(sub3(fm.origin, chord_origin));
         // Ring-by-ring axial origin blend fractions, keeping Ring 1 straight-chord (`blend[0..=1] = 0`)
         // and capping each outer ring's blend displacement at `<= 0.25 * (r_{k+1} - r_k)` so coarse
@@ -527,36 +779,57 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
         let mut ring_origin_blend = vec![0.0_f64; n_r + 1];
         if straight_ring1 && r_blend_span > 0.0 && sagitta > 0.0 {
             let mut disp = 0.0_f64;
-            for k in 1..n_r {
+            for k in 1..n_core_rings {
                 let dr = radii[k + 1] - radii[k];
                 let raw_step = (dr / r_blend_span) * sagitta;
                 let max_step = 0.25 * dr;
                 disp = (disp + raw_step.min(max_step)).min(sagitta);
                 ring_origin_blend[k + 1] = disp / sagitta;
             }
+            for k in n_core_rings..n_r {
+                ring_origin_blend[k + 1] = ring_origin_blend[n_core_rings];
+            }
         }
 
+        // Helper mapping ring index `k` and sector coordinate `s_pos` into 3D space.
+        // Inner core rings (`k <= n_core_rings`) stay strictly circular; outer transition rings
+        // (`k > n_core_rings`) blend linearly to the cavity box wall with `±eps_slit` rear seam.
+        let ring_point = |frame: &SweepFrame, k: usize, s_pos: f64| -> [f64; 3] {
+            let theta = 2.0 * PI * s_pos / (n_t as f64);
+            if k <= n_core_rings || params.cavity_box.is_none() {
+                polar_point(frame, radii[k], theta)
+            } else if let Some(spec) = &params.cavity_box {
+                let frac = ((k - n_core_rings) as f64) / (n_trans as f64);
+                let p_in = polar_point(frame, spec.r_core, theta);
+                let p_out = cavity_box_point(frame, spec.r_box, spec.eps_slit, n_t, s_pos);
+                lerp3(p_in, p_out, frac)
+            } else {
+                polar_point(frame, radii[k], theta)
+            }
+        };
+
         for j in 0..n_t {
-            let th0 = theta_at(j);
-            let th1 = theta_at(j + 1);
-            let thm = 0.5 * (th0 + th1);
+            let s_j0 = j as f64;
+            let s_j1 = (j + 1) as f64;
+            let s_jm = s_j0 + 0.5;
+            let is_seam_j0 = j == 0;
+            let is_seam_j1 = j == n_t - 1;
 
             for k in 0..n_r {
-                let r0 = radii[k];
-                let r1 = radii[k + 1];
-                let rm = if k == 0 { r0 + rad_frac * (r1 - r0) } else { 0.5 * (r0 + r1) };
                 let is_ring1 = k == 0;
                 let is_collapsed_ring1 = is_ring1 && params.tip_mode.is_collapsed();
+                let is_transition = k >= n_core_rings;
+                let is_outer_wall = k + 1 == n_r;
 
                 // 8 corner positions (iu ∈ {0, 2}, iv ∈ {0, 2}, iw ∈ {0, 2}).
-                let c000 = polar_point(f0, r0, th0);
-                let c200 = polar_point(f0, r1, th0);
-                let c220 = polar_point(f0, r1, th1);
-                let c020 = polar_point(f0, r0, th1);
-                let c002 = polar_point(f1, r0, th0);
-                let c202 = polar_point(f1, r1, th0);
-                let c222 = polar_point(f1, r1, th1);
-                let c022 = polar_point(f1, r0, th1);
+                let c000 = ring_point(f0, k, s_j0);
+                let c200 = ring_point(f0, k + 1, s_j0);
+                let c220 = ring_point(f0, k + 1, s_j1);
+                let c020 = ring_point(f0, k, s_j1);
+                let c002 = ring_point(f1, k, s_j0);
+                let c202 = ring_point(f1, k + 1, s_j0);
+                let c222 = ring_point(f1, k + 1, s_j1);
+                let c022 = ring_point(f1, k, s_j1);
 
                 // Mid-side positions. On CollapsedQuarterPoint Ring-1 wedges, keep ALL outer
                 // circumferential and axial mid-sides at straight chord midpoints (`delta = 0`)
@@ -578,16 +851,39 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
                 } else {
                     fm
                 };
-                let m010 = if is_collapsed_ring1 { c000 } else { polar_point(f0, r0, thm) };
-                let m012 = if is_collapsed_ring1 { c002 } else { polar_point(f1, r0, thm) };
-                let m001 = if straight_ring1 && is_collapsed_ring1 { lerp3(c000, c002, 0.5) } else { polar_point(&fm_inner, r0, th0) };
-                let m021 = if straight_ring1 && is_collapsed_ring1 { lerp3(c020, c022, 0.5) } else { polar_point(&fm_inner, r0, th1) };
+                let m010 = if is_collapsed_ring1 { c000 } else { ring_point(f0, k, s_jm) };
+                let m012 = if is_collapsed_ring1 { c002 } else { ring_point(f1, k, s_jm) };
+                let m001 = if (straight_ring1 && is_collapsed_ring1) || (is_transition && is_seam_j0) {
+                    lerp3(c000, c002, 0.5)
+                } else {
+                    ring_point(&fm_inner, k, s_j0)
+                };
+                let m021 = if (straight_ring1 && is_collapsed_ring1) || (is_transition && is_seam_j1) {
+                    lerp3(c020, c022, 0.5)
+                } else {
+                    ring_point(&fm_inner, k, s_j1)
+                };
 
-                let m210 = if straight_ring1 && is_collapsed_ring1 { lerp3(c200, c220, 0.5) } else { polar_point(f0, r1, thm) };
-                let m212 = if straight_ring1 && is_collapsed_ring1 { lerp3(c202, c222, 0.5) } else { polar_point(f1, r1, thm) };
-                let m201 = if straight_ring1 && is_collapsed_ring1 { lerp3(c200, c202, 0.5) } else { polar_point(&fm_outer, r1, th0) };
-                let m221 = if straight_ring1 && is_collapsed_ring1 { lerp3(c220, c222, 0.5) } else { polar_point(&fm_outer, r1, th1) };
-                let _ = rm;
+                let m210 = if (straight_ring1 && is_collapsed_ring1) || (is_outer_wall && params.cavity_box.is_some()) {
+                    lerp3(c200, c220, 0.5)
+                } else {
+                    ring_point(f0, k + 1, s_jm)
+                };
+                let m212 = if (straight_ring1 && is_collapsed_ring1) || (is_outer_wall && params.cavity_box.is_some()) {
+                    lerp3(c202, c222, 0.5)
+                } else {
+                    ring_point(f1, k + 1, s_jm)
+                };
+                let m201 = if straight_ring1 && is_collapsed_ring1 || (is_transition && !is_outer_wall && is_seam_j0) {
+                    lerp3(c200, c202, 0.5)
+                } else {
+                    ring_point(&fm_outer, k + 1, s_j0)
+                };
+                let m221 = if straight_ring1 && is_collapsed_ring1 || (is_transition && !is_outer_wall && is_seam_j1) {
+                    lerp3(c220, c222, 0.5)
+                } else {
+                    ring_point(&fm_outer, k + 1, s_j1)
+                };
 
                 let mut g = [[[0u32; 3]; 3]; 3];
                 g[0][0][0] = get_corner(&mut interner, &mut tip_registry, k, j, i0, c000);
@@ -646,6 +942,21 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
                     outer_shell_corners.extend(corner_ids);
                 }
 
+                // Pin axial coordinates on biarc knot planes `{s_k}` and seam faces in cavity-box mode.
+                if params.cavity_box.is_some() {
+                    if knot_station_indices.contains(&i0) {
+                        pinned_axial_nodes.extend([g[0][0][0], g[2][0][0], g[2][2][0], g[0][2][0]]);
+                    }
+                    if knot_station_indices.contains(&i1) {
+                        pinned_axial_nodes.extend([g[0][0][2], g[2][0][2], g[2][2][2], g[0][2][2]]);
+                    }
+                    if is_seam_j0 {
+                        pinned_axial_nodes.extend([g[0][0][0], g[2][0][0], g[0][0][2], g[2][0][2]]);
+                    } else if is_seam_j1 {
+                        pinned_axial_nodes.extend([g[0][2][0], g[2][2][0], g[0][2][2], g[2][2][2]]);
+                    }
+                }
+
                 // Crack-face seam (j == 0 lower face, j == n_t - 1 upper face), matched against
                 // ElementKind::Hex20.faces() after orientation rather than hardcoded face numbers.
                 if j == 0 {
@@ -662,11 +973,30 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
 
                 // Outer tie-skin boundary (k == n_r - 1).
                 if k == n_r - 1 {
+                    let role_j0 = box_wall_role(n_t, s_j0);
+                    let role_j1 = box_wall_role(n_t, s_j1);
+                    let role_jm = box_wall_role(n_t, s_jm);
                     tie_skin_corners.extend([g[2][0][0], g[2][2][0], g[2][0][2], g[2][2][2]]);
+                    tie_corner_stations.entry(g[2][0][0]).or_insert(f0.s);
+                    tie_corner_stations.entry(g[2][2][0]).or_insert(f0.s);
+                    tie_corner_stations.entry(g[2][0][2]).or_insert(f1.s);
+                    tie_corner_stations.entry(g[2][2][2]).or_insert(f1.s);
+                    tie_corner_tangents.entry(g[2][0][0]).or_insert(f0.t);
+                    tie_corner_tangents.entry(g[2][2][0]).or_insert(f0.t);
+                    tie_corner_tangents.entry(g[2][0][2]).or_insert(f1.t);
+                    tie_corner_tangents.entry(g[2][2][2]).or_insert(f1.t);
+                    tie_corner_roles.entry(g[2][0][0]).or_insert(role_j0);
+                    tie_corner_roles.entry(g[2][2][0]).or_insert(role_j1);
+                    tie_corner_roles.entry(g[2][0][2]).or_insert(role_j0);
+                    tie_corner_roles.entry(g[2][2][2]).or_insert(role_j1);
                     tie_skin_midsides_map.entry(g[2][1][0]).or_insert((g[2][0][0], g[2][2][0]));
                     tie_skin_midsides_map.entry(g[2][1][2]).or_insert((g[2][0][2], g[2][2][2]));
                     tie_skin_midsides_map.entry(g[2][0][1]).or_insert((g[2][0][0], g[2][0][2]));
                     tie_skin_midsides_map.entry(g[2][2][1]).or_insert((g[2][2][0], g[2][2][2]));
+                    tie_mid_roles.entry(g[2][1][0]).or_insert(role_jm);
+                    tie_mid_roles.entry(g[2][1][2]).or_insert(role_jm);
+                    tie_mid_roles.entry(g[2][0][1]).or_insert(role_j0);
+                    tie_mid_roles.entry(g[2][2][1]).or_insert(role_j1);
                     let outer_set = [g[2][0][0], g[2][2][0], g[2][0][2], g[2][2][2]];
                     if let Some(f) = find_face_by_corners(&conn, outer_set) {
                         sets.face_sets.entry(tie_faces_key.clone()).or_default().push((eid, f));
@@ -707,6 +1037,7 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
             &elements,
             &outer_shell_corners,
             &tie_skin_corners,
+            &pinned_axial_nodes,
             &tie_mids,
             cavity,
             &params.bore_faces,
@@ -725,6 +1056,126 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
             let sep = norm3(sub3(points[m as usize], chord_mid));
             max_chord_separation_over_h = max_chord_separation_over_h.max(sep / h_ref);
             if let Some(g) = normal_gap(points[m as usize], cavity) {
+                max_normal_gap_over_h = max_normal_gap_over_h.max(g / h_ref);
+            }
+        }
+    } else if let Some(spec) = &params.cavity_box {
+        // Project outer tie-skin corners (intersecting adjacent walls along the 4 longitudinal
+        // box corners, respecting `pinned_axial_nodes` at `{s_k}`) and all outer mid-sides onto
+        // their matched `wall_descriptors` with `MAX_PROJECTION_BACKOFF_STEPS` Bernstein backoff.
+        let h_ref = params.host_cavity_edge_size.unwrap_or_else(|| spec.r_box / (n_r as f64));
+        let curve_len = curve.arc_length();
+        let biarc_s0 = spec.biarcs.first().map_or(0.0, BiarcSeg2::s0);
+        let biarc_len = spec.biarcs.last().map_or(0.0, BiarcSeg2::s1) - biarc_s0;
+        let to_biarc_s = |s_curve: f64| -> f64 {
+            if curve_len > 0.0 && biarc_len > 0.0 { biarc_s0 + s_curve * (biarc_len / curve_len) } else { s_curve }
+        };
+        let span_tol = 1e-9 * biarc_len.max(1e-15);
+
+        let tie_mids: Vec<(u32, u32, u32)> = tie_skin_midsides_map.iter().map(|(&m, &(a, b))| (m, a, b)).collect();
+        let tie_mid_ids: BTreeSet<u32> = tie_mids.iter().map(|&(m, _, _)| m).collect();
+        let core_end = n_core_rings.min(n_r);
+        let r_core = radii[core_end];
+        let r_span = radii[n_r] - r_core;
+        let old_points = points.to_vec();
+
+        // 1. Project outer tie-skin corners and linearly interpolate displacement into transition rings.
+        let tie_keys: Vec<(usize, usize)> = regular_corners.keys().copied().filter_map(|(k, j, i)| (k == n_r).then_some((j, i))).collect();
+        for (j, i) in tie_keys {
+            let Some(&tie_id) = regular_corners.get(&(n_r, j, i)) else {
+                continue;
+            };
+            let p_orig = points[tie_id as usize];
+            let s_biarc = to_biarc_s(tie_corner_stations.get(&tie_id).copied().unwrap_or(0.0));
+            let role = tie_corner_roles.get(&tie_id).copied().unwrap_or(BoxWallRole::Side);
+            let Some(p_proj_raw) = project_onto_cavity_box_wall(&spec.wall_descriptors, s_biarc, role, p_orig, span_tol) else {
+                cavity_straightened = true;
+                continue;
+            };
+            let p_proj = if pinned_axial_nodes.contains(&tie_id)
+                && let Some(&t_dir) = tie_corner_tangents.get(&tie_id)
+            {
+                let d = sub3(p_proj_raw, p_orig);
+                sub3(p_proj_raw, scale3(t_dir, dot3(d, t_dir)))
+            } else {
+                p_proj_raw
+            };
+            let disp = sub3(p_proj, p_orig);
+            for (k, &r_k) in radii.iter().enumerate().take(n_r + 1).skip(core_end + 1) {
+                if let Some(&cid) = regular_corners.get(&(k, j, i)) {
+                    points[cid as usize] = if k == n_r {
+                        p_proj
+                    } else {
+                        let frac =
+                            if r_span > 0.0 { ((r_k - r_core) / r_span).clamp(0.0, 1.0) } else { ((k - core_end) as f64) / ((n_r - core_end) as f64) };
+                        add3(points[cid as usize], scale3(disp, frac))
+                    };
+                }
+            }
+        }
+        apply_midside_endpoint_displacements(&mut points, &old_points, &elements, &outer_shell_corners, &tie_mid_ids);
+
+        // 2. Project all outer tie-skin mid-sides onto matched wall descriptors with Bernstein backoff.
+        let mut incident: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (ei, conn) in elements.iter().enumerate() {
+            for &nid in conn {
+                incident.entry(nid).or_default().push(ei);
+            }
+        }
+        for &(mid_id, a_id, b_id) in &tie_mids {
+            let chord_mid = lerp3(points[a_id as usize], points[b_id as usize], 0.5);
+            let sa = to_biarc_s(tie_corner_stations.get(&a_id).copied().unwrap_or(0.0));
+            let sb = to_biarc_s(tie_corner_stations.get(&b_id).copied().unwrap_or(0.0));
+            let sm = 0.5 * (sa + sb);
+            let role = tie_mid_roles.get(&mid_id).copied().unwrap_or(BoxWallRole::Side);
+            let Some(target) = project_onto_cavity_box_wall(&spec.wall_descriptors, sm, role, chord_mid, span_tol) else {
+                cavity_straightened = true;
+                continue;
+            };
+            let old_pos = points[mid_id as usize];
+            let mut accepted_alpha = 0.0_f64;
+            let mut alpha = 1.0_f64;
+            let inc = incident.get(&mid_id).map(Vec::as_slice).unwrap_or(&[]);
+            for _ in 0..MAX_PROJECTION_BACKOFF_STEPS {
+                let candidate = lerp3(chord_mid, target, alpha);
+                points[mid_id as usize] = candidate;
+                let all_valid = inc.iter().all(|&ei| {
+                    let xyz: Vec<[f64; 3]> = elements[ei].iter().map(|&nid| points[nid as usize]).collect();
+                    element_validity(ElementKind::Hex20, &xyz).is_ok_and(|c| c.validity == Validity::Valid)
+                });
+                if all_valid {
+                    accepted_alpha = alpha;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if accepted_alpha == 0.0 {
+                points[mid_id as usize] = old_pos;
+                cavity_straightened = true;
+            } else if accepted_alpha < 1.0 {
+                cavity_straightened = true;
+            }
+        }
+
+        // 3. Measure normal gap against the matched wall descriptors using scaled `s_biarc`.
+        for &n in &tie_skin_corners {
+            let p = points[n as usize];
+            let s_biarc = to_biarc_s(tie_corner_stations.get(&n).copied().unwrap_or(0.0));
+            let role = tie_corner_roles.get(&n).copied().unwrap_or(BoxWallRole::Side);
+            if let Some(g) = cavity_box_normal_gap(&spec.wall_descriptors, s_biarc, role, p, span_tol) {
+                max_normal_gap_over_h = max_normal_gap_over_h.max(g / h_ref);
+            }
+        }
+        for &(m, a, b) in &tie_mids {
+            let chord_mid = lerp3(points[a as usize], points[b as usize], 0.5);
+            let sep = norm3(sub3(points[m as usize], chord_mid));
+            max_chord_separation_over_h = max_chord_separation_over_h.max(sep / h_ref);
+            let sa = to_biarc_s(tie_corner_stations.get(&a).copied().unwrap_or(0.0));
+            let sb = to_biarc_s(tie_corner_stations.get(&b).copied().unwrap_or(0.0));
+            let sm = 0.5 * (sa + sb);
+            let role = tie_mid_roles.get(&m).copied().unwrap_or(BoxWallRole::Side);
+            let p = points[m as usize];
+            if let Some(g) = cavity_box_normal_gap(&spec.wall_descriptors, sm, role, p, span_tol) {
                 max_normal_gap_over_h = max_normal_gap_over_h.max(g / h_ref);
             }
         }

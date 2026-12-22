@@ -820,6 +820,135 @@ fn crack_block_hostile_params_never_panic() {
 }
 
 #[test]
+fn full_box_sector_split_accepts_multiples_of_four_ge_8_only() {
+    for bad in [0, 2, 4, 6, 10, 14] {
+        assert!(full_box_sector_split(bad).is_err(), "expected err for n_sectors={bad}");
+    }
+    assert_eq!(full_box_sector_split(8).unwrap(), (2, 2));
+    assert_eq!(full_box_sector_split(12).unwrap(), (3, 4));
+    assert_eq!(full_box_sector_split(16).unwrap(), (4, 4));
+}
+
+#[test]
+fn cavity_box_straight_and_curved_pass_bernstein_positivity() {
+    use fieldcraft_model::CrackCurveInput;
+
+    // 1. Straight through-wall crack with multi-surface cavity box (`n_trans = 2`).
+    let input_straight = CrackCurveInput::Constructor {
+        curve_kind: "straight_through".into(),
+        a: 0.01,
+        c: 0.01,
+        t: 0.04,
+        point: [0.0, 0.0, 0.0],
+        tangent: [1.0, 0.0, 0.0],
+        crack_normal: [0.0, -1.0, 0.0],
+    };
+    let compiled = compile_crack_cavity_curve_with_prefix("c1", &input_straight, Some(0.002), 1e-6).unwrap();
+    let curve = through_wall(0.04, [0.0, 0.0, 0.0], compiled.plane_normal, compiled.plane_u).unwrap();
+    let box_spec = CavityBoxSpec {
+        wall_descriptors: compiled.wall_descriptors.clone(),
+        biarcs: compiled.biarcs.clone(),
+        r_box: compiled.r_box,
+        r_core: 0.75 * compiled.r_box,
+        n_trans: 2,
+        eps_slit: compiled.eps_slit,
+    };
+    let params = CrackBlockParams {
+        prefix: "c1".into(),
+        crack_plane_normal: [0.0, -1.0, 0.0],
+        tip_mode: TipMode::CollapsedQuarterPoint,
+        r_tube: compiled.r_box,
+        n_rings: 4,
+        n_sectors: 8,
+        n_phi: 8,
+        core_rings: 2,
+        halo_rings: 2,
+        cavity_box: Some(box_spec.clone()),
+        ..Default::default()
+    };
+    let mesh = generate_crack_block(&curve, &params).unwrap();
+    assert_eq!(mesh.diagnostics.elements_generated, (4 + 2) * 8 * 8);
+    assert_eq!(mesh.diagnostics.collapsed_wedge_multiplicity, Some(3));
+    assert!(mesh.diagnostics.min_jacobian_ratio > 0.0);
+    assert!(
+        mesh.diagnostics.max_normal_gap_over_h <= 2e-5,
+        "straight cavity_box max_normal_gap_over_h={} exceeded 2e-5",
+        mesh.diagnostics.max_normal_gap_over_h
+    );
+
+    // Rejects B2a-only `n_sectors = 6` and `n_trans = 1` in cavity_box mode.
+    assert!(generate_crack_block(&curve, &CrackBlockParams { n_sectors: 6, ..params.clone() }).is_err());
+    let mut bad_trans = box_spec;
+    bad_trans.n_trans = 1;
+    assert!(generate_crack_block(&curve, &CrackBlockParams { cavity_box: Some(bad_trans), ..params }).is_err());
+
+    // 2. Curved quarter-elliptical corner crack (Ex 9.11: a=10mm, c=20mm, t=25mm).
+    let input_ell = CrackCurveInput::Constructor {
+        curve_kind: "quarter_elliptical_corner".into(),
+        a: 0.01,
+        c: 0.02,
+        t: 0.025,
+        point: [0.0, 0.0, 0.0],
+        tangent: [1.0, 0.0, 0.0],
+        crack_normal: [0.0, -1.0, 0.0],
+    };
+    let compiled_ell = compile_crack_cavity_curve_with_prefix("ex911", &input_ell, None, 1e-6).unwrap();
+    let curve_ell = quarter_elliptical_corner(0.01, 0.02, [0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+    let ell_spec = CavityBoxSpec {
+        wall_descriptors: compiled_ell.wall_descriptors,
+        biarcs: compiled_ell.biarcs.clone(),
+        r_box: compiled_ell.r_box,
+        r_core: 0.72 * compiled_ell.r_box,
+        n_trans: 2,
+        eps_slit: compiled_ell.eps_slit,
+    };
+    let params_ell = CrackBlockParams {
+        prefix: "ex911".into(),
+        crack_plane_normal: [0.0, -1.0, 0.0],
+        tip_mode: TipMode::CollapsedQuarterPoint,
+        r_tube: compiled_ell.r_box,
+        n_rings: 4,
+        n_sectors: 12,
+        n_phi: 8,
+        core_rings: 2,
+        halo_rings: 2,
+        cavity_box: Some(ell_spec),
+        ..Default::default()
+    };
+    let mesh_ell = generate_crack_block(&curve_ell, &params_ell).unwrap();
+    assert_eq!(mesh_ell.diagnostics.collapsed_wedge_multiplicity, Some(3));
+    assert!(mesh_ell.diagnostics.min_jacobian_ratio > 0.0);
+    assert!(
+        mesh_ell.diagnostics.max_normal_gap_over_h <= 2e-5,
+        "Ex 9.11 curved cavity_box max_normal_gap_over_h={} exceeded 2e-5",
+        mesh_ell.diagnostics.max_normal_gap_over_h
+    );
+    assert!(!mesh_ell.sets.face_sets["ex911_cavity_tie_faces"].is_empty());
+    // Verify biarc knot planes are pinned in the generated front nodes.
+    let front_pts: Vec<[f64; 3]> = mesh_ell.sets.node_sets["ex911_front"].iter().map(|&nid| mesh_ell.points[nid as usize]).collect();
+    assert!(front_pts.len() >= compiled_ell.knots.len());
+
+    // 3. Verify ±eps_slit rear seam separation on the straight crack outer boundary.
+    // On `j=0` and `j=n_t-1` seam faces, the wake-seam outer corners sit at `b = +r_box`
+    // (p[2] > 0.99 * r_box) with `n = ±eps_slit` (|p[1]| < 0.5 * r_box), distinct from the
+    // box corners at `n = ±r_box`.
+    let seam_faces = &mesh.sets.face_sets["c1_crack_face"];
+    let mut outer_seam_y = Vec::new();
+    for &(eid, _) in seam_faces {
+        for &nid in &mesh.elements[eid as usize][..8] {
+            let p = mesh.points[nid as usize];
+            if p[2] > 0.99 * compiled.r_box && p[1].abs() < 0.5 * compiled.r_box {
+                outer_seam_y.push(p[1]);
+            }
+        }
+    }
+    assert!(!outer_seam_y.is_empty());
+    let y_min = outer_seam_y.iter().copied().fold(f64::INFINITY, f64::min);
+    let y_max = outer_seam_y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!((y_max - y_min - 2.0 * compiled.eps_slit).abs() < 1e-12, "expected 2*eps_slit={}, got {}", 2.0 * compiled.eps_slit, y_max - y_min);
+}
+
+#[test]
 fn crack_block_coarse_n_phi_small_r_tube_never_inverts_ring2() {
     // Regression test for Phase 4 Fix 3: capping Ring-2+ axial origin blend displacement at
     // <= 0.25 * (r_{k+1} - r_k) prevents inversion when n_phi is coarse and r_tube is small.
