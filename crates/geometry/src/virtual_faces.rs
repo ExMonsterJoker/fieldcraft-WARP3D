@@ -60,7 +60,7 @@ pub fn merged_face_name(name: &str) -> String {
 /// Whether a feature error comes from the model's partitions, midsurfaces or virtual topology
 /// (applied again from the design as opened) rather than from the design's own timeline.
 pub fn derived(feature: &str) -> bool {
-    ["partition ", "midsurface ", "merge ", "split "].iter().any(|kind| feature.starts_with(kind))
+    ["partition ", "cavity_cut ", "midsurface ", "merge ", "split "].iter().any(|kind| feature.starts_with(kind))
 }
 
 impl Design {

@@ -197,6 +197,7 @@ impl Design {
             bodies,
             errors,
             cuts: reports,
+            cavity_cuts: Vec::new(),
             instances,
             instance_warnings: self.instance_warnings.clone(),
             source: std::sync::Arc::clone(&self.source),
@@ -206,6 +207,7 @@ impl Design {
             defeat: self.defeat.clone(),
             mids: Vec::new(),
             built: std::sync::Arc::clone(&self.built),
+            cavity_snapshot: std::sync::Arc::clone(&self.cavity_snapshot),
         })
     }
 }
@@ -574,6 +576,7 @@ mod tests {
             bodies,
             errors: Vec::new(),
             cuts: Vec::new(),
+            cavity_cuts: Vec::new(),
             source_instances: std::sync::Arc::new(Vec::new()),
             instances: Vec::new(),
             instance_warnings: Vec::new(),
@@ -581,6 +584,7 @@ mod tests {
             defeat: None,
             mids: Vec::new(),
             built: Default::default(),
+            cavity_snapshot: std::sync::Arc::new(None),
         }
     }
 
