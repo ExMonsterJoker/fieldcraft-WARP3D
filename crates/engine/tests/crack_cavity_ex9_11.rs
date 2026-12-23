@@ -25,8 +25,8 @@ use fieldcraft_engine::native_fracture::run_native_fracture;
 use fieldcraft_geometry::sample::{Plate, plate_design};
 use fieldcraft_geometry::script_design;
 use fieldcraft_model::{
-    BoundaryCondition, Elastic, ElementFace, ElementKind, Formulation, GeometryRef, Integration, Load, Material, Procedure, Section, SectionKind, Set,
-    Step, Target,
+    BoundaryCondition, Elastic, ElementFace, ElementKind, Formulation, Integration, Load, Material, Procedure, Section, SectionKind, Set, Step,
+    Target,
 };
 use fieldcraft_solver::{Limits, diagnose_structural};
 use fracture_engine::{CrackFrontSpec, CrackFunctionType};
@@ -122,6 +122,8 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
     } else {
         panic!("expected Load::Pressure for c1_crack_face_pressure");
     }
+    assert!(cb_reply["wake_face_count"].as_u64().unwrap_or(0) > 0, "expected auto-collected wake faces: {cb_reply}");
+    assert!(s.model.set("c1_wake_face").is_some_and(|st| !st.faces.is_empty()), "expected c1_wake_face set");
     assert_eq!(cb_reply["collapsed_wedge_multiplicity"], 3, "cb_reply: {cb_reply}");
     assert!(cb_reply["min_jacobian_ratio"].as_f64().unwrap() > 0.0, "inverted Bernstein wedge: {cb_reply}");
     let max_gap_over_h = cb_reply["max_normal_gap_over_h"].as_f64().unwrap();
@@ -412,6 +414,8 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     } else {
         panic!("expected Load::Pressure for c1_crack_face_pressure");
     }
+    assert!(cb_reply["wake_face_count"].as_u64().unwrap_or(0) > 0, "expected auto-collected wake faces: {cb_reply}");
+    assert!(s.model.set("c1_wake_face").is_some_and(|st| !st.faces.is_empty()), "expected c1_wake_face set");
     assert_eq!(cb_reply["collapsed_wedge_multiplicity"], 3, "cb_reply: {cb_reply}");
     let min_jac = cb_reply["min_jacobian_ratio"].as_f64().unwrap();
     assert!(min_jac > 0.0, "inverted Bernstein wedge: min_jacobian_ratio={min_jac}");
@@ -565,45 +569,23 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
             }
         }
     }
-    // Collect host Tet10 wake faces (`crack_wake_pos:c1` / `crack_wake_neg:c1`) so the full
-    // 10 mm x 20 mm crack face is pressurized per API 579-2 Ex 9.11.
-    let wake_face_names: Vec<&str> = cav_reply["wake_faces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-    let mut wake_tags = BTreeSet::new();
-    for fname in &wake_face_names {
-        if let Ok(target_ref) = GeometryRef::face(&body, *fname) {
-            wake_tags.extend(s.model.classification().tags_selected_by(&target_ref));
-        }
-    }
-    let mut wake_faces = Vec::new();
-    for (&eid, tags) in s.model.classification().elements() {
-        for (&face_no, &tag) in &tags.faces {
-            if wake_tags.contains(&tag) {
-                wake_faces.push(ElementFace { element: eid, face: face_no });
-            }
-        }
-    }
-    wake_faces.sort();
-    wake_faces.dedup();
     eprintln!(
         "[Ex 9.11] loaded faces: bore_wall={} shell_end={} nozzle_end={} wake={}",
         bore_wall_faces.len(),
         shell_end_faces.len(),
         nozzle_end_faces.len(),
-        wake_faces.len()
+        cb_reply["wake_face_count"].as_u64().unwrap_or(0)
     );
     assert!(!bore_wall_faces.is_empty(), "expected bore_wall faces");
     assert!(!shell_end_faces.is_empty(), "expected shell_end faces");
     assert!(!nozzle_end_faces.is_empty(), "expected nozzle_end faces");
-    assert!(!wake_faces.is_empty(), "expected crack_wake host Tet10 faces");
     s.model.add_set("bore_wall", Set { faces: bore_wall_faces, ..Set::default() }).unwrap();
     s.model.add_set("shell_end", Set { faces: shell_end_faces, ..Set::default() }).unwrap();
     s.model.add_set("nozzle_end", Set { faces: nozzle_end_faces, ..Set::default() }).unwrap();
-    s.model.add_set("c1_wake_faces", Set { faces: wake_faces, ..Set::default() }).unwrap();
     s.model.add_load("p_bore", Load::Pressure { set: "bore_wall".into(), magnitude: P_UNIT }).unwrap();
     s.model.add_load("end_shell", Load::Pressure { set: "shell_end".into(), magnitude: -SIG_END_SHELL }).unwrap();
     s.model.add_load("end_nozzle", Load::Pressure { set: "nozzle_end".into(), magnitude: -SIG_END_NOZZLE }).unwrap();
-    s.model.add_load("p_wake", Load::Pressure { set: "c1_wake_faces".into(), magnitude: P_UNIT }).unwrap();
-    for ld in ["c1_crack_face_pressure", "p_wake", "p_bore", "end_shell", "end_nozzle"] {
+    for ld in ["c1_crack_face_pressure", "p_bore", "end_shell", "end_nozzle"] {
         if let Some(Load::Pressure { magnitude, set }) = s.model.load(ld) {
             let n_faces = s.model.set(set).map_or(0, |st| st.faces.len());
             eprintln!("[Ex 9.11] load `{ld}` = {magnitude:.6e} Pa (set `{set}`, faces={n_faces})");
@@ -614,7 +596,7 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     for bc in ["bc_sym_x", "bc_uv_z", "bc_far_y"] {
         step.boundary_conditions.insert(bc.into());
     }
-    for ld in ["c1_crack_face_pressure", "p_wake", "p_bore", "end_shell", "end_nozzle"] {
+    for ld in ["c1_crack_face_pressure", "p_bore", "end_shell", "end_nozzle"] {
         step.loads.insert(ld.into());
     }
     s.model.add_step(step, None).unwrap();

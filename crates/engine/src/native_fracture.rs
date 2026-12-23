@@ -2106,7 +2106,8 @@ fn prepare_domain(
         InteractionStressState::PlaneStress => PlaneConstraint::PlaneStress,
     };
 
-    let crack_face_loads = detect_crack_face_loads(model, resolved, step, &ordered.corners, normal);
+    let halo = extract_hex_halo_with_tip_mode(model, &ordered.corners, max_ring, tip_mode).map_err(fracture_to_engine)?;
+    let crack_face_loads = detect_crack_face_loads(model, resolved, step, &ordered.corners, normal, Some(&halo.elements));
     let crack_face_refs: Vec<&str> = crack_face_loads.iter().map(String::as_str).collect();
     let hints = infer_advance_hints(model, resolved, step, &ordered.corners, &front_nodes, ordered.is_closed, normal, &spec.set, &crack_face_loads)?;
     let advance_hint = match q_profile {
@@ -2120,7 +2121,6 @@ fn prepare_domain(
     let front_normal_sym = detect_front_normal_symmetry(model, resolved, step, &ordered.corners, ordered.is_closed, normal);
     let symmetry = resolve_symmetry_plane(symmetric, front_normal_sym);
 
-    let halo = extract_hex_halo_with_tip_mode(model, &ordered.corners, max_ring, tip_mode).map_err(fracture_to_engine)?;
     let ctx = FieldCraftContext::from_model_halo(model, &step.name, &halo, &crack_face_refs, has_initial_stress).map_err(fracture_to_engine)?;
 
     let residual = if has_initial_stress {
@@ -2359,7 +2359,14 @@ fn normalize_nonzero(v: [f64; 3]) -> Option<[f64; 3]> {
     if norm.is_finite() && norm > 1.0e-12 { Some([v[0] / norm, v[1] / norm, v[2] / norm]) } else { None } // unit-factors: dimensionless unit-vector norm threshold
 }
 
-fn detect_crack_face_loads(model: &Model, resolved: &Resolved, step: &Step, corners: &[u32], normal: [f64; 3]) -> Vec<String> {
+fn detect_crack_face_loads(
+    model: &Model,
+    resolved: &Resolved,
+    step: &Step,
+    corners: &[u32],
+    normal: [f64; 3],
+    halo_elements: Option<&BTreeSet<u32>>,
+) -> Vec<String> {
     let Some(p0) = corners.first().and_then(|&c| model.node(c)).map(|n| n.xyz) else {
         return Vec::new();
     };
@@ -2371,10 +2378,14 @@ fn detect_crack_face_loads(model: &Model, resolved: &Resolved, step: &Step, corn
             _ => continue,
         };
         let Some(rset) = resolved.sets.get(set_name) else { continue };
-        if rset.faces.is_empty() {
+        let faces: Vec<_> = match halo_elements {
+            Some(halo) => rset.faces.iter().copied().filter(|ef| halo.contains(&ef.element)).collect(),
+            None => rset.faces.clone(),
+        };
+        if faces.is_empty() {
             continue;
         }
-        let on_plane = rset.faces.iter().all(|ef| {
+        let on_plane = faces.iter().all(|ef| {
             let Some(elem) = model.element(ef.element) else { return false };
             let Some(face_idx) = usize::from(ef.face).checked_sub(1) else { return false };
             let Some(local_face) = elem.kind.faces().get(face_idx) else { return false };
@@ -2847,8 +2858,89 @@ mod tests {
 
         let resolved = model.resolve().unwrap();
         let step_ref = model.step("Load").unwrap();
-        let detected = detect_crack_face_loads(&model, &resolved, step_ref, &[2, 3], [0.0, 1.0, 0.0]);
+        let detected = detect_crack_face_loads(&model, &resolved, step_ref, &[2, 3], [0.0, 1.0, 0.0], None);
         assert_eq!(detected, vec!["crack_p".to_string()]);
+    }
+
+    #[test]
+    fn detect_crack_face_loads_accepts_union_with_offset_wake_face_outside_halo() {
+        use fieldcraft_model::{ElementFace, ElementKind};
+
+        let mut model = Model::default();
+        // Hex8 element 1 (in halo) with face 1 (nodes 1-2-3-4) exactly on crack plane y = 0.
+        model.set_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.set_node(2, [1.0, 0.0, 0.0]).unwrap();
+        model.set_node(3, [1.0, 0.0, 1.0]).unwrap();
+        model.set_node(4, [0.0, 0.0, 1.0]).unwrap();
+        model.set_node(5, [0.0, 1.0, 0.0]).unwrap();
+        model.set_node(6, [1.0, 1.0, 0.0]).unwrap();
+        model.set_node(7, [1.0, 1.0, 1.0]).unwrap();
+        model.set_node(8, [0.0, 1.0, 1.0]).unwrap();
+        model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+
+        // Tet4 element 100 (outside halo) representing a host wake face offset by 50 um in y.
+        model.set_node(101, [2.0, 50.0e-6, 0.0]).unwrap();
+        model.set_node(102, [3.0, 50.0e-6, 0.0]).unwrap();
+        model.set_node(103, [2.0, 50.0e-6, 1.0]).unwrap();
+        model.set_node(104, [2.0, 1.0, 0.0]).unwrap();
+        model.set_element(100, ElementKind::Tet4, vec![101, 102, 103, 104]).unwrap();
+
+        model
+            .add_material(
+                "Steel",
+                fieldcraft_model::Material {
+                    elastic: Some(fieldcraft_model::Elastic::Isotropic { young: 200e9, poisson: 0.3 }),
+                    ..fieldcraft_model::Material::default()
+                },
+            )
+            .unwrap();
+        model.add_set("all", Set { elements: vec![1, 100], ..Set::default() }).unwrap();
+        model
+            .add_section(
+                "Solid",
+                fieldcraft_model::Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: fieldcraft_model::SectionKind::Solid {},
+                    formulation: fieldcraft_model::Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+
+        // Union load set: Hex8 crack face (elem 1) + offset host wake face (elem 100).
+        model
+            .add_set(
+                "cf_loaded",
+                Set { faces: vec![ElementFace { element: 1, face: 1 }, ElementFace { element: 100, face: 1 }], ..Set::default() },
+            )
+            .unwrap();
+        // Wake-only load outside the halo must be rejected.
+        model.add_set("wake_only", Set { faces: vec![ElementFace { element: 100, face: 1 }], ..Set::default() }).unwrap();
+        // Bore-wall face touching the halo (perpendicular to y = 0) must still be rejected.
+        model.add_set("bore_touch", Set { faces: vec![ElementFace { element: 1, face: 3 }], ..Set::default() }).unwrap();
+
+        model.add_load("p_cf_loaded", Load::Pressure { set: "cf_loaded".into(), magnitude: 1.0e6 }).unwrap();
+        model.add_load("p_wake_only", Load::Pressure { set: "wake_only".into(), magnitude: 1.0e6 }).unwrap();
+        model.add_load("p_bore", Load::Pressure { set: "bore_touch".into(), magnitude: 1.0e6 }).unwrap();
+
+        let mut step = Step::new("Load", Procedure::Static {});
+        for l in ["p_cf_loaded", "p_wake_only", "p_bore"] {
+            step.loads.insert(l.into());
+        }
+        model.add_step(step, None).unwrap();
+
+        let resolved = model.resolve().unwrap();
+        let step_ref = model.step("Load").unwrap();
+        let halo_elems: BTreeSet<u32> = [1].into_iter().collect();
+
+        // Without halo filter, the 50 um offset rejects the union set.
+        let without_halo = detect_crack_face_loads(&model, &resolved, step_ref, &[2, 3], [0.0, 1.0, 0.0], None);
+        assert!(without_halo.is_empty(), "without halo filter, 50 um wake offset rejects union: {without_halo:?}");
+
+        // With halo filter, only the union load is detected (wake_only and bore_touch rejected).
+        let with_halo = detect_crack_face_loads(&model, &resolved, step_ref, &[2, 3], [0.0, 1.0, 0.0], Some(&halo_elems));
+        assert_eq!(with_halo, vec!["p_cf_loaded".to_string()]);
     }
 
     #[test]
@@ -3404,7 +3496,7 @@ mod tests {
             increment_interval: None,
         };
         let (normal, _) = resolve_crack_normal_and_symmetry(&session.model, &resolved, step_ref, &spec, &ordered.corners).unwrap();
-        let detected = detect_crack_face_loads(&session.model, &resolved, step_ref, &ordered.corners, normal);
+        let detected = detect_crack_face_loads(&session.model, &resolved, step_ref, &ordered.corners, normal, None);
         assert_eq!(detected, vec!["crack_face".to_string()]);
     }
 

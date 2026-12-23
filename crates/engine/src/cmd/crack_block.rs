@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fieldcraft_geometry::cavity::matches_cavity_face;
+use fieldcraft_geometry::cavity::{matches_cavity_face, matches_wake_face};
 use fieldcraft_mesh::crack::{
     AnalyticSurface, BoreSurfaceSpec, CavityBoxSpec, CrackBlockParams, CrackFrontCurve, MAX_BORE_FACES, MAX_CORE_TO_BOX_RATIO,
     MAX_CRACK_ELEMENTS_WASM, MIN_TRANSITION_RINGS, compute_ring_radii, embedded_elliptical, estimate_crack_block_elements, full_box_sector_split,
@@ -1110,6 +1110,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let mut cavity_surface: Option<AnalyticSurface> = None;
     let mut cavity_box: Option<CavityBoxSpec> = None;
     let mut host_cavity_faces: Vec<ElementFace> = Vec::new();
+    let mut host_wake_faces: Vec<ElementFace> = Vec::new();
     let mut host_cavity_edge_size: Option<f64> = None;
     let mut patch_refs: Vec<(String, String)> = Vec::new();
     let mut patch_faces: BTreeSet<ElementFace> = BTreeSet::new();
@@ -1151,11 +1152,23 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
                     format!("cavity_face_naming: no faces matching `crack_cavity:{prefix}*` found on host body `{}`", cav.host_body),
                 ));
             }
+            let mut wake_face_names: Vec<String> =
+                body.faces().iter().map(|f| f.name.clone()).filter(|name| matches_wake_face(name, &prefix)).collect();
+            wake_face_names.sort();
+            wake_face_names.dedup();
+            for fname in &wake_face_names {
+                host_wake_faces.extend(host_faces_for_geometry_face(&s.model, &cav.host_body, fname));
+            }
+            host_wake_faces.sort();
+            host_wake_faces.dedup();
         } else {
             // Headless mesh-only model without an open design: derive face names from descriptors.
             cavity_face_names = cav.wall_descriptors.iter().map(|w| w.face_label.clone()).collect();
             cavity_face_names.sort();
             cavity_face_names.dedup();
+            warnings.push(format!(
+                "warning: crack cavity `{prefix}` has no open design; host wake faces matching `crack_wake_{{pos,neg}}:{prefix}*` were not auto-collected"
+            ));
         }
         cavity_face_name = cavity_face_names.first().cloned().unwrap_or_else(|| format!("crack_cavity:{prefix}"));
         cavity_fingerprint = Some(cav.fingerprint);
@@ -1388,11 +1401,31 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         transfer_host_loads(&mut model, &prefix, &patch_refs, &patch_faces, &exterior_faces_key, &bore_ext_sets, &mut warnings)?;
     let transferred_bcs = transfer_symmetry_bcs(&mut model, &prefix, &crack_node_labels, mesh.r_tube_used)?;
 
-    // Optional crack-face pressure load on `<prefix>_crack_face`.
+    // Optional face-only host wake-face set for cavity-bound crack blocks.
+    // Keep `<prefix>_crack_face` pure Hex20 so `cleanup_prefix` never deletes host Tet10 elements
+    // and `infer_advance_hints` is untouched.
+    let wake_face_set_name = format!("{prefix}_wake_face");
+    if !host_wake_faces.is_empty() {
+        model.add_set(&wake_face_set_name, Set { faces: host_wake_faces.clone(), ..Set::default() })?;
+    }
+
+    // Optional crack-face pressure load on `<prefix>_crack_face` (or `<prefix>_crack_face_loaded`
+    // union with host wake slit faces when cavity-bound).
     let crack_face_load = if let Some(press) = args.crack_face_pressure {
         let cf_set = format!("{prefix}_crack_face");
+        let load_set = if !host_wake_faces.is_empty() {
+            let loaded_set_name = format!("{prefix}_crack_face_loaded");
+            let mut union_faces = model.set(&cf_set).map(|st| st.faces.clone()).unwrap_or_default();
+            union_faces.extend(host_wake_faces.iter().copied());
+            union_faces.sort();
+            union_faces.dedup();
+            model.add_set(&loaded_set_name, Set { faces: union_faces, ..Set::default() })?;
+            loaded_set_name
+        } else {
+            cf_set
+        };
         let load_name = format!("{prefix}_crack_face_pressure");
-        model.add_load(&load_name, Load::Pressure { set: cf_set, magnitude: press })?;
+        model.add_load(&load_name, Load::Pressure { set: load_set, magnitude: press })?;
         attach_load_to_steps(&mut model, &load_name, |st| {
             matches!(st.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_) | Procedure::CoupledTemperatureDisplacement {})
         })?;
@@ -1445,6 +1478,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         "ties": ties_created,
         "bcs": transferred_bcs,
         "crack_face_load": crack_face_load,
+        "wake_face_count": host_wake_faces.len(),
         "tip_mode": tip_mode_str(args.tip_mode),
         "integration": args.integration,
         "r_tube_used": mesh.r_tube_used,
@@ -1859,6 +1893,59 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("cavity_dual_buffer"), "expected cavity_dual_buffer error, got {err}");
+    }
+
+    #[test]
+    fn cleanup_prefix_preserves_host_tet10_elements_touching_wake_face() {
+        let mut s = Session::default();
+        s.execute("mesh.crack_block", &base_params("c1")).unwrap();
+        // Append a synthetic host Tet10 element far outside the block and attach a face of it
+        // to `c1_wake_face` and `c1_crack_face_loaded` (face-only sets, as cavity-bound runs do).
+        let base_nid = 500_000u32;
+        let host_eid = 500_000u32;
+        let pts = [
+            [1.0, 0.0, 0.0],
+            [1.1, 0.0, 0.0],
+            [1.0, 0.1, 0.0],
+            [1.0, 0.0, 0.1],
+            [1.05, 0.0, 0.0],
+            [1.05, 0.05, 0.0],
+            [1.0, 0.05, 0.0],
+            [1.0, 0.0, 0.05],
+            [1.05, 0.0, 0.05],
+            [1.0, 0.05, 0.05],
+        ];
+        for (i, xyz) in pts.into_iter().enumerate() {
+            s.model.set_node(base_nid + i as u32, xyz).unwrap();
+        }
+        let host_conn: Vec<u32> = (0..10).map(|i| base_nid + i).collect();
+        s.model.set_element(host_eid, ElementKind::Tet10, host_conn).unwrap();
+        let host_face = ElementFace { element: host_eid, face: 1 };
+        s.model.add_set("c1_wake_face", Set { faces: vec![host_face], ..Set::default() }).unwrap();
+        let mut union_faces = s.model.set("c1_crack_face").unwrap().faces.clone();
+        union_faces.push(host_face);
+        s.model.add_set("c1_crack_face_loaded", Set { faces: union_faces, ..Set::default() }).unwrap();
+        let _ = s.model.remove_load("c1_crack_face_pressure");
+        s.model.add_load("c1_crack_face_pressure", Load::Pressure { set: "c1_crack_face_loaded".into(), magnitude: 15.0e6 }).unwrap();
+
+        let mut replace = base_params("c1");
+        replace["replace"] = json!(true);
+        let reply = s.execute("mesh.crack_block", &replace).unwrap();
+        assert_eq!(reply["replaced"], true);
+        assert!(s.model.element(host_eid).is_some(), "replace must preserve host Tet10 element touching c1_wake_face");
+        assert!(s.model.set("c1_wake_face").is_none(), "stale c1_wake_face must be removed on replace");
+        assert!(s.model.set("c1_crack_face_loaded").is_none(), "stale c1_crack_face_loaded must be removed on replace");
+    }
+
+    #[test]
+    fn wake_face_prefix_isolation_c1_vs_c10() {
+        assert!(matches_wake_face("crack_wake_pos:c1", "c1"));
+        assert!(matches_wake_face("crack_wake_neg:c1#0", "c1"));
+        assert!(!matches_wake_face("crack_wake_pos:c10", "c1"));
+        assert!(!matches_wake_face("crack_wake_neg:c10#0", "c1"));
+        assert!(!matches_wake_face("crack_wake_neg:c1_0", "c1"));
+        assert!(matches_wake_face("crack_wake_pos:c10", "c10"));
+        assert!(!matches_wake_face("crack_wake_pos:c1", "c10"));
     }
 
     #[test]
