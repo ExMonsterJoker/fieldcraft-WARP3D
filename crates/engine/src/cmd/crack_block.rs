@@ -789,8 +789,9 @@ fn transfer_host_loads(
     Ok((transferred, cloned_refs))
 }
 
-/// Transfers coplanar symmetry `Displacement` BCs onto matching crack-block exterior nodes
-/// (respecting B1 Puso–Laursen precedence: symmetry BCs override mortar ties on shared nodes).
+/// Transfers coplanar symmetry `Displacement` and native `Symmetry` (Cartesian and inclined) BCs
+/// onto matching crack-block exterior nodes (respecting B1 Puso–Laursen precedence: symmetry BCs
+/// override mortar ties on shared nodes).
 fn transfer_symmetry_bcs(model: &mut Model, prefix: &str, crack_node_labels: &[u32], char_len: f64) -> Result<Vec<String>> {
     let tol = 1.0e-5 * char_len.max(1.0e-6);
     let existing_bcs: Vec<(String, BoundaryCondition)> =
@@ -801,31 +802,49 @@ fn transfer_symmetry_bcs(model: &mut Model, prefix: &str, crack_node_labels: &[u
     let mut created = Vec::new();
 
     for (orig_name, bc) in existing_bcs {
-        let BoundaryCondition::Displacement { target: Target::Set(set_name), values } = bc else {
-            continue;
+        let (set_name, plane_normal, cloned_bc_kind) = match bc {
+            BoundaryCondition::Displacement { target: Target::Set(set_name), values } => {
+                // Only transfer zero-valued single-axis translational symmetry Displacement BCs.
+                let fixed_axes: Vec<usize> = (0..3).filter(|&k| values[k] == Some(0.0)).collect();
+                let has_nonzero_or_rot = (0..3).any(|k| values[k].is_some_and(|v| v != 0.0)) || (3..6).any(|k| values[k].is_some());
+                if fixed_axes.len() != 1 || has_nonzero_or_rot {
+                    continue;
+                }
+                let mut normal = [0.0; 3];
+                normal[fixed_axes[0]] = 1.0;
+                (set_name, normal, BoundaryCondition::Displacement { target: Target::Set(String::new()), values })
+            }
+            BoundaryCondition::Symmetry { target: Target::Set(set_name), plane } => {
+                let Some(normal) = plane.unit_normal() else { continue };
+                (set_name, normal, BoundaryCondition::Symmetry { target: Target::Set(String::new()), plane })
+            }
+            _ => continue,
         };
-        // Only transfer zero-valued single-axis translational symmetry Displacement BCs.
-        let fixed_axes: Vec<usize> = (0..3).filter(|&k| values[k] == Some(0.0)).collect();
-        let has_nonzero_or_rot = (0..3).any(|k| values[k].is_some_and(|v| v != 0.0)) || (3..6).any(|k| values[k].is_some());
-        if fixed_axes.len() != 1 || has_nonzero_or_rot {
-            continue;
-        }
-        let axis = fixed_axes[0];
         let Some(rset) = model.resolve_set_partial(&set_name) else {
             continue;
         };
-        let host_coords: Vec<f64> = rset.nodes.iter().filter_map(|&nid| model.node(nid).map(|n| n.xyz[axis])).collect();
-        if host_coords.is_empty() {
+        let signed_dist = |xyz: [f64; 3]| xyz[0] * plane_normal[0] + xyz[1] * plane_normal[1] + xyz[2] * plane_normal[2];
+        let host_offsets: Vec<f64> =
+            rset.nodes.iter().filter_map(|&nid| model.node(nid).map(|n| signed_dist(n.xyz))).filter(|d| d.is_finite()).collect();
+        if host_offsets.is_empty() {
             continue;
         }
-        let min_c = host_coords.iter().copied().fold(f64::INFINITY, f64::min);
-        let max_c = host_coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        if (max_c - min_c).abs() > tol {
+        let min_d = host_offsets.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_d = host_offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if !min_d.is_finite() || !max_d.is_finite() || (max_d - min_d).abs() > tol {
             continue;
         }
-        let plane_val = 0.5 * (min_c + max_c);
-        let mut matched_nodes: Vec<u32> =
-            crack_node_labels.iter().copied().filter(|&nid| model.node(nid).is_some_and(|n| (n.xyz[axis] - plane_val).abs() <= tol)).collect();
+        let plane_d = 0.5 * (min_d + max_d);
+        let mut matched_nodes: Vec<u32> = crack_node_labels
+            .iter()
+            .copied()
+            .filter(|&nid| {
+                model.node(nid).is_some_and(|n| {
+                    let d = signed_dist(n.xyz);
+                    d.is_finite() && (d - plane_d).abs() <= tol
+                })
+            })
+            .collect();
         matched_nodes.sort_unstable();
         matched_nodes.dedup();
         if matched_nodes.is_empty() {
@@ -837,7 +856,12 @@ fn transfer_symmetry_bcs(model: &mut Model, prefix: &str, crack_node_labels: &[u
 
         let new_bc_name = unique_prefixed_name(prefix, "sym", &orig_name, &taken_bcs);
         taken_bcs.insert(new_bc_name.clone());
-        model.add_boundary_condition(&new_bc_name, BoundaryCondition::Displacement { target: Target::Set(bc_set_name), values })?;
+        let cloned_bc = match cloned_bc_kind {
+            BoundaryCondition::Displacement { values, .. } => BoundaryCondition::Displacement { target: Target::Set(bc_set_name), values },
+            BoundaryCondition::Symmetry { plane, .. } => BoundaryCondition::Symmetry { target: Target::Set(bc_set_name), plane },
+            _ => continue,
+        };
+        model.add_boundary_condition(&new_bc_name, cloned_bc)?;
         attach_bc_to_steps(model, &new_bc_name, |st| st.boundary_conditions.iter().any(|n| n == &orig_name))?;
         created.push(new_bc_name);
     }
@@ -924,15 +948,7 @@ impl BiarcFrontCurve {
                 fieldcraft_model::CrackCurveInput::Constructor { curve_kind, .. }
                     if matches!(curve_kind.as_str(), "embedded_elliptical" | "embedded_ellipse")
             );
-        Ok(Self {
-            origin: rec.plane_origin,
-            u: rec.plane_u,
-            v: rec.plane_v,
-            normal: rec.plane_normal,
-            biarcs: rec.biarcs.clone(),
-            total_len,
-            closed,
-        })
+        Ok(Self { origin: rec.plane_origin, u: rec.plane_u, v: rec.plane_v, normal: rec.plane_normal, biarcs: rec.biarcs.clone(), total_len, closed })
     }
 
     fn lift(&self, p2: [f64; 2]) -> [f64; 3] {
@@ -944,11 +960,7 @@ impl BiarcFrontCurve {
     }
 
     fn lift_dir(&self, d2: [f64; 2]) -> [f64; 3] {
-        let d3 = [
-            d2[0] * self.u[0] + d2[1] * self.v[0],
-            d2[0] * self.u[1] + d2[1] * self.v[1],
-            d2[0] * self.u[2] + d2[1] * self.v[2],
-        ];
+        let d3 = [d2[0] * self.u[0] + d2[1] * self.v[0], d2[0] * self.u[1] + d2[1] * self.v[1], d2[0] * self.u[2] + d2[1] * self.v[2]];
         unit3(d3).unwrap_or(self.u)
     }
 
@@ -1082,12 +1094,7 @@ fn check_cavity_dual_buffer(
 }
 
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
-    let cavity = p
-        .get("prefix")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .and_then(|pfx| s.model.crack_cavity(pfx).cloned());
+    let cavity = p.get("prefix").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).and_then(|pfx| s.model.crack_cavity(pfx).cloned());
     let args = parse_args(p, cavity.as_ref())?;
     let prefix = args.prefix.clone();
 
@@ -1126,19 +1133,16 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
             if !fp_matches {
                 return Err(EngineError::invalid(
                     "prefix",
-                    format!("cavity_fingerprint: crack cavity `{prefix}` is stale relative to the open design; re-run `geometry.crack_cavity` with `replace: true`"),
+                    format!(
+                        "cavity_fingerprint: crack cavity `{prefix}` is stale relative to the open design; re-run `geometry.crack_cavity` with `replace: true`"
+                    ),
                 ));
             }
             // Resolve `crack_cavity:<prefix>*` faces from the host body.
             let body = design.body(&cav.host_body).ok_or_else(|| {
                 EngineError::invalid("prefix", format!("host_surface_check: host body `{}` not found in the open design", cav.host_body))
             })?;
-            cavity_face_names = body
-                .faces()
-                .iter()
-                .map(|f| f.name.clone())
-                .filter(|name| matches_cavity_face(name, &prefix))
-                .collect();
+            cavity_face_names = body.faces().iter().map(|f| f.name.clone()).filter(|name| matches_cavity_face(name, &prefix)).collect();
             cavity_face_names.sort();
             cavity_face_names.dedup();
             if cavity_face_names.is_empty() {
@@ -1226,20 +1230,14 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // Pre-allocation element cap check.
-    let est = estimate_crack_block_elements(
-        args.n_rings.saturating_add(cavity_box.as_ref().map_or(0, |b| b.n_trans)),
-        args.n_sectors,
-        args.n_phi,
-    )
-    .map_err(|e| EngineError::Params(e.to_string()))?;
+    let est = estimate_crack_block_elements(args.n_rings.saturating_add(cavity_box.as_ref().map_or(0, |b| b.n_trans)), args.n_sectors, args.n_phi)
+        .map_err(|e| EngineError::Params(e.to_string()))?;
     let cap = max_crack_elements().min(s.limits.max_import_elements);
     if est > cap {
         return Err(EngineError::Params(format!("crack block `{prefix}` requires ~{est} elements, exceeding session limit {cap}")));
     }
 
-    let default_r_tube = cavity
-        .as_ref()
-        .map_or_else(|| (0.05 * args.a.min(args.t.unwrap_or(args.a))).max(1.0e-5), |cav| cav.r_box);
+    let default_r_tube = cavity.as_ref().map_or_else(|| (0.05 * args.a.min(args.t.unwrap_or(args.a))).max(1.0e-5), |cav| cav.r_box);
     let r_tube = args.r_tube.unwrap_or(default_r_tube);
     let has_cavity = cavity_surface.is_some() || cavity_box.is_some();
     let params = CrackBlockParams {
@@ -1628,8 +1626,93 @@ mod tests {
                 BoundaryCondition::Displacement { target: Target::Set("sym_y".into()), values: [None, Some(0.0), None, None, None, None] },
             )
             .unwrap();
-        let bcs = transfer_symmetry_bcs(&mut model, "c1", &[1, 2, 5, 6], 1.0).unwrap();
-        assert_eq!(bcs.len(), 1);
+        // Native Cartesian Symmetry BC on y = 0 and inclined Symmetry::Normal on x + y = 1.0.
+        model
+            .add_boundary_condition(
+                "native_sym_y",
+                BoundaryCondition::Symmetry { target: Target::Set("sym_y".into()), plane: fieldcraft_model::Symmetry::Y },
+            )
+            .unwrap();
+        model.set_node(10, [1.0, 0.0, 0.0]).unwrap();
+        model.set_node(11, [0.5, 0.5, 0.0]).unwrap();
+        model.set_node(12, [0.0, 1.0, 0.0]).unwrap();
+        model.add_set("sym_diag", Set { nodes: vec![10, 11], ..Set::default() }).unwrap();
+        model
+            .add_boundary_condition(
+                "native_sym_diag",
+                BoundaryCondition::Symmetry { target: Target::Set("sym_diag".into()), plane: fieldcraft_model::Symmetry::Normal([1.0, 1.0, 0.0]) },
+            )
+            .unwrap();
+        let bcs = transfer_symmetry_bcs(&mut model, "c1", &[1, 2, 5, 6, 12], 1.0).unwrap();
+        assert_eq!(bcs.len(), 3, "expected Displacement + Cartesian Symmetry + Normal Symmetry, got {bcs:?}");
+        assert!(matches!(
+            model.boundary_condition("c1_sym_native_sym_y"),
+            Some(BoundaryCondition::Symmetry { plane: fieldcraft_model::Symmetry::Y, .. })
+        ));
+        assert!(matches!(
+            model.boundary_condition("c1_sym_native_sym_diag"),
+            Some(BoundaryCondition::Symmetry { target: Target::Set(s), plane: fieldcraft_model::Symmetry::Normal(_) })
+                if model.set(s).is_some_and(|set| set.nodes == vec![2, 5, 12])
+        ));
+    }
+
+    #[test]
+    fn transfers_quarter_symmetric_ex911_symmetry_bcs() {
+        let mut s = Session::default();
+        // Host symmetry nodes lying on x = 0 and y = 0 (quarter-symmetric Ex 9.11 planes).
+        s.model.set_node(9001, [0.0, 0.0, 0.0]).unwrap();
+        s.model.set_node(9002, [0.0, 10.0, 0.0]).unwrap();
+        s.model.set_node(9003, [10.0, 0.0, 0.0]).unwrap();
+        s.model.add_set("host_sym_x", Set { nodes: vec![9001, 9002], ..Set::default() }).unwrap();
+        s.model.add_set("host_sym_y", Set { nodes: vec![9001, 9003], ..Set::default() }).unwrap();
+        s.model
+            .add_boundary_condition(
+                "sym_x",
+                BoundaryCondition::Symmetry { target: Target::Set("host_sym_x".into()), plane: fieldcraft_model::Symmetry::X },
+            )
+            .unwrap();
+        s.model
+            .add_boundary_condition(
+                "sym_y",
+                BoundaryCondition::Symmetry { target: Target::Set("host_sym_y".into()), plane: fieldcraft_model::Symmetry::Y },
+            )
+            .unwrap();
+        let mut step = fieldcraft_model::Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.insert("sym_x".into());
+        step.boundary_conditions.insert("sym_y".into());
+        s.model.add_step(step, None).unwrap();
+
+        let reply = s
+            .execute(
+                "mesh.crack_block",
+                &json!({
+                    "prefix": "ex911",
+                    "point": [0.0, 0.0, 0.0],
+                    "tangent": [1.0, 0.0, 0.0],
+                    "crack_normal": [0.0, 1.0, 0.0],
+                    "constructor": "quarter_elliptical_corner",
+                    "dimensions": {"a": 10.0, "c": 20.0},
+                    "n_rings": 3,
+                    "n_sectors": 8,
+                    "n_phi": 8
+                }),
+            )
+            .unwrap();
+        let transferred: Vec<String> =
+            reply["bcs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        assert!(transferred.iter().any(|n| n.contains("sym_x")), "expected sym_x transfer in {transferred:?}");
+        assert!(
+            matches!(s.model.boundary_condition("ex911_sym_sym_x"), Some(BoundaryCondition::Symmetry { plane: fieldcraft_model::Symmetry::X, .. })),
+            "expected cloned Symmetry::X BC"
+        );
+        assert!(transferred.iter().any(|n| n.contains("sym_y")), "expected sym_y transfer in {transferred:?}");
+        assert!(
+            matches!(s.model.boundary_condition("ex911_sym_sym_y"), Some(BoundaryCondition::Symmetry { plane: fieldcraft_model::Symmetry::Y, .. })),
+            "expected cloned Symmetry::Y BC"
+        );
+        let load_step = s.model.step("Load").unwrap();
+        assert!(load_step.boundary_conditions.contains("ex911_sym_sym_x"), "transferred sym_x BC must be attached to Load step");
+        assert!(load_step.boundary_conditions.contains("ex911_sym_sym_y"), "transferred sym_y BC must be attached to Load step");
     }
 
     #[test]
