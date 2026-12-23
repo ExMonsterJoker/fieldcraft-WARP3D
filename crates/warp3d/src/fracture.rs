@@ -254,7 +254,8 @@ pub fn emit_domain_commands(
     let rings = match spec.rings {
         Some(r) => r,
         None if is_nonlinear => {
-            if topological_ring_depth(model, &ordered.corners, crate::DEFAULT_EPFM_DOMAIN_RINGS.1) >= crate::DEFAULT_EPFM_DOMAIN_RINGS.1 {
+            let required_depth = if model.ties().is_empty() { crate::DEFAULT_EPFM_DOMAIN_RINGS.1 } else { crate::DEFAULT_EPFM_DOMAIN_RINGS.1 + 3 };
+            if topological_ring_depth(model, &ordered.corners, required_depth) >= required_depth {
                 crate::DEFAULT_EPFM_DOMAIN_RINGS.1
             } else {
                 crate::DEFAULT_ELASTIC_DOMAIN_RINGS.1
@@ -350,7 +351,13 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
             )
             .unwrap();
         model.add_boundary_condition("sym_y", BoundaryCondition::Symmetry { target: Target::Set("ligament".into()), plane: Symmetry::Y }).unwrap();
@@ -457,7 +464,13 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
             )
             .unwrap();
         let step = Step::new("Load", Procedure::Static {});
@@ -550,7 +563,13 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
             )
             .unwrap();
         let step = Step::new("Load", Procedure::Static {});
@@ -626,7 +645,13 @@ mod tests {
         model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Default::default(), reference_point: None },
+                Section {
+                    set: "all".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
             )
             .unwrap();
         let step = Step::new("Load", Procedure::Static {});

@@ -241,7 +241,11 @@ fn resolve_max_ring(model: &Model, step: &Step, front_nodes: &[u32], explicit_ri
     match explicit_rings {
         Some(r) => r,
         None if matches!(step.procedure, Procedure::NonlinearStatic(_)) => {
-            if topological_ring_depth_with_tip_mode(model, front_nodes, DEFAULT_EPFM_DOMAIN_RINGS.1, tip_mode) >= DEFAULT_EPFM_DOMAIN_RINGS.1 {
+            // Tied crack blocks extract `max_ring + 1` halo rings and require >= 2 hex buffer
+            // rings outside the halo (`check_dual_buffer_invariant`), so auto-promotion to
+            // `DEFAULT_EPFM_DOMAIN_RINGS.1` (10) requires 13 total rings when ties are present.
+            let required_depth = if model.ties().is_empty() { DEFAULT_EPFM_DOMAIN_RINGS.1 } else { DEFAULT_EPFM_DOMAIN_RINGS.1 + 3 };
+            if topological_ring_depth_with_tip_mode(model, front_nodes, required_depth, tip_mode) >= required_depth {
                 DEFAULT_EPFM_DOMAIN_RINGS.1
             } else {
                 DEFAULT_ELASTIC_DOMAIN_RINGS.1
@@ -304,11 +308,7 @@ fn format_tie_witness(stats: &fieldcraft_solver::tie::TieStats) -> String {
         parts.push(format!("xyz=[{:.6e}, {:.6e}, {:.6e}]", xyz[0], xyz[1], xyz[2]));
     }
     if let Some(h_min) = stats.worst_normal_gap_h_min {
-        let ratio = if h_min.is_finite() && h_min > 0.0 {
-            format!("{:.3e}", stats.max_normal_gap / h_min)
-        } else {
-            "n/a".into()
-        };
+        let ratio = if h_min.is_finite() && h_min > 0.0 { format!("{:.3e}", stats.max_normal_gap / h_min) } else { "n/a".into() };
         parts.push(format!("h_min={h_min:.3e} m, g_0/h_min={ratio}"));
     }
     if parts.is_empty() {
@@ -4373,5 +4373,54 @@ mod tests {
         assert_eq!(conv.iterations, Some(1));
         assert_eq!(conv.residual_norm, Some(1.5e-8));
         assert_eq!(conv.max_peeq, Some(3.0e-5));
+    }
+
+    #[test]
+    fn resolve_max_ring_requires_buffer_margin_only_when_tied() {
+        use fieldcraft_model::{ElementKind, NonlinearStatic, Tie};
+
+        let build_chain = |n_rings: usize| {
+            let mut m = Model::default();
+            // 4 nodes per x-slice forming a chain of `n_rings` Hex8 elements along +X.
+            let mut nid = 1_u32;
+            let mut slices = Vec::with_capacity(n_rings + 1);
+            for ix in 0..=n_rings {
+                let x = ix as f64;
+                let s = [nid, nid + 1, nid + 2, nid + 3];
+                nid += 4;
+                m.set_node(s[0], [x, 0.0, 0.0]).unwrap();
+                m.set_node(s[1], [x, 1.0, 0.0]).unwrap();
+                m.set_node(s[2], [x, 1.0, 1.0]).unwrap();
+                m.set_node(s[3], [x, 0.0, 1.0]).unwrap();
+                slices.push(s);
+            }
+            for ix in 0..n_rings {
+                let a = slices[ix];
+                let b = slices[ix + 1];
+                m.set_element((ix + 1) as u32, ElementKind::Hex8, vec![a[0], b[0], b[1], a[1], a[3], b[3], b[2], a[2]]).unwrap();
+            }
+            m
+        };
+
+        let step = Step::new("NL", Procedure::NonlinearStatic(NonlinearStatic::default()));
+        let front = [1_u32, 2, 3, 4];
+
+        // Untied 10-ring model promotes to EPFM default (10).
+        let untied_10 = build_chain(10);
+        assert_eq!(resolve_max_ring(&untied_10, &step, &front, None, None), DEFAULT_EPFM_DOMAIN_RINGS.1);
+
+        // Tied 12-ring model stays at elastic default (4) to preserve >= 2 buffer rings.
+        let mut tied_12 = build_chain(12);
+        tied_12.add_set("m", fieldcraft_model::Set { nodes: vec![1], ..fieldcraft_model::Set::default() }).unwrap();
+        tied_12.add_set("s", fieldcraft_model::Set { nodes: vec![2], ..fieldcraft_model::Set::default() }).unwrap();
+        tied_12.add_tie("t1", Tie::new("m", "s")).unwrap();
+        assert_eq!(resolve_max_ring(&tied_12, &step, &front, None, None), DEFAULT_ELASTIC_DOMAIN_RINGS.1);
+
+        // Tied 13-ring model promotes to EPFM default (10).
+        let mut tied_13 = build_chain(13);
+        tied_13.add_set("m", fieldcraft_model::Set { nodes: vec![1], ..fieldcraft_model::Set::default() }).unwrap();
+        tied_13.add_set("s", fieldcraft_model::Set { nodes: vec![2], ..fieldcraft_model::Set::default() }).unwrap();
+        tied_13.add_tie("t1", Tie::new("m", "s")).unwrap();
+        assert_eq!(resolve_max_ring(&tied_13, &step, &front, None, None), DEFAULT_EPFM_DOMAIN_RINGS.1);
     }
 }
