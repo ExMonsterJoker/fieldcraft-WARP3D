@@ -630,13 +630,8 @@ fn curved_subfacets<T: Real>(face: &[Point<T>]) -> Option<Vec<SubFacet<T>>> {
     let n = face.len();
     if n <= 4 || !is_curved_quadratic(face) {
         let pts = facet_points(face)?;
-        let out = facets(n)?
-            .iter()
-            .map(|f| SubFacet {
-                verts: facet_vertices(&pts, f),
-                parents: f.iter().map(|&v| parent(n, v)).collect(),
-            })
-            .collect();
+        let out =
+            facets(n)?.iter().map(|f| SubFacet { verts: facet_vertices(&pts, f), parents: f.iter().map(|&v| parent(n, v)).collect() }).collect();
         return Some(out);
     }
     let div = CURVED_EDGE_SUBDIVISIONS;
@@ -822,7 +817,10 @@ fn refine_curved_sample<T: Real>(secondary: &[Point<T>], cs: [T; 2], main: &[Poi
     };
     let r0 = res(q.xm);
     let r0_norm = r0[0].val().hypot(r0[1].val());
-    if !r0_norm.is_finite() || r0_norm <= 1e-12 * h_scale {
+    if !r0_norm.is_finite() {
+        return;
+    }
+    if r0_norm <= 1e-12 * h_scale {
         q.normal = normal;
         return;
     }
@@ -1442,5 +1440,75 @@ mod tests {
         let mut count = 0;
         integrate(&s, &[[f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], |_| count += 1);
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn refine_curved_sample_non_finite_residual_preserves_normal() {
+        let sec = quadratic_face(&square(0.0, 0.0, 1.0, 0.0, true));
+        let main = quadratic_face(&square(0.0, 0.0, 1.0, 0.0, false));
+        let sentinel = [0.25, -0.5, 0.75];
+        let mut q = FaceSample {
+            xs: [f64::NAN, 0.5, 0.0],
+            xm: [0.5, 0.5, 0.0],
+            normal: sentinel,
+            weight: 1.0,
+            secondary: [0.0; FACE_NODES],
+            main: [0.0; FACE_NODES],
+            multiplier: [0.0; FACE_NODES],
+        };
+        refine_curved_sample(&sec, [0.0, 0.0], &main, [0.0, 0.0], &mut q);
+        assert_eq!(q.normal, sentinel, "non-finite residual must return without mutating q.normal");
+    }
+
+    /// Curved-cylinder quadratic patch test (`R = 3.0 mm`): a `Quad8` patch on a cylinder of
+    /// radius `3.0e-3 m` integrated against a matching `Tri6` split using `integrate_faces_curved`
+    /// reproduces the patch area and constant main-field integral to well under 0.1%.
+    #[test]
+    fn curved_cylinder_quad8_vs_tri6_patch_test() {
+        let r = 3.0e-3_f64;
+        let z0 = 0.0_f64;
+        let z1 = 2.0e-3_f64;
+        let d_theta = 0.35_f64; // ~20 deg curved patch
+        let pt = |theta: f64, z: f64| [r * theta.cos(), r * theta.sin(), z];
+
+        let t0 = 0.0;
+        let t1 = d_theta;
+        let tm = 0.5 * (t0 + t1);
+        let zm = 0.5 * (z0 + z1);
+
+        // Quad8 secondary face on cylinder (CCW when viewed from outside -> outward normal).
+        let quad8 = [pt(t0, z0), pt(t1, z0), pt(t1, z1), pt(t0, z1), pt(tm, z0), pt(t1, zm), pt(tm, z1), pt(t0, zm)];
+        // Two Tri6 main faces covering the same cylindrical patch with opposite orientation
+        // (inward normal so secondary and main oppose each other).
+        let tri6_a = [pt(t0, z0), pt(t1, z1), pt(t1, z0), pt(tm, zm), pt(t1, zm), pt(tm, z0)];
+        let tri6_b = [pt(t0, z0), pt(t0, z1), pt(t1, z1), pt(t0, zm), pt(tm, z1), pt(tm, zm)];
+
+        let exact_area = r * d_theta * (z1 - z0);
+        let mut integrated_area = 0.0_f64;
+        let mut main_sum = 0.0_f64;
+        let mut sec_sum = 0.0_f64;
+        let mut max_abs_gap = 0.0_f64;
+        let mut samples = 0usize;
+
+        for m in [&tri6_a, &tri6_b] {
+            integrate_faces_curved(&quad8, m, |p| {
+                samples += 1;
+                integrated_area += p.weight;
+                sec_sum += p.weight * p.secondary.iter().sum::<f64>();
+                main_sum += p.weight * p.main.iter().sum::<f64>();
+                max_abs_gap = max_abs_gap.max(p.gap().abs());
+            })
+            .expect("curved integration must succeed");
+        }
+
+        assert!(samples > 0);
+        let area_rel_err = ((integrated_area - exact_area) / exact_area).abs();
+        let sec_rel_err = ((sec_sum - integrated_area) / integrated_area).abs();
+        let main_rel_err = ((main_sum - integrated_area) / integrated_area).abs();
+        let gap_rel_err = max_abs_gap / r;
+        assert!(area_rel_err < 1e-3, "curved area rel err {area_rel_err:.3e} >= 0.1%");
+        assert!(sec_rel_err < 1e-12, "secondary partition of unity err {sec_rel_err:.3e}");
+        assert!(main_rel_err < 1e-12, "main partition of unity err {main_rel_err:.3e}");
+        assert!(gap_rel_err < 1e-3, "curved normal gap / R = {gap_rel_err:.3e} >= 0.1%");
     }
 }

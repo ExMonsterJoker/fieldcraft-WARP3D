@@ -3,7 +3,7 @@
 //! Each node A of a tie's secondary surface follows the main surface under it through the
 //! mortar condition ∫ ψ_A (u_s − u_m) dA = 0 per direction, integrated over the overlaps of the
 //! secondary faces with the main faces in the reference configuration
-//! ([`fieldcraft_fem::mortar::integrate_faces`]).
+//! ([`fieldcraft_fem::mortar::integrate_faces_curved`], imported here as `integrate_faces`).
 //! The multiplier space uses the dual shape functions of each secondary face, ψ_a = Σ_b A_ab Φ_b
 //! with A = D M⁻¹ (M_ab = ∫ Φ_a Φ_b over the face, D = diag ∫ Φ_a), biorthogonal to the face's
 //! transformed basis Φ, ∫ ψ_a Φ_b = δ_ab ∫ Φ_a (B. I. Wohlmuth, *A mortar finite element method
