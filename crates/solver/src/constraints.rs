@@ -1223,9 +1223,19 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
     };
 
     // Relative tolerance against floating-point roundoff from chained-step `u0` shifts
-    // (`analysis.rs` shifts rows by `-c·u0` and prescribed values by `-x0`).
-    let rhs_scale = rows.iter().map(|r| r.value.abs()).chain(values.iter().map(|v| v.abs())).fold(0.0_f64, f64::max);
-    let rhs_tol = 1e-12 * rhs_scale; // unit-factors: relative tolerance against u0 roundoff
+    // (`analysis.rs` shifts rows by `-c·u0` and prescribed values by `-x0`), scoped locally to
+    // each node slot so large unrelated BCs elsewhere cannot mask small nonzero support offsets.
+    let slot_rhs_tol = |slot: usize| -> f64 {
+        let mut scale = 0.0_f64;
+        for kind in [DofKind::Ux, DofKind::Uy, DofKind::Uz] {
+            if let Some(d) = layout.dof(slot, kind)
+                && state.get(d) == Some(&State::Fixed)
+            {
+                scale = scale.max(values.get(d).copied().unwrap_or(0.0).abs());
+            }
+        }
+        1e-12 * scale // unit-factors: relative tolerance against u0 roundoff at this node slot
+    };
 
     // Collect inclined symmetry/support translation planes keyed by node slot.
     let mut inclined_planes: BTreeMap<usize, (Vec<[f64; 3]>, Vec<usize>, bool)> = BTreeMap::new();
@@ -1263,7 +1273,7 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
             entry.1.push(row.pivot);
             // Symmetry rows are always homogeneous (`n · u = 0`); any non-zero RHS comes from
             // `u0` roundoff in chained nonlinear steps.
-            if row.source != Source::Symmetry && row.value.abs() > rhs_tol {
+            if row.source != Source::Symmetry && row.value.abs() > slot_rhs_tol(slot) {
                 entry.2 = true;
             }
         }
@@ -1308,6 +1318,7 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
         }
         let mut normals = planes.clone();
         let mut has_nonzero_fixed = false;
+        let rhs_tol = slot_rhs_tol(slot);
         let mut slot_dofs = [None; 3];
         for (axis, kind) in [(0, DofKind::Ux), (1, DofKind::Uy), (2, DofKind::Uz)] {
             let d = layout.dof(slot, kind);
@@ -1590,21 +1601,25 @@ impl Reduction {
             let nearly_repeated = row.source == Source::Tie && intended.is_none() && largest.is_some_and(|t| t.1.abs() < NEARLY_REPEATED * gross);
             // A tie whose secondary degree of freedom is already prescribed by a boundary condition
             // (a crosspoint, e.g. a tied surface meeting a Dirichlet cap or an axis-aligned
-            // symmetry plane): when nearly repeated (#540), or when prior substitutions have
-            // already amplified its coefficient sum past `FIXED_TIE_GROWTH_LIMIT * initial_gross`
-            // (quadratic dual-basis negative-lobe chains), check compatibility against the
-            // prescribed values (bounding any omitted free-DOF tail by
-            // `Σ |c_free| * max |u_fixed|`) and record it in `dropped` so `set_values` re-checks
-            // it. Unamplified fixed-pivot rows (such as outer-boundary rows constraining interior
-            // graded main nodes) are still eliminated normally. A secondary degree of freedom
-            // another constraint already eliminated (a node secondary in two ties, a tie and a
-            // coupling) is a real conflict and still refused below (#389).
-            let fixed_tie_growth = row.source == Source::Tie
-                && state.get(row.pivot) == Some(&State::Fixed)
+            // symmetry plane): when the remaining free-DOF tail is genuinely small
+            // (`free_coeff_sum < initial_gross / FIXED_TIE_GROWTH_LIMIT`) and the row is either
+            // nearly repeated (#540) or its coefficient sum grew past
+            // `FIXED_TIE_GROWTH_LIMIT * initial_gross` (quadratic dual-basis negative-lobe chains),
+            // check compatibility against the prescribed values (bounding any omitted free-DOF tail
+            // by `Σ |c_free| * max |u_fixed|`) and record it in `dropped` so `set_values` re-checks
+            // it. Rows with an `O(1)` free-DOF tail are still eliminated so chained substitutions
+            // cannot discard a real constraint on free DOFs. A secondary degree of freedom another
+            // constraint already eliminated (a node secondary in two ties, a tie and a coupling) is
+            // a real conflict and still refused below (#389).
+            let free_coeff_sum: f64 = terms.iter().filter(|t| state.get(t.0) == Some(&State::Free)).map(|t| t.1.abs()).sum();
+            let fixed_pivot = state.get(row.pivot) == Some(&State::Fixed);
+            let small_free_tail = free_coeff_sum < initial_gross / FIXED_TIE_GROWTH_LIMIT;
+            let fixed_tie_drop = row.source == Source::Tie
+                && fixed_pivot
                 && largest.is_some()
-                && gross > FIXED_TIE_GROWTH_LIMIT * initial_gross;
-            if (nearly_repeated && state.get(row.pivot) == Some(&State::Fixed)) || fixed_tie_growth {
-                let free_coeff_sum: f64 = terms.iter().filter(|t| state.get(t.0) == Some(&State::Free)).map(|t| t.1.abs()).sum();
+                && small_free_tail
+                && (nearly_repeated || gross > FIXED_TIE_GROWTH_LIMIT * initial_gross);
+            if fixed_tie_drop {
                 let entry = Dropped::new(row, &terms, rhs, &state, free_coeff_sum, gross.max(backward_gross));
                 if entry.broken_by(|d| values.get(d).copied().unwrap_or(0.0)) {
                     return Err(Error::Invalid(format!(
@@ -1616,7 +1631,7 @@ impl Reduction {
                 dropped.push(entry);
                 continue;
             }
-            if nearly_repeated {
+            if nearly_repeated && !(fixed_pivot && !small_free_tail) {
                 let mut others: Vec<String> = row
                     .terms
                     .iter()
@@ -2535,6 +2550,73 @@ mod tests {
         let r = Reduction::new(&layout, std::iter::empty(), &[0, 1], &chain, triple_400, budget)
             .expect("amplified fixed-pivot tie chain should drop cleanly");
         assert!(r.eq_dof.contains(&4), "free main dof 4 must remain free after amplified chain row is dropped");
+
+        // A chained fixed-pivot tie row with an O(1) free-DOF tail must NOT be dropped even when
+        // `gross` exceeds `FIXED_TIE_GROWTH_LIMIT * initial_gross` (here `u_1 - 201 u_2 + 200 u_3
+        // - 1.0 u_4 = 0`, where `gross = 403.0 > 200.0` and `free_coeff_sum = 1.0 >= 2.0 / 100.0`).
+        let o1_chain = [tie(vec![(0, 0.005), (2, -1.005), (3, 1.0), (4, -0.005)], 0), tie(vec![(1, 1.0), (0, -1.0)], 1)];
+        let r_o1 = Reduction::new(&layout, std::iter::empty(), &[0, 1], &o1_chain, triple_400, budget)
+            .expect("amplified fixed-pivot tie chain with O(1) free tail should stay active");
+        assert!(!r_o1.eq_dof.contains(&4), "free main dof 4 must be eliminated by the O(1) free-DOF tail constraint");
+        assert_eq!(r_o1.dropped.len(), 0, "row with O(1) free-DOF tail must not be dropped");
+    }
+
+    #[test]
+    fn project_tie_crosspoints_scopes_rhs_tolerance_per_slot() {
+        let layout = DofLayout::uniform(0..3, DofSet::TRANSLATIONS);
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        // Slot 0 has a small nonzero support offset (1e-10) and no fixed DOFs on slot 0.
+        // Slot 2 has a huge unrelated prescribed BC (1e6) that previously inflated the global
+        // `rhs_tol = 1e-12 * 1e6 = 1e-6`, masking slot 0's offset.
+        let mut rows = vec![Row { terms: vec![(0, s), (1, s)], pivot: 0, value: 1.0e-10, coupling: "sup", source: Source::Support }];
+        for axis in 0..3 {
+            rows.push(Row { terms: vec![(axis, 1.0), (3 + axis, -1.0)], pivot: axis, value: 0.0, coupling: "t", source: Source::Tie });
+        }
+        let mut state = vec![State::Free; 9];
+        state[6] = State::Fixed;
+        let mut values = vec![0.0; 9];
+        values[6] = 1.0e6;
+        assert!(
+            project_tie_crosspoints(&layout, &rows, &state, &values).is_none(),
+            "unrelated large BC on slot 2 must not mask nonzero support offset on slot 0"
+        );
+    }
+
+    /// Documents that `k = 1` inclined symmetry plane projection drops the normal tie row
+    /// `n · (u_sec - u_main) = 0`: when the main side strictly satisfies `n · u_main = 0`,
+    /// `u_sec == u_main` with zero separation; when `n · u_main != 0`, normal separation
+    /// `n · (u_sec - u_main) == -(n · u_main)` is permitted without error.
+    #[test]
+    fn inclined_plane_k1_projection_allows_normal_separation_when_main_leaves_plane() {
+        let layout = DofLayout::uniform(0..2, DofSet::TRANSLATIONS);
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let n = [c, c, 0.0];
+        // Secondary slot 0 lies on the inclined symmetry plane; main slot 1 is unconstrained.
+        let mut rows = vec![sym_plane_row(0, n, "sym")];
+        for axis in 0..3 {
+            rows.push(Row { terms: vec![(axis, 1.0), (3 + axis, -1.0)], pivot: axis, value: 0.0, coupling: "t", source: Source::Tie });
+        }
+        let red = Reduction::new(&layout, std::iter::empty(), &[0, 1], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
+        // 6 DOFs - 1 symmetry plane - 2 projected tangent tie rows = 3 free DOFs (all on main slot 1).
+        assert_eq!(red.neq(), 3);
+        let mut q = vec![0.0; 3];
+        for (i, &dof) in red.eq_dof.iter().enumerate() {
+            q[i] = match dof {
+                3 => 1.0,
+                4 => 0.0,
+                _ => 0.25,
+            };
+        }
+        let u = red.expand(&q, false);
+        let u_sec = [u[0], u[1], u[2]];
+        let u_main = [u[3], u[4], u[5]];
+        assert!(dot(n, u_sec).abs() < 1e-12, "secondary must stay on symmetry plane");
+        let n_main = dot(n, u_main);
+        assert!((n_main - c).abs() < 1e-12, "main left symmetry plane by {n_main}");
+        let sep = dot(n, [u_sec[0] - u_main[0], u_sec[1] - u_main[1], u_sec[2] - u_main[2]]);
+        assert!((sep + n_main).abs() < 1e-12, "dropped normal tie row permits separation -(n · u_main)");
     }
 
     /// Node A (dofs 0–2) on the inclined plane normal to n = (1, 1, 0)/√2, its x coupled to a point

@@ -387,13 +387,15 @@ where
     // with weight α at quadratic mid-side nodes from u_m = α(u_c1 + u_c2) + (1 − 2α) û_m).
     let mut follows: BTreeMap<usize, (Vec<&'m str>, Vec<(usize, f64)>)> = BTreeMap::new();
     for (node, (ties, row)) in &held {
-        let Some(&first_name) = ties.first() else { continue };
+        if ties.is_empty() {
+            continue;
+        }
         // Out-of-tolerance node (no overlapping main face within position_tolerance): untied,
         // distinct from a covered node whose α = 3/8 dual-basis total cancels or goes negative.
         if row.is_empty() {
             let nid = label(*node);
-            free.entry(first_name).or_default().push(nid);
             for &tname in ties {
+                free.entry(tname).or_default().push(nid);
                 if let Some(st) = stats_map.get_mut(tname) {
                     st.untied_nodes += 1;
                 }
@@ -409,8 +411,8 @@ where
         // negative on partially covered faces.
         if !(total > 0.0 && total.is_finite()) {
             let nid = label(*node);
-            free.entry(first_name).or_default().push(nid);
             for &tname in ties {
+                free.entry(tname).or_default().push(nid);
                 if let Some(st) = stats_map.get_mut(tname) {
                     st.untied_nodes += 1;
                     st.negative_total_nodes += 1;
@@ -423,8 +425,8 @@ where
         }
         if !(exp_d > 0.0 && exp_d.is_finite()) {
             let nid = label(*node);
-            free.entry(first_name).or_default().push(nid);
             for &tname in ties {
+                free.entry(tname).or_default().push(nid);
                 if let Some(st) = stats_map.get_mut(tname) {
                     st.untied_nodes += 1;
                     st.negative_total_nodes += 1;
@@ -681,5 +683,41 @@ mod tests {
         assert!(dual(&[[0.0; 3]; 6]).is_none());
         assert!(dual(&[[0.0; 3]; 8]).is_none());
         assert!(dual(&[[0.0; 3]; 5]).is_none());
+    }
+
+    #[test]
+    fn shared_untied_secondary_node_is_reported_in_free_for_both_ties() {
+        use fieldcraft_model::{Set, Tie};
+
+        let mut model = Model::default();
+        model.add_set("m", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
+        model.add_set("s", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model.add_tie("tie_a", Tie { main: "m".into(), secondary: "s".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+        model.add_tie("tie_b", Tie { main: "m".into(), secondary: "s".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+
+        let xyz = vec![
+            // Secondary quad far away from main quad (out of position_tolerance)
+            [0.0, 0.0, 10.0],
+            [1.0, 0.0, 10.0],
+            [1.0, 1.0, 10.0],
+            [0.0, 1.0, 10.0],
+            // Main quad at z = 0
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let labels: Vec<u32> = (1..=8).collect();
+        let faces = |_owner: &str, name: &str| -> Result<Vec<TieFace>> {
+            if name == "s" {
+                Ok(vec![TieFace { nodes: vec![0, 1, 2, 3], thickness: 1.0 }])
+            } else {
+                Ok(vec![TieFace { nodes: vec![4, 5, 6, 7], thickness: 1.0 }])
+            }
+        };
+        let nodes = TieNodes { xyz: &xyz, labels: &labels, faces: &faces };
+        let paired = pair_ties(&model, &nodes).unwrap();
+        assert_eq!(paired.free.get("tie_a").map(Vec::as_slice), Some(&[1, 2, 3, 4][..]), "tie_a must list all untied shared nodes");
+        assert_eq!(paired.free.get("tie_b").map(Vec::as_slice), Some(&[1, 2, 3, 4][..]), "tie_b must list all untied shared nodes");
     }
 }
