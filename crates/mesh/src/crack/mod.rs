@@ -23,7 +23,7 @@ mod tube;
 pub use biarc::{CompiledCavityCurve, compile_crack_cavity_curve, compile_crack_cavity_curve_with_prefix};
 pub use block::{
     CavityBoxSpec, CrackBlockDiagnostics, CrackBlockMesh, CrackBlockParams, MAX_CORE_TO_BOX_RATIO, MAX_PROJECTION_BACKOFF_STEPS,
-    MIN_CORE_TO_BOX_RATIO, MIN_TRANSITION_RINGS, estimate_crack_block_elements, generate_crack_block,
+    MIN_CORE_TO_BOX_RATIO, MIN_TRANSITION_RINGS, compute_ring_radii, estimate_crack_block_elements, generate_crack_block,
 };
 pub use curves::{
     AnalyticSurface, CrackFrontCurve, EllipticFrontCurve, ThroughWallFrontCurve, embedded_elliptical, quarter_elliptical_corner,

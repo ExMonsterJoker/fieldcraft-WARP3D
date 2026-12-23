@@ -16,14 +16,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use fieldcraft_geometry::cavity::matches_cavity_face;
 use fieldcraft_mesh::crack::{
     AnalyticSurface, BoreSurfaceSpec, CavityBoxSpec, CrackBlockParams, CrackFrontCurve, MAX_BORE_FACES, MAX_CORE_TO_BOX_RATIO,
-    MAX_CRACK_ELEMENTS_WASM, MIN_TRANSITION_RINGS, embedded_elliptical, estimate_crack_block_elements, full_box_sector_split, generate_crack_block,
-    max_crack_elements, quarter_elliptical_corner, semi_elliptical_surface, through_wall,
+    MAX_CRACK_ELEMENTS_WASM, MIN_TRANSITION_RINGS, compute_ring_radii, embedded_elliptical, estimate_crack_block_elements, full_box_sector_split,
+    generate_crack_block, max_crack_elements, quarter_elliptical_corner, semi_elliptical_surface, through_wall,
 };
 use fieldcraft_model::units::Quantity;
 use fieldcraft_model::{
     BiarcSeg2, BoundaryCondition, ClonedLoadRef, CrackBlockRecord, CrackCavityRecord, ElementFace, ElementKind, Entity, GeometryRef, Load, Model,
     Procedure, Set, Target, Tie, TipMode, check_name, suggest_name,
 };
+use fracture_engine::{DEFAULT_ELASTIC_DOMAIN_RINGS, DEFAULT_EPFM_DOMAIN_RINGS};
 use serde_json::{Value, json};
 
 use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
@@ -1016,6 +1017,70 @@ impl CrackFrontCurve for BiarcFrontCurve {
     }
 }
 
+/// Computes the available dual-buffer radial distance `d_buf = r_box - r_halo` for a cavity
+/// crack block given the core ring schedule and default halo ring count.
+///
+/// `extract_hex_halo` extracts `max_ring + 1` rings outside the crack front:
+/// - For the default elastic halo (`DEFAULT_ELASTIC_DOMAIN_RINGS.1 = 4`), `halo_rings = 5`.
+/// - When `n_rings + MIN_TRANSITION_RINGS >= DEFAULT_EPFM_DOMAIN_RINGS.1 + 3` (13),
+///   `resolve_max_ring` can auto-promote nonlinear steps to `DEFAULT_EPFM_DOMAIN_RINGS.1` (10),
+///   so `halo_rings = 11` gives the conservative EPFM-promoted bound.
+fn compute_actual_d_buf(r_start: f64, r_box: f64, n_rings: usize, ring_grading: f64) -> f64 {
+    let r_core = MAX_CORE_TO_BOX_RATIO * r_box;
+    let radii = compute_ring_radii(r_start, r_core, n_rings, ring_grading);
+    let halo_rings = if n_rings.saturating_add(MIN_TRANSITION_RINGS) >= DEFAULT_EPFM_DOMAIN_RINGS.1 + 3 {
+        DEFAULT_EPFM_DOMAIN_RINGS.1 + 1
+    } else {
+        DEFAULT_ELASTIC_DOMAIN_RINGS.1 + 1
+    };
+    let r_halo = if halo_rings <= n_rings {
+        radii.get(halo_rings).copied().unwrap_or(r_core)
+    } else {
+        let trans_frac = ((halo_rings - n_rings) as f64 / MIN_TRANSITION_RINGS as f64).min(1.0);
+        r_core + trans_frac * (r_box - r_core)
+    };
+    (r_box - r_halo).max(0.0)
+}
+
+fn check_cavity_dual_buffer(
+    prefix: &str,
+    r_start: f64,
+    r_box: f64,
+    n_rings: usize,
+    ring_grading: f64,
+    h_host: f64,
+) -> Result<Option<String>> {
+    let default_elastic_halo_rings = DEFAULT_ELASTIC_DOMAIN_RINGS.1 + 1;
+    if n_rings >= default_elastic_halo_rings {
+        let actual_d_buf = compute_actual_d_buf(r_start, r_box, n_rings, ring_grading);
+        if actual_d_buf < h_host {
+            return Err(EngineError::invalid(
+                "prefix",
+                format!(
+                    "cavity_dual_buffer: crack cavity `{prefix}` has d_buf ({actual_d_buf:.3e} m) < h_host ({h_host:.3e} m) for n_rings={n_rings}; increase `r_box` or refine the host mesh",
+                ),
+            ));
+        }
+        Ok(None)
+    } else {
+        let r_core = MAX_CORE_TO_BOX_RATIO * r_box;
+        let trans_d_buf = (r_box - r_core).max(0.0);
+        if trans_d_buf < h_host {
+            return Err(EngineError::invalid(
+                "prefix",
+                format!(
+                    "cavity_dual_buffer: crack cavity `{prefix}` has transition d_buf ({trans_d_buf:.3e} m) < h_host ({h_host:.3e} m) for n_rings={n_rings}; increase `r_box` or refine the host mesh",
+                ),
+            ));
+        }
+        Ok(Some(format!(
+            "crack block `{prefix}` has n_rings={n_rings} (< {default_elastic_halo_rings}), which leaves < 2 buffer rings for the default elastic halo (max_ring={}); pass explicit `rings <= {}` on the crack front or increase `n_rings >= {default_elastic_halo_rings}`",
+            DEFAULT_ELASTIC_DOMAIN_RINGS.1,
+            n_rings.saturating_sub(1),
+        )))
+    }
+}
+
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let cavity = p
         .get("prefix")
@@ -1041,6 +1106,7 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let mut host_cavity_edge_size: Option<f64> = None;
     let mut patch_refs: Vec<(String, String)> = Vec::new();
     let mut patch_faces: BTreeSet<ElementFace> = BTreeSet::new();
+    let mut warnings: Vec<String> = Vec::new();
 
     let (anchor_tangent, crack_plane_normal, anchor_surface_normal) = if let Some(cav) = &cavity {
         // 1. Validate record and verify cavity_fingerprint freshness first.
@@ -1099,17 +1165,13 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         host_cavity_faces.dedup();
         host_cavity_edge_size = minimum_face_edge_length(&s.model, &host_cavity_faces);
 
-        // 2. Enforce dual-buffer invariant d_buf >= h_host before meshing.
-        if let Some(h_host) = host_cavity_edge_size
-            && cav.d_buf < h_host
-        {
-            return Err(EngineError::invalid(
-                "prefix",
-                format!(
-                    "cavity_dual_buffer: crack cavity `{prefix}` has d_buf ({:.3e} m) < h_host ({h_host:.3e} m); increase `r_box` or refine the host mesh",
-                    cav.d_buf
-                ),
-            ));
+        // 2. Enforce dual-buffer invariant d_buf >= h_host before meshing using the actual ring
+        //    schedule from `args.n_rings` (not the cut-time estimate in `cav.d_buf`).
+        if let Some(h_host) = host_cavity_edge_size {
+            let r_start = args.tip_mode.keyhole_radius().unwrap_or(0.0);
+            if let Some(warn) = check_cavity_dual_buffer(&prefix, r_start, cav.r_box, args.n_rings, args.ring_grading, h_host)? {
+                warnings.push(warn);
+            }
         }
 
         // 3. Validate full-box sector split & combined <= 50_000 element budget.
@@ -1238,7 +1300,6 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Clone model so any error leaves Session untouched.
     let mut model = s.model.clone();
-    let mut warnings: Vec<String> = Vec::new();
     let replaced = if args.replace { cleanup_prefix(&mut model, &prefix, &mut warnings)? } else { false };
 
     let (node_base, elem_base) = super::fresh_labels(&model, mesh.points.len(), mesh.elements.len())?;
@@ -1607,6 +1668,114 @@ mod tests {
         s.execute("mesh.size.global", &json!({"size": 5.0})).unwrap();
         let why = s.mesh_outdated().expect("crack block should be outdated after global size change");
         assert!(why.contains("c1"), "{why}");
+    }
+
+    #[test]
+    fn actual_d_buf_responds_to_n_rings_and_rejects_coarse_host() {
+        let r_box = 2.0e-3;
+        // Ex 9.11: n_rings = 6, grading = 1.8 => default static halo stops at radii[5] ≈ 0.813 mm,
+        // leaving d_buf ≈ 1.187 mm (must NOT be clamped down to 0.25 * r_box = 0.50 mm).
+        let d_buf_6 = compute_actual_d_buf(0.0, r_box, 6, 1.8);
+        assert!((d_buf_6 - 1.186_861_e-3).abs() < 1.0e-6, "expected ~1.187 mm, got {d_buf_6:.6e} m");
+        assert!(d_buf_6 > 0.50e-3);
+
+        // n_rings = 4 spills 1 ring into the 2-ring transition zone => r_halo = 1.75 mm, d_buf = 0.25 mm.
+        let d_buf_4 = compute_actual_d_buf(0.0, r_box, 4, 1.8);
+        assert!((d_buf_4 - 0.25e-3).abs() < 1.0e-9, "expected 0.25 mm, got {d_buf_4:.6e} m");
+
+        // n_rings = 3 spills both transition rings => r_halo = r_box, d_buf = 0.0.
+        let d_buf_3 = compute_actual_d_buf(0.0, r_box, 3, 1.8);
+        assert_eq!(d_buf_3, 0.0);
+
+        // n_rings = 11 => n_rings + MIN_TRANSITION_RINGS == 13, EPFM-promoted halo_rings = 11 => r_core.
+        let d_buf_11 = compute_actual_d_buf(0.0, r_box, 11, 1.8);
+        assert!((d_buf_11 - 0.50e-3).abs() < 1.0e-9, "expected 0.50 mm, got {d_buf_11:.6e} m");
+
+        // n_rings >= 5: strict hard error against actual_d_buf; valid meshes in (0.50 mm, 1.187 mm] pass.
+        assert!(check_cavity_dual_buffer("c1", 0.0, r_box, 6, 1.8, 1.0e-3).unwrap().is_none());
+        let err_6 = check_cavity_dual_buffer("c1", 0.0, r_box, 6, 1.8, 1.2e-3).unwrap_err();
+        assert!(err_6.to_string().contains("cavity_dual_buffer"), "{err_6}");
+
+        // n_rings < 5: warns upfront when transition buffer >= h_host, hard-errors when 0.25 * r_box < h_host.
+        let warn_4 = check_cavity_dual_buffer("c1", 0.0, r_box, 4, 1.8, 0.4e-3).unwrap().expect("expected warning for n_rings=4");
+        assert!(warn_4.contains("rings <= 3") && warn_4.contains("n_rings >= 5"), "{warn_4}");
+        let err_4 = check_cavity_dual_buffer("c1", 0.0, r_box, 4, 1.8, 0.6e-3).unwrap_err();
+        assert!(err_4.to_string().contains("cavity_dual_buffer"), "{err_4}");
+
+        // Verify `mesh.crack_block` rejects a host mesh with h_host (1.5 mm) > actual_d_buf (~1.187 mm)
+        // for n_rings = 6 through the full command path.
+        let mut s = Session::default();
+        let coords = [
+            [0.0, 0.0, 0.0],
+            [1.5e-3, 0.0, 0.0],
+            [1.5e-3, 0.0, 1.5e-3],
+            [0.0, 0.0, 1.5e-3],
+            [0.0, 1.5e-3, 0.0],
+            [1.5e-3, 1.5e-3, 0.0],
+            [1.5e-3, 1.5e-3, 1.5e-3],
+            [0.0, 1.5e-3, 1.5e-3],
+        ];
+        for (i, xyz) in coords.iter().enumerate() {
+            s.model.set_node((i + 1) as u32, *xyz).unwrap();
+        }
+        s.model.set_element(1, ElementKind::Hex8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let tag = s.model.geometry_tag(&GeometryRef::face("Host", "crack_cavity:c1_wall").unwrap()).unwrap();
+        s.model.tag_element_face(1, 1, tag).unwrap();
+        let cav = CrackCavityRecord {
+            prefix: "c1".into(),
+            host_body: "Host".into(),
+            plane_origin: [0.0; 3],
+            plane_u: [1.0, 0.0, 0.0],
+            plane_v: [0.0, 0.0, -1.0],
+            plane_normal: [0.0, 1.0, 0.0],
+            curve_input: fieldcraft_model::CrackCurveInput::Constructor {
+                curve_kind: "semi_elliptical_surface".into(),
+                a: 10.0e-3,
+                c: 20.0e-3,
+                t: 40.0e-3,
+                point: [0.0; 3],
+                tangent: [1.0, 0.0, 0.0],
+                crack_normal: [0.0, 1.0, 0.0],
+            },
+            biarcs: vec![BiarcSeg2::Line { start: [0.0, 0.0], end: [10.0e-3, 0.0], s0: 0.0, s1: 10.0e-3 }],
+            r_box,
+            eps_slit: 1.0e-6,
+            delta_out: 0.1e-3,
+            d_buf: 0.50e-3,
+            wake_polygon: vec![],
+            wall_descriptors: vec![fieldcraft_model::CavityWallDescriptor {
+                face_label: "crack_cavity:c1_wall".into(),
+                s0: 0.0,
+                s1: 10.0e-3,
+                geometry: fieldcraft_model::CavityWallGeometry::Cylinder {
+                    axis_origin: [0.0; 3],
+                    axis_dir: [1.0, 0.0, 0.0],
+                    radius: r_box,
+                },
+            }],
+            fingerprint: fieldcraft_model::CavityFingerprint {
+                volume_delta: 1.0e-9,
+                cavity_face_count: 1,
+                wake_face_count: 0,
+                surface_checksum: 1,
+            },
+        };
+        s.model.add_crack_cavity(cav).unwrap();
+        let err = s
+            .execute(
+                "mesh.crack_block",
+                &json!({
+                    "prefix": "c1",
+                    "constructor": "semi_elliptical_surface",
+                    "dimensions": {"a": 10.0, "c": 20.0},
+                    "n_rings": 6,
+                    "ring_grading": 1.8,
+                    "n_sectors": 8,
+                    "n_phi": 8
+                }),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cavity_dual_buffer"), "expected cavity_dual_buffer error, got {err}");
     }
 
     #[test]

@@ -360,7 +360,13 @@ fn match_cavity_box_surfaces(
 /// For longitudinal box corners (`BoxWallRole::Corner`), projects orthogonally onto the planar
 /// cap wall first and then onto the extruded side wall; because the side-wall axis is parallel
 /// to the cap normal, this lands on the exact intersection line/curve of both walls.
-fn project_onto_cavity_box_wall(wall_descriptors: &[CavityWallDescriptor], s_biarc: f64, role: BoxWallRole, p: [f64; 3], tol: f64) -> Option<[f64; 3]> {
+fn project_onto_cavity_box_wall(
+    wall_descriptors: &[CavityWallDescriptor],
+    s_biarc: f64,
+    role: BoxWallRole,
+    p: [f64; 3],
+    tol: f64,
+) -> Option<[f64; 3]> {
     let (side_surf, cap_surf) = match_cavity_box_surfaces(wall_descriptors, s_biarc, role, p, tol);
     match role {
         BoxWallRole::Side => side_surf.and_then(|s| s.project(p)),
@@ -388,7 +394,10 @@ fn cavity_box_normal_gap(wall_descriptors: &[CavityWallDescriptor], s_biarc: f64
 }
 
 /// Computes strictly increasing radial node positions `[r_0, r_1, ..., r_n]` for `n_rings`.
-pub(crate) fn compute_ring_radii(r_start: f64, r_end: f64, n_rings: usize, ring_grading: f64) -> Vec<f64> {
+pub fn compute_ring_radii(r_start: f64, r_end: f64, n_rings: usize, ring_grading: f64) -> Vec<f64> {
+    if n_rings == 0 {
+        return vec![r_start];
+    }
     let span = r_end - r_start;
     let mut widths = Vec::with_capacity(n_rings);
     let mut sum = 0.0;
@@ -1067,9 +1076,8 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
         let curve_len = curve.arc_length();
         let biarc_s0 = spec.biarcs.first().map_or(0.0, BiarcSeg2::s0);
         let biarc_len = spec.biarcs.last().map_or(0.0, BiarcSeg2::s1) - biarc_s0;
-        let to_biarc_s = |s_curve: f64| -> f64 {
-            if curve_len > 0.0 && biarc_len > 0.0 { biarc_s0 + s_curve * (biarc_len / curve_len) } else { s_curve }
-        };
+        let to_biarc_s =
+            |s_curve: f64| -> f64 { if curve_len > 0.0 && biarc_len > 0.0 { biarc_s0 + s_curve * (biarc_len / curve_len) } else { s_curve } };
         let span_tol = 1e-9 * biarc_len.max(1e-15);
 
         let tie_mids: Vec<(u32, u32, u32)> = tie_skin_midsides_map.iter().map(|(&m, &(a, b))| (m, a, b)).collect();
@@ -1106,8 +1114,11 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
                     points[cid as usize] = if k == n_r {
                         p_proj
                     } else {
-                        let frac =
-                            if r_span > 0.0 { ((r_k - r_core) / r_span).clamp(0.0, 1.0) } else { ((k - core_end) as f64) / ((n_r - core_end) as f64) };
+                        let frac = if r_span > 0.0 {
+                            ((r_k - r_core) / r_span).clamp(0.0, 1.0)
+                        } else {
+                            ((k - core_end) as f64) / ((n_r - core_end) as f64)
+                        };
                         add3(points[cid as usize], scale3(disp, frac))
                     };
                 }
