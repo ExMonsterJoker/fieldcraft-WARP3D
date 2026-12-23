@@ -3771,7 +3771,8 @@ pub const CRACK_BLOCK: &[Field] = &[
     int("n_sectors", "Angular sectors", 4, 32).def("8").help("Even angular sectors around the full 2*pi crack-tip tube."),
     int("n_phi", "Front divisions", 4, 80).def("20").help("Even element count along the crack front."),
     range("phi_clustering", "Front clustering", D::None, 1.0, 3.0).def("1.75").help("Free-surface front station grading exponent."),
-    num("crack_face_pressure", "Crack-face pressure", D::Stress).help("Optional uniform pressure applied to `<prefix>_crack_face`."),
+    num("crack_face_pressure", "Crack-face pressure", D::Stress)
+        .help("Optional uniform pressure applied to `<prefix>_crack_face` (and host wake slit faces on cavity-bound crack blocks)."),
     greater_than("position_tolerance", "Tie position tolerance", D::Length, 0.0)
         .help("Optional explicit mortar-tie search tolerance (always written explicitly on generated Tie records)."),
 ];

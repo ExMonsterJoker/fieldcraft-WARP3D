@@ -78,6 +78,7 @@ const UNIT_STEPS: f64 = 4.0;
 
 /// Symbol line width, and the selected definition's, in output pixels.
 const LINE_WIDTH: f64 = 1.5;
+const SURFACE_WIDTH: f64 = 1.0;
 const HIGHLIGHT_WIDTH: f64 = 2.5;
 /// Datum outline, datum axis and coupling line widths, in output pixels.
 const OUTLINE_WIDTH: f64 = 1.5;
@@ -844,6 +845,9 @@ impl Glyphs {
                 _ => colors.load,
             };
             d.style(color, selected(g.owner), colors.highlight);
+            if g.shape == Shape::Surface && !selected(g.owner) {
+                d.width = SURFACE_WIDTH;
+            }
             let room = MAX_SYMBOLS.saturating_sub(drawn).min(MAX_PER_DEFINITION);
             let cell = g.cell * u;
             let kept = if g.faces.is_empty() {
@@ -1247,9 +1251,28 @@ impl Draw<'_> {
                 }
             }
             Shape::Surface => {
-                // A small square on the face, lifted off it a little.
+                // A small square on the face, scaled to stay proportional on fine curved facets
+                // and lifted only slightly along the outward normal to avoid z-fighting without
+                // floating off curved walls. Emitted into `scene.lines` so it is depth-tested and
+                // clipped by section planes.
                 let (e1, e2) = perpendiculars(outward);
-                let at = |a: f64, b: f64| c + outward * (0.1 * u) + (e1 * a + e2 * b) * (0.35 * u);
+                let mut h_face = f64::INFINITY;
+                if p.len() >= 2 {
+                    for k in 0..p.len() {
+                        if let (Some(&a), Some(&b)) = (p.get(k), p.get((k + 1) % p.len())) {
+                            let len = (b - a).len();
+                            if len.is_finite() && len > 0.0 {
+                                h_face = h_face.min(len);
+                            }
+                        }
+                    }
+                }
+                let (half, lift) = if h_face.is_finite() && h_face > 0.0 {
+                    ((0.35 * u).min(0.28 * h_face), (0.1 * u).min(0.05 * h_face).max(1.0e-6 * h_face))
+                } else {
+                    (0.35 * u, 0.1 * u)
+                };
+                let at = |a: f64, b: f64| c + outward * lift + (e1 * a + e2 * b) * half;
                 let ring = [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)];
                 for (k, a) in ring.iter().enumerate() {
                     self.line(*a, ring.get((k + 1) % 4).copied().unwrap_or(*a));
@@ -1642,6 +1665,27 @@ mod tests {
         let pointing = (end - back).normalized().unwrap();
         let want = Vec3::X.cross(end - c).normalized().unwrap();
         assert!(pointing.dist(want) < 1e-9, "{pointing:?} vs {want:?}");
+    }
+
+    #[test]
+    fn surface_glyphs_scale_with_fine_facets_and_stay_depth_tested() {
+        let mut m = bar(4);
+        m.add_set("end", Set { faces: vec![ElementFace { element: 4, face: 4 }], ..Set::default() }).unwrap();
+        m.add_set("start", Set { faces: vec![ElementFace { element: 1, face: 6 }], ..Set::default() }).unwrap();
+        m.add_tie("Tie1", fieldcraft_model::Tie { main: "end".into(), secondary: "start".into(), position_tolerance: None }).unwrap();
+        let g = Glyphs::from_model(&m);
+        // Pass a large screen-space symbol unit (`u = 10.0`) on a unit-sized face (`h_face = 1.0`).
+        let mut s = Scene::default();
+        g.draw(|l| m.node(l).map(|n| Vec3::from(n.xyz)), &view(GlyphShow::ALL, 10.0), &mut s);
+        assert!(s.on_top.is_empty(), "tie surface glyphs must stay depth-tested (not on_top)");
+        assert_eq!(s.lines.len(), 2 * 4, "one square per tied face");
+        for l in &s.lines {
+            assert_eq!(l.color, COLORS.contact);
+            assert_eq!(l.width, SURFACE_WIDTH, "unselected tie glyphs use subtler line width");
+            // With h_face = 1.0 and u = 10.0, half-size clamps to 0.28 * h_face -> side length = 0.56.
+            let side = (l.b - l.a).len();
+            assert!((side - 0.56).abs() < 1e-9, "expected clamped square side 0.56, got {side}");
+        }
     }
 
     #[test]
