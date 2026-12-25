@@ -341,10 +341,11 @@ pub enum ItemKind {
     Load,
     ReferencePoint,
     Coupling,
+    Tie,
 }
 
 impl ItemKind {
-    pub const ALL: [ItemKind; 7] = [
+    pub const ALL: [ItemKind; 8] = [
         ItemKind::Body,
         ItemKind::Surface,
         ItemKind::Datum,
@@ -352,6 +353,7 @@ impl ItemKind {
         ItemKind::Load,
         ItemKind::ReferencePoint,
         ItemKind::Coupling,
+        ItemKind::Tie,
     ];
 }
 
@@ -1024,4 +1026,20 @@ fn read_journal(lines: Vec<JournalLine>) -> Result<Vec<JournalEntry>> {
             Ok((line.command, line.params))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_hidden_item_kind_tie_round_trips() {
+        let mut view = View::default();
+        view.hidden.insert(Item { kind: ItemKind::Tie, name: "c1_cavity_tie".into() });
+        let json = serde_json::to_string(&view).expect("serialize view");
+        assert!(json.contains("\"tie\""), "expected snake_case `tie`: {json}");
+        let back: View = serde_json::from_str(&json).expect("deserialize view");
+        assert!(back.is_hidden(ItemKind::Tie, "c1_cavity_tie"));
+        assert_eq!(back, view);
+    }
 }
