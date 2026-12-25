@@ -433,6 +433,7 @@ impl Def {
             Def::Load => Some(K::Load),
             Def::ReferencePoint => Some(K::ReferencePoint),
             Def::Coupling => Some(K::Coupling),
+            Def::Tie => Some(K::Tie),
             Def::Datum => Some(K::Datum),
             _ => None,
         }
@@ -2145,6 +2146,7 @@ pub(crate) mod tests {
         let sets = Def::Set.names(&app.session.model);
         app.run("interaction.tie", json!({"name": "glue", "main": sets[0], "secondary": sets[1]})).unwrap();
         assert_eq!(Def::Tie.names(&app.session.model), ["glue"]);
+        assert_eq!(Def::Tie.item_kind(), Some(fieldcraft_engine::ItemKind::Tie));
         assert_eq!(Def::Tie.edit(&app.session.model, "glue", app.session.units()).map(|(c, _)| c).as_deref(), Some("interaction.tie.edit"));
         assert!(crate::describe::rows(&app.session.model, Def::Tie, "glue", app.session.units()).is_some_and(|r| !r.is_empty()));
     }

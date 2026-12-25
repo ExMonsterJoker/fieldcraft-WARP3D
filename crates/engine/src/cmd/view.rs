@@ -1,7 +1,7 @@
 //! What the viewport hides: `view.hide`, `view.show`, `view.isolate` and `view.show_all`.
 //!
 //! The hidden items (bodies, imported surfaces, datums, boundary conditions, loads, reference
-//! points, couplings) are view state ([`fieldcraft_io::View`]): saved with the model and marking
+//! points, couplings, ties) are view state ([`fieldcraft_io::View`]): saved with the model and marking
 //! it unsaved, but not a definition, so they are neither journalled nor undone and they leave
 //! results current. A hidden item is not drawn, so it cannot be picked either. An item that goes
 //! away (deleted, or a body cut into cells) is forgotten.
@@ -17,7 +17,7 @@ pub const HIDE: CommandSpec = CommandSpec {
     id: "view.hide",
     label: "Hide",
     params: concat!(
-        r#"{"items": [{"kind": "body" | "surface" | "datum" | "boundary_condition" | "load" | "reference_point" | "coupling", "name": "Sym"}]}"#,
+        r#"{"items": [{"kind": "body" | "surface" | "datum" | "boundary_condition" | "load" | "reference_point" | "coupling" | "tie", "name": "Sym"}]}"#,
         " — hides the items in the viewport (and from picking); view state, saved with the model"
     ),
     form: Some(super::forms::VIEW_ITEMS),
@@ -30,7 +30,7 @@ pub const SHOW: CommandSpec = CommandSpec {
     id: "view.show",
     label: "Show",
     params: concat!(
-        r#"{"items": [{"kind": "body" | "surface" | "datum" | "boundary_condition" | "load" | "reference_point" | "coupling", "name": "Sym"}]}"#,
+        r#"{"items": [{"kind": "body" | "surface" | "datum" | "boundary_condition" | "load" | "reference_point" | "coupling" | "tie", "name": "Sym"}]}"#,
         " — shows hidden items again"
     ),
     form: Some(super::forms::VIEW_ITEMS),
@@ -43,7 +43,7 @@ pub const ISOLATE: CommandSpec = CommandSpec {
     id: "view.isolate",
     label: "Isolate",
     params: concat!(
-        r#"{"items": [{"kind": "body" | "surface" | "datum" | "boundary_condition" | "load" | "reference_point" | "coupling", "name": "Sym"}]}"#,
+        r#"{"items": [{"kind": "body" | "surface" | "datum" | "boundary_condition" | "load" | "reference_point" | "coupling" | "tie", "name": "Sym"}]}"#,
         " — shows only these items: every other one is hidden (view.show_all brings them back)"
     ),
     form: Some(super::forms::VIEW_ITEMS),
@@ -175,6 +175,7 @@ pub(crate) fn names(s: &Session, kind: ItemKind) -> Vec<String> {
         ItemKind::Load => m.loads().keys().cloned().collect(),
         ItemKind::ReferencePoint => m.reference_points().keys().cloned().collect(),
         ItemKind::Coupling => m.couplings().keys().cloned().collect(),
+        ItemKind::Tie => m.ties().keys().cloned().collect(),
     }
 }
 
@@ -188,6 +189,7 @@ fn exists(s: &Session, item: &Item) -> bool {
         ItemKind::Load => m.loads().contains_key(&item.name),
         ItemKind::ReferencePoint => m.reference_points().contains_key(&item.name),
         ItemKind::Coupling => m.couplings().contains_key(&item.name),
+        ItemKind::Tie => m.ties().contains_key(&item.name),
     }
 }
 
@@ -226,8 +228,9 @@ impl Session {
                 Definition::Load => (ItemKind::Load, step.map(|s| !frequency && s.is_some_and(|s| s.loads.contains(name)))),
                 Definition::ReferencePoint => (ItemKind::ReferencePoint, None),
                 Definition::Coupling => (ItemKind::Coupling, None),
+                Definition::Tie => (ItemKind::Tie, None),
                 Definition::Step => return step.is_some_and(|s| s.is_none_or(|s| s.name != name)),
-                Definition::Contact | Definition::Tie => return false,
+                Definition::Contact => return false,
             };
             used == Some(false) || self.view.is_hidden(kind, name)
         })
@@ -327,5 +330,81 @@ mod tests {
         }
         assert!(t.view.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tie_visibility_hide_show_isolate_and_rename() {
+        use fieldcraft_model::{ElementFace, ElementKind, Set};
+        use fieldcraft_render::glyphs::GlyphView;
+        let mut s = Session::default();
+        // Two separated unit Hex8 cubes so both ties have real element faces to draw.
+        for (base_id, x0) in [(1_u32, 0.0_f64), (9_u32, 10.0_f64)] {
+            let pts = [
+                [x0, 0.0, 0.0],
+                [x0 + 1.0, 0.0, 0.0],
+                [x0 + 1.0, 1.0, 0.0],
+                [x0, 1.0, 0.0],
+                [x0, 0.0, 1.0],
+                [x0 + 1.0, 0.0, 1.0],
+                [x0 + 1.0, 1.0, 1.0],
+                [x0, 1.0, 1.0],
+            ];
+            for (i, p) in pts.into_iter().enumerate() {
+                s.model.set_node(base_id + i as u32, p).unwrap();
+            }
+        }
+        s.model.set_element(1, ElementKind::Hex8, (1..=8).collect()).unwrap();
+        s.model.set_element(2, ElementKind::Hex8, (9..=16).collect()).unwrap();
+        s.model.add_set("m1", Set { faces: vec![ElementFace { element: 1, face: 1 }], ..Default::default() }).unwrap();
+        s.model.add_set("s1", Set { faces: vec![ElementFace { element: 1, face: 2 }], ..Default::default() }).unwrap();
+        s.model.add_set("m2", Set { faces: vec![ElementFace { element: 2, face: 1 }], ..Default::default() }).unwrap();
+        s.model.add_set("s2", Set { faces: vec![ElementFace { element: 2, face: 2 }], ..Default::default() }).unwrap();
+        s.execute("interaction.tie", &json!({"name": "t1", "main": "m1", "secondary": "s1"})).unwrap();
+        s.execute("interaction.tie", &json!({"name": "t2", "main": "m2", "secondary": "s2"})).unwrap();
+        s.model.add_step(fieldcraft_model::Step::new("Load", fieldcraft_model::Procedure::Static {}), None).unwrap();
+
+        let drawn_count = |g: &fieldcraft_render::glyphs::Glyphs, m: &fieldcraft_model::Model| {
+            use fieldcraft_render::Rgb;
+            use fieldcraft_render::glyphs::{GlyphColors, GlyphShow};
+            let colors = GlyphColors {
+                constraint: Rgb(0, 0, 255),
+                load: Rgb(255, 0, 0),
+                interaction: Rgb(0, 128, 0),
+                contact: Rgb(255, 165, 0),
+                thermal: Rgb(255, 128, 0),
+                label: Rgb(0, 0, 0),
+                datum: Rgb(128, 128, 128),
+                highlight: Rgb(255, 255, 0),
+            };
+            let mut scene = fieldcraft_render::Scene::default();
+            let view = GlyphView { show: GlyphShow::ALL, colors: &colors, unit: 0.05, highlight: None };
+            let _ = g.draw(|nid| m.node(nid).map(|n| fieldcraft_render::Vec3::new(n.xyz[0], n.xyz[1], n.xyz[2])), &view, &mut scene);
+            scene.lines.len()
+        };
+        let both = drawn_count(&s.glyphs(), &s.model);
+        let both_step = drawn_count(&s.step_glyphs("Load"), &s.model);
+        assert!(both > 0 && both == both_step, "both={both}, both_step={both_step}");
+
+        s.execute("view.hide", &json!({"items": [item(ItemKind::Tie, "t1")]})).unwrap();
+        let one = drawn_count(&s.glyphs(), &s.model);
+        let one_step = drawn_count(&s.step_glyphs("Load"), &s.model);
+        assert!(one > 0 && one < both, "expected hiding t1 to reduce drawn lines: one={one} both={both}");
+        assert_eq!(one, one_step);
+
+        // Renaming a hidden tie preserves its hidden state under the new name.
+        s.execute("model.rename", &json!({"kind": "tie", "from": "t1", "to": "t1_renamed"})).unwrap();
+        assert!(s.view.is_hidden(ItemKind::Tie, "t1_renamed") && !s.view.is_hidden(ItemKind::Tie, "t1"));
+        assert_eq!(drawn_count(&s.glyphs(), &s.model), one);
+
+        s.execute("view.show", &json!({"items": [item(ItemKind::Tie, "t1_renamed")]})).unwrap();
+        assert_eq!(drawn_count(&s.glyphs(), &s.model), both);
+
+        s.execute("view.isolate", &json!({"items": [item(ItemKind::Tie, "t1_renamed")]})).unwrap();
+        assert!(!s.view.is_hidden(ItemKind::Tie, "t1_renamed") && s.view.is_hidden(ItemKind::Tie, "t2"));
+        assert_eq!(drawn_count(&s.glyphs(), &s.model), one);
+
+        s.execute("view.show_all", &json!({})).unwrap();
+        assert!(s.view.is_empty());
+        assert_eq!(drawn_count(&s.glyphs(), &s.model), both);
     }
 }

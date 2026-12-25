@@ -3424,6 +3424,7 @@ pub const VIEW_ITEMS: &[Field] = &[rows(
                 ("load", "Load"),
                 ("reference_point", "Reference point"),
                 ("coupling", "Coupling"),
+                ("tie", "Tie"),
             ],
         )
         .help("What kind of item it is.")
@@ -3812,25 +3813,19 @@ const CRACK_CAVITY_POINTS_FIELDS: &[Field] = &[
         .help("Optional explicit 2D wake polygon in the crack plane."),
 ];
 
-const CRACK_CAVITY_CURVE_VARIANTS: &[Variant] = &[
-    variant("constructor", "Constructor", CRACK_CAVITY_CONSTRUCTOR_FIELDS),
-    variant("points", "Points", CRACK_CAVITY_POINTS_FIELDS),
-];
+const CRACK_CAVITY_CURVE_VARIANTS: &[Variant] =
+    &[variant("constructor", "Constructor", CRACK_CAVITY_CONSTRUCTOR_FIELDS), variant("points", "Points", CRACK_CAVITY_POINTS_FIELDS)];
 
 pub const CRACK_CAVITY: &[Field] = &[
     text("prefix", "Prefix").req().help("Unique identifier prefix for the crack cavity and tagged wall faces."),
     text("host_body", "Host body").req().help("Uncut host CAD body name in the open design."),
-    tagged("curve", "Crack curve", "kind", CRACK_CAVITY_CURVE_VARIANTS)
-        .req()
-        .help("Planar crack curve (analytic constructor or ordered 3D points)."),
+    tagged("curve", "Crack curve", "kind", CRACK_CAVITY_CURVE_VARIANTS).req().help("Planar crack curve (analytic constructor or ordered 3D points)."),
     greater_than("r_box", "Cavity box half-width", D::Length, 0.0).help("Optional outer cavity box half-width override."),
     greater_than("delta_out", "Wake extension", D::Length, 0.0).help("Optional outward tangent wake extension override."),
     flag("replace", "Replace existing").def("false").help("Replace an existing cavity record for `prefix` atomically when true."),
 ];
 
-pub const CRACK_CAVITY_DELETE: &[Field] = &[
-    text("prefix", "Prefix").req().help("Prefix of the recorded crack cavity to remove."),
-];
+pub const CRACK_CAVITY_DELETE: &[Field] = &[text("prefix", "Prefix").req().help("Prefix of the recorded crack cavity to remove.")];
 
 pub const CRACK_FRONT: &[Field] = &[
     reference("set", "Crack front set", C::Set).req().help("Ordered or unordered node set lying along the 3D Hex8/Hex20/Wedge6 crack front."),

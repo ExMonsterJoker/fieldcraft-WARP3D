@@ -1054,14 +1054,7 @@ fn compute_actual_d_buf(r_start: f64, r_box: f64, n_rings: usize, ring_grading: 
     (r_box - r_halo).max(0.0)
 }
 
-fn check_cavity_dual_buffer(
-    prefix: &str,
-    r_start: f64,
-    r_box: f64,
-    n_rings: usize,
-    ring_grading: f64,
-    h_host: f64,
-) -> Result<Option<String>> {
+fn check_cavity_dual_buffer(prefix: &str, r_start: f64, r_box: f64, n_rings: usize, ring_grading: f64, h_host: f64) -> Result<Option<String>> {
     let default_elastic_halo_rings = DEFAULT_ELASTIC_DOMAIN_RINGS.1 + 1;
     if n_rings >= default_elastic_halo_rings {
         let actual_d_buf = compute_actual_d_buf(r_start, r_box, n_rings, ring_grading);
@@ -1300,6 +1293,12 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     };
+
+    // Re-check combined element budget after generate_crack_block() because
+    // merge_biarc_knot_stations() can insert axial stations beyond args.n_phi.
+    if has_cavity {
+        check_combined_budget(&prefix, s.model.elements().len(), mesh.elements.len(), MAX_CRACK_ELEMENTS_WASM)?;
+    }
 
     // Enforce Doc B2 §5 / B2.1 normal-gap failure gate when a smooth analytic cavity wall is bound.
     if has_cavity && (!mesh.diagnostics.max_normal_gap_over_h.is_finite() || mesh.diagnostics.max_normal_gap_over_h > MAX_NORMAL_GAP_OVER_H) {
@@ -1864,18 +1863,9 @@ mod tests {
                 face_label: "crack_cavity:c1_wall".into(),
                 s0: 0.0,
                 s1: 10.0e-3,
-                geometry: fieldcraft_model::CavityWallGeometry::Cylinder {
-                    axis_origin: [0.0; 3],
-                    axis_dir: [1.0, 0.0, 0.0],
-                    radius: r_box,
-                },
+                geometry: fieldcraft_model::CavityWallGeometry::Cylinder { axis_origin: [0.0; 3], axis_dir: [1.0, 0.0, 0.0], radius: r_box },
             }],
-            fingerprint: fieldcraft_model::CavityFingerprint {
-                volume_delta: 1.0e-9,
-                cavity_face_count: 1,
-                wake_face_count: 0,
-                surface_checksum: 1,
-            },
+            fingerprint: fieldcraft_model::CavityFingerprint { volume_delta: 1.0e-9, cavity_face_count: 1, wake_face_count: 0, surface_checksum: 1 },
         };
         s.model.add_crack_cavity(cav).unwrap();
         let err = s
@@ -1964,4 +1954,21 @@ mod tests {
         }
         assert!(s.model.crack_blocks().is_empty());
     }
+
+    #[test]
+    fn post_merge_budget_guard_rejects_overflow() {
+        assert!(check_combined_budget("c1", 47_000, 3_000, MAX_CRACK_ELEMENTS_WASM).is_ok());
+        let err = check_combined_budget("c1", 47_000, 3_001, MAX_CRACK_ELEMENTS_WASM).unwrap_err().to_string();
+        assert!(err.contains("50001") && err.contains("exceeds budget 50000"), "{err}");
+    }
+}
+
+fn check_combined_budget(prefix: &str, host_elems: usize, block_elems: usize, budget: usize) -> Result<()> {
+    let actual_combined = host_elems.saturating_add(block_elems);
+    if actual_combined > budget {
+        return Err(EngineError::Params(format!(
+            "cavity crack block `{prefix}` combined element count ({actual_combined}) exceeds budget {budget} (host={host_elems}, block={block_elems})"
+        )));
+    }
+    Ok(())
 }

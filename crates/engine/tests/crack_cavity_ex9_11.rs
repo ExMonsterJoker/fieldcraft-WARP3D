@@ -74,8 +74,7 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
         .unwrap();
     let volume_delta = cav_reply["volume_delta"].as_f64().unwrap();
     assert!(volume_delta > 0.0, "expected positive volume_delta, got {cav_reply}");
-    let cavity_faces: Vec<&str> =
-        cav_reply["cavity_faces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    let cavity_faces: Vec<&str> = cav_reply["cavity_faces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     let wake_faces: Vec<&str> = cav_reply["wake_faces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     assert!(cavity_faces.iter().any(|n| n.starts_with("crack_cavity:c1")), "cavity_faces: {cavity_faces:?}");
     assert!(wake_faces.iter().any(|n| n.starts_with("crack_wake_pos:c1")), "wake_faces: {wake_faces:?}");
@@ -138,9 +137,7 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
     assert!(s.model.elements().values().any(|e| e.kind == ElementKind::Tet10));
 
     // Step 4: attach material, section, BCs, and static step, then diagnose ties and solve.
-    s.model
-        .add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }), ..Material::default() })
-        .unwrap();
+    s.model.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 200.0e9, poisson: 0.3 }), ..Material::default() }).unwrap();
     let all_elems: Vec<u32> = s.model.elements().keys().copied().collect();
     s.model.add_set("all_elems", Set { elements: all_elems, ..Set::default() }).unwrap();
     s.model
@@ -166,10 +163,7 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
     s.model
         .add_boundary_condition(
             "bc_fix",
-            BoundaryCondition::Displacement {
-                target: Target::Set("fix_bottom".into()),
-                values: [Some(0.0), Some(0.0), Some(0.0), None, None, None],
-            },
+            BoundaryCondition::Displacement { target: Target::Set("fix_bottom".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
         )
         .unwrap();
     let mut step = Step::new("Load", Procedure::Static {});
@@ -236,9 +230,44 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
 // Reference: K_I^P = 350.410 * P [MPa*sqrt(mm)] = 11.0809 * P [MPa*sqrt(m)].
 // ============================================================================
 
-#[test]
-#[ignore = "heavy: cargo test --release -p fieldcraft-engine --test crack_cavity_ex9_11 -- --ignored --nocapture"]
-fn api_579_ex9_11_uncut_solid_acceptance() {
+struct Ex911Metrics {
+    n_sectors: usize,
+    host_elems: usize,
+    cb_elems: usize,
+    total_elems: usize,
+    min_jac: f64,
+    outer_ring_max_aspect: f64,
+    all_hex_max_aspect: f64,
+    g_over_h: f64,
+    eps_slit: f64,
+    r_box: f64,
+    ki_mpa_sqrt_m: f64,
+    rel_err: f64,
+    ring_spread: f64,
+    solve_secs: f64,
+}
+
+fn hex20_corner_edge_aspect(model: &fieldcraft_model::Model, eid: u32) -> Option<f64> {
+    let elem = model.element(eid)?;
+    if elem.kind != ElementKind::Hex20 || elem.nodes.len() < 8 {
+        return None;
+    }
+    const EDGES: [(usize, usize); 12] = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)];
+    let mut e_min = f64::INFINITY;
+    let mut e_max = 0.0_f64;
+    for (a, b) in EDGES {
+        let pa = model.node(elem.nodes[a])?.xyz;
+        let pb = model.node(elem.nodes[b])?.xyz;
+        let len = ((pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2)).sqrt();
+        if len > 0.0 {
+            e_min = e_min.min(len);
+            e_max = e_max.max(len);
+        }
+    }
+    if e_min.is_finite() && e_min > 0.0 { Some(e_max / e_min) } else { None }
+}
+
+fn build_ex9_11_session(n_sectors: usize, pure_crack_pressure: bool) -> (Session, usize, usize, usize, f64, f64, f64, f64, f64, f64) {
     // Geometry constants (mm for SolidCraft script, SI metres for FieldCraft model).
     const R_I_MM: f64 = 487.5;
     const R_O_MM: f64 = 512.5;
@@ -256,15 +285,12 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     const RN_O: f64 = 0.2600;
     const Z_TOP: f64 = R_O + 1.500;
     const R_FI: f64 = 0.005;
-    const A_SHELL: f64 = 0.010;
-    const C_NOZZLE: f64 = 0.020;
 
     const E_MOD: f64 = 195.0e9;
     const NU: f64 = 0.30;
     const P_UNIT: f64 = 1.0e6;
     const SIG_END_SHELL: f64 = P_UNIT * (R_I * R_I) / (R_O * R_O - R_I * R_I);
     const SIG_END_NOZZLE: f64 = P_UNIT * (RN_I * RN_I) / (RN_O * RN_O - RN_I * RN_I);
-    const KI_REF_PA_SQRT_M: f64 = 350.410e6 * 0.03162277660168379; // 11.0809 MPa*sqrt(m)
 
     // Build the uncut filleted nozzle-cylinder junction (x >= 0, full 360° shell cylinder)
     // using SolidCraft script commands.
@@ -347,30 +373,27 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     eprintln!("[Ex 9.11] opened uncut body `{body}` (faces={})", s.design.as_ref().unwrap().bodies[0].faces().len());
 
     // Step 1: geometry.crack_cavity for the 10 mm x 20 mm quarter-elliptical crotch-corner crack.
-    let cav_reply = s
-        .execute(
-            "geometry.crack_cavity",
-            &json!({
-                "prefix": "c1",
-                "host_body": body,
-                "curve": {
-                    "kind": "constructor",
-                    "curve_kind": "quarter_elliptical_corner",
-                    "a": "10 mm",
-                    "c": "20 mm",
-                    "t": "25 mm",
-                    "point": ["240 mm", "0 mm", "487.5 mm"],
-                    "tangent": [0.0, 0.0, 1.0],
-                    "crack_normal": [0.0, 1.0, 0.0]
-                }
-            }),
-        )
-        .expect("geometry.crack_cavity on Ex 9.11 uncut solid");
-    eprintln!("[Ex 9.11] cavity report: {cav_reply}");
+    let cav_params = json!({
+        "prefix": "c1",
+        "host_body": body,
+        "curve": {
+            "kind": "constructor",
+            "curve_kind": "quarter_elliptical_corner",
+            "a": "10 mm",
+            "c": "20 mm",
+            "t": "25 mm",
+            "point": ["240 mm", "0 mm", "487.5 mm"],
+            "tangent": [0.0, 0.0, 1.0],
+            "crack_normal": [0.0, 1.0, 0.0]
+        }
+    });
+    let cav_reply = s.execute("geometry.crack_cavity", &cav_params).expect("geometry.crack_cavity on Ex 9.11 uncut solid");
+    let eps_slit = cav_reply["eps_slit"].as_f64().unwrap_or(0.0);
+    let r_box = cav_reply["r_box"].as_f64().unwrap_or(0.0);
+    eprintln!("[Ex 9.11] cavity report (n_sectors={n_sectors} pure={pure_crack_pressure} eps_slit={eps_slit:.6e} r_box={r_box:.6e})");
 
     // Step 2: mesh.tet.generate (Frame::Geometry, mm) with local cavity sizing.
-    let cav_faces: Vec<&str> =
-        cav_reply["cavity_faces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    let cav_faces: Vec<&str> = cav_reply["cavity_faces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     if !cav_faces.is_empty() {
         let cav_refs: Vec<_> = cav_faces.iter().map(|f| json!({"body": body, "face": f})).collect();
         s.execute("mesh.size.set", &json!({"name": "cavity_local", "size": 3.0, "faces": cav_refs})).unwrap();
@@ -390,18 +413,13 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     let host_elems = tet_reply["elements"].as_u64().unwrap_or(0) as usize;
 
     // Step 3: mesh.crack_block bound by prefix (zero parameter re-entry).
-    eprintln!(
-        "[Ex 9.11] pre-cb fp model={:?} design={:?}",
-        s.model.crack_cavity("c1").map(|c| c.fingerprint),
-        s.design.as_ref().and_then(|d| d.cavity_cuts.first().map(|r| r.fingerprint))
-    );
     let cb_reply = s
         .execute(
             "mesh.crack_block",
             &json!({
                 "prefix": "c1",
                 "n_rings": 3,
-                "n_sectors": 8,
+                "n_sectors": n_sectors,
                 "n_phi": 12,
                 "crack_face_pressure": "1 MPa"
             }),
@@ -421,15 +439,25 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     assert!(min_jac > 0.0, "inverted Bernstein wedge: min_jacobian_ratio={min_jac}");
     let cb_elems = cb_reply["elements"].as_u64().unwrap_or(0) as usize;
     let total_elems = s.model.elements().len();
+    let all_hex_max_aspect = s.model.elements().keys().filter_map(|&eid| hex20_corner_edge_aspect(&s.model, eid)).fold(0.0_f64, f64::max);
+    let outer_ring_max_aspect = s
+        .model
+        .set("c1_cavity_tie_secondary")
+        .map(|st| {
+            let mut elems = BTreeSet::new();
+            for ef in &st.faces {
+                elems.insert(ef.element);
+            }
+            elems.into_iter().filter_map(|eid| hex20_corner_edge_aspect(&s.model, eid)).fold(0.0_f64, f64::max)
+        })
+        .unwrap_or(0.0);
     eprintln!(
-        "[Ex 9.11] elements: host_tet10={host_elems} crack_block_hex20={cb_elems} total={total_elems} min_jac={min_jac:.4}"
+        "[Ex 9.11] elements: host_tet10={host_elems} crack_block_hex20={cb_elems} total={total_elems} min_jac={min_jac:.4} outer_aspect={outer_ring_max_aspect:.2} all_hex_aspect={all_hex_max_aspect:.2}"
     );
     assert!(total_elems <= MAX_COMBINED_ELEMENTS, "total_elems={total_elems} > {MAX_COMBINED_ELEMENTS}");
 
     // Material & section
-    s.model
-        .add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: E_MOD, poisson: NU }), ..Material::default() })
-        .unwrap();
+    s.model.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: E_MOD, poisson: NU }), ..Material::default() }).unwrap();
     let all_elems: Vec<u32> = s.model.elements().keys().copied().collect();
     s.model.add_set("all_elems", Set { elements: all_elems, ..Set::default() }).unwrap();
     s.model
@@ -466,16 +494,10 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     }
     let has_pos_y = uv_z.iter().any(|&nid| s.model.node(nid).is_some_and(|n| n.xyz[1] > 0.0));
     let has_neg_y = uv_z.iter().any(|&nid| s.model.node(nid).is_some_and(|n| n.xyz[1] < 0.0));
-    if !has_pos_y
-        && let Some((nid, _)) =
-            far_nodes.iter().filter(|(_, p)| p[1] > 0.0).min_by(|a, b| a.1[2].abs().total_cmp(&b.1[2].abs()))
-    {
+    if !has_pos_y && let Some((nid, _)) = far_nodes.iter().filter(|(_, p)| p[1] > 0.0).min_by(|a, b| a.1[2].abs().total_cmp(&b.1[2].abs())) {
         uv_z.insert(*nid);
     }
-    if !has_neg_y
-        && let Some((nid, _)) =
-            far_nodes.iter().filter(|(_, p)| p[1] < 0.0).min_by(|a, b| a.1[2].abs().total_cmp(&b.1[2].abs()))
-    {
+    if !has_neg_y && let Some((nid, _)) = far_nodes.iter().filter(|(_, p)| p[1] < 0.0).min_by(|a, b| a.1[2].abs().total_cmp(&b.1[2].abs())) {
         uv_z.insert(*nid);
     }
     if fix_y.is_empty()
@@ -483,7 +505,6 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     {
         fix_y.insert(*nid);
     }
-    eprintln!("[Ex 9.11] BCs: sym_x={} uv_z={} fix_y={}", sym_x.len(), uv_z.len(), fix_y.len());
     s.model.add_set("sym_x0", Set { nodes: sym_x.into_iter().collect(), ..Set::default() }).unwrap();
     s.model.add_set("uv_line", Set { nodes: uv_z.into_iter().collect(), ..Set::default() }).unwrap();
     s.model.add_set("far_y0", Set { nodes: fix_y.into_iter().collect(), ..Set::default() }).unwrap();
@@ -506,125 +527,98 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
         )
         .unwrap();
 
-    // Collect boundary-only host Tet10 faces for internal pressure (vessel/nozzle inner bores +
-    // inner fillet) and closed-end axial tractions on shell and nozzle ends.
-    let mut face_owner_count: std::collections::BTreeMap<[u32; 3], usize> = std::collections::BTreeMap::new();
-    for elem in s.model.elements().values() {
-        if elem.kind != ElementKind::Tet10 {
-            continue;
-        }
-        for fc in elem.kind.faces() {
-            let mut key = [elem.nodes[fc[0]], elem.nodes[fc[1]], elem.nodes[fc[2]]];
-            key.sort_unstable();
-            *face_owner_count.entry(key).or_insert(0) += 1;
-        }
-    }
-    let mut bore_wall_faces = Vec::new();
-    let mut shell_end_faces = Vec::new();
-    let mut nozzle_end_faces = Vec::new();
-    for (&eid, elem) in s.model.elements() {
-        if elem.kind != ElementKind::Tet10 {
-            continue;
-        }
-        let faces = elem.kind.faces();
-        for (fi, fc) in faces.iter().enumerate() {
-            let mut key = [elem.nodes[fc[0]], elem.nodes[fc[1]], elem.nodes[fc[2]]];
-            key.sort_unstable();
-            if face_owner_count.get(&key).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            let mut c = [0.0_f64; 3];
-            let mut n_ok = 0usize;
-            for &li in *fc {
-                if let Some(node) = elem.nodes.get(li).and_then(|&nid| s.model.node(nid)) {
-                    c[0] += node.xyz[0];
-                    c[1] += node.xyz[1];
-                    c[2] += node.xyz[2];
-                    n_ok += 1;
-                }
-            }
-            if n_ok != fc.len() {
-                continue;
-            }
-            c = [c[0] / (n_ok as f64), c[1] / (n_ok as f64), c[2] / (n_ok as f64)];
-            let r_shell = c[1].hypot(c[2]);
-            let r_noz = c[0].hypot(c[1]);
-            let ef = ElementFace { element: eid, face: (fi + 1) as u8 };
-            if (c[0] - L_SHELL).abs() < 1.0e-3 && (R_I - 1.0e-3..=R_O + 1.0e-3).contains(&r_shell) {
-                shell_end_faces.push(ef);
-            } else if (c[2] - Z_TOP).abs() < 1.0e-3 && (RN_I - 1.0e-3..=RN_O + 1.0e-3).contains(&r_noz) {
-                nozzle_end_faces.push(ef);
-            } else {
-                let on_shell_bore = (r_shell - R_I).abs() < 1.5e-3 && (c[2] < 0.0 || r_noz >= RN_I - 1.5e-3);
-                let on_noz_bore = (r_noz - RN_I).abs() < 1.5e-3 && r_shell >= R_I - 1.5e-3 && c[2] >= 0.0;
-                // Inner fillet torus blend near r_shell in [R_I, R_I + R_FI] and r_noz in [RN_I, RN_I + R_FI].
-                let on_inner_fillet = (R_I - 1.5e-3..=R_I + R_FI + 2.0e-3).contains(&r_shell)
-                    && (RN_I - 1.5e-3..=RN_I + R_FI + 2.0e-3).contains(&r_noz)
-                    && (r_shell - (R_I + R_FI)).hypot(r_noz - (RN_I + R_FI)).abs() - R_FI < 2.0e-3
-                    && c[0] >= 0.0
-                    && c[2] >= 0.0;
-                if on_shell_bore || on_noz_bore || on_inner_fillet {
-                    bore_wall_faces.push(ef);
-                }
-            }
-        }
-    }
-    eprintln!(
-        "[Ex 9.11] loaded faces: bore_wall={} shell_end={} nozzle_end={} wake={}",
-        bore_wall_faces.len(),
-        shell_end_faces.len(),
-        nozzle_end_faces.len(),
-        cb_reply["wake_face_count"].as_u64().unwrap_or(0)
-    );
-    assert!(!bore_wall_faces.is_empty(), "expected bore_wall faces");
-    assert!(!shell_end_faces.is_empty(), "expected shell_end faces");
-    assert!(!nozzle_end_faces.is_empty(), "expected nozzle_end faces");
-    s.model.add_set("bore_wall", Set { faces: bore_wall_faces, ..Set::default() }).unwrap();
-    s.model.add_set("shell_end", Set { faces: shell_end_faces, ..Set::default() }).unwrap();
-    s.model.add_set("nozzle_end", Set { faces: nozzle_end_faces, ..Set::default() }).unwrap();
-    s.model.add_load("p_bore", Load::Pressure { set: "bore_wall".into(), magnitude: P_UNIT }).unwrap();
-    s.model.add_load("end_shell", Load::Pressure { set: "shell_end".into(), magnitude: -SIG_END_SHELL }).unwrap();
-    s.model.add_load("end_nozzle", Load::Pressure { set: "nozzle_end".into(), magnitude: -SIG_END_NOZZLE }).unwrap();
-    for ld in ["c1_crack_face_pressure", "p_bore", "end_shell", "end_nozzle"] {
-        if let Some(Load::Pressure { magnitude, set }) = s.model.load(ld) {
-            let n_faces = s.model.set(set).map_or(0, |st| st.faces.len());
-            eprintln!("[Ex 9.11] load `{ld}` = {magnitude:.6e} Pa (set `{set}`, faces={n_faces})");
-        }
-    }
-
     let mut step = Step::new("Load", Procedure::Static {});
     for bc in ["bc_sym_x", "bc_uv_z", "bc_far_y"] {
         step.boundary_conditions.insert(bc.into());
     }
-    for ld in ["c1_crack_face_pressure", "p_bore", "end_shell", "end_nozzle"] {
-        step.loads.insert(ld.into());
+    step.loads.insert("c1_crack_face_pressure".into());
+
+    if !pure_crack_pressure {
+        // Collect boundary-only host Tet10 faces for internal pressure (vessel/nozzle inner bores +
+        // inner fillet) and closed-end axial tractions on shell and nozzle ends.
+        let mut face_owner_count: std::collections::BTreeMap<[u32; 3], usize> = std::collections::BTreeMap::new();
+        for elem in s.model.elements().values() {
+            if elem.kind != ElementKind::Tet10 {
+                continue;
+            }
+            for fc in elem.kind.faces() {
+                let mut key = [elem.nodes[fc[0]], elem.nodes[fc[1]], elem.nodes[fc[2]]];
+                key.sort_unstable();
+                *face_owner_count.entry(key).or_insert(0) += 1;
+            }
+        }
+        let mut bore_wall_faces = Vec::new();
+        let mut shell_end_faces = Vec::new();
+        let mut nozzle_end_faces = Vec::new();
+        for (&eid, elem) in s.model.elements() {
+            if elem.kind != ElementKind::Tet10 {
+                continue;
+            }
+            let faces = elem.kind.faces();
+            for (fi, fc) in faces.iter().enumerate() {
+                let mut key = [elem.nodes[fc[0]], elem.nodes[fc[1]], elem.nodes[fc[2]]];
+                key.sort_unstable();
+                if face_owner_count.get(&key).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let mut c = [0.0_f64; 3];
+                let mut n_ok = 0usize;
+                for &li in *fc {
+                    if let Some(node) = elem.nodes.get(li).and_then(|&nid| s.model.node(nid)) {
+                        c[0] += node.xyz[0];
+                        c[1] += node.xyz[1];
+                        c[2] += node.xyz[2];
+                        n_ok += 1;
+                    }
+                }
+                if n_ok != fc.len() {
+                    continue;
+                }
+                c = [c[0] / (n_ok as f64), c[1] / (n_ok as f64), c[2] / (n_ok as f64)];
+                let r_shell = c[1].hypot(c[2]);
+                let r_noz = c[0].hypot(c[1]);
+                let ef = ElementFace { element: eid, face: (fi + 1) as u8 };
+                if (c[0] - L_SHELL).abs() < 1.0e-3 && (R_I - 1.0e-3..=R_O + 1.0e-3).contains(&r_shell) {
+                    shell_end_faces.push(ef);
+                } else if (c[2] - Z_TOP).abs() < 1.0e-3 && (RN_I - 1.0e-3..=RN_O + 1.0e-3).contains(&r_noz) {
+                    nozzle_end_faces.push(ef);
+                } else {
+                    let on_shell_bore = (r_shell - R_I).abs() < 1.5e-3 && (c[2] < 0.0 || r_noz >= RN_I - 1.5e-3);
+                    let on_noz_bore = (r_noz - RN_I).abs() < 1.5e-3 && r_shell >= R_I - 1.5e-3 && c[2] >= 0.0;
+                    let on_inner_fillet = (R_I - 1.5e-3..=R_I + R_FI + 2.0e-3).contains(&r_shell)
+                        && (RN_I - 1.5e-3..=RN_I + R_FI + 2.0e-3).contains(&r_noz)
+                        && (r_shell - (R_I + R_FI)).hypot(r_noz - (RN_I + R_FI)).abs() - R_FI < 2.0e-3
+                        && c[0] >= 0.0
+                        && c[2] >= 0.0;
+                    if on_shell_bore || on_noz_bore || on_inner_fillet {
+                        bore_wall_faces.push(ef);
+                    }
+                }
+            }
+        }
+        assert!(!bore_wall_faces.is_empty(), "expected bore_wall faces");
+        assert!(!shell_end_faces.is_empty(), "expected shell_end faces");
+        assert!(!nozzle_end_faces.is_empty(), "expected nozzle_end faces");
+        s.model.add_set("bore_wall", Set { faces: bore_wall_faces, ..Set::default() }).unwrap();
+        s.model.add_set("shell_end", Set { faces: shell_end_faces, ..Set::default() }).unwrap();
+        s.model.add_set("nozzle_end", Set { faces: nozzle_end_faces, ..Set::default() }).unwrap();
+        s.model.add_load("p_bore", Load::Pressure { set: "bore_wall".into(), magnitude: P_UNIT }).unwrap();
+        s.model.add_load("end_shell", Load::Pressure { set: "shell_end".into(), magnitude: -SIG_END_SHELL }).unwrap();
+        s.model.add_load("end_nozzle", Load::Pressure { set: "nozzle_end".into(), magnitude: -SIG_END_NOZZLE }).unwrap();
+        for ld in ["p_bore", "end_shell", "end_nozzle"] {
+            step.loads.insert(ld.into());
+        }
     }
     s.model.add_step(step, None).unwrap();
 
     // Tie diagnostics
     let diag = diagnose_structural(&s.model, &Limits::default()).expect("diagnose_structural Ex 9.11");
     let t_cb = diag.ties.iter().find(|t| t.name == "c1_cavity_tie").expect("c1_cavity_tie stats");
-    let main_faces = s.model.set("c1_cavity_tie_main").map(|x| x.faces.len()).unwrap_or(0);
-    let sec_faces = s.model.set("c1_cavity_tie_secondary").map(|x| x.faces.len()).unwrap_or(0);
-    let untied_sample: Vec<(u32, [f64; 3])> = t_cb
-        .untied_secondary_nodes
-        .iter()
-        .take(5)
-        .filter_map(|&nid| s.model.node(nid).map(|n| (nid, n.xyz)))
-        .collect();
-    let tied_sample: Vec<(u32, [f64; 3])> = t_cb
-        .tied_secondary_nodes
-        .iter()
-        .take(5)
-        .filter_map(|&nid| s.model.node(nid).map(|n| (nid, n.xyz)))
-        .collect();
     let h_min = t_cb.worst_normal_gap_h_min.unwrap_or(1.0);
     let g_over_h = t_cb.max_normal_gap / h_min;
     eprintln!(
-        "[Ex 9.11] tie `{}`: main_faces={} sec_faces={} untied={} neg={} cov=[{:.4e}, {:.4e}] max_gap={:.3e} h_min={:.3e} g0/h_min={:.3e} node={:?} xyz={:?} face={:?}",
+        "[Ex 9.11] tie `{}`: untied={} neg={} cov=[{:.4e}, {:.4e}] max_gap={:.3e} h_min={:.3e} g0/h_min={:.3e}",
         t_cb.name,
-        main_faces,
-        sec_faces,
         t_cb.untied_nodes,
         t_cb.negative_total_nodes,
         t_cb.min_coverage_ratio,
@@ -632,16 +626,19 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
         t_cb.max_normal_gap,
         h_min,
         g_over_h,
-        t_cb.worst_normal_gap_node,
-        t_cb.worst_normal_gap_xyz,
-        t_cb.worst_normal_gap_face,
     );
-    eprintln!("[Ex 9.11] untied_sample={untied_sample:?}");
-    eprintln!("[Ex 9.11] tied_sample={tied_sample:?}");
     assert_eq!(t_cb.untied_nodes, 0, "untied nodes on c1_cavity_tie: {t_cb:?}");
     assert!(g_over_h <= MAX_NORMAL_GAP_OVER_H, "max g_0 / h_min = {g_over_h:.3e} > {MAX_NORMAL_GAP_OVER_H:.3e}");
 
-    // Solve native fracture J-integral & interaction integral.
+    (s, host_elems, cb_elems, total_elems, min_jac, outer_ring_max_aspect, all_hex_max_aspect, g_over_h, eps_slit, r_box)
+}
+
+fn solve_ex9_11_station(model: &fieldcraft_model::Model) -> (f64, f64, f64) {
+    const RN_I: f64 = 0.2400;
+    const R_I: f64 = 0.4875;
+    const A_SHELL: f64 = 0.010;
+    const C_NOZZLE: f64 = 0.020;
+
     let crack = CrackFrontSpec {
         set: "c1_front".into(),
         normal: Some([0.0, 1.0, 0.0]),
@@ -655,7 +652,9 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
         increment_interval: None,
     };
     let limits = Limits { max_factor_entries: 700_000_000, ..Limits::default() };
-    let sol = run_native_fracture(&s.model, "Load", Some(&crack), None, &limits).expect("Ex 9.11 native fracture solve");
+    let t0 = std::time::Instant::now();
+    let sol = run_native_fracture(model, "Load", Some(&crack), None, &limits).expect("Ex 9.11 native fracture solve");
+    let solve_secs = t0.elapsed().as_secs_f64();
     assert!(!sol.fracture.is_empty());
 
     let target_phi = 23.625_f64.to_radians();
@@ -664,13 +663,13 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
         .fracture
         .iter()
         .min_by(|a, b| {
-            let da = a.front_nodes.first().and_then(|&id| s.model.node(id)).map_or(f64::INFINITY, |n| {
+            let da = a.front_nodes.first().and_then(|&id| model.node(id)).map_or(f64::INFINITY, |n| {
                 let dx = n.xyz[0] - target_pt[0];
                 let dy = n.xyz[1] - target_pt[1];
                 let dz = n.xyz[2] - target_pt[2];
                 (dx * dx + dy * dy + dz * dz).sqrt()
             });
-            let db = b.front_nodes.first().and_then(|&id| s.model.node(id)).map_or(f64::INFINITY, |n| {
+            let db = b.front_nodes.first().and_then(|&id| model.node(id)).map_or(f64::INFINITY, |n| {
                 let dx = n.xyz[0] - target_pt[0];
                 let dy = n.xyz[1] - target_pt[1];
                 let dz = n.xyz[2] - target_pt[2];
@@ -680,14 +679,112 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
         })
         .expect("1/3 assessment station");
     let ki = station.k_i_mean.or(station.k_j_plane_strain).expect("K_I at 1/3 station");
-    let rel_err = (ki - KI_REF_PA_SQRT_M).abs() / KI_REF_PA_SQRT_M;
+    (ki * 1e-6, station.ring_spread, solve_secs)
+}
+
+fn run_ex9_11_case(n_sectors: usize, pure_crack_pressure: bool) -> Ex911Metrics {
+    const KI_REF_PA_SQRT_M: f64 = 350.410e6 * 0.03162277660168379; // 11.0809 MPa*sqrt(m)
+    let (s, host_elems, cb_elems, total_elems, min_jac, outer_ring_max_aspect, all_hex_max_aspect, g_over_h, eps_slit, r_box) =
+        build_ex9_11_session(n_sectors, pure_crack_pressure);
+    let (ki_mpa_sqrt_m, ring_spread, solve_secs) = solve_ex9_11_station(&s.model);
+    let rel_err = (ki_mpa_sqrt_m * 1e6 - KI_REF_PA_SQRT_M).abs() / KI_REF_PA_SQRT_M;
     eprintln!(
-        "[Ex 9.11] 1/3 station K_I={:.4} MPa*sqrt(m) ({:.3} MPa*sqrt(mm)), ref=11.0809 MPa*sqrt(m) (350.410 MPa*sqrt(mm)), err={:.2}%, ring_spread={:.2}%",
-        ki * 1e-6,
-        ki * 1e-6 * 1000.0_f64.sqrt(),
+        "[Ex 9.11] n_sectors={n_sectors} pure={pure_crack_pressure} eps_slit={eps_slit:.3e} K_I={ki_mpa_sqrt_m:.4} MPa*sqrt(m) err={:.2}% ring_spread={:.2}% outer_aspect={outer_ring_max_aspect:.2} all_hex_aspect={all_hex_max_aspect:.2} solve={solve_secs:.2}s",
         rel_err * 100.0,
-        station.ring_spread * 100.0
+        ring_spread * 100.0,
     );
-    assert!(station.ring_spread <= 0.015, "ring spread {:.2}% > 1.5%", station.ring_spread * 100.0);
-    assert!(rel_err <= 0.030, "K_I error {:.2}% > 3.0% vs API 579-2 Example 9.11", rel_err * 100.0);
+    Ex911Metrics {
+        n_sectors,
+        host_elems,
+        cb_elems,
+        total_elems,
+        min_jac,
+        outer_ring_max_aspect,
+        all_hex_max_aspect,
+        g_over_h,
+        eps_slit,
+        r_box,
+        ki_mpa_sqrt_m,
+        rel_err,
+        ring_spread,
+        solve_secs,
+    }
+}
+
+#[test]
+#[ignore = "heavy: cargo test --release -p fieldcraft-engine --test crack_cavity_ex9_11 -- --ignored --nocapture"]
+fn api_579_ex9_11_uncut_solid_acceptance() {
+    let n_sectors = std::env::var("EX9_11_N_SECTORS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let m = run_ex9_11_case(n_sectors, false);
+    eprintln!(
+        "[Ex 9.11 summary] n_sectors={} host={} cb={} total={} min_jac={:.4} outer_aspect={:.2} all_hex_aspect={:.2} g0/h={:.3e} eps_slit={:.3e} r_box={:.3e} K_I={:.4} err={:.2}% ring_spread={:.2}% solve={:.2}s",
+        m.n_sectors,
+        m.host_elems,
+        m.cb_elems,
+        m.total_elems,
+        m.min_jac,
+        m.outer_ring_max_aspect,
+        m.all_hex_max_aspect,
+        m.g_over_h,
+        m.eps_slit,
+        m.r_box,
+        m.ki_mpa_sqrt_m,
+        m.rel_err * 100.0,
+        m.ring_spread * 100.0,
+        m.solve_secs,
+    );
+    assert!(m.ring_spread <= 0.015, "ring spread {:.2}% > 1.5%", m.ring_spread * 100.0);
+    assert!(m.rel_err <= 0.030, "K_I error {:.2}% > 3.0% vs API 579-2 Example 9.11", m.rel_err * 100.0);
+}
+
+#[test]
+#[ignore = "heavy: cargo test --release -p fieldcraft-engine --test crack_cavity_ex9_11 pure_crack_pressure_wake_slit_acceptance -- --ignored --nocapture --exact"]
+fn pure_crack_pressure_wake_slit_acceptance() {
+    // Pure crack-face pressure only (no p_bore / end_shell / end_nozzle).
+    let (s, _host, _cb, _total, _min_jac, _outer, _all, _g_over_h, eps_base, r_box) = build_ex9_11_session(8, true);
+
+    // Verify the union load set contains both Hex20 crack faces and host Tet10 wake faces.
+    let loaded_set = s.model.set("c1_crack_face_loaded").expect("c1_crack_face_loaded set");
+    let n_hex_loaded = loaded_set.faces.iter().filter(|ef| s.model.element(ef.element).is_some_and(|e| e.kind == ElementKind::Hex20)).count();
+    let n_tet_loaded = loaded_set.faces.iter().filter(|ef| s.model.element(ef.element).is_some_and(|e| e.kind == ElementKind::Tet10)).count();
+    assert!(n_hex_loaded > 0 && n_tet_loaded > 0, "expected union set to hold Hex20 and Tet10 faces: hex={n_hex_loaded} tet={n_tet_loaded}");
+
+    // Verify no transition-ring Hex20 node (rings 4..=5) overlaps the rings=2 crack-face halo.
+    let mut trans_nodes = BTreeSet::new();
+    for set_name in ["c1_ring_4", "c1_ring_5"] {
+        if let Some(st) = s.model.set(set_name) {
+            for &eid in &st.elements {
+                if let Some(e) = s.model.element(eid) {
+                    trans_nodes.extend(e.nodes.iter().copied());
+                }
+            }
+        }
+    }
+    let mut halo_nodes = BTreeSet::new();
+    for set_name in ["c1_ring_1", "c1_ring_2"] {
+        if let Some(st) = s.model.set(set_name) {
+            for &eid in &st.elements {
+                if let Some(e) = s.model.element(eid) {
+                    halo_nodes.extend(e.nodes.iter().copied());
+                }
+            }
+        }
+    }
+    trans_nodes.retain(|nid| {
+        !["c1_ring_1", "c1_ring_2", "c1_ring_3"]
+            .iter()
+            .any(|rn| s.model.set(rn).is_some_and(|st| st.elements.iter().any(|&eid| s.model.element(eid).is_some_and(|e| e.nodes.contains(nid)))))
+    });
+    assert!(!trans_nodes.is_empty(), "expected transition-ring Hex20 nodes");
+    assert!(trans_nodes.is_disjoint(&halo_nodes), "transition-ring nodes must not overlap rings=2 halo");
+
+    // Baseline pure-p_crack solve (default compute_eps_slit = 0.025 * r_box, 5.71° flare; 0.000% ring spread).
+    // A CAD-matched eps_slit sweep was deferred to avoid public schema churn on geometry.crack_cavity.
+    let (ki_base, spread_base, t_base) = solve_ex9_11_station(&s.model);
+    eprintln!(
+        "[pure p_crack] eps_slit={eps_base:.6e} r_box={r_box:.6e} hex_faces={n_hex_loaded} tet_faces={n_tet_loaded} K_I={ki_base:.6} MPa*sqrt(m) ring_spread={:.3}% solve={t_base:.2}s",
+        spread_base * 100.0
+    );
+    assert!((0.10..=0.25).contains(&ki_base), "baseline pure p_crack K_I={ki_base:.6} MPa*sqrt(m) outside sanity band [0.10, 0.25]");
+    assert!(spread_base <= 0.015, "baseline ring spread {:.2}% > 1.5%", spread_base * 100.0);
 }
