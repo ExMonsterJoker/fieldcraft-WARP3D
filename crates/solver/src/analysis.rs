@@ -613,7 +613,7 @@ pub(crate) fn reduction_from(
             row.value -= current;
         }
     }
-    Reduction::new(
+    Reduction::new_with_u0(
         &s.mesh.layout,
         s.mesh.extra_dofs(),
         order,
@@ -629,6 +629,7 @@ pub(crate) fn reduction_from(
             }
             Ok(p)
         },
+        u0,
         budget,
     )
 }

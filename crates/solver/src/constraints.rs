@@ -1205,7 +1205,7 @@ pub(crate) fn gigabytes(bytes: usize) -> String {
 /// plane normals (`3 - k` projected rows for `1 <= k <= 3` linearly independent homogeneous planes;
 /// Puso & Laursen 2003). Returns `None` when no tie/tip-tie node touches an inclined plane (zero
 /// allocation fast path).
-fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[State], values: &[f64]) -> Option<Vec<Row<'m>>> {
+fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[State], values: &[f64], u0: Option<&[f64]>) -> Option<Vec<Row<'m>>> {
     let trans_axis = |kind: DofKind| -> Option<usize> {
         match kind {
             DofKind::Ux => Some(0),
@@ -1224,16 +1224,22 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
 
     // Relative tolerance against floating-point roundoff from chained-step `u0` shifts
     // (`analysis.rs` shifts rows by `-c·u0` and prescribed values by `-x0`), scoped locally to
-    // each node slot so large unrelated BCs elsewhere cannot mask small nonzero support offsets.
+    // each node slot so large unrelated BCs or displacements elsewhere cannot mask small nonzero
+    // support offsets.
     let slot_rhs_tol = |slot: usize| -> f64 {
         let mut scale = 0.0_f64;
-        for kind in [DofKind::Ux, DofKind::Uy, DofKind::Uz] {
-            if let Some(d) = layout.dof(slot, kind)
-                && state.get(d) == Some(&State::Fixed)
-            {
-                scale = scale.max(values.get(d).copied().unwrap_or(0.0).abs());
+        let mut u0_slot = [0.0_f64; 3];
+        for (axis, kind) in [DofKind::Ux, DofKind::Uy, DofKind::Uz].into_iter().enumerate() {
+            if let Some(d) = layout.dof(slot, kind) {
+                if state.get(d) == Some(&State::Fixed) {
+                    scale = scale.max(values.get(d).copied().unwrap_or(0.0).abs());
+                }
+                if let Some(u0) = u0 {
+                    u0_slot[axis] = u0.get(d).copied().unwrap_or(0.0);
+                }
             }
         }
+        scale = scale.max(norm3(u0_slot));
         1e-12 * scale // unit-factors: relative tolerance against u0 roundoff at this node slot
     };
 
@@ -1267,13 +1273,16 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
         if !all_same_slot {
             continue;
         }
-        if let Some(u) = normalize3(n) {
+        let len = norm3(n);
+        if len.is_finite() && len > 1e-12 {
+            let u = [n[0] / len, n[1] / len, n[2] / len];
             let entry = inclined_planes.entry(slot).or_default();
             entry.0.push(u);
             entry.1.push(row.pivot);
             // Symmetry rows are always homogeneous (`n · u = 0`); any non-zero RHS comes from
-            // `u0` roundoff in chained nonlinear steps.
-            if row.source != Source::Symmetry && row.value.abs() > slot_rhs_tol(slot) {
+            // `u0` roundoff in chained nonlinear steps. For `Source::Support`, scale the slot
+            // tolerance by `||n||` because `-n · u0` roundoff scales with `||n|| · ||u0_slot||`.
+            if row.source != Source::Symmetry && row.value.abs() > slot_rhs_tol(slot) * len {
                 entry.2 = true;
             }
         }
@@ -1318,7 +1327,6 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
         }
         let mut normals = planes.clone();
         let mut has_nonzero_fixed = false;
-        let rhs_tol = slot_rhs_tol(slot);
         let mut slot_dofs = [None; 3];
         for (axis, kind) in [(0, DofKind::Ux), (1, DofKind::Uy), (2, DofKind::Uz)] {
             let d = layout.dof(slot, kind);
@@ -1326,7 +1334,11 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
             if let Some(dof) = d
                 && state.get(dof) == Some(&State::Fixed)
             {
-                if values.get(dof).copied().unwrap_or(0.0).abs() > rhs_tol {
+                // Prescribed DOFs are shifted by scalar `-u0[dof]` rather than a 3D dot product,
+                // so scope their roundoff tolerance strictly to `|u0[dof]|` (no cross-axis bleed).
+                let u0_dof = u0.and_then(|u| u.get(dof)).copied().unwrap_or(0.0).abs();
+                let fixed_rhs_tol = 1e-12 * u0_dof; // unit-factors: relative tolerance against scalar u0 roundoff on this DOF
+                if values.get(dof).copied().unwrap_or(0.0).abs() > fixed_rhs_tol {
                     has_nonzero_fixed = true;
                     break;
                 }
@@ -1475,6 +1487,21 @@ impl Reduction {
         prescribed: impl FnOnce(&[bool]) -> Result<Vec<Option<f64>>>,
         budget: Budget,
     ) -> Result<Reduction> {
+        Self::new_with_u0(layout, extra, order, rows, prescribed, None, budget)
+    }
+
+    /// Like [`Reduction::new`], with optional starting displacements `u0` from a previous chained
+    /// nonlinear step so [`project_tie_crosspoints`] can distinguish `-c·u0` / `-x0` roundoff from
+    /// genuinely nonzero support offsets.
+    pub(crate) fn new_with_u0(
+        layout: &DofLayout,
+        extra: impl Iterator<Item = usize>,
+        order: &[usize],
+        rows: &[Row],
+        prescribed: impl FnOnce(&[bool]) -> Result<Vec<Option<f64>>>,
+        u0: Option<&[f64]>,
+        budget: Budget,
+    ) -> Result<Reduction> {
         let n = layout.dofs();
         let mesh_dofs = layout.node_dofs();
         let active = active_dofs(layout, extra, rows);
@@ -1488,7 +1515,7 @@ impl Reduction {
             .collect();
         let values: Vec<f64> = (0..n).map(|d| prescribed.get(d).copied().flatten().unwrap_or(0.0)).collect();
         let mut dropped: Vec<Dropped> = Vec::new();
-        let projected_rows = project_tie_crosspoints(layout, rows, &state, &values);
+        let projected_rows = project_tie_crosspoints(layout, rows, &state, &values, u0);
         let rows: &[Row] = match &projected_rows {
             Some(v) => v.as_slice(),
             None => rows,
@@ -2577,9 +2604,114 @@ mod tests {
         let mut values = vec![0.0; 9];
         values[6] = 1.0e6;
         assert!(
-            project_tie_crosspoints(&layout, &rows, &state, &values).is_none(),
+            project_tie_crosspoints(&layout, &rows, &state, &values, None).is_none(),
             "unrelated large BC on slot 2 must not mask nonzero support offset on slot 0"
         );
+    }
+
+    #[test]
+    fn project_tie_crosspoints_scopes_support_u0_roundoff_and_fixed_axis() {
+        let layout = DofLayout::uniform(0..3, DofSet::TRANSLATIONS);
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let tie_rows = |value: f64, n_scale: f64| {
+            let mut rows = vec![Row { terms: vec![(0, s * n_scale), (1, s * n_scale)], pivot: 0, value, coupling: "sup", source: Source::Support }];
+            for axis in 0..3 {
+                rows.push(Row { terms: vec![(axis, 1.0), (3 + axis, -1.0)], pivot: axis, value: 0.0, coupling: "t", source: Source::Tie });
+            }
+            rows
+        };
+
+        let state = vec![State::Free; 9];
+        let values = vec![0.0; 9];
+
+        // 1. Roundoff (~1e-16) on a homogeneous inclined support with no fixed DOFs and ||u0|| = 1.0 projects.
+        let mut u0 = vec![0.0; 9];
+        u0[0] = s;
+        u0[1] = -s;
+        assert!(
+            project_tie_crosspoints(&layout, &tie_rows(1.0e-16, 1.0), &state, &values, Some(&u0)).is_some(),
+            "u0 roundoff on homogeneous inclined Source::Support must project"
+        );
+        assert!(
+            project_tie_crosspoints(&layout, &tie_rows(1.0e-16, 1.0), &state, &values, None).is_none(),
+            "without u0, nonzero support RHS is not treated as roundoff"
+        );
+
+        // 2. Non-unit normal scales tolerance by ||n||.
+        let n_scale = 1.0e3;
+        assert!(
+            project_tie_crosspoints(&layout, &tie_rows(1.0e-16 * n_scale, n_scale), &state, &values, Some(&u0)).is_some(),
+            "roundoff scaled by ||n|| must still project"
+        );
+        assert!(
+            project_tie_crosspoints(&layout, &tie_rows(1.0e-10 * n_scale, n_scale), &state, &values, Some(&u0)).is_none(),
+            "real nonzero offset scaled by ||n|| must skip projection"
+        );
+
+        // 3. Real nonzero offset (1e-10) with ||u0_slot|| = 1.0 skips projection.
+        assert!(
+            project_tie_crosspoints(&layout, &tie_rows(1.0e-10, 1.0), &state, &values, Some(&u0)).is_none(),
+            "real nonzero support offset must skip projection"
+        );
+
+        // 4. Huge unrelated u0 on slot 2 does not mask a small nonzero offset on slot 0.
+        let mut u0_remote = vec![0.0; 9];
+        u0_remote[6] = 1.0e6;
+        assert!(
+            project_tie_crosspoints(&layout, &tie_rows(1.0e-10, 1.0), &state, &values, Some(&u0_remote)).is_none(),
+            "unrelated large u0 on slot 2 must not mask nonzero support offset on slot 0"
+        );
+
+        // 5. Cross-axis bleed guard on has_nonzero_fixed: large u0 on free Uz must not mask small Ux offset.
+        let mut state_fixed = vec![State::Free; 9];
+        state_fixed[0] = State::Fixed;
+        let mut values_fixed = vec![0.0; 9];
+        values_fixed[0] = 1.0e-10;
+        let mut u0_other_axis = vec![0.0; 9];
+        u0_other_axis[2] = 1.0e6;
+        assert!(
+            project_tie_crosspoints(&layout, &tie_rows(0.0, 1.0), &state_fixed, &values_fixed, Some(&u0_other_axis)).is_none(),
+            "large u0 on free Uz must not mask small fixed offset on Ux"
+        );
+
+        // 6. Scalar roundoff on the fixed axis itself still projects.
+        values_fixed[0] = 1.0e-16;
+        u0_other_axis[0] = 1.0;
+        assert!(
+            project_tie_crosspoints(&layout, &tie_rows(0.0, 1.0), &state_fixed, &values_fixed, Some(&u0_other_axis)).is_some(),
+            "roundoff on the fixed axis itself must still project"
+        );
+    }
+
+    #[test]
+    fn reduction_new_with_u0_projects_shifted_inclined_support_tie_crosspoint() {
+        let layout = DofLayout::uniform(0..2, DofSet::TRANSLATIONS);
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
+        let raw_n = [1.0_f64, 2.0, 3.0];
+        let len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+        let n = raw_n.map(|c| c / len);
+        // Construct a tangent vector u0 = n × [0.3, 0.7, 0.1] whose f64 dot product with n has
+        // genuine ~1e-17 cancellation roundoff.
+        let a = [0.3_f64, 0.7, 0.1];
+        let u_slot = [n[1] * a[2] - n[2] * a[1], n[2] * a[0] - n[0] * a[2], n[0] * a[1] - n[1] * a[0]];
+        let u0 = [u_slot[0], u_slot[1], u_slot[2], u_slot[0], u_slot[1], u_slot[2]];
+        let dot = n[0] * u_slot[0] + n[1] * u_slot[1] + n[2] * u_slot[2];
+        assert!(dot.abs() > 0.0, "test requires nonzero f64 cancellation residual in n · u0");
+        assert!(dot.abs() < 1e-14, "residual should be floating-point roundoff, got {dot:e}");
+
+        let mut rows = vec![Row { terms: vec![(0, n[0]), (1, n[1]), (2, n[2])], pivot: 2, value: 0.0, coupling: "sup", source: Source::Support }];
+        for axis in 0..3 {
+            rows.push(Row { terms: vec![(axis, 1.0), (3 + axis, -1.0)], pivot: axis, value: 0.0, coupling: "t", source: Source::Tie });
+        }
+        // Apply the same `-c · u0` row shift used in `analysis.rs::reduction_from`.
+        for row in &mut rows {
+            let current: f64 = row.terms.iter().map(|(d, c)| c * u0[*d]).sum();
+            row.value -= current;
+        }
+
+        let red = Reduction::new_with_u0(&layout, std::iter::empty(), &[0, 1], &rows, |a| Ok(vec![None; a.len()]), Some(&u0), budget)
+            .expect("Reduction::new_with_u0 must project shifted homogeneous inclined support crosspoint");
+        assert_eq!(red.neq(), 3, "6 DOFs - 1 inclined support - 2 projected tangent tie rows = 3 free DOFs");
     }
 
     /// Documents that `k = 1` inclined symmetry plane projection drops the normal tie row
@@ -3652,7 +3784,7 @@ mod tests {
             let state: Vec<State> =
                 (0..6).map(|d| if fixed_axis.is_some_and(|ax| d == ax || d == 3 + ax) { State::Fixed } else { State::Free }).collect();
             let values = vec![0.0; 6];
-            let projected = project_tie_crosspoints(&layout, &rows, &state, &values).expect("must project TipTie rows");
+            let projected = project_tie_crosspoints(&layout, &rows, &state, &values, None).expect("must project TipTie rows");
             let proj_tip_count = projected.iter().filter(|r| r.source == Source::TipTie).count();
             assert_eq!(proj_tip_count, 3 - k, "{label}: expected {} projected TipTie rows, got {proj_tip_count}", 3 - k);
 
@@ -3696,7 +3828,7 @@ mod tests {
         }
         let state = vec![State::Free; 9];
         let values = vec![0.0; 9];
-        let projected = project_tie_crosspoints(&layout, &rows, &state, &values).expect("must project both sources");
+        let projected = project_tie_crosspoints(&layout, &rows, &state, &values, None).expect("must project both sources");
         assert_eq!(projected.iter().filter(|r| r.source == Source::TipTie).count(), 2);
         assert_eq!(projected.iter().filter(|r| r.source == Source::Tie).count(), 2);
         let _ = Reduction::new(&layout, std::iter::empty(), &[0, 1, 2], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
