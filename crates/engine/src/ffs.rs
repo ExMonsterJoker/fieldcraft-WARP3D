@@ -1336,7 +1336,11 @@ mod tests {
                 }],
                 primary_reaction: None,
             }],
-            split_provenance: Some(fieldcraft_io::results::SplitProvenance { primary_override_bcs: Vec::new(), thermal_as_primary: false }),
+            split_provenance: Some(fieldcraft_io::results::SplitProvenance {
+                primary_override_bcs: Vec::new(),
+                thermal_as_primary: false,
+                secondary_override_loads: Vec::new(),
+            }),
             primary_reaction: Some(vec![(1, [0.0, 0.0, -25.0e3]), (2, [0.0, 0.0, -25.0e3]), (3, [0.0, 0.0, -25.0e3]), (4, [0.0, 0.0, -25.0e3])]),
             definition: None,
             crack_set: None,

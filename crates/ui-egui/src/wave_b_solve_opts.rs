@@ -5,12 +5,13 @@
 //!   `heat_frames`; `warp3d` and `solve.nonlinear` disable `split_primary_secondary`; `warp3d`
 //!   disables `skip_step0_equilibrium`);
 //! - mutually exclusive `heat_frames` mode selector (`All`, `Every Nth`, `Specific indices`);
-//! - progressive disclosure of `primary_override_bcs` and `thermal_as_primary` under
-//!   `split_primary_secondary`, with an inline auto-`interaction_integral` notice.
+//! - progressive disclosure of `primary_override_bcs`, `thermal_as_primary`, and
+//!   `secondary_override_loads` under `split_primary_secondary`, with an inline
+//!   auto-`interaction_integral` notice.
 
 use egui::Ui;
 use fieldcraft_engine::schema::{Collection, Field};
-use fieldcraft_model::{BoundaryCondition, Model, Procedure};
+use fieldcraft_model::{BoundaryCondition, Load, Model, Procedure};
 use serde_json::{Map, Value, json};
 use solidcraft_ui_kit::BackingTooltipExt as _;
 
@@ -26,6 +27,7 @@ pub(crate) const WAVE_B_KEYS: &[&str] = &[
     "split_primary_secondary",
     "primary_override_bcs",
     "thermal_as_primary",
+    "secondary_override_loads",
     "skip_step0_equilibrium",
 ];
 
@@ -297,6 +299,7 @@ pub(crate) fn show(
             params.remove("split_primary_secondary");
             params.remove("primary_override_bcs");
             params.remove("thermal_as_primary");
+            params.remove("secondary_override_loads");
         }
         out.changed = true;
         out.touched.push("split_primary_secondary".into());
@@ -365,6 +368,71 @@ pub(crate) fn show(
             }
             out.changed = true;
             out.touched.push("thermal_as_primary".into());
+        }
+
+        // Progressive disclosure: `secondary_override_loads` (mechanical loads routed to secondary, API 579-1 §9.3.4.3).
+        let mut selected_loads: Vec<String> = params
+            .get("secondary_override_loads")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default();
+        // Only loads active in the selected step are valid; with no (resolvable) step selected, offer all mechanical loads.
+        let target_step_loads = params.get("step").and_then(Value::as_str).and_then(|name| model.step(name)).map(|s| &s.loads);
+        let mechanical_loads: Vec<String> = (cx.names)(Collection::Load)
+            .into_iter()
+            .filter(|n| target_step_loads.is_none_or(|loads| loads.contains(n)))
+            .filter(|n| {
+                matches!(
+                    model.load(n),
+                    Some(
+                        Load::Force { .. }
+                            | Load::Moment { .. }
+                            | Load::Traction { .. }
+                            | Load::Pressure { .. }
+                            | Load::Gravity { .. }
+                            | Load::BodyForce { .. }
+                            | Load::Centrifugal { .. }
+                            | Load::PipePressure { .. }
+                            | Load::HydrostaticPressure { .. }
+                            | Load::BearingLoad { .. }
+                            | Load::RemoteLoad { .. }
+                    )
+                )
+            })
+            .collect();
+        if !mechanical_loads.is_empty() {
+            let mut loads_changed = false;
+            fields::row(
+                ui,
+                &style,
+                "Secondary override loads",
+                false,
+                "Mechanical loads treated as secondary instead of primary in split mode (API 579-1 §9.3.4.3).",
+                |ui| {
+                    ui.vertical(|ui| {
+                        for load in &mechanical_loads {
+                            let mut checked = selected_loads.contains(load);
+                            if ui.checkbox(&mut checked, load.as_str()).changed() {
+                                if checked {
+                                    selected_loads.push(load.clone());
+                                } else {
+                                    selected_loads.retain(|n| n != load);
+                                }
+                                loads_changed = true;
+                            }
+                        }
+                    });
+                },
+            );
+            if loads_changed {
+                if selected_loads.is_empty() {
+                    params.remove("secondary_override_loads");
+                } else {
+                    params.insert("secondary_override_loads".into(), json!(selected_loads));
+                }
+                out.changed = true;
+                out.touched.push("secondary_override_loads".into());
+            }
         }
     }
 
