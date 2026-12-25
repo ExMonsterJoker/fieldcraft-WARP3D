@@ -4364,6 +4364,8 @@ const PRIMARY_OVERRIDE_BCS_FIELD: Field = references("primary_override_bcs", "Pr
     .help("Prescribed `Displacement` boundary conditions treated as primary loads instead of secondary in split mode; requires `split_primary_secondary: true`.");
 const THERMAL_AS_PRIMARY_FIELD: Field = flag("thermal_as_primary", "Thermal as primary")
     .help("Treat thermal strain loads as primary instead of secondary in split mode (default false); requires `split_primary_secondary: true`.");
+const SECONDARY_OVERRIDE_LOADS_FIELD: Field = references("secondary_override_loads", "Secondary override loads", C::Load)
+    .help("Mechanical loads treated as secondary instead of primary in split mode (API 579-1 §9.3.4.3; default empty); requires `split_primary_secondary: true`.");
 const SKIP_STEP0_EQUILIBRIUM_FIELD: Field = flag("skip_step0_equilibrium", "Skip Step-0 equilibrium")
     .help("Opt out of automatic Step-0 equilibrium for pre-equilibrated InitialField::Stress in NonlinearStatic (emits a warning; default false).");
 
@@ -4396,6 +4398,7 @@ pub const SOLVE_STATIC: &[Field] = &[
     SPLIT_PRIMARY_SECONDARY_FIELD,
     PRIMARY_OVERRIDE_BCS_FIELD,
     THERMAL_AS_PRIMARY_FIELD,
+    SECONDARY_OVERRIDE_LOADS_FIELD,
 ];
 pub const SOLVE_NONLINEAR: &[Field] = &[
     STEP,

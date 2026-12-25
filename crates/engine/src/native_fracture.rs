@@ -50,6 +50,10 @@ pub struct NativeSplitOptions {
     pub split_primary_secondary: bool,
     pub primary_override_bcs: Vec<String>,
     pub thermal_as_primary: bool,
+    /// Mechanical loads (e.g. a thermal-expansion piping moment on a `Load::RemoteLoad`) routed
+    /// to the secondary RHS instead of the default primary RHS (API 579-1 §9.3.4.3). Empty = all
+    /// mechanical loads are primary.
+    pub secondary_override_loads: Vec<String>,
 }
 
 /// Complete native pure-Rust fracture solution in FieldCraft SI units.
@@ -545,8 +549,12 @@ pub fn run_native_fracture_with_options(
     skip_step0_equilibrium: bool,
     limits: &Limits,
 ) -> Result<NativeFractureSolution> {
-    if !split.split_primary_secondary && (!split.primary_override_bcs.is_empty() || split.thermal_as_primary) {
-        return Err(EngineError::Params("`primary_override_bcs` and `thermal_as_primary` require `split_primary_secondary: true`".into()));
+    if !split.split_primary_secondary
+        && (!split.primary_override_bcs.is_empty() || split.thermal_as_primary || !split.secondary_override_loads.is_empty())
+    {
+        return Err(EngineError::Params(
+            "`primary_override_bcs`, `thermal_as_primary`, and `secondary_override_loads` require `split_primary_secondary: true`".into(),
+        ));
     }
     let orig_step = model.step(step).ok_or_else(|| EngineError::Params(format!("step `{step}` does not exist")))?;
     if let Err(msg) = classify_native_fracture_step(model, orig_step) {
@@ -869,6 +877,73 @@ fn extract_split_rings_for_stations(
             Some(out)
         })
         .collect()
+}
+
+/// Whether `system::loads` assembles this load into the mechanical load vector. Heat-transfer
+/// loads, `Temperature` fields and electromagnetic sources are not mechanical load vectors.
+fn is_mechanical_load(load: &Load) -> bool {
+    matches!(
+        load,
+        Load::Force { .. }
+            | Load::Moment { .. }
+            | Load::Traction { .. }
+            | Load::Pressure { .. }
+            | Load::Gravity { .. }
+            | Load::BodyForce { .. }
+            | Load::Centrifugal { .. }
+            | Load::PipePressure { .. }
+            | Load::HydrostaticPressure { .. }
+            | Load::BearingLoad { .. }
+            | Load::RemoteLoad { .. }
+    )
+}
+
+/// Validate `secondary_override_loads` against `step` and return the name set. Each name must
+/// resolve to a mechanical load active in `step`.
+fn secondary_override_set(model: &Model, step: &Step, secondary_override_loads: &[String]) -> Result<BTreeSet<String>> {
+    let mut secondary: BTreeSet<String> = BTreeSet::new();
+    for load_name in secondary_override_loads {
+        let Some(load) = model.load(load_name) else {
+            return Err(EngineError::Params(format!("unknown load `{load_name}` in `secondary_override_loads`")));
+        };
+        if !step.loads.contains(load_name) {
+            return Err(EngineError::Params(format!("load `{load_name}` in `secondary_override_loads` is not active in step `{}`", step.name)));
+        }
+        if !is_mechanical_load(load) {
+            return Err(EngineError::Params(format!(
+                "`secondary_override_loads` only accepts mechanical loads (`{load_name}` is a `{}` load)",
+                load.kind()
+            )));
+        }
+        secondary.insert(load_name.clone());
+    }
+    Ok(secondary)
+}
+
+/// Split the step's mechanical load vector into (primary, secondary) parts: names in
+/// `secondary_override_loads` assemble into the secondary vector, every other mechanical load
+/// stays primary (API 579-1 §9.3.4.3 default).
+fn partition_mechanical_loads(
+    model: &Model,
+    resolved: &Resolved,
+    mesh: &fieldcraft_solver::system::Mesh,
+    step: &Step,
+    active: &[bool],
+    secondary_override_loads: &[String],
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let secondary = secondary_override_set(model, step, secondary_override_loads)?;
+    if secondary.is_empty() {
+        let f_p = fieldcraft_solver::system::loads(model, resolved, mesh, step, active)?;
+        let f_s = vec![0.0; mesh.dofs()];
+        return Ok((f_p, f_s));
+    }
+    let mut primary_step = step.clone();
+    primary_step.loads.retain(|n| !secondary.contains(n.as_str()));
+    let mut secondary_step = step.clone();
+    secondary_step.loads.retain(|n| secondary.contains(n.as_str()));
+    let f_p = fieldcraft_solver::system::loads(model, resolved, mesh, &primary_step, active)?;
+    let f_s = fieldcraft_solver::system::loads(model, resolved, mesh, &secondary_step, active)?;
+    Ok((f_p, f_s))
 }
 
 fn partition_prescribed_displacements(
@@ -1322,6 +1397,8 @@ fn run_static_split_fracture(
         log::info!("solve.static: auto-enabled interaction_integral=true for primary/secondary split on step `{}`", step.name);
     }
     let spec = &spec_owned;
+    // Fail fast on unknown/inactive/non-mechanical secondary loads, before domain preparation.
+    secondary_override_set(model, step, &split.secondary_override_loads)?;
     let prep = prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain)?;
 
     if let Some((heat_res, hash_current)) = heat {
@@ -1358,7 +1435,7 @@ fn run_static_split_fracture(
     let red = fieldcraft_solver::analysis::reduction_for_step(model, resolved, &mesh, step, limits, &mut warnings)?;
     let (u_p_p, u_p_sr) = partition_prescribed_displacements(model, resolved, &mesh, step, &red.active, &split.primary_override_bcs)?;
 
-    let mech_f = fieldcraft_solver::system::loads(model, resolved, &mesh, step, &red.active)?;
+    let (mech_f_p, mech_f_s) = partition_mechanical_loads(model, resolved, &mesh, step, &red.active, &split.secondary_override_loads)?;
     let mut init_stress_f = vec![0.0; mesh.dofs()];
     initial.add_stress_loads(&mut init_stress_f, &mesh)?;
 
@@ -1381,12 +1458,13 @@ fn run_static_split_fracture(
             let mut therm_f = vec![0.0; mesh.dofs()];
             fieldcraft_solver::system::add_thermal_loads(&mut therm_f, &mesh, &field, &initial.temperature)?;
             if split.thermal_as_primary {
-                let f_p_k: Vec<f64> = mech_f.iter().zip(&therm_f).map(|(a, b)| a + b).collect();
+                let f_p_k: Vec<f64> = mech_f_p.iter().zip(&therm_f).map(|(a, b)| a + b).collect();
                 fp_vec.push(f_p_k);
-                fsr_vec.push(init_stress_f.clone());
+                let f_sr_k: Vec<f64> = init_stress_f.iter().zip(&mech_f_s).map(|(a, b)| a + b).collect();
+                fsr_vec.push(f_sr_k);
             } else {
-                let f_sr_k: Vec<f64> = init_stress_f.iter().zip(&therm_f).map(|(a, b)| a + b).collect();
-                fp_vec.push(mech_f.clone());
+                let f_sr_k: Vec<f64> = init_stress_f.iter().zip(&therm_f).zip(&mech_f_s).map(|((a, b), c)| a + b + c).collect();
+                fp_vec.push(mech_f_p.clone());
                 fsr_vec.push(f_sr_k);
             }
             times.push(heat_res.times.get(fi).copied());
@@ -1394,7 +1472,8 @@ fn run_static_split_fracture(
         }
         (indices, times, fields, fp_vec, fsr_vec)
     } else {
-        (vec![0], vec![None], vec![None], vec![mech_f], vec![init_stress_f])
+        let f_sr0: Vec<f64> = init_stress_f.iter().zip(&mech_f_s).map(|(a, b)| a + b).collect();
+        (vec![0], vec![None], vec![None], vec![mech_f_p], vec![f_sr0])
     };
 
     let batch_frames: Vec<SplitBatchFrame<'_>> = (0..frame_indices.len())
@@ -1586,6 +1665,7 @@ fn run_static_split_fracture(
             split_provenance: Some(SplitProvenance {
                 primary_override_bcs: split.primary_override_bcs.clone(),
                 thermal_as_primary: split.thermal_as_primary,
+                secondary_override_loads: split.secondary_override_loads.clone(),
             }),
             primary_reaction,
             definition: None,
@@ -3761,14 +3841,23 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec![],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap();
         let hist_default = sol_default.history.as_ref().expect("split history");
         assert_eq!(
             hist_default.split_provenance,
-            Some(fieldcraft_io::results::SplitProvenance { primary_override_bcs: vec![], thermal_as_primary: false })
+            Some(fieldcraft_io::results::SplitProvenance {
+                primary_override_bcs: vec![],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![]
+            })
         );
         assert!(hist_default.primary_reaction.is_some());
         assert_eq!(hist_default.frames.len(), 1);
@@ -3792,7 +3881,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec!["bc_y_top".into()], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec!["bc_y_top".into()],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap();
@@ -3813,7 +3907,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: false, primary_override_bcs: vec!["bc_y_top".into()], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: false,
+                primary_override_bcs: vec!["bc_y_top".into()],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap_err();
@@ -3827,7 +3926,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec![],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap_err();
@@ -3842,7 +3946,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec![],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap_err();
@@ -3857,7 +3966,12 @@ mod tests {
                 None,
                 None,
                 &NativeThermalOptions::default(),
-                &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![bad_bc.into()], thermal_as_primary: false },
+                &NativeSplitOptions {
+                    split_primary_secondary: true,
+                    primary_override_bcs: vec![bad_bc.into()],
+                    thermal_as_primary: false,
+                    secondary_override_loads: vec![],
+                },
                 &Limits::default(),
             )
             .unwrap_err();
@@ -3871,7 +3985,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec!["bc_fixed_unused".into()], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec!["bc_fixed_unused".into()],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap_err();
@@ -3884,11 +4003,225 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec!["bc_y_top".into()], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec!["bc_y_top".into()],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("conflicting override"), "{err}");
+    }
+
+    #[test]
+    fn split_secondary_override_remote_load_superposition_and_guards() {
+        // API 579-1 §9.3.4.3: a thermal-expansion piping moment (`Load::RemoteLoad`) named in
+        // `secondary_override_loads` routes to the secondary RHS; the default keeps it primary.
+        // Superposition: split K_I^P / K_I^S must match the separate single-load Static runs
+        // (pressure-only for primary, remote-moment-only for secondary) by linearity.
+        let mut session = build_six_hex20_cracked_block(200.0e9);
+        let mut bot_y = Vec::new();
+        let mut top_y = Vec::new();
+        let mut x_clamped = Vec::new();
+        for (&nid, node) in session.model.nodes() {
+            if (node.xyz[1] + 0.5).abs() < 1.0e-12 {
+                bot_y.push(nid);
+            }
+            if (node.xyz[1] - 0.5).abs() < 1.0e-12 {
+                top_y.push(nid);
+            }
+            if (node.xyz[0] - 1.5).abs() < 1.0e-12 {
+                x_clamped.push(nid);
+            }
+        }
+        session.model.add_set("bot_y", Set { nodes: bot_y, ..Set::default() }).unwrap();
+        session.model.add_set("top_y", Set { nodes: top_y, ..Set::default() }).unwrap();
+        session.model.add_set("x_clamped", Set { nodes: x_clamped, ..Set::default() }).unwrap();
+        session
+            .model
+            .add_set(
+                "crack_face",
+                Set {
+                    faces: vec![fieldcraft_model::ElementFace { element: 1, face: 5 }, fieldcraft_model::ElementFace { element: 3, face: 3 }],
+                    ..Set::default()
+                },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_y_bot",
+                BoundaryCondition::Displacement { target: Target::Set("bot_y".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_x",
+                BoundaryCondition::Displacement { target: Target::Set("x_clamped".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_z",
+                BoundaryCondition::Displacement { target: Target::Set("all_nodes".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        session.model.add_load("face_p", Load::Pressure { set: "crack_face".into(), magnitude: 80.0e6 }).unwrap();
+        session
+            .model
+            .add_load(
+                "remote_bend",
+                Load::RemoteLoad { set: "top_y".into(), point: [0.75, 0.5, 0.5], force: [0.0, 0.0, 0.0], moment: [0.0, 0.0, 2.0e5] },
+            )
+            .unwrap();
+        session.model.add_load("temp_load", Load::Temperature { target: Target::Set("all_nodes".into()), value: 293.15 }).unwrap();
+        session
+            .model
+            .add_load(
+                "inactive_load",
+                Load::Force { target: Target::Set("top_y".into()), vector: [0.0, 1.0e3, 0.0], distribution: Default::default() },
+            )
+            .unwrap();
+
+        let make_step = |name: &str, loads: &[&str]| {
+            let mut step = Step::new(name, Procedure::Static {});
+            for bc in ["bc_y_bot", "bc_x", "bc_z"] {
+                step.boundary_conditions.insert(bc.into());
+            }
+            for load in loads {
+                step.loads.insert((*load).into());
+            }
+            step
+        };
+        session.model.add_step(make_step("Combined", &["face_p", "remote_bend", "temp_load"]), None).unwrap();
+        session.model.add_step(make_step("PressureOnly", &["face_p"]), None).unwrap();
+        session.model.add_step(make_step("RemoteOnly", &["remote_bend"]), None).unwrap();
+
+        let crack = CrackFrontSpec {
+            set: "front".into(),
+            normal: Some([0.0, 1.0, 0.0]),
+            symmetric: None,
+            rings: Some(2),
+            ring_start: None,
+            interaction_integral: Some(true),
+            interaction_stress_state: None,
+            function_type: CrackFunctionType::Pointwise,
+            every_step: None,
+            increment_interval: None,
+        };
+        let split_ring0 = |model: &Model, step_name: &str, secondary: &[&str]| {
+            let sol = run_native_fracture_with_thermal(
+                model,
+                step_name,
+                Some(&crack),
+                None,
+                None,
+                &NativeThermalOptions::default(),
+                &NativeSplitOptions {
+                    split_primary_secondary: true,
+                    primary_override_bcs: vec![],
+                    thermal_as_primary: false,
+                    secondary_override_loads: secondary.iter().map(|s| (*s).to_string()).collect(),
+                },
+                &Limits::default(),
+            )
+            .unwrap();
+            let hist = sol.history.as_ref().expect("split history");
+            let spl = &hist.frames[0].stations[0].split_rings.as_ref().expect("split_rings")[0];
+            (spl.k_i_primary, spl.k_i_secondary)
+        };
+        let total_k = |model: &Model, step_name: &str| {
+            let sol = run_native_fracture_with_thermal(
+                model,
+                step_name,
+                Some(&crack),
+                None,
+                None,
+                &NativeThermalOptions::default(),
+                &NativeSplitOptions::default(),
+                &Limits::default(),
+            )
+            .unwrap();
+            sol.fracture[0].rings[0].k_i.expect("total k_i")
+        };
+
+        let k_pressure = total_k(&session.model, "PressureOnly");
+        let k_remote = total_k(&session.model, "RemoteOnly");
+        assert!(k_pressure.abs() > 1.0 && k_remote.abs() > 1.0, "single-load references must be nonzero: p={k_pressure}, remote={k_remote}");
+
+        // Default: both mechanical loads primary, secondary ~0 (no thermal/BC secondary source here;
+        // temp_load is uniform reference temperature, so it contributes nothing either way).
+        let (kp_def, ks_def) = split_ring0(&session.model, "Combined", &[]);
+        assert!(
+            (kp_def - (k_pressure + k_remote)).abs() <= 1.0e-4 * (k_pressure + k_remote).abs().max(1.0),
+            "default K_P={kp_def} vs sum={}",
+            k_pressure + k_remote
+        );
+        assert!(ks_def.abs() <= 1.0e-6 * kp_def.abs().max(1.0), "default K_S should vanish, got {ks_def}");
+
+        // Remote moment routed to secondary: K_P == pressure-only, K_S == remote-only (superposition).
+        let (kp_sec, ks_sec) = split_ring0(&session.model, "Combined", &["remote_bend"]);
+        let tol_p = 1.0e-4 * k_pressure.abs().max(1.0);
+        let tol_s = 1.0e-4 * k_remote.abs().max(1.0);
+        assert!((kp_sec - k_pressure).abs() <= tol_p, "K_P={kp_sec} vs pressure-only {k_pressure}");
+        assert!((ks_sec - k_remote).abs() <= tol_s, "K_S={ks_sec} vs remote-only {k_remote}");
+        assert!((ks_sec - ks_def).abs() > 1.0, "secondary routing must move K_I^S: def={ks_def}, sec={ks_sec}");
+
+        // Provenance records the routing.
+        let sol_prov = run_native_fracture_with_thermal(
+            &session.model,
+            "Combined",
+            Some(&crack),
+            None,
+            None,
+            &NativeThermalOptions::default(),
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                secondary_override_loads: vec!["remote_bend".into()],
+                ..NativeSplitOptions::default()
+            },
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(sol_prov.history.as_ref().unwrap().split_provenance.as_ref().unwrap().secondary_override_loads, vec!["remote_bend".to_string()]);
+
+        // Guards: unknown, step-inactive, and non-mechanical load names fail fast.
+        for (step_name, bad, needle) in [
+            ("Combined", "no_such_load", "no_such_load"),
+            ("RemoteOnly", "face_p", "not active"),
+            ("Combined", "inactive_load", "not active"),
+            ("Combined", "temp_load", "mechanical"),
+        ] {
+            let err = run_native_fracture_with_thermal(
+                &session.model,
+                step_name,
+                Some(&crack),
+                None,
+                None,
+                &NativeThermalOptions::default(),
+                &NativeSplitOptions { split_primary_secondary: true, secondary_override_loads: vec![bad.into()], ..NativeSplitOptions::default() },
+                &Limits::default(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(needle), "step={step_name} bad={bad}: {err}");
+        }
+        // Without split_primary_secondary the option is refused.
+        let err = run_native_fracture_with_thermal(
+            &session.model,
+            "Combined",
+            Some(&crack),
+            None,
+            None,
+            &NativeThermalOptions::default(),
+            &NativeSplitOptions { secondary_override_loads: vec!["remote_bend".into()], ..NativeSplitOptions::default() },
+            &Limits::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("split_primary_secondary: true"), "{err}");
     }
 
     #[test]
@@ -4023,7 +4356,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec![],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap();
@@ -4044,7 +4382,12 @@ mod tests {
             None,
             Some((&heat_res, true)),
             &thermal_opts,
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec![],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap();
@@ -4063,7 +4406,12 @@ mod tests {
             None,
             Some((&heat_res, true)),
             &thermal_opts,
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: true },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec![],
+                thermal_as_primary: true,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap();
@@ -4183,7 +4531,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec![],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap();
@@ -4201,7 +4554,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec!["rp_disp".into()], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec!["rp_disp".into()],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap();
@@ -4309,7 +4667,12 @@ mod tests {
             None,
             None,
             &NativeThermalOptions::default(),
-            &NativeSplitOptions { split_primary_secondary: true, primary_override_bcs: vec![], thermal_as_primary: false },
+            &NativeSplitOptions {
+                split_primary_secondary: true,
+                primary_override_bcs: vec![],
+                thermal_as_primary: false,
+                secondary_override_loads: vec![],
+            },
             &Limits::default(),
         )
         .unwrap();

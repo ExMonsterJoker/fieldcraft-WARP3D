@@ -917,7 +917,11 @@ fn format7_fracture_json_backward_compat_and_split_round_trip() {
     // Split payload round-trips cleanly.
     let split_histories = vec![StepFractureHistory {
         step: "ThermalShock".into(),
-        split_provenance: Some(SplitProvenance { primary_override_bcs: vec!["disp_p".into()], thermal_as_primary: false }),
+        split_provenance: Some(SplitProvenance {
+            primary_override_bcs: vec!["disp_p".into()],
+            thermal_as_primary: false,
+            secondary_override_loads: vec!["thermal_expansion_moment".into()],
+        }),
         primary_reaction: Some(vec![(1, [0.0, 0.0, -5000.0]), (2, [100.0, 0.0, -5000.0])]),
         definition: Some([7u8; 32]),
         crack_set: Some(("front".into(), [9u8; 32])),

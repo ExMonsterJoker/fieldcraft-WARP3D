@@ -34,7 +34,7 @@ pub const RUN: CommandSpec = CommandSpec {
 pub const STATIC: CommandSpec = CommandSpec {
     id: "solve.static",
     label: "Solve Static Step",
-    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "front_set"?: "c1_front", "auto_crack_front"?: false, "heat_step"?: "Heat", "heat_frames"?: {"stride": 2} | {"indices": [0, 2]}, "crack_face_convection"?: false, "split_primary_secondary"?: false, "primary_override_bcs"?: ["DispBC"], "thermal_as_primary"?: false} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result; `backend` defaults to `"native"` (or `"warp3d"` when `FIELDCRAFT_STRUCTURAL_BACKEND=warp3d`); `deck_path` applies with `"backend": "warp3d"`, and `crack_front` / `front_set` / `auto_crack_front` (default false under `"native"`, true under `"warp3d"`, auto-binding canonical `crack_front`, `model.crack_blocks`, or `*_front` sets when `crack_front` is omitted, or returning a disambiguation error if multiple fronts exist without `front_set`) evaluate 3D domain/interaction integrals (returning `"fracture"`); with `crack_front`, `heat_step` names a solved heat-transfer step whose cached frames (selected by `heat_frames`: `stride` every Nth with the last, or `indices` named from zero, else every frame) drive the thermal fracture load, and `crack_face_convection` applies the step's convection loads on the crack faces; the heat options are refused on a coupled temperature–displacement step, which computes its own temperature field; `split_primary_secondary` (native linear `Static` and `CoupledTemperatureDisplacement` with `crack_front` only) performs single-factorization dual-RHS primary/secondary splitting into `fracture.json` (`primary_override_bcs` promotes named `Displacement` BCs to primary, `thermal_as_primary` promotes thermal strain to primary)"#,
+    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8, "backend": "native|warp3d", "deck_path": "out.inp", "crack_front": {"set": "front"}, "front_set"?: "c1_front", "auto_crack_front"?: false, "heat_step"?: "Heat", "heat_frames"?: {"stride": 2} | {"indices": [0, 2]}, "crack_face_convection"?: false, "split_primary_secondary"?: false, "primary_override_bcs"?: ["DispBC"], "thermal_as_primary"?: false, "secondary_override_loads"?: ["ThermalMoment"]} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result; `backend` defaults to `"native"` (or `"warp3d"` when `FIELDCRAFT_STRUCTURAL_BACKEND=warp3d`); `deck_path` applies with `"backend": "warp3d"`, and `crack_front` / `front_set` / `auto_crack_front` (default false under `"native"`, true under `"warp3d"`, auto-binding canonical `crack_front`, `model.crack_blocks`, or `*_front` sets when `crack_front` is omitted, or returning a disambiguation error if multiple fronts exist without `front_set`) evaluate 3D domain/interaction integrals (returning `"fracture"`); with `crack_front`, `heat_step` names a solved heat-transfer step whose cached frames (selected by `heat_frames`: `stride` every Nth with the last, or `indices` named from zero, else every frame) drive the thermal fracture load, and `crack_face_convection` applies the step's convection loads on the crack faces; the heat options are refused on a coupled temperature–displacement step, which computes its own temperature field; `split_primary_secondary` (native linear `Static` and `CoupledTemperatureDisplacement` with `crack_front` only) performs single-factorization dual-RHS primary/secondary splitting into `fracture.json` (`primary_override_bcs` promotes named `Displacement` BCs to primary, `thermal_as_primary` promotes thermal strain to primary, `secondary_override_loads` routes named mechanical loads (e.g. a thermal-expansion piping `RemoteLoad` moment, API 579-1 §9.3.4.3) to secondary instead of the default primary)"#,
     form: Some(super::forms::SOLVE_STATIC),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -599,9 +599,10 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
     if opt::<bool>(p, "split_primary_secondary")?.unwrap_or(false)
         || opt::<Vec<String>>(p, "primary_override_bcs")?.is_some_and(|v| !v.is_empty())
         || opt::<bool>(p, "thermal_as_primary")?.unwrap_or(false)
+        || opt::<Vec<String>>(p, "secondary_override_loads")?.is_some_and(|v| !v.is_empty())
     {
         return Err(EngineError::Params(
-            "`split_primary_secondary`, `primary_override_bcs`, and `thermal_as_primary` are only supported on linear `Static` and `CoupledTemperatureDisplacement` steps (`solve.static`)".into(),
+            "`split_primary_secondary`, `primary_override_bcs`, `thermal_as_primary`, and `secondary_override_loads` are only supported on linear `Static` and `CoupledTemperatureDisplacement` steps (`solve.static`)".into(),
         ));
     }
     let skip_step0_equilibrium = opt::<bool>(p, "skip_step0_equilibrium")?.unwrap_or(false);
@@ -850,10 +851,13 @@ fn parse_split_options(p: &Value) -> Result<crate::native_fracture::NativeSplitO
     let split_primary_secondary = opt::<bool>(p, "split_primary_secondary")?.unwrap_or(false);
     let primary_override_bcs = opt::<Vec<String>>(p, "primary_override_bcs")?.unwrap_or_default();
     let thermal_as_primary = opt::<bool>(p, "thermal_as_primary")?.unwrap_or(false);
-    if !split_primary_secondary && (!primary_override_bcs.is_empty() || thermal_as_primary) {
-        return Err(EngineError::Params("`primary_override_bcs` and `thermal_as_primary` require `split_primary_secondary: true`".into()));
+    let secondary_override_loads = opt::<Vec<String>>(p, "secondary_override_loads")?.unwrap_or_default();
+    if !split_primary_secondary && (!primary_override_bcs.is_empty() || thermal_as_primary || !secondary_override_loads.is_empty()) {
+        return Err(EngineError::Params(
+            "`primary_override_bcs`, `thermal_as_primary`, and `secondary_override_loads` require `split_primary_secondary: true`".into(),
+        ));
     }
-    Ok(crate::native_fracture::NativeSplitOptions { split_primary_secondary, primary_override_bcs, thermal_as_primary })
+    Ok(crate::native_fracture::NativeSplitOptions { split_primary_secondary, primary_override_bcs, thermal_as_primary, secondary_override_loads })
 }
 
 fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7639,6 +7643,7 @@ pub(crate) mod tests {
             json!({"step": "NL", "split_primary_secondary": true}),
             json!({"step": "NL", "primary_override_bcs": ["bc_x"]}),
             json!({"step": "NL", "thermal_as_primary": true}),
+            json!({"step": "NL", "secondary_override_loads": ["thermal_moment"]}),
         ] {
             let err = run_nonlinear(&mut s, &params).unwrap_err();
             assert!(err.to_string().contains("split_primary_secondary"), "unexpected error for {params}: {err}");
@@ -7799,6 +7804,22 @@ pub(crate) mod tests {
             .execute("solve.static", &json!({"step": "Load", "crack_front": {"set": "crack_front", "rings": 2}, "thermal_as_primary": true}))
             .unwrap_err();
         assert!(err_th.to_string().contains("split_primary_secondary: true"), "{err_th}");
+
+        let err_sec = s
+            .execute(
+                "solve.static",
+                &json!({"step": "Load", "crack_front": {"set": "crack_front", "rings": 2}, "secondary_override_loads": ["face_p"]}),
+            )
+            .unwrap_err();
+        assert!(err_sec.to_string().contains("split_primary_secondary: true"), "{err_sec}");
+
+        let err_sec_unknown = s
+            .execute(
+                "solve.static",
+                &json!({"step": "Load", "crack_front": {"set": "crack_front", "rings": 2}, "split_primary_secondary": true, "secondary_override_loads": ["no_such_load"]}),
+            )
+            .unwrap_err();
+        assert!(err_sec_unknown.to_string().contains("no_such_load"), "{err_sec_unknown}");
 
         let err_cf = s.execute("solve.static", &json!({"step": "Load", "split_primary_secondary": true})).unwrap_err();
         assert!(err_cf.to_string().contains("crack_front"), "{err_cf}");

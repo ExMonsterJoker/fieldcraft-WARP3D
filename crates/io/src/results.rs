@@ -43,6 +43,9 @@ pub struct SplitProvenance {
     pub primary_override_bcs: Vec<String>,
     #[serde(default)]
     pub thermal_as_primary: bool,
+    /// Mechanical loads routed to the secondary RHS (`secondary_override_loads`); empty in format-7 files written before this field existed.
+    #[serde(default)]
+    pub secondary_override_loads: Vec<String>,
 }
 
 /// Per-ring Mode-I split driving forces (`K_I` and `T_11`) persisted on [`StationFractureRecord`].

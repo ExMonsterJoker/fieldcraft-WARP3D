@@ -35,6 +35,8 @@ pub(crate) struct SplitProvenanceView {
     pub primary_override_bcs: Vec<String>,
     #[serde(default)]
     pub thermal_as_primary: bool,
+    #[serde(default)]
+    pub secondary_override_loads: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -102,6 +104,9 @@ pub(crate) fn draw(ui: &mut egui::Ui, snap: &DiagnosticsSnapshot, units: &Displa
                 }
                 if !prov.primary_override_bcs.is_empty() {
                     tags.push(format!("primary BCs: {}", prov.primary_override_bcs.join(", ")));
+                }
+                if !prov.secondary_override_loads.is_empty() {
+                    tags.push(format!("secondary loads: {}", prov.secondary_override_loads.join(", ")));
                 }
                 let label = if tags.is_empty() { "Split P/SR".to_string() } else { format!("Split P/SR ({})", tags.join(" · ")) };
                 ui.label(RichText::new(label).small().color(t.text_dim));
@@ -204,7 +209,11 @@ mod tests {
         ] {
             let snap = DiagnosticsSnapshot {
                 step0: Some(Step0SummaryView { status, max_peeq: Some(0.012), residual_norm: Some(1e-8), iterations: Some(4) }),
-                split_provenance: Some(SplitProvenanceView { primary_override_bcs: vec!["FixP".to_string()], thermal_as_primary: true }),
+                split_provenance: Some(SplitProvenanceView {
+                    primary_override_bcs: vec!["FixP".to_string()],
+                    thermal_as_primary: true,
+                    secondary_override_loads: vec!["ThermalMoment".to_string()],
+                }),
                 split_station: None,
             };
             let (texts, height) = render_strip(&snap, &units);
@@ -218,6 +227,7 @@ mod tests {
             assert!(joined.contains("Split P/SR"), "missing provenance badge in '{joined}'");
             assert!(joined.contains("thermal_as_primary"), "missing thermal_as_primary in '{joined}'");
             assert!(joined.contains("FixP"), "missing primary_override_bcs in '{joined}'");
+            assert!(joined.contains("ThermalMoment"), "missing secondary_override_loads in '{joined}'");
         }
     }
 
