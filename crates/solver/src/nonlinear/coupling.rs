@@ -827,10 +827,10 @@ mod tests {
         let resolved = model.resolve().unwrap();
         let mesh = Mesh::new(&model, &resolved, usize::MAX).unwrap();
         let step_ref = model.step("Step").unwrap();
-        let setup = Setup { model: &model, resolved: &resolved, mesh: &mesh, step: step_ref };
-        let (_, order) = pattern(&mesh);
+        let setup = Setup { model: &model, resolved: &resolved, mesh: &mesh, step: step_ref, sector: None };
+        let graph = pattern(&mesh);
         let red =
-            reduction(&setup, true, &order, crate::constraints::Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 }, &mut Vec::new())
+            reduction(&setup, true, &graph, crate::constraints::Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 }, &mut Vec::new())
                 .unwrap();
         let couplings = FiniteCouplings::new(&model, &resolved, &mesh, step_ref, &red, true).unwrap();
         let state0 = CouplingState::identity(couplings.items.len());
@@ -911,10 +911,10 @@ mod tests {
         let resolved = model.resolve().unwrap();
         let mesh = Mesh::new(&model, &resolved, usize::MAX).unwrap();
         let step_ref = model.step("Step").unwrap();
-        let setup = Setup { model: &model, resolved: &resolved, mesh: &mesh, step: step_ref };
-        let (_, order) = pattern(&mesh);
+        let setup = Setup { model: &model, resolved: &resolved, mesh: &mesh, step: step_ref, sector: None };
+        let graph = pattern(&mesh);
         let red =
-            reduction(&setup, true, &order, crate::constraints::Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 }, &mut Vec::new())
+            reduction(&setup, true, &graph, crate::constraints::Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 }, &mut Vec::new())
                 .unwrap();
         let err = FiniteCouplings::new(&model, &resolved, &mesh, step_ref, &red, true).unwrap_err();
         assert!(matches!(err, Error::NotSupported(_)), "expected NotSupported, got {err:?}");

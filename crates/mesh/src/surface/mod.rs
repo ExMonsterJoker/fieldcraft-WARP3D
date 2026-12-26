@@ -43,7 +43,7 @@
 //!   Oosterom, J. Strackee, *The Solid Angle of a Plane Triangle*, IEEE TBME 30(2):125–126, 1983:
 //!   shell nesting.
 
-mod bvh;
+pub(crate) mod bvh;
 pub mod intersect;
 mod topology;
 pub(crate) mod weld;
@@ -304,6 +304,7 @@ pub struct BoundarySurface {
     tri_shell: Vec<u32>,
     shells: Vec<Shell>,
     feature_edges: Vec<FeatureEdge>,
+    feature_angle: f64,
     source_vertex: Vec<u32>,
     source_triangle: Vec<u32>,
 }
@@ -331,7 +332,7 @@ impl BoundarySurface {
         }
         check_input(positions, triangles)?;
 
-        let welded = weld::weld(positions, triangles, options.weld_tolerance, options.weld_distance)?;
+        let welded = weld::weld(positions, triangles, options.weld_tolerance, options.weld_distance, MAX_ELEMENTS)?;
         if welded.triangles.is_empty() {
             return Err(Error::Invalid("every triangle collapses when the vertices are welded".into()));
         }
@@ -361,6 +362,7 @@ impl BoundarySurface {
             tri_shell: shells.tri_shell,
             shells: shells.shells,
             feature_edges,
+            feature_angle: options.feature_angle,
             source_vertex,
             source_triangle,
         })
@@ -495,6 +497,16 @@ impl BoundarySurface {
         if self.points.is_empty() { 0.0 } else { norm(sub(hi, lo)) }
     }
 
+    /// Clone this validated surface with its triangle face tags relabeled by a bijection `map`,
+    /// preserving vertices, triangles, topology, shells, and feature edges verbatim (no re-welding).
+    pub(crate) fn with_remapped_face_tags(&self, map: impl Fn(u32) -> u32) -> Self {
+        let mut out = self.clone();
+        for tag in &mut out.tri_face {
+            *tag = map(*tag);
+        }
+        out
+    }
+
     /// Welded vertex positions.
     pub fn points(&self) -> &[[f64; 3]] {
         &self.points
@@ -533,6 +545,10 @@ impl BoundarySurface {
     /// The enclosed volume: the sum of the shells' signed volumes.
     pub fn volume(&self) -> f64 {
         self.shells.iter().map(|s| s.volume).sum()
+    }
+
+    pub(crate) fn feature_angle(&self) -> f64 {
+        self.feature_angle
     }
 
     /// Feature edges, sorted by vertices.

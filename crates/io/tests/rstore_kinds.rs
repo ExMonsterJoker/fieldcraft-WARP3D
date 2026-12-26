@@ -40,6 +40,7 @@ fn static_result() -> StaticResult {
         nonlinear: None,
         contacts: Vec::new(),
         thermal_state: None,
+        plastic_strain: Vec::new(),
     }
 }
 

@@ -40,8 +40,15 @@ pub const MAX_FEATURES_PER_BODY: usize = 10_000;
 pub(crate) struct History {
     pub(crate) doc: Document,
     pub(crate) state: std::sync::Arc<ModelState>,
+    /// The sketches placed in the world as the bodies are, by feature id: a component's sketch at
+    /// its first placement (its plane and component-space wires moved), every other as it is.
+    pub(crate) placed_sketches: BTreeMap<u64, std::sync::Arc<solidcraft_doc::SolvedSketch>>,
     /// Error per feature id, from the rebuild.
     pub(crate) errors: BTreeMap<u64, String>,
+    /// The bodies [`crate::Design`] renamed from SolidCraft's names (the pieces of a split body,
+    /// numbered by position): (SolidCraft's, the design's). What SolidCraft's own records of the
+    /// bodies, such as its frame members', are read through.
+    pub(crate) renamed: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for History {

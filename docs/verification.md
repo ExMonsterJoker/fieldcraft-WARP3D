@@ -150,6 +150,76 @@ falls 3.7e-4 short of `ρ_b U A`. A sponge or PML layer (Xu & Sagaut 2013; Najaf
 was not built. Below τ⁺ = 0.505, reachable only with a turbulence model, none of these holds at
 this Mach number (literature C3.3c, C1.5).
 
+## Schäfer–Turek 2D-2: refining the lattice at Re 100 (#939)
+
+With a uniform start the Strouhal number is in the benchmark interval on all five runs, but
+**the drag peaks have not settled**. At 30 cells per diameter and τ⁺ = 0.51, the peak of a harmonic fit (3.2389)
+is inside the interval while every measured cycle peak is above it. The nine peaks fall from
+3.3169 to 3.2426. The fit is a diagnostic, not a pass.
+
+[Schäfer & Turek (1996), §2.2 and Table 4](https://doi.org/10.1007/978-3-322-89849-4_39)
+give C_D,max = 3.22–3.24, C_L,max = 0.99–1.01 and St = 0.295–0.305. With N cells across
+the diameter D, the inlet peak in lattice units u is either fixed at 0.05 or reduced as
+0.5/N to keep τ⁺ = 0.51. The two series share the first run. On each grid only the time
+step changes, so the comparison does not separate Mach number from relaxation time.
+
+| N | u | τ⁺ | Max Mach | C_D peaks | Fitted peak | C_L,max | St |
+|---|---|---|---|---|---|---|---|
+| 10 | 0.05 | 0.51 | 0.12581 | 3.5463–3.8222 | 3.4130 | 0.7579 | 0.29587 |
+| 20 | 0.05 | 0.52 | 0.12989 | 3.3968–3.5232 | 3.3876 | 1.0497 | 0.29932 |
+| 20 | 0.025 | 0.51 | 0.06438 | 3.3342–3.4720 | 3.3223 | 1.0098 | 0.29973 |
+| 30 | 0.05 | 0.53 | 0.13032 | 3.2890–3.4300 | 3.2863 | 1.0101 | 0.30125 |
+| 30 | 1/60 | 0.51 | 0.04297 | 3.2426–3.3169 | 3.2389 | 0.9884 | 0.30156 |
+
+- **Setup.** `fieldcraft-cli run case.json --results` on `develop` at `78e74b97`, Linux,
+  Quadro T2000 (Vulkan, f32, in-place). Channel in metres: 2.2 × 0.41 × Δx, Δx = D/N,
+  D = 0.1 (24.4% blockage). `geometry.import.mesh`: a closed regular 1024-sided prism
+  centred at (0.2, 0.2), first vertex at (0.25, 0.2), z from −0.1 to 0.1, OBJ in metres.
+  Newtonian fluid (ρ = 1 kg/m³, ν = 0.001 m²/s), parabolic x inlet (peak 1.5 m/s, mean
+  U = 1 m/s), convective pressure outlet at zero, no-slip y walls, one periodic cell in z.
+  Uniform start at U, no ramp.
+- **Step.** `model.step.create`: `fluid`, TRT (Λ = 3/16), `walls: "interpolated"`, no turbulence,
+  Δt = u Δx / (1.5 m/s), 8 s. `solve.fluid` on the GPU: no obstacle link fell back to halfway.
+  Max Mach is the largest local Mach sampled over all 81 frames (initial and every 0.1 s).
+- **Measurement.** From the cylinder's [two-step momentum-exchange forces](manual/fluid/fluid-results.md#fields)
+  (`solve.probe`), C_D and C_L are 2F/(ρU²D Δx) for the x and y components. The force
+  reported at step k is a sample at (k − ½)Δt. Keep whole cycles between linearly interpolated
+  upward zero crossings of C_L in 4.8–8 s: eight cycles at N = 10, nine on each finer grid.
+  St = Df/U, where f is the cycle count divided by their total duration. The range gives the
+  smallest and largest sampled drag maxima per cycle; C_L,max is the largest sampled lift
+  coefficient over those cycles.
+  For comparison, take the peak at the same sample times of the mean drag plus its first
+  three harmonics at f, as in the [outlet study](../crates/lbm/tests/outlets.rs).
+
+### Starting the same cylinder from rest
+
+Starting at rest instead of U with the inlet already at full speed makes the drag peaks
+spread further apart on every grid. Starting at rest and [raising the inlet](manual/fluid/boundary-conditions.md#raising-the-inlet-inlet_ramp)
+smoothly narrows the spread. Each pair below changes only the rise time: omit `inlet_ramp`
+for T = 0, or set it to 2.5 T₀, where T₀ = 4L/c_s, L = 2.2 m and c_s = Δx/(√3 Δt).
+The time window is unchanged: eight complete cycles at N = 10 and in the last row, nine
+elsewhere. Δρ/ρ₀ is the largest absolute density departure relative to the inlet fluid's
+reference density over the 81 frames. All five abrupt starts from rest exceed the
+[2% warning threshold](manual/fluid/lattice-boltzmann.md#sampled-runtime-validity), even at low Mach.
+
+| N | u | T/T₀ | Max Mach | Δρ/ρ₀ | C_D peaks | C_L,max | St |
+|---|---|---|---|---|---|---|---|
+| 10 | 0.05 | 0 | 0.17152 | 8.56% | 4.3933–5.8794 | 1.0171 | 0.29395 |
+| 10 | 0.05 | 2.5 | 0.12335 | 1.27% | 3.3884–3.4178 | 0.7472 | 0.29608 |
+| 20 | 0.05 | 0 | 0.16992 | 8.37% | 3.6570–4.3755 | 1.3022 | 0.29793 |
+| 20 | 0.05 | 2.5 | 0.12901 | 1.33% | 3.3445–3.3772 | 1.0213 | 0.29979 |
+| 20 | 0.025 | 0 | 0.07990 | 3.81% | 3.6796–4.2631 | 1.0713 | 0.29908 |
+| 20 | 0.025 | 2.5 | 0.06436 | 0.55% | 3.3199–3.3241 | 1.0055 | 0.29977 |
+| 30 | 0.05 | 0 | 0.17034 | 8.35% | 3.6925–4.2485 | 1.3364 | 0.29632 |
+| 30 | 0.05 | 2.5 | 0.12907 | 1.34% | 3.2728–3.2969 | 0.9905 | 0.30153 |
+| 30 | 1/60 | 0 | 0.05565 | 2.52% | 3.4390–4.3150 | 1.1691 | 0.29762 |
+| 30 | 1/60 | 2.5 | 0.04295 | 0.34% | 3.2343–3.2399 | 0.9742 | 0.30165 |
+
+The last row shows why the window matters. Its eight drag peaks are all inside the reference
+band, but the next partial cycle reaches 3.24049 at 7.860 s, just above it. Using downward
+lift crossings instead of upward ones includes that peak. The lift maximum also misses its
+band. A quieter start does not establish convergence.
+
 ## Fluid capabilities at a glance
 
 The fluid capabilities verified against theory, benchmarks or experiment, with their numbers and proposed
@@ -255,10 +325,8 @@ falling at their end. Recorded on Linux aarch64 (NVIDIA GB10, 20 cores, shared):
 All three are **not wall-resolving**. On the 12-cell grid the damping takes away the eddy
 viscosity that held τ₀ = 0.5013 stable at a wall the grid cannot resolve; the run now says so
 (the first cells' y⁺ in the instability's message, and a warning past y⁺ 5 when a run ends).
-A wall-resolving study in a minimal flow unit (πδ × 2δ × 0.3πδ at 90 cells per δ, 4.3 M cells,
-about 6 × 10¹⁰ cell updates per δ/u_τ) would take a day or more on the CPU and is not run.
 
-What it does not establish yet:
+What the coarse grids do not establish:
 - **No converged reference.** The bulk speed approaches MKM's monotonically as the first cell
   moves into the viscous sublayer, but no grid is within its tolerance of it: without wall
   damping the eddy viscosity is too large in the first cells off the wall, so the friction is too
@@ -270,6 +338,29 @@ What it does not establish yet:
 - **One realisation per grid.** The means carry the sampling scatter of a single 15 δ/u_τ
   average (about 1 % at 12 cells per δ, from the two platforms above); no confidence interval is
   stated.
+
+#### A wall-resolving minimal unit (#938)
+
+**Resolving the first cell did not sustain turbulence in this run.** The RMS transverse speed
+fell from 0.586 to 0.0031 m/s. Between 10 and 25 nominal friction times U_b rose from 20.99 to
+28.09 m/s. At every one of the 450 sample times it was within 0.233 % of the **unsteady laminar**
+solution with the same initial plane mean. The bulk and centre speeds and the measured wall
+stress all failed the [statistical gate](#statistical-acceptance-of-study-windows).
+
+- [Inputs, profiles and block statistics](https://github.com/tangency-labs/fieldcraft/issues/938#issuecomment-7865541014):
+  `785104db`, Quadro T2000, Vulkan, f32. Smagorinsky 0.1, regularised collision, Van Driest 26,
+  no wall model. Periodic πδ × 2δ × 0.3πδ box rounded to 283 × 180 × 85 cells, first centre at
+  nominal y⁺ = 1. The [minimal unit](https://doi.org/10.1017/S0022112091002033) restricts the
+  span to 170 nominal wall units. Both the box and the resolution differ from the coarse runs.
+- Same perturbed start as `crates/lbm/tests/turbulence.rs`, on the smaller box. δ = 1 m,
+  u_τ = 1 m/s nominal, Δt = 1/14130 s, one sample every 471 steps. Mean stress from the last
+  two steps at each sample: 0.527 Pa, giving u_τ = 0.726 m/s and Re_τ = 130.6. Peak sampled
+  Mach 0.438. These are not values for a developed turbulent channel.
+- Laminar comparison in nominal units: with η = y/δ − 1, solve ∂_t u = 1 + ∂²_η u / 180
+  with zero wall velocities. Subtract the steady parabola 90(1 − η²), expand the remainder of
+  the initial profile 1.15 × 15.7(1 − η⁸) in cos(λ_k η), λ_k = (k + ½)π, and multiply each mode
+  by exp(−λ_k² t / 180). Averaging at the same cell centres and times gives U_b = 24.705 m/s,
+  against 24.655 m/s measured.
 
 ### Spalart–Allmaras: wall-resolved channel against its 1-D solution and Moser, Kim & Mansour
 
@@ -625,6 +716,83 @@ What this leaves for #785 step 6 (warn or refuse): the evidence is that the pres
 the bluff-body LES cases at these τ⁺ and lattice speeds with this start; it neither confirms nor refutes the noise
 being the linear mode's. A run that separates the two needs the start or the outlet changed first, which is the
 owner's call.
+
+### Musker channel: wall stress during start-up (#938)
+
+**The channel is still accelerating.** A constant acceleration a in a channel of half-height δ
+gives a mean wall stress ρaδ **at steady state**. In these short runs the walls take only
+0.270–0.306 Pa of the nominal 1 Pa. Using the drive in place of the measured stress at the same
+bulk speed would overstate C_f by a factor of 3.27–3.71.
+
+[Measurements and profiles](https://github.com/tangency-labs/fieldcraft/issues/938#issuecomment-7860004032)
+on `e137673e`, Quadro T2000 (Linux, Vulkan, f32). N cells per δ, nominal bulk Mach M. The arrow
+separates the two block means of the bulk velocity U_b (m/s). Peak Mach is the largest local
+value sampled over the run, including start-up.
+
+| Target Re_τ | N | M | U_b (block 1 → 2) | u_τ (m/s) | C_f | Peak Mach |
+|---|---|---|---|---|---|---|
+| 950 | 13 | 0.09 | 22.645 → 23.376 | 0.5392 | 0.001098 | 0.1253 |
+| 950 | 13 | 0.10 | 22.643 → 23.374 | 0.5373 | 0.001091 | 0.1389 |
+| 950 | 15 | 0.09 | 22.630 → 23.381 | 0.5193 | 0.001019 | 0.1266 |
+| 950 | 15 | 0.10 | 22.633 → 23.384 | 0.5191 | 0.001018 | 0.1400 |
+| 1994.756 | 30 | 0.09 | 24.685 → 25.382 | 0.5464 | 0.000953 | 0.1250 |
+| 1994.756 | 30 | 0.10 | 24.687 → 25.384 | 0.5455 | 0.000950 | 0.1394 |
+| 1994.756 | 33 | 0.09 | 24.634 → 25.329 | 0.5531 | 0.000980 | 0.1274 |
+| 1994.756 | 33 | 0.10 | 24.629 → 25.329 | 0.5468 | 0.000958 | 0.1429 |
+
+Run both Mach numbers for one grid (13, 15, 30 or 33). To run just one case, append its
+Mach number, for example `FIELDCRAFT_MUSKER_CHANNEL_GPU=13:0.10`. This starts that case
+from the original initial field, not from a checkpoint.
+
+```sh
+FIELDCRAFT_GPU=hardware FIELDCRAFT_REQUIRE_GPU=1 FIELDCRAFT_MUSKER_CHANNEL_GPU=13 \
+  cargo test --profile ci -p fieldcraft-lbm-gpu --test verification -- \
+  --ignored --exact musker::musker_startup_at_two_mach_numbers --nocapture
+```
+
+- Periodic box 2πδ × 2δ × πδ rounded to cells, δ = 1 m, a = 1 m/s², ρ = 1 kg/m³.
+  HRR σ = 0.99, Smagorinsky 0.1, `musker` sampled at the second cell, perturbed blunt start.
+  Δt = M Δx / (√3 U_b,ref) using [Lee & Moser (2015)](https://doi.org/10.1017/jfm.2015.268)
+  at the target Re_τ (interpolating the 550 and 1000 channels for 950).
+- About 32 samples per second at a fixed stride rounded to whole steps. Discard two blocks of
+  32, average two. At each sample take the x momentum transferred to both walls over the last
+  two consecutive steps, as in `solve.fluid`. Divide the mean force by the combined wall area
+  to get τ_w. Then u_τ = √(τ_w/ρ), C_f = 2(u_τ/U_b)². Fold the mean velocity about the centre
+  and interpolate U⁺ at y⁺ = 30, 100 and 300 in measured wall units, without extrapolation.
+- The measured u_τ puts the first cell at y⁺ = 16.4–19.7, below the intended log layer.
+  Two blocks cannot meet the [statistical gate](#statistical-acceptance-of-study-windows).
+  These are transient measurements, not a validation against fully developed flow.
+
+#### Does a longer window settle the Re_τ 950 channel?
+
+**No, on either grid.** The 95% half-width for U_b looks small on 80 blocks (0.954–0.998%
+of the mean). Pair adjacent blocks over the very same samples and it rises to 1.36–1.42%.
+Between the two halves of the window U_b rose by 6.5–6.9% of its mean and wall stress by
+11.4–11.6%. Neither quantity passes the statistical gate in any run.
+
+Same inputs and GPU as above, now discarding 40 blocks and averaging 80 at a
+[fixed end point](https://github.com/tangency-labs/fieldcraft/issues/938#issuecomment-7860004032)
+(about 40–120 δ/u_τ in nominal units). The local Mach number exceeds 0.2 in every case.
+These are window means, not estimates of the fully developed friction error.
+
+| N | M | U_b (m/s) | τ_w (Pa) | u_τ (m/s) | C_f | Peak Mach |
+|---|---|---|---|---|---|---|
+| 13 | 0.09 | 44.683 | 0.9150 | 0.9566 | 0.000917 | 0.2483 |
+| 13 | 0.10 | 44.602 | 0.9151 | 0.9566 | 0.000920 | 0.2774 |
+| 15 | 0.09 | 44.962 | 0.9145 | 0.9563 | 0.000905 | 0.2513 |
+| 15 | 0.10 | 44.995 | 0.9133 | 0.9556 | 0.000902 | 0.2773 |
+
+To reproduce, use 13 or 15 and replace the test name in the command above with
+`musker::nightly_musker_fixed_window_at_two_mach_numbers`. It prints the sampling diagnostics
+for U_b and τ_w separately. With the higher measured friction velocity the first centre is now
+at y⁺ = 30.26–34.95: U⁺ at 30 is no longer bracketed, so the study reports `None`.
+
+**Cost on the finer grids.** The same window at Re_τ 1994.756, N = 30, M = 0.09 takes
+1,509,120 steps on 188 × 60 × 94 cells (1.60 × 10¹² cell updates). It took
+[2 h 50 min on the Quadro T2000](https://github.com/tangency-labs/fieldcraft/issues/1562).
+U_b drifted 7.81 % and wall stress 13.62 %; neither passed. To run only the other Mach number
+use `FIELDCRAFT_MUSKER_CHANNEL_GPU=30:0.10`. This avoids repeating the completed case
+without shortening either averaging window.
 
 ### Wall-modelled channel at Re_τ 1000 on the regularised collision (#785)
 

@@ -79,7 +79,7 @@ use fieldcraft_model::linalg::{Rank, spread_rank};
 use fieldcraft_model::nodal::surface_fit as model_surface_fit;
 use fieldcraft_model::{BoundaryCondition, ConnectorKind, CouplingKind, Model, Resolved, ResolvedSet, Step};
 
-use crate::sparse::Csr;
+use crate::sparse::{Csr, NodeGraph};
 use crate::system::Mesh;
 use crate::{Error, Result};
 
@@ -111,6 +111,9 @@ pub enum Source {
     /// A frictionless or cylindrical support: d · u = value along a direction of its own at a
     /// node ([`support_rows`]).
     Support,
+    /// A cyclic symmetry: the high cut's node follows the low cut's turned by a sector
+    /// (`crate::cyclic`).
+    Cyclic,
     /// A mechanical connector kinematic constraint ([`connector_rows`]).
     Connector {
         grounded: bool,
@@ -124,6 +127,7 @@ impl Source {
             Source::Symmetry | Source::Support => "boundary condition",
             Source::Tie => "tie",
             Source::TipTie => "tip tie",
+            Source::Cyclic => "cyclic symmetry",
             Source::Connector { .. } => "connector",
         }
     }
@@ -135,7 +139,7 @@ const NEGLIGIBLE: f64 = 1e-10;
 /// A tie row whose free coefficients, once the constraints before it are substituted, are all
 /// below this fraction of the coefficients that cancelled to give them nearly repeats those
 /// constraints: eliminating it would divide by round-off (#389), so it is a conflict.
-const NEARLY_REPEATED: f64 = 1e-4;
+pub(crate) const NEARLY_REPEATED: f64 = 1e-4;
 
 /// A tie row whose intended secondary degree of freedom is already prescribed by a boundary
 /// condition and whose coefficient sum grew past this multiple of its initial row sum during
@@ -278,6 +282,15 @@ pub(crate) fn tip_tie_pairs<'m>(
         }
     }
     pairs
+}
+
+/// The degree of freedom of a row's largest coefficient, the first of equal ones.
+pub(crate) fn largest_term(terms: &[(usize, f64)]) -> Option<usize> {
+    let largest = terms.iter().fold(None, |best: Option<(usize, f64)>, t| match best {
+        Some(b) if b.1.abs() >= t.1.abs() => Some(b),
+        _ => Some(*t),
+    });
+    largest.map(|(dof, _)| dof)
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -496,15 +509,6 @@ pub fn connector_rows<'m>(model: &Model, resolved: &'m Resolved, mesh: &Mesh) ->
         let slot = mesh.layout.slot(label)?;
         mesh.layout.kinds(slot).contains(kind).then(|| mesh.layout.dof(slot, kind)).flatten()
     };
-    let best_pivot = |terms: &[(usize, f64)]| -> Option<usize> {
-        terms
-            .iter()
-            .fold(None, |best: Option<(usize, f64)>, &t| match best {
-                Some(b) if b.1.abs() >= t.1.abs() => Some(b),
-                _ => Some(t),
-            })
-            .map(|(d, _)| d)
-    };
     for c in &resolved.connectors {
         let locked = c.kind.locked_dofs();
         if !locked.iter().any(|&l| l) {
@@ -561,7 +565,7 @@ pub fn connector_rows<'m>(model: &Model, resolved: &'m Resolved, mesh: &Mesh) ->
                         }
                     }
                 }
-                if let Some(pivot) = best_pivot(&b_terms).or_else(|| best_pivot(&terms)) {
+                if let Some(pivot) = largest_term(&b_terms).or_else(|| largest_term(&terms)) {
                     rows.push(Row { terms, pivot, value: 0.0, coupling: &c.name, source });
                 }
             } else {
@@ -573,7 +577,7 @@ pub fn connector_rows<'m>(model: &Model, resolved: &'m Resolved, mesh: &Mesh) ->
                         dof(c.first, k).ok_or_else(|| Error::Invalid(format!("connector `{}`: node {} lacks translation {k}", c.name, c.first)))?;
                     terms.push((da, ek));
                 }
-                if let Some(pivot) = best_pivot(&terms) {
+                if let Some(pivot) = largest_term(&terms) {
                     rows.push(Row { terms, pivot, value: 0.0, coupling: &c.name, source });
                 }
             }
@@ -601,7 +605,7 @@ pub fn connector_rows<'m>(model: &Model, resolved: &'m Resolved, mesh: &Mesh) ->
                     terms.push((db, ek));
                     terms.push((da, -ek));
                 }
-                if let Some(pivot) = best_pivot(&b_terms).or_else(|| best_pivot(&terms)) {
+                if let Some(pivot) = largest_term(&b_terms).or_else(|| largest_term(&terms)) {
                     rows.push(Row { terms, pivot, value: 0.0, coupling: &c.name, source });
                 }
             } else {
@@ -613,7 +617,7 @@ pub fn connector_rows<'m>(model: &Model, resolved: &'m Resolved, mesh: &Mesh) ->
                         dof(c.first, 3 + k).ok_or_else(|| Error::Invalid(format!("connector `{}`: node {} lacks rotation {k}", c.name, c.first)))?;
                     terms.push((da, ek));
                 }
-                if let Some(pivot) = best_pivot(&terms) {
+                if let Some(pivot) = largest_term(&terms) {
                     rows.push(Row { terms, pivot, value: 0.0, coupling: &c.name, source });
                 }
             }
@@ -664,11 +668,8 @@ pub fn symmetry_rows<'m>(model: &Model, resolved: &Resolved, mesh: &Mesh, step: 
                         if rotation { "rotation" } else { "translation" }
                     )));
                 }
-                let pivot = terms.iter().fold(None, |best: Option<(usize, f64)>, t| match best {
-                    Some(b) if b.1.abs() >= t.1.abs() => Some(b),
-                    _ => Some(*t),
-                });
-                Ok(pivot.map(|(pivot, _)| Row { terms, pivot, value: 0.0, coupling: name, source: Source::Symmetry }))
+                let pivot = largest_term(&terms);
+                Ok(pivot.map(|pivot| Row { terms, pivot, value: 0.0, coupling: name, source: Source::Symmetry }))
             };
             rows.extend(row(n, false)?);
             rows.extend(row(t1, true)?);
@@ -717,11 +718,8 @@ pub fn support_rows<'m>(
                     }
                 }
             }
-            let pivot = terms.iter().fold(None, |best: Option<(usize, f64)>, t| match best {
-                Some(b) if b.1.abs() >= t.1.abs() => Some(b),
-                _ => Some(*t),
-            });
-            if let Some((pivot, _)) = pivot {
+            let pivot = largest_term(&terms);
+            if let Some(pivot) = pivot {
                 rows.push(Row { terms, pivot, value: if values { h.value } else { 0.0 }, coupling: name, source: Source::Support });
             }
         }
@@ -879,16 +877,16 @@ fn combine(mut terms: Vec<(usize, f64)>) -> Vec<(usize, f64)> {
     out
 }
 
-/// A constraint row that held only prescribed degrees of freedom when [`Reduction::new`] met it,
-/// so it was dropped after checking that the values satisfy it: [`Reduction::set_values`] checks
-/// it again for the values it sets.
+/// A constraint row that held only prescribed degrees of freedom when [`Reduction::ordered`] met
+/// it, so it was dropped after checking that the values satisfy it: [`Reduction::set_values`]
+/// checks it again for the values it sets.
 #[derive(Debug, Clone)]
 struct Dropped {
     what: &'static str,
     coupling: String,
     /// The prescribed degrees of freedom of the row and their coefficients.
     terms: Vec<(usize, f64)>,
-    /// The row's right-hand side as `new` used it: the row's value less the constants of the
+    /// The row's right-hand side as `ordered` used it: the row's value less the constants of the
     /// dependent degrees of freedom it names (a support holding a component at a value).
     rhs: f64,
     /// Sum of `|c_j|` over omitted free degrees of freedom (nonzero only for a `nearly_repeated`
@@ -914,7 +912,7 @@ impl Dropped {
 
     /// Whether `value` (per degree of freedom) breaks the row beyond round-off (scaled by
     /// `size.max(gross * max_fixed |value|)`) plus any omitted free-DOF tail
-    /// (`free_coeff_sum * max_fixed |value|`), matching the check in `new`.
+    /// (`free_coeff_sum * max_fixed |value|`), matching the check in `ordered`.
     fn broken_by(&self, value: impl Fn(usize) -> f64) -> bool {
         contradicts_prescribed(&self.terms, self.rhs, self.free_coeff_sum, self.gross, value)
     }
@@ -954,14 +952,14 @@ pub struct Reduction {
     fixed: Terms,
     /// T_p u_p, the motion of the prescribed values alone.
     prescribed_motion: Vec<f64>,
-    /// The prescribed values passed to `new` (or `set_values`), per degree of freedom (0 where free).
+    /// The prescribed values passed to `ordered` (or `set_values`), per degree of freedom (0 where free).
     prescribed_values: Vec<f64>,
     /// The fixed pattern of the finite-rotation coupling rows, once installed.
     kinematic: Option<Kinematic>,
     /// The constant part of `prescribed_motion`, per degree of freedom: the constant a dependent
     /// one carries from the rows' values (zero where none), which `set_values` keeps.
     constant_motion: Vec<f64>,
-    /// The rows with only prescribed degrees of freedom left, which `new` dropped.
+    /// The rows with only prescribed degrees of freedom left, which `ordered` dropped.
     dropped: Vec<Dropped>,
     /// Whether any degree of freedom depends on others (T is not a plain selection).
     has_dependents: bool,
@@ -1468,18 +1466,226 @@ fn project_tie_crosspoints<'m>(layout: &DofLayout, rows: &[Row<'m>], state: &[St
     Some(out)
 }
 
+/// Compute a fill-reducing order of the physical (non-slave) layout slots on the sparsity graph
+/// **after** constraint elimination (ties, couplings, connectors, inclined symmetries, supports,
+/// and prescribed boundary conditions).
+///
+/// Eliminated slave-only mesh slots (those with at least one `State::Dependent` DOF and no
+/// `State::Free` DOF) are omitted from the compacted graph and their incident edges are projected
+/// onto their free master slots through `T_f`. Non-slave mesh slots — including fully `State::Fixed`
+/// Dirichlet boundary slots — stay as vertices so the nested-dissection partition follows the
+/// physical mesh geometry regardless of which boundary nodes are constrained (and tie-free models
+/// keep their geometric mesh partition unchanged). Two retained mesh slots `u` and `v` are adjacent
+/// in the reduced graph whenever a pair `(s, t)` in `graph` (over all `0..graph_slots`, including
+/// reference-point slots when `graph` carries discrete or generalized-plane-strain blocks on them)
+/// connects a slot `s` whose degrees of freedom depend on `u` (directly or through `exprs`) with a
+/// slot `t` whose degrees of freedom depend on `v`. Ordering that graph sees connections introduced
+/// by ties, couplings, and connectors, so nested dissection puts interface layers into separators
+/// rather than treating tied parts as disconnected components. Free reference-point slots follow
+/// the mesh slots so coupling hubs stay last as top-level separators.
+fn post_elimination_order(
+    layout: &DofLayout,
+    graph: &NodeGraph,
+    xyz: &[[f64; 3]],
+    state: &[State],
+    exprs: &[Vec<(usize, f64)>],
+    budget: Budget,
+) -> Result<Vec<usize>> {
+    let n = layout.dofs();
+    let num_slots = layout.slots();
+    let mesh_slots = layout.nodes() + layout.edges() + layout.faces();
+    if xyz.len() != mesh_slots {
+        return Err(Error::Internal(format!("node coordinate count {} does not match mesh slot count {mesh_slots}", xyz.len())));
+    }
+    let graph_slots = graph.adjacency.len().min(num_slots);
+    let ref_slots: Vec<usize> = (mesh_slots..num_slots).filter(|&slot| layout.range(slot).any(|d| state.get(d) == Some(&State::Free))).collect();
+    if mesh_slots == 0 {
+        return Ok(ref_slots);
+    }
+
+    // Without constraint expressions every mesh slot is non-slave and `T_f` is the identity on
+    // `0..mesh_slots`, so the mesh slice of `graph` already is the post-elimination slot graph
+    // (entries `>= mesh_slots` in adjacency rows are ignored by `fill_reducing_order`). Borrow it
+    // directly instead of copying the graph.
+    if exprs.is_empty()
+        && let Some(mesh_adj) = graph.adjacency.get(..mesh_slots)
+    {
+        let mut ordered = crate::ordering::fill_reducing_order(xyz, mesh_adj);
+        ordered.extend(ref_slots);
+        return Ok(ordered);
+    }
+
+    // Compact the ordering graph to physical (non-slave) mesh slots: drop slave-only slots that
+    // were eliminated onto masters (so tied interfaces merge onto the master vertices cleanly),
+    // while retaining `State::Fixed` boundary slots so nested dissection partitions the physical
+    // mesh geometry consistently across boundary-condition sets.
+    let mut kept_mesh: Vec<usize> = Vec::with_capacity(mesh_slots);
+    let mut kept_is_free: Vec<bool> = Vec::with_capacity(mesh_slots);
+    let mut slot_to_compact = vec![usize::MAX; mesh_slots];
+    for s in 0..mesh_slots {
+        let has_dependent = layout.range(s).any(|d| matches!(state.get(d), Some(State::Dependent(_))));
+        let has_free = layout.range(s).any(|d| state.get(d) == Some(&State::Free));
+        if !has_dependent || has_free {
+            if let Some(slot) = slot_to_compact.get_mut(s) {
+                *slot = kept_mesh.len();
+            }
+            kept_mesh.push(s);
+            kept_is_free.push(has_free);
+        }
+    }
+    let kept_count = kept_mesh.len();
+    if kept_count == 0 {
+        return Ok(ref_slots);
+    }
+
+    let reduced_adj: Vec<Vec<usize>> = {
+        // Map every global DOF to its layout slot in O(n).
+        let mut dof_slot = vec![usize::MAX; n];
+        for slot in 0..num_slots {
+            for d in layout.range(slot) {
+                if let Some(s) = dof_slot.get_mut(d) {
+                    *s = slot;
+                }
+            }
+        }
+        // For each slot `s` in `0..graph_slots` (including reference-point slots when present in
+        // `graph`), `target[s]` holds the unique compacted mesh-slot indices `s` depends on
+        // through T_f; `sources[u]` is its transpose. Retained non-slave mesh slots map to their
+        // own compacted vertex, while dependent slave slots project only onto their free masters.
+        let mut target: Vec<Vec<usize>> = Vec::with_capacity(graph_slots);
+        let mut sources: Vec<Vec<usize>> = vec![Vec::new(); kept_count];
+        let mut slot_mark = vec![usize::MAX; kept_count];
+        for s in 0..graph_slots {
+            let mut row = Vec::new();
+            if s < mesh_slots
+                && let Some(&cu) = slot_to_compact.get(s)
+                && cu < kept_count
+                && let Some(mk) = slot_mark.get_mut(cu)
+                && *mk != s
+            {
+                *mk = s;
+                row.push(cu);
+                if let Some(src) = sources.get_mut(cu) {
+                    src.push(s);
+                }
+            }
+            for d in layout.range(s) {
+                if let Some(State::Dependent(e)) = state.get(d).copied() {
+                    for &(f_dof, _) in exprs.get(e).map(Vec::as_slice).unwrap_or_default() {
+                        if state.get(f_dof) == Some(&State::Free) {
+                            let f_slot = dof_slot.get(f_dof).copied().unwrap_or(usize::MAX);
+                            if f_slot < mesh_slots
+                                && let Some(&cu) = slot_to_compact.get(f_slot)
+                                && cu < kept_count
+                                && let Some(mk) = slot_mark.get_mut(cu)
+                                && *mk != s
+                            {
+                                *mk = s;
+                                row.push(cu);
+                                if let Some(src) = sources.get_mut(cu) {
+                                    src.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            target.push(row);
+        }
+        // Build the reduced slot adjacency T_fᵀ G T_f over the `kept_count` retained mesh slots,
+        // enforcing the same memory budget as `Reduction::reduce`: only pairs `(u, v)` where both
+        // slots carry at least one `State::Free` DOF produce structural entries in the DOF-level
+        // reduced matrix (fully fixed boundary slots stay as geometric vertices for nested
+        // dissection and never receive projected constraint edges, so they are not charged against
+        // the reduced-matrix budget).
+        let mut mark = vec![usize::MAX; kept_count];
+        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(kept_count);
+        let mut total_free_pairs = 0usize;
+        for u in 0..kept_count {
+            let mut row = Vec::new();
+            for &s in sources.get(u).map(Vec::as_slice).unwrap_or_default() {
+                for &t in graph.adjacency.get(s).map(Vec::as_slice).unwrap_or_default() {
+                    for &v in target.get(t).map(Vec::as_slice).unwrap_or_default() {
+                        if let Some(mk) = mark.get_mut(v)
+                            && *mk != u
+                        {
+                            *mk = u;
+                            row.push(v);
+                        }
+                    }
+                }
+            }
+            if kept_is_free.get(u).copied().unwrap_or(false) {
+                let free_pairs = row.iter().filter(|&&v| kept_is_free.get(v).copied().unwrap_or(false)).count();
+                total_free_pairs = total_free_pairs.saturating_add(free_pairs);
+                if budget.exceeded(total_free_pairs) {
+                    return Err(Error::Limit(format!(
+                        "the reduced matrices need more than {} (the limit is {}); couplings tie too many nodes together",
+                        gigabytes(budget.bytes(total_free_pairs)),
+                        gigabytes(budget.max_bytes)
+                    )));
+                }
+            }
+            row.sort_unstable();
+            adj.push(row);
+        }
+        adj
+    };
+
+    let reduced_xyz: Vec<[f64; 3]> = kept_mesh
+        .iter()
+        .map(|&s| xyz.get(s).copied().ok_or_else(|| Error::Internal(format!("missing coordinate for mesh slot {s}"))))
+        .collect::<Result<Vec<_>>>()?;
+    let compact_order = crate::ordering::fill_reducing_order(&reduced_xyz, &reduced_adj);
+    let mut ordered: Vec<usize> = compact_order.into_iter().filter_map(|c| kept_mesh.get(c).copied()).collect();
+    ordered.extend(ref_slots);
+    Ok(ordered)
+}
+
 impl Reduction {
-    /// Eliminate the prescribed values (`prescribed(active)` gives them) and the constraint rows.
-    /// `order` is the mesh nodes' order for numbering the free equations; reference point
-    /// equations follow them. `layout` numbers the degrees of freedom (mesh nodes, then reference
-    /// points) and `extra` lists the reference point ones that exist without a row (discrete
-    /// elements); a heat transfer model passes its temperatures and none.
+    /// Eliminate the prescribed values (`prescribed(active)` gives them) and the constraint rows,
+    /// then compute a fill-reducing equation order on the post-elimination slot graph built from
+    /// `graph` and mesh-node coordinates `xyz` (reference-point equations follow the mesh ones).
+    /// `layout` numbers the degrees of freedom (mesh nodes, then reference points) and `extra`
+    /// lists the reference point ones that exist without a row (discrete elements); a heat
+    /// transfer model passes its temperatures and none.
     ///
     /// A distributing coupling whose reference point is held makes one of its nodes depend on
     /// all the others, which couples every coupled degree of freedom with every other: a dense
     /// (3N)² block in the reduced matrix. Its size is checked against `budget` before anything is
     /// built.
-    pub fn new(
+    pub fn ordered(
+        layout: &DofLayout,
+        extra: impl Iterator<Item = usize>,
+        graph: &NodeGraph,
+        xyz: &[[f64; 3]],
+        rows: &[Row],
+        prescribed: impl FnOnce(&[bool]) -> Result<Vec<Option<f64>>>,
+        budget: Budget,
+    ) -> Result<Reduction> {
+        Self::ordered_with_u0(layout, extra, graph, xyz, rows, prescribed, None, budget)
+    }
+
+    /// Like [`Reduction::ordered`], with optional starting displacements `u0` from a previous
+    /// chained nonlinear step so [`project_tie_crosspoints`] can distinguish `-c·u0` / `-x0`
+    /// roundoff from genuinely nonzero support offsets.
+    pub(crate) fn ordered_with_u0(
+        layout: &DofLayout,
+        extra: impl Iterator<Item = usize>,
+        graph: &NodeGraph,
+        xyz: &[[f64; 3]],
+        rows: &[Row],
+        prescribed: impl FnOnce(&[bool]) -> Result<Vec<Option<f64>>>,
+        u0: Option<&[f64]>,
+        budget: Budget,
+    ) -> Result<Reduction> {
+        Self::build_with_order(layout, extra, rows, prescribed, u0, budget, |state, exprs| {
+            post_elimination_order(layout, graph, xyz, state, exprs, budget)
+        })
+    }
+
+    #[cfg(test)]
+    fn with_order(
         layout: &DofLayout,
         extra: impl Iterator<Item = usize>,
         order: &[usize],
@@ -1487,13 +1693,11 @@ impl Reduction {
         prescribed: impl FnOnce(&[bool]) -> Result<Vec<Option<f64>>>,
         budget: Budget,
     ) -> Result<Reduction> {
-        Self::new_with_u0(layout, extra, order, rows, prescribed, None, budget)
+        Self::with_order_and_u0(layout, extra, order, rows, prescribed, None, budget)
     }
 
-    /// Like [`Reduction::new`], with optional starting displacements `u0` from a previous chained
-    /// nonlinear step so [`project_tie_crosspoints`] can distinguish `-c·u0` / `-x0` roundoff from
-    /// genuinely nonzero support offsets.
-    pub(crate) fn new_with_u0(
+    #[cfg(test)]
+    fn with_order_and_u0(
         layout: &DofLayout,
         extra: impl Iterator<Item = usize>,
         order: &[usize],
@@ -1501,6 +1705,18 @@ impl Reduction {
         prescribed: impl FnOnce(&[bool]) -> Result<Vec<Option<f64>>>,
         u0: Option<&[f64]>,
         budget: Budget,
+    ) -> Result<Reduction> {
+        Self::build_with_order(layout, extra, rows, prescribed, u0, budget, |_, _| Ok(order.iter().copied().chain(0..layout.slots()).collect()))
+    }
+
+    fn build_with_order(
+        layout: &DofLayout,
+        extra: impl Iterator<Item = usize>,
+        rows: &[Row],
+        prescribed: impl FnOnce(&[bool]) -> Result<Vec<Option<f64>>>,
+        u0: Option<&[f64]>,
+        budget: Budget,
+        slot_order_fn: impl FnOnce(&[State], &[Vec<(usize, f64)>]) -> Result<Vec<usize>>,
     ) -> Result<Reduction> {
         let n = layout.dofs();
         let mesh_dofs = layout.node_dofs();
@@ -1761,11 +1977,12 @@ impl Reduction {
                 *s = State::Dependent(index);
             }
         }
-        // Equations: free mesh degrees of freedom in node order, then reference point ones.
+        // Equations: free degrees of freedom in the fill-reducing order computed on the
+        // post-elimination slot graph (reference-point equations following).
         let mut eq = vec![usize::MAX; n];
         let mut eq_dof = Vec::new();
-        let mesh_order = order.iter().flat_map(|node| layout.range(*node));
-        for dof in mesh_order.chain(mesh_dofs..n) {
+        let slot_order = slot_order_fn(&state, &exprs)?;
+        for dof in slot_order.into_iter().flat_map(|slot| layout.range(slot)) {
             if state.get(dof) == Some(&State::Free)
                 && let Some(e) = eq.get_mut(dof)
                 && *e == usize::MAX
@@ -2498,11 +2715,14 @@ mod tests {
     /// Dofs `held` prescribed, dof 1 at `one` and the others at 0.
     fn reduce(rows: &[Row], held: &[usize], one: f64) -> Result<Reduction> {
         let layout = DofLayout::uniform(0..2, DofSet::TRANSLATIONS);
+        let graph = NodeGraph::new(layout.nodes(), std::iter::empty::<&[usize]>());
+        let xyz = vec![[0.0; 3]; layout.nodes()];
         let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
-        Reduction::new(
+        Reduction::ordered(
             &layout,
             std::iter::empty(),
-            &[0, 1],
+            &graph,
+            &xyz,
             rows,
             |active| Ok((0..active.len()).map(|d| held.contains(&d).then_some(if d == 1 { one } else { 0.0 })).collect()),
             budget,
@@ -2545,7 +2765,7 @@ mod tests {
         // u_1 - (1 - 1e-6) u_2 - 1e-6 u_3 = 0 (u_1, u_2 fixed; u_3 free).
         let rows = [tie(vec![(0, 1.0), (2, -0.5), (3, -0.5)], 0), tie(vec![(1, 1.0), (0, -1.0), (2, -0.5 + 1e-6), (3, 0.5 - 1e-6)], 1)];
         let both_400 = |active: &[bool]| Ok((0..active.len()).map(|d| (d == 1 || d == 2).then_some(400.0)).collect());
-        let mut r = Reduction::new(&layout, std::iter::empty(), &[0, 1], &rows, both_400, budget)
+        let mut r = Reduction::with_order(&layout, std::iter::empty(), &[0, 1], &rows, both_400, budget)
             .expect("consistent nearly_repeated crosspoint with free tail");
         let mut vals = vec![0.0; 6];
         vals[1] = 300.0;
@@ -2566,7 +2786,7 @@ mod tests {
                 })
                 .collect())
         };
-        let e = Reduction::new(&layout, std::iter::empty(), &[0, 1], &conflict, held, budget).err().map(|e| e.to_string()).unwrap_or_default();
+        let e = Reduction::with_order(&layout, std::iter::empty(), &[0, 1], &conflict, held, budget).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("contradicts"), "tiny 1e-12 free term must not mask contradiction: {e}");
 
         // A chained fixed-pivot tie row whose substitution amplifies `gross` past
@@ -2574,7 +2794,7 @@ mod tests {
         // dropped rather than pivoting onto the remaining free main DOF (dof 4).
         let chain = [tie(vec![(0, 0.005), (2, -1.005), (3, 1.0), (4, -0.000_005)], 0), tie(vec![(1, 1.0), (0, -1.0)], 1)];
         let triple_400 = |active: &[bool]| Ok((0..active.len()).map(|d| matches!(d, 1..=3).then_some(400.0)).collect());
-        let r = Reduction::new(&layout, std::iter::empty(), &[0, 1], &chain, triple_400, budget)
+        let r = Reduction::with_order(&layout, std::iter::empty(), &[0, 1], &chain, triple_400, budget)
             .expect("amplified fixed-pivot tie chain should drop cleanly");
         assert!(r.eq_dof.contains(&4), "free main dof 4 must remain free after amplified chain row is dropped");
 
@@ -2582,7 +2802,7 @@ mod tests {
         // `gross` exceeds `FIXED_TIE_GROWTH_LIMIT * initial_gross` (here `u_1 - 201 u_2 + 200 u_3
         // - 1.0 u_4 = 0`, where `gross = 403.0 > 200.0` and `free_coeff_sum = 1.0 >= 2.0 / 100.0`).
         let o1_chain = [tie(vec![(0, 0.005), (2, -1.005), (3, 1.0), (4, -0.005)], 0), tie(vec![(1, 1.0), (0, -1.0)], 1)];
-        let r_o1 = Reduction::new(&layout, std::iter::empty(), &[0, 1], &o1_chain, triple_400, budget)
+        let r_o1 = Reduction::with_order(&layout, std::iter::empty(), &[0, 1], &o1_chain, triple_400, budget)
             .expect("amplified fixed-pivot tie chain with O(1) free tail should stay active");
         assert!(!r_o1.eq_dof.contains(&4), "free main dof 4 must be eliminated by the O(1) free-DOF tail constraint");
         assert_eq!(r_o1.dropped.len(), 0, "row with O(1) free-DOF tail must not be dropped");
@@ -2709,7 +2929,7 @@ mod tests {
             row.value -= current;
         }
 
-        let red = Reduction::new_with_u0(&layout, std::iter::empty(), &[0, 1], &rows, |a| Ok(vec![None; a.len()]), Some(&u0), budget)
+        let red = Reduction::with_order_and_u0(&layout, std::iter::empty(), &[0, 1], &rows, |a| Ok(vec![None; a.len()]), Some(&u0), budget)
             .expect("Reduction::new_with_u0 must project shifted homogeneous inclined support crosspoint");
         assert_eq!(red.neq(), 3, "6 DOFs - 1 inclined support - 2 projected tangent tie rows = 3 free DOFs");
     }
@@ -2730,7 +2950,7 @@ mod tests {
         for axis in 0..3 {
             rows.push(Row { terms: vec![(axis, 1.0), (3 + axis, -1.0)], pivot: axis, value: 0.0, coupling: "t", source: Source::Tie });
         }
-        let red = Reduction::new(&layout, std::iter::empty(), &[0, 1], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
+        let red = Reduction::with_order(&layout, std::iter::empty(), &[0, 1], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
         // 6 DOFs - 1 symmetry plane - 2 projected tangent tie rows = 3 free DOFs (all on main slot 1).
         assert_eq!(red.neq(), 3);
         let mut q = vec![0.0; 3];
@@ -2833,8 +3053,9 @@ mod tests {
         b.point(9, DofSet::TRANSLATIONS);
         let layout = b.build();
         let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
-        let order: Vec<usize> = (0..layout.nodes()).collect();
-        let r = Reduction::new(&layout, std::iter::empty(), &order, rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
+        let graph = NodeGraph::new(layout.nodes(), std::iter::empty::<&[usize]>());
+        let xyz = vec![[0.0; 3]; layout.nodes()];
+        let r = Reduction::ordered(&layout, std::iter::empty(), &graph, &xyz, rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
         (layout, r)
     }
 
@@ -2906,13 +3127,15 @@ mod tests {
     fn set_values_checks_the_ties_new_dropped() {
         use fieldcraft_model::{Amplitude, AmplitudePoint};
         let point = |time, value| AmplitudePoint { time, value };
-        let a = Amplitude::Tabular { points: vec![point(0.0, 0.0), point(2.0, 1.0)] };
-        let b = Amplitude::Tabular { points: vec![point(0.0, 0.0), point(1.0, 1.0), point(2.0, 1.0)] };
+        let a = Amplitude::Tabular { points: vec![point(0.0, 0.0), point(2.0, 1.0)].into() };
+        let b = Amplitude::Tabular { points: vec![point(0.0, 0.0), point(1.0, 1.0), point(2.0, 1.0)].into() };
         let layout = DofLayout::uniform(0..2, DofSet::TRANSLATIONS);
+        let graph = NodeGraph::new(layout.nodes(), std::iter::empty::<&[usize]>());
+        let xyz = vec![[0.0; 3]; layout.nodes()];
         let budget = Budget { max_bytes: usize::MAX, pattern_entries: 0, matrices: 1 };
         let rows = [tie(vec![(0, 1.0), (1, -1.0)], 1)];
         let held = |active: &[bool]| Ok((0..active.len()).map(|d| (d < 2).then_some(100.0)).collect());
-        let mut r = Reduction::new(&layout, std::iter::empty(), &[0, 1], &rows, held, budget).unwrap();
+        let mut r = Reduction::ordered(&layout, std::iter::empty(), &graph, &xyz, &rows, held, budget).unwrap();
         assert_eq!(r.neq(), 4, "dofs 2 to 5 are free");
         let mut values = vec![0.0; 6];
         let mut set = |r: &mut Reduction, first: &Amplitude, second: &Amplitude, t: f64| {
@@ -2962,7 +3185,7 @@ mod tests {
     #[test]
     fn set_values_checks_a_dropped_row_with_its_value() {
         use fieldcraft_model::{Amplitude, AmplitudePoint};
-        let a = Amplitude::Tabular { points: vec![AmplitudePoint { time: 0.0, value: 0.0 }, AmplitudePoint { time: 1.0, value: 1.0 }] };
+        let a = Amplitude::Tabular { points: vec![AmplitudePoint { time: 0.0, value: 0.0 }, AmplitudePoint { time: 1.0, value: 1.0 }].into() };
         let rows = [support(vec![(0, 1.0), (1, 2.0)], 0, 3.0)];
         let mut r = reduce(&rows, &[0, 1], 1.5).unwrap();
         assert_eq!(r.neq(), 4, "u₀ and u₁ held, the row dropped");
@@ -3023,11 +3246,12 @@ mod tests {
         let mut g = vec![0.0; layout.dofs()];
         g[7] = -10.0; // +10 N Y load at B => g = Ku - f = -10 at B_uy
 
+        let empty_graph = NodeGraph::new(0, std::iter::empty::<&[usize]>());
         for (order_name, rows) in [
             ("ground first", ground_rows.iter().cloned().chain(link_rows.iter().cloned()).collect::<Vec<_>>()),
             ("link first", link_rows.iter().cloned().chain(ground_rows.iter().cloned()).collect::<Vec<_>>()),
         ] {
-            let r = Reduction::new(&layout, 0..layout.dofs(), &[], &rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
+            let r = Reduction::ordered(&layout, 0..layout.dofs(), &empty_graph, &[], &rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
             let reactions = r.reactions_of(&g);
             assert_eq!(reactions[1], -10.0, "{order_name}: R_y at A");
             assert_eq!(reactions[5], -10.0, "{order_name}: M_z at A");
@@ -3047,7 +3271,8 @@ mod tests {
                 source: Source::Connector { grounded: false },
             },
         ];
-        let r_mix = Reduction::new(&layout, 0..layout.dofs(), &[], &mixed_rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
+        let r_mix =
+            Reduction::ordered(&layout, 0..layout.dofs(), &empty_graph, &[], &mixed_rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
         let mut g_mix = vec![0.0; layout.dofs()];
         g_mix[6] = -10.0;
         let react_mix = r_mix.reactions_of(&g_mix);
@@ -3088,11 +3313,12 @@ mod tests {
         g[6] = -10.0 * s;
         g[7] = -10.0 * s;
 
+        let empty_graph = NodeGraph::new(0, std::iter::empty::<&[usize]>());
         for (order_name, rows) in [
             ("ground first", planar_rows.iter().cloned().chain(link_rows.iter().cloned()).collect::<Vec<_>>()),
             ("link first", link_rows.iter().cloned().chain(planar_rows.iter().cloned()).collect::<Vec<_>>()),
         ] {
-            let r = Reduction::new(&layout, 0..layout.dofs(), &[], &rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
+            let r = Reduction::ordered(&layout, 0..layout.dofs(), &empty_graph, &[], &rows, |active| Ok(vec![None; active.len()]), budget).unwrap();
             let reactions = r.reactions_of(&g);
             assert!((reactions[0] - (-10.0 * s)).abs() < 1e-12, "{order_name}: R_x at A = {}", reactions[0]);
             assert!((reactions[1] - (-10.0 * s)).abs() < 1e-12, "{order_name}: R_y at A = {}", reactions[1]);
@@ -3343,7 +3569,7 @@ mod tests {
         };
 
         for (order_name, order, expect_sorted) in [("natural", &natural, true), ("permuted", &permuted, false)] {
-            let red = Reduction::new(&layout, std::iter::empty(), order, &[], fixed_x0, budget).unwrap();
+            let red = Reduction::with_order(&layout, std::iter::empty(), order, &[], fixed_x0, budget).unwrap();
             assert!(!red.has_dependents);
             assert_eq!(red.eq_dof_sorted, expect_sorted, "{order_name}");
             assert!(red.neq() > SELECTION_BLOCK_ROWS, "exercise multiple parallel blocks");
@@ -3379,7 +3605,7 @@ mod tests {
         let fixed_x0 = |active: &[bool]| Ok((0..active.len()).map(|d| if d < rp_base && (d / 3) % nx == 0 { Some(0.0) } else { None }).collect());
 
         for (order_name, order) in [("natural", &natural), ("permuted", &permuted)] {
-            let red = Reduction::new(&layout, std::iter::empty(), order, &rows, fixed_x0, budget).unwrap();
+            let red = Reduction::with_order(&layout, std::iter::empty(), order, &rows, fixed_x0, budget).unwrap();
             assert!(red.has_dependents);
             assert!(red.neq() > 256, "exercise multiple parallel blocks in reduce_general");
 
@@ -3397,7 +3623,7 @@ mod tests {
 
         // Tiny budget must still reject oversized dependent reductions cleanly.
         let tight = Budget { max_bytes: 1024, pattern_entries: 0, matrices: 1 };
-        let red_tight = Reduction::new(&layout, std::iter::empty(), &natural, &rows, fixed_x0, tight).unwrap();
+        let red_tight = Reduction::with_order(&layout, std::iter::empty(), &natural, &rows, fixed_x0, tight).unwrap();
         let err = red_tight.reduce([&k]).unwrap_err().to_string();
         assert!(err.contains("couplings tie too many nodes together"), "{err}");
     }
@@ -3441,7 +3667,7 @@ mod tests {
         let k = Csr { n: dofs, ptr, idx, val };
 
         let generous = Budget { max_bytes: usize::MAX, pattern_entries: k.idx.len(), matrices: 1 };
-        let red = Reduction::new(&layout, std::iter::empty(), &order, &rows, no_bc, generous).unwrap();
+        let red = Reduction::with_order(&layout, std::iter::empty(), &order, &rows, no_bc, generous).unwrap();
         let n = red.neq();
         assert_eq!(n, dofs - 3);
         assert!(red.has_dependents);
@@ -3470,20 +3696,20 @@ mod tests {
         // Budget with room for the reduced matrix plus exactly one numeric workspace must succeed
         // even on 4 threads by capping worker workspaces instead of allocating per block/thread.
         let one_ws_budget = Budget { max_bytes: matrix_bytes + num_ws_bytes, pattern_entries: k.idx.len(), matrices: 1 };
-        let red_one = Reduction::new(&layout, std::iter::empty(), &order, &rows, no_bc, one_ws_budget).unwrap();
+        let red_one = Reduction::with_order(&layout, std::iter::empty(), &order, &rows, no_bc, one_ws_budget).unwrap();
         let [got_capped] = fieldcraft_parallel::with_threads(4, || red_one.reduce([&k]).unwrap());
         assert_csr_bit_identical(&got_capped, &got_1t, "large_n/budget_capped_1ws");
 
         // One byte short of a single numeric workspace must return `Error::Limit` cleanly.
         let short_num = Budget { max_bytes: matrix_bytes + num_ws_bytes - 1, pattern_entries: k.idx.len(), matrices: 1 };
-        let red_short_num = Reduction::new(&layout, std::iter::empty(), &order, &rows, no_bc, short_num).unwrap();
+        let red_short_num = Reduction::with_order(&layout, std::iter::empty(), &order, &rows, no_bc, short_num).unwrap();
         let err = red_short_num.reduce([&k]).unwrap_err();
         assert!(matches!(err, Error::Limit(_)), "expected Limit, got {err:?}");
         assert!(err.to_string().contains("workspace"), "{err}");
 
         // One byte short of a single symbolic workspace must return `Error::Limit` before counting.
         let short_sym = Budget { max_bytes: n - 1, pattern_entries: k.idx.len(), matrices: 1 };
-        let red_short_sym = Reduction::new(&layout, std::iter::empty(), &order, &rows, no_bc, short_sym).unwrap();
+        let red_short_sym = Reduction::with_order(&layout, std::iter::empty(), &order, &rows, no_bc, short_sym).unwrap();
         let err = red_short_sym.reduce([&k]).unwrap_err();
         assert!(matches!(err, Error::Limit(_)), "expected Limit, got {err:?}");
         assert!(err.to_string().contains("workspace"), "{err}");
@@ -3562,10 +3788,10 @@ mod tests {
         let permuted: Vec<usize> = (0..nodes).map(|i| (i * 7919 + 13) % nodes).collect();
         let fixed_x0 = |active: &[bool]| Ok((0..active.len()).map(|d| if d < rp_base && (d / 3) % nx == 0 { Some(0.0) } else { None }).collect());
 
-        let red_sel_sorted = Reduction::new(&layout, std::iter::empty(), &natural, &[], fixed_x0, budget).unwrap();
-        let red_sel_perm = Reduction::new(&layout, std::iter::empty(), &permuted, &[], fixed_x0, budget).unwrap();
+        let red_sel_sorted = Reduction::with_order(&layout, std::iter::empty(), &natural, &[], fixed_x0, budget).unwrap();
+        let red_sel_perm = Reduction::with_order(&layout, std::iter::empty(), &permuted, &[], fixed_x0, budget).unwrap();
         let rows = build_dependent_rows(nx, ny, nz, rp_base);
-        let red_dep_perm = Reduction::new(&layout, std::iter::empty(), &permuted, &rows, fixed_x0, budget).unwrap();
+        let red_dep_perm = Reduction::with_order(&layout, std::iter::empty(), &permuted, &rows, fixed_x0, budget).unwrap();
 
         let threads = fieldcraft_parallel::current_threads();
         println!(
@@ -3743,7 +3969,7 @@ mod tests {
         let mut rows = tip_tie_row_pair(0, 1, "c1_tip_tied");
         rows.extend(tip_tie_row_pair(0, 2, "c1_tip_tied"));
 
-        let red = Reduction::new(&layout, std::iter::empty(), &[0, 1, 2], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
+        let red = Reduction::with_order(&layout, std::iter::empty(), &[0, 1, 2], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
         assert_eq!(red.neq(), 3, "only representative node 0 remains free");
         let q = [1.25, -2.5, 3.75];
         let u = red.expand(&q, false);
@@ -3788,7 +4014,7 @@ mod tests {
             let proj_tip_count = projected.iter().filter(|r| r.source == Source::TipTie).count();
             assert_eq!(proj_tip_count, 3 - k, "{label}: expected {} projected TipTie rows, got {proj_tip_count}", 3 - k);
 
-            let red = Reduction::new(
+            let red = Reduction::with_order(
                 &layout,
                 std::iter::empty(),
                 &[0, 1],
@@ -3831,6 +4057,192 @@ mod tests {
         let projected = project_tie_crosspoints(&layout, &rows, &state, &values, None).expect("must project both sources");
         assert_eq!(projected.iter().filter(|r| r.source == Source::TipTie).count(), 2);
         assert_eq!(projected.iter().filter(|r| r.source == Source::Tie).count(), 2);
-        let _ = Reduction::new(&layout, std::iter::empty(), &[0, 1, 2], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
+        let _ = Reduction::with_order(&layout, std::iter::empty(), &[0, 1, 2], &rows, |a| Ok(vec![None; a.len()]), budget).unwrap();
+    }
+
+    /// Two disconnected 3D block grids (each 4×6×6 cells) joined by nodal ties across the shared
+    /// interface: `Reduction::ordered` builds the post-elimination slot graph (connecting the two
+    /// parts) and achieves the same Cholesky factor fill as a single untied monolithic 8×6×6 grid
+    /// oracle, while refusing an oversized reduced graph against `budget`.
+    #[test]
+    fn post_elimination_order_connects_tied_grids_and_reduces_fill() {
+        let hex_grid = |slabs: usize, nx: usize, ny: usize, nz: usize, sx: f64| {
+            let (px, py, pz) = (nx + 1, ny + 1, nz + 1);
+            let per_part = px * py * pz;
+            // X-plane-major numbering so dropping the conforming tie's slave plane leaves the
+            // exact same vertex order as the monolithic untied slab.
+            let id = move |part: usize, i: usize, j: usize, k: usize| part * per_part + k + pz * (j + py * i);
+            let mut xyz = vec![[0.0; 3]; slabs * per_part];
+            let mut elems: Vec<Vec<usize>> = Vec::new();
+            for part in 0..slabs {
+                for k in 0..pz {
+                    for j in 0..py {
+                        for i in 0..px {
+                            xyz[id(part, i, j, k)] =
+                                [(part as f64 + i as f64 / nx as f64) * sx, 1.5 * j as f64 / ny as f64, 1.5 * k as f64 / nz as f64];
+                        }
+                    }
+                }
+                for k in 0..nz {
+                    for j in 0..ny {
+                        for i in 0..nx {
+                            elems.push(vec![
+                                id(part, i, j, k),
+                                id(part, i + 1, j, k),
+                                id(part, i + 1, j + 1, k),
+                                id(part, i, j + 1, k),
+                                id(part, i, j, k + 1),
+                                id(part, i + 1, j, k + 1),
+                                id(part, i + 1, j + 1, k + 1),
+                                id(part, i, j + 1, k + 1),
+                            ]);
+                        }
+                    }
+                }
+            }
+            let graph = NodeGraph::new(slabs * per_part, elems.iter());
+            let layout = DofLayout::uniform(1..=(slabs * per_part) as u32, DofSet::TRANSLATIONS);
+            let mut fixed = vec![None; layout.dofs()];
+            for k in 0..pz {
+                for j in 0..py {
+                    for d in layout.range(id(0, 0, j, k)) {
+                        fixed[d] = Some(0.0);
+                    }
+                }
+            }
+            (xyz, graph, layout, fixed, id)
+        };
+
+        let (nx, ny, nz) = (4usize, 6usize, 6usize);
+        let (xyz_tied, graph_tied, layout_tied, fixed_tied, id_tied) = hex_grid(2, nx, ny, nz, 1.0);
+        // Tie part 1's i = 0 face to part 0's i = nx face (node-to-node matching ties).
+        let mut rows = Vec::new();
+        for k in 0..=nz {
+            for j in 0..=ny {
+                let main = id_tied(0, nx, j, k);
+                let sec = id_tied(1, 0, j, k);
+                for (md, sd) in layout_tied.range(main).zip(layout_tied.range(sec)) {
+                    rows.push(tie(vec![(sd, 1.0), (md, -1.0)], sd));
+                }
+            }
+        }
+        let budget_tied = Budget { max_bytes: usize::MAX, pattern_entries: graph_tied.entries(&layout_tied), matrices: 1 };
+        let red_tied =
+            Reduction::ordered(&layout_tied, std::iter::empty(), &graph_tied, &xyz_tied, &rows, |_| Ok(fixed_tied.clone()), budget_tied).unwrap();
+
+        // Monolithic untied 8×6×6 oracle covering the exact same [0, 2] × [0, 1.5] × [0, 1.5] domain.
+        let (xyz_mono, graph_mono, layout_mono, fixed_mono, _) = hex_grid(1, 2 * nx, ny, nz, 2.0);
+        let budget_mono = Budget { max_bytes: usize::MAX, pattern_entries: graph_mono.entries(&layout_mono), matrices: 1 };
+        let red_mono = Reduction::ordered(&layout_mono, std::iter::empty(), &graph_mono, &xyz_mono, &[], |_| Ok(fixed_mono), budget_mono).unwrap();
+
+        let expected_neq = 3 * (2 * nx) * (ny + 1) * (nz + 1);
+        assert_eq!(red_tied.neq(), expected_neq);
+        assert_eq!(red_mono.neq(), expected_neq);
+
+        let [kff_tied] = red_tied.reduce([&graph_tied.zero_matrix(&layout_tied)]).unwrap();
+        let [kff_mono] = red_mono.reduce([&graph_mono.zero_matrix(&layout_mono)]).unwrap();
+        let entries_tied = crate::cholesky::factor_entries(&crate::cholesky::UpperColumns::from_symmetric(&kff_tied));
+        let entries_mono = crate::cholesky::factor_entries(&crate::cholesky::UpperColumns::from_symmetric(&kff_mono));
+        // The conforming-tie and monolithic reduced free-slot graphs and coordinates are
+        // isomorphic, so nested dissection produces the exact same Cholesky factor fill.
+        assert_eq!(
+            entries_tied, entries_mono,
+            "post-tie ordering must match monolithic untied fill exactly: tied={entries_tied}, mono={entries_mono}"
+        );
+
+        // Tight budget is refused before allocating an oversized reduced slot graph.
+        let tight = Budget { max_bytes: 32, pattern_entries: graph_tied.entries(&layout_tied), matrices: 1 };
+        let err = Reduction::ordered(&layout_tied, std::iter::empty(), &graph_tied, &xyz_tied, &rows, |_| Ok(fixed_tied), tight).unwrap_err();
+        assert!(matches!(err, Error::Limit(_)), "expected Error::Limit, got {err:?}");
+    }
+
+    /// Reference-point slots present in `graph` (from discrete elements or generalized plane
+    /// strain) must be included in `0..graph_slots` so distributing couplings that eliminate a
+    /// reference point onto mesh nodes propagate their `A–B` edges into the reduced slot graph and
+    /// enforce the fill budget.
+    #[test]
+    fn post_elimination_order_includes_reference_point_slots_for_distributing_coupling() {
+        let k = 10usize;
+        let mut b = DofLayout::builder();
+        for label in 1..=(2 * k) as u32 {
+            b.node(label, DofSet::TRANSLATIONS);
+        }
+        b.point(100, DofSet::TRANSLATIONS);
+        b.point(101, DofSet::TRANSLATIONS);
+        let layout = b.build();
+        let rp_a = layout.point_slot(0);
+        let rp_b = layout.point_slot(1);
+
+        // Mesh nodes carry only self-blocks (`2k = 20` slot pairs); the two reference points are
+        // coupled by a discrete element `(rp_a, rp_b)` in `graph`.
+        let mut blocks: Vec<Vec<usize>> = (0..2 * k).map(|s| vec![s]).collect();
+        blocks.push(vec![rp_a, rp_b]);
+        let graph = NodeGraph::new(layout.slots(), blocks.iter());
+        let xyz: Vec<[f64; 3]> = (0..2 * k).map(|i| [i as f64, 0.0, 0.0]).collect();
+
+        // Distributing couplings eliminate `rp_a` onto nodes `0..k` and `rp_b` onto `k..2k`.
+        let w = -1.0 / k as f64;
+        let mut rows = Vec::new();
+        for c in 0..3 {
+            let mut terms_a = vec![(layout.range(rp_a).start + c, 1.0)];
+            let mut terms_b = vec![(layout.range(rp_b).start + c, 1.0)];
+            for s in 0..k {
+                terms_a.push((layout.range(s).start + c, w));
+                terms_b.push((layout.range(k + s).start + c, w));
+            }
+            rows.push(Row { terms: terms_a, pivot: layout.range(rp_a).start + c, value: 0.0, coupling: "dist_a", source: Source::Coupling });
+            rows.push(Row { terms: terms_b, pivot: layout.range(rp_b).start + c, value: 0.0, coupling: "dist_b", source: Source::Coupling });
+        }
+
+        // Through `(rp_a, rp_b)`, every node in `0..2k` couples to every node in `0..2k`:
+        // `(2k)^2 = 400` slot pairs, vs only `2k = 20` if reference-point slots were skipped.
+        // A budget allowing 100 entries (`max_bytes = 100 * 16` with `matrices = 1`) must refuse it.
+        let tight = Budget { max_bytes: 100 * 16, pattern_entries: graph.entries(&layout), matrices: 1 };
+        let err = Reduction::ordered(&layout, std::iter::empty(), &graph, &xyz, &rows, |a| Ok(vec![None; a.len()]), tight).unwrap_err();
+        assert!(matches!(err, Error::Limit(_)), "expected Error::Limit, got {err:?}");
+
+        // With an ample budget, all `2k` mesh nodes (60 DOFs) stay free, both reference points are
+        // eliminated, and `(rp_a, rp_b)` densely couples all 60 DOFs: `60^2 = 3600` entries.
+        let ample = Budget { max_bytes: usize::MAX, pattern_entries: graph.entries(&layout), matrices: 1 };
+        let red = Reduction::ordered(&layout, std::iter::empty(), &graph, &xyz, &rows, |a| Ok(vec![None; a.len()]), ample).unwrap();
+        assert_eq!(red.neq(), 2 * k * 3);
+        let [kff] = red.reduce([&graph.zero_matrix(&layout)]).unwrap();
+        assert_eq!(kff.val.len(), (2 * k * 3) * (2 * k * 3));
+    }
+
+    #[test]
+    fn post_elimination_order_refuses_mismatched_xyz_length() {
+        let layout = DofLayout::uniform(1..=3, DofSet::TEMPERATURE);
+        let graph = NodeGraph::new(layout.nodes(), [&[0usize, 1, 2][..]].into_iter());
+        let budget = Budget { max_bytes: usize::MAX, pattern_entries: graph.entries(&layout), matrices: 1 };
+
+        let short = Reduction::ordered(&layout, std::iter::empty(), &graph, &[[0.0; 3]; 2], &[], |a| Ok(vec![None; a.len()]), budget).unwrap_err();
+        assert!(matches!(short, Error::Internal(_)), "expected Error::Internal for short xyz, got {short:?}");
+
+        let empty = Reduction::ordered(&layout, std::iter::empty(), &graph, &[], &[], |a| Ok(vec![None; a.len()]), budget).unwrap_err();
+        assert!(matches!(empty, Error::Internal(_)), "expected Error::Internal for empty xyz, got {empty:?}");
+    }
+
+    #[test]
+    fn post_elimination_order_does_not_charge_fixed_slots_against_budget() {
+        // 20-node scalar (heat) chain where 17 nodes are fixed, 2 are free (slots 17 and 18), and
+        // slot 19 is tied to slot 18. Total mesh slot pairs in the 19-node compacted graph exceed
+        // 50, while the free reduced matrix has only 4 entries (2×2 block on slots 17 and 18).
+        let n = 20usize;
+        let layout = DofLayout::uniform(1..=n as u32, DofSet::TEMPERATURE);
+        let edges: Vec<[usize; 2]> = (0..n - 1).map(|i| [i, i + 1]).collect();
+        let graph = NodeGraph::new(n, edges.iter().map(|e| e.as_slice()));
+        let xyz: Vec<[f64; 3]> = (0..n).map(|i| [i as f64, 0.0, 0.0]).collect();
+        let rows = [tie(vec![(19, 1.0), (18, -1.0)], 19)];
+        let fixed = |active: &[bool]| Ok((0..active.len()).map(|d| (d < 17).then_some(0.0)).collect());
+
+        // Budget allows the 2×2 free matrix (4 entries, `4 * 16 = 64` bytes for `matrices = 1`) plus
+        // one reduction workspace, yet stays far below the >50 slot pairs (>800 bytes) the full
+        // geometric mesh graph would charge if fixed slots were counted against the budget.
+        let tight = Budget { max_bytes: 160, pattern_entries: graph.entries(&layout), matrices: 1 };
+        let red = Reduction::ordered(&layout, std::iter::empty(), &graph, &xyz, &rows, fixed, tight).unwrap();
+        assert_eq!(red.neq(), 2);
+        let [kff] = red.reduce([&graph.zero_matrix(&layout)]).unwrap();
+        assert_eq!(kff.val.len(), 4);
     }
 }

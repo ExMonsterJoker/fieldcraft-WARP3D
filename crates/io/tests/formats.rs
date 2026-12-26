@@ -519,22 +519,28 @@ fn the_step_from_2_to_3_scales_to_si_and_keeps_the_journal() {
 }
 
 /// Saving a migrated model writes the current format; reading that gives the same model, and
-/// saving it again the same bytes.
+/// saving it again the same bytes. Format 1 and format 3 files alike (#1087): a format 3 file
+/// keeps its embedded geometry, which the save embeds again; its dropped results' note, like a
+/// migration's notes, belongs to the old file, not the saved one.
 #[test]
 fn migrated_fixtures_save_and_reopen_bit_identical() {
-    for f in fixtures(1) {
+    let save = |file: &fieldcraft_io::ModelFile| {
+        let embed = file.embedded.values().map(|b| (fieldcraft_io::sha256_hex(b), b.as_slice())).collect();
+        let extras = fieldcraft_io::Extras { embed, run: file.run.clone(), ..Default::default() };
+        fieldcraft_io::write_with(&file.model, &file.geometry, &file.journal, &file.journal_header, &file.view, &extras).unwrap()
+    };
+    for f in fixtures(1).into_iter().chain(fixtures(3)) {
         let name = f.name();
         let (file, _) = read_versioned(&std::fs::read(&f.path).unwrap()).unwrap();
-        let saved = write(&file.model, &file.geometry, &file.journal, &file.journal_header, &file.view).unwrap();
-        assert_eq!(format_of(Cursor::new(&saved)), Some(7), "{name}");
+        let saved = save(&file);
+        assert_eq!(format_of(Cursor::new(&saved)), Some(FORMAT_VERSION), "{name}");
         let (again, format) = read_versioned(&saved).unwrap();
-        assert_eq!(format, 7, "{name}");
-        // The same model; the migration's note is the old file's, not the saved one's.
-        assert!(again.notes.is_empty(), "{name}");
-        assert_eq!(again, fieldcraft_io::ModelFile { notes: Vec::new(), ..file }, "{name}");
-        assert_eq!(write(&again.model, &again.geometry, &again.journal, &again.journal_header, &again.view).unwrap(), saved, "{name}: bytes");
+        assert_eq!(format, FORMAT_VERSION, "{name}");
+        assert!(again.notes.is_empty() && again.results_note.is_none(), "{name}");
+        assert_eq!(again, fieldcraft_io::ModelFile { notes: Vec::new(), results_note: None, ..file }, "{name}");
+        assert_eq!(save(&again), saved, "{name}: bytes");
         let manifest: Value = serde_json::from_slice(&parts(&saved)["fieldcraft.json"]).unwrap();
-        assert_eq!(manifest["format"], "fieldcraft/7");
+        assert_eq!(manifest["format"], format!("fieldcraft/{FORMAT_VERSION}"));
     }
 }
 
@@ -602,7 +608,7 @@ fn saving_over_an_older_format_keeps_a_copy_once() {
     assert_eq!(kept, dir.join("bracket.v1.fieldcraft"));
     assert_eq!(std::fs::read(&kept).unwrap(), original, "the copy is the original, byte for byte");
     assert_eq!(std::fs::read(&model).unwrap(), bytes);
-    assert_eq!(format_of_file(&model), Some(7));
+    assert_eq!(format_of_file(&model), Some(FORMAT_VERSION));
 
     // The next save replaces `.bak` as always, but makes no copy and leaves the first one.
     assert_eq!(save_model(&model, &bytes).unwrap(), None);
@@ -772,13 +778,13 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
         &Extras { fracture: Some(&[]), ..Default::default() },
     )
     .unwrap();
-    assert_eq!(format_of(Cursor::new(&saved_no_frac)), Some(7));
+    assert_eq!(format_of(Cursor::new(&saved_no_frac)), Some(FORMAT_VERSION));
     let ps_no_frac = parts(&saved_no_frac);
     assert!(!ps_no_frac.contains_key(FRACTURE_PART));
     let manifest_no_frac: Value = serde_json::from_slice(&ps_no_frac["fieldcraft.json"]).unwrap();
-    assert_eq!(manifest_no_frac["format"], "fieldcraft/7");
+    assert_eq!(manifest_no_frac["format"], format!("fieldcraft/{FORMAT_VERSION}"));
     let (back_no_frac, fmt_no_frac) = read_versioned(&saved_no_frac).unwrap();
-    assert_eq!(fmt_no_frac, 7);
+    assert_eq!(fmt_no_frac, FORMAT_VERSION);
     assert!(back_no_frac.fracture.is_empty());
 
     // With non-empty fracture histories, writer bumps to fieldcraft/7 and round-trips fracture.json.
@@ -837,14 +843,39 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
         &Extras { fracture: Some(&histories), ..Default::default() },
     )
     .unwrap();
-    assert_eq!(format_of(Cursor::new(&saved_v7)), Some(7));
+    assert_eq!(format_of(Cursor::new(&saved_v7)), Some(FORMAT_VERSION));
     let mut ps_v7 = parts(&saved_v7);
     assert!(ps_v7.contains_key(FRACTURE_PART));
     let manifest_v7: Value = serde_json::from_slice(&ps_v7["fieldcraft.json"]).unwrap();
-    assert_eq!(manifest_v7["format"], "fieldcraft/7");
+    assert_eq!(manifest_v7["format"], format!("fieldcraft/{FORMAT_VERSION}"));
     let (back_v7, fmt_v7) = read_versioned(&saved_v7).unwrap();
-    assert_eq!(fmt_v7, 7);
+    assert_eq!(fmt_v7, FORMAT_VERSION);
     assert_eq!(back_v7.fracture, histories);
+
+    // Format-7 file (MCMESH02) carrying fracture.json must still be accepted for backward compatibility.
+    let mut v7_manifest = manifest_v7.clone();
+    v7_manifest["format"] = Value::from("fieldcraft/7");
+    let mut ps_compat_v7 = ps_v7.clone();
+    let mesh_v8 = &ps_compat_v7["mesh.bin"];
+    assert_eq!(&mesh_v8[..8], b"MCMESH03");
+    assert_eq!(&mesh_v8[48..56], &0u64.to_le_bytes());
+    let mut mesh_v7 = Vec::with_capacity(mesh_v8.len() - 8);
+    mesh_v7.extend_from_slice(b"MCMESH02");
+    mesh_v7.extend_from_slice(&mesh_v8[8..48]);
+    mesh_v7.extend_from_slice(&mesh_v8[56..]);
+    v7_manifest["parts"]["mesh.bin"]["bytes"] = Value::from(mesh_v7.len() as u64);
+    v7_manifest["parts"]["mesh.bin"]["sha256"] = Value::from(fieldcraft_io::sha256_hex(&mesh_v7));
+    ps_compat_v7.insert("fieldcraft.json".into(), serde_json::to_vec(&v7_manifest).unwrap());
+    ps_compat_v7.insert("mesh.bin".into(), mesh_v7);
+    let mut zip_v7 = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, b) in &ps_compat_v7 {
+        zip_v7.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip_v7, b).unwrap();
+    }
+    let compat_v7 = zip_v7.finish().unwrap().into_inner();
+    let (back_compat_v7, fmt_compat_v7) = read_versioned(&compat_v7).unwrap();
+    assert_eq!(fmt_compat_v7, 7);
+    assert_eq!(back_compat_v7.fracture, histories);
 
     // Format-6 file carrying fracture.json must be rejected as an unexpected part.
     let mut forged_manifest = manifest_v7;

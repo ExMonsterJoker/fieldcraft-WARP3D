@@ -265,7 +265,7 @@ mod pipeline {
         let s = box_surface();
         let cdt = tetrahedralize(&s, &CdtOptions::default()).unwrap();
         let h = 1.0;
-        let control = LocalSize { region: Region::Box { lo: [0.0; 3], hi: [0.0, 10.0, 10.0] }, size: h };
+        let control = LocalSize { region: Region::Box { lo: [0.0; 3], hi: [0.0, 10.0, 10.0] }, size: h, growth: None };
         let o = QualityOptions { size: Some(5.0), grading: 0.5, locals: vec![control], ..QualityOptions::default() };
         let m = quality_mesh(&s, &cdt, Vec::new(), &o).unwrap();
         let mut on_face = std::collections::BTreeSet::new();
@@ -777,6 +777,19 @@ fn deleting_a_cap_never_pinches_the_mesh_at_an_edge() {
     assert!(cx.edge_ring(0, 1).unwrap().is_some_and(|r| !r.closed));
     assert!(!cx.delete_boundary_tet(0).unwrap(), "the cap was deleted, pinching the mesh at the edge 0-1");
     assert_eq!(cx.live_tets().count(), 5);
+    cx.validate().unwrap();
+}
+
+#[test]
+fn deleting_a_cap_cannot_change_a_frozen_face() {
+    // Three tetrahedra close a ring around edge 0–1. Removing one cap would expose its two
+    // interior faces, replacing two of the triangles on tag 7.
+    let points = [[0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-0.5, 0.8, 0.0], [-0.5, -0.8, 0.0]];
+    let ring = [[0, 1, 2, 3], [0, 1, 3, 4], [0, 1, 4, 2]];
+    let mut cx = complex_of(&points, &ring, vec![VertexKind::Corner; 5], |_| 7);
+    assert!(cx.clone().delete_boundary_tet(0).unwrap());
+    cx.freeze_faces(&[7]);
+    assert!(!cx.delete_boundary_tet(0).unwrap());
     cx.validate().unwrap();
 }
 

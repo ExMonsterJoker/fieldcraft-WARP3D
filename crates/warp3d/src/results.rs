@@ -1529,6 +1529,8 @@ fn read_results_dir_inner(
             reference_points: Vec::new(),
             stress: f0_stress,
             contacts: Vec::new(),
+            plastic_strain: Vec::new(),
+            element_plastic_strain: Vec::new(),
         });
     }
 
@@ -1649,6 +1651,8 @@ fn read_results_dir_inner(
                         reference_points: Vec::new(),
                         stress: f_stress,
                         contacts: Vec::new(),
+                        plastic_strain: Vec::new(),
+                        element_plastic_strain: Vec::new(),
                     });
                 }
             }
@@ -1788,6 +1792,7 @@ fn read_results_dir_inner(
         nonlinear: is_nonlinear.then_some(history),
         contacts: Vec::new(),
         thermal_state: None,
+        plastic_strain: Vec::new(),
     };
 
     let mut fracture = parsed_domain.domains;

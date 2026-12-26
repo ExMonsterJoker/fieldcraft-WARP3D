@@ -48,6 +48,8 @@ pub mod curves;
 pub mod cyclic;
 pub mod datums;
 pub mod discrete;
+pub mod expression;
+pub mod fatigue;
 pub mod fluid_regions;
 pub mod fluid_zones;
 pub mod fluids;
@@ -80,7 +82,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-pub use amplitudes::{Amplitude, AmplitudePoint, MAX_AMPLITUDE_POINTS, MAX_PERIODIC_TERMS, PeriodicTerm};
+pub use amplitudes::{Amplitude, AmplitudePoint, AmplitudePoints, MAX_AMPLITUDE_POINTS, MAX_PERIODIC_TERMS, PeriodicTerm};
 pub use bcs::{BoundaryCondition, Dofs, MAGNETIC_POTENTIAL_DOF, MAX_PORTS, Symmetry, TEMPERATURE_DOF, Target};
 pub use bond::{Bond, Grip};
 pub use check::{Diagnostic, Resolved, ResolvedSet, Severity};
@@ -95,6 +97,7 @@ pub use curves::{TableRange, TemperatureDependent, TemperatureTable};
 pub use cyclic::CyclicSymmetry;
 pub use datums::{Datum, Partition};
 pub use discrete::{Direction, Mass, PointMass, ResolvedDirection, ResolvedMass, ResolvedSpring, Spring};
+pub use fatigue::{Counting, FatigueAssessment, Loading, MeanStress, StressMeasure};
 pub use fluid_regions::{Depth, FluidRegion, PeriodicPair, RegionBoundary, RegionCondition};
 pub use fluid_zones::{ActuatorDisk, Axis, Fan, FanDirection, PorousZone, Resistance};
 pub use fluids::{
@@ -107,10 +110,13 @@ pub use geometry_names::NameUse;
 pub use initial::InitialField;
 pub use instances::{PartInstance, check_rigid_transform};
 pub use line_axis::{AxisProblem, ORIENTATION_PARALLEL, check_line_axis};
-pub use loads::{Distribution, Load, STEFAN_BOLTZMANN, SurfaceRadiation, TRANSVERSE_ROUNDING, VACUUM_PERMEABILITY, centrifugal_acceleration};
+pub use loads::{
+    Distribution, Load, NodalTemperature, STEFAN_BOLTZMANN, SurfaceRadiation, TRANSVERSE_ROUNDING, TemperatureExpression, VACUUM_PERMEABILITY,
+    centrifugal_acceleration, step_temperatures,
+};
 pub use materials::{
-    Damage, Directional, Elastic, Electromagnetic, Erosion, Fluid, Hardening, HardeningPoint, Hyperelastic, MAX_RELATIVE, Material, PhaseChange,
-    Plastic, Strength, Thermal,
+    Damage, Directional, Elastic, Electromagnetic, Erosion, Fatigue, Fluid, Hardening, HardeningPoint, Hyperelastic, MAX_RELATIVE, Material,
+    PhaseChange, Plastic, SnCurve, SnPoint, Strength, Thermal,
 };
 pub use mesh::{
     Element, ElementEdge, ElementFace, ElementKind, MIN_NORMALIZED_JACOBIAN, Node, admissible_jacobian, check_coordinates, normalized_jacobian,
@@ -313,6 +319,9 @@ pub struct Model {
     /// Compiled CAD cavity cuts (`geometry.crack_cavity`), sorted by prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     crack_cavities: Vec<CrackCavityRecord>,
+    /// Fatigue assessments of linear static steps, by step name ([`fatigue`]).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    fatigue: BTreeMap<String, FatigueAssessment>,
 }
 
 /// A [`Model`] as stored, before it is checked.
@@ -403,6 +412,8 @@ struct ModelData {
     crack_blocks: Vec<CrackBlockRecord>,
     #[serde(default)]
     crack_cavities: Vec<CrackCavityRecord>,
+    #[serde(default)]
+    fatigue: BTreeMap<String, FatigueAssessment>,
 }
 
 impl TryFrom<ModelData> for Model {
@@ -415,6 +426,9 @@ impl TryFrom<ModelData> for Model {
         }
         for (label, e) in d.elements {
             m.set_element(label, e.kind, e.nodes)?;
+            if let Some(v) = e.beam_orientation {
+                m.set_beam_orientation(label, v)?;
+            }
         }
         for (i, entity) in d.classification.entities.iter().enumerate() {
             if usize::try_from(m.geometry_tag(entity)?).ok() != Some(i) {
@@ -545,6 +559,9 @@ impl TryFrom<ModelData> for Model {
         }
         for cc in d.crack_cavities {
             m.add_crack_cavity(cc)?;
+        }
+        for (step, a) in d.fatigue {
+            m.set_fatigue(&step, a)?;
         }
         Ok(m)
     }
@@ -703,6 +720,7 @@ impl Model {
             instances: self.instances.clone(),
             crack_blocks: self.crack_blocks.clone(),
             crack_cavities: self.crack_cavities.clone(),
+            fatigue: self.fatigue.clone(),
         }
     }
 
@@ -785,6 +803,31 @@ impl Model {
             ("crack_blocks", self.crack_blocks.len()),
             ("crack_cavities", self.crack_cavities.len()),
         ]
+    }
+
+    /// A beam element's own orientation vector, when it has one.
+    pub fn beam_orientation(&self, element: u32) -> Option<[f64; 3]> {
+        self.elements.get(&element).and_then(|e| e.beam_orientation)
+    }
+
+    /// Give beam element `element` its own orientation vector (global frame), in place of its
+    /// section's. Refused for a missing or non-beam element and for a vector that is not finite
+    /// or is zero.
+    pub fn set_beam_orientation(&mut self, element: u32, orientation: [f64; 3]) -> Result<()> {
+        let el = self.elements.get_mut(&element).ok_or_else(|| Error::NotFound(format!("element {element}")))?;
+        if !el.kind.is_beam() {
+            return Err(Error::Invalid(format!("element {element} is a {}, not a beam2 or beam3", el.kind.name())));
+        }
+        if !orientation.iter().all(|v| v.is_finite()) || orientation == [0.0; 3] {
+            return Err(Error::Invalid(format!("element {element}: a beam orientation must be finite and nonzero")));
+        }
+        el.beam_orientation = Some(orientation);
+        Ok(())
+    }
+
+    /// Drop a beam element's own orientation (it follows its section's again); whether it had one.
+    pub fn clear_beam_orientation(&mut self, element: u32) -> bool {
+        self.elements.get_mut(&element).and_then(|e| e.beam_orientation.take()).is_some()
     }
 }
 
