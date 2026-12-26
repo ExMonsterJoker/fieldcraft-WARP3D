@@ -20,7 +20,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const HEX_GENERATE: CommandSpec = CommandSpec {
     id: "mesh.hex.generate",
     label: "Hex Mesh",
-    params: r#"{"body": "Body1" or "bodies": ["Body1", "Body2"] (not both; each listed body once, at most the design's body count, all in one step; default: every body of the open design; several bodies are meshed at one size and joined where their faces touch; an unknown name fails before anything is meshed; an imported surface, named as a body or by its index as "surface", is refused: triangles without a B-rep are never volume-meshed), "size": 2.0 (element size, a length; default the global size (mesh.size.global), else 1/25 of the joint bounding-box diagonal of the bodies meshed), "order": 1 (hex8) or 2 (hex20, mid-edge nodes on the geometry), "method": "auto" (default) | "swept" (any sweep) | "extrude" | "sweep" | "revolve" | "mapped", "sphere_cube_ratio": 0.5 (inner cube corner distance from centre divided by sphere radius, strictly between 0 and 1, for mapped spheres), "tolerance": 0.05 (chordal tolerance of the tessellation, a length; default 1e-3 of that diagonal), and, for one body, what the method is held to: "source": "F2:top" (the face a sweep starts from; for an extrusion, a planar cap whose normal is the direction), "target": "F2:start" (the face a sweep ends on: for an extrusion, a planar face across the sweep from the source, facing along the direction; a side face or the source itself is refused, and the methods that take no faces (revolve, mapped) are not tried), "direction": an edge name or [x, y, z] (the extrusion direction), "axis": a straight edge's name or a datum axis's (the axis of revolution), and, with "method": "extrude" or "sweep", "layers": 24 (the layers along the whole sweep, 1 to 10000, split at an extrusion's levels or a sweep's stages; default from the size), with "method": "extrude", "bias": 2.0 (the last layer's thickness over the first's, 0.001 to 1000; default 1), and with "method": "revolve", "segments": 36 (the segments round the whole turn, 1 to 10000, spread evenly and split at its levels, none more than a quarter turn; default from the size and the tolerance); a face, direction, axis or count the method cannot use, or a count an exact edge seed sets otherwise, is an error that says why} — replaces the meshes of the bodies it meshes (as mesh.tet.generate; other bodies keep theirs) with structured hexahedra: multi-level sweeps along a direction or around an axis (their cross-section cut into blocks by the quadrilateral mesher's block rules (a hole split from a window, a square frame round a round hole, an O-grid's cuts, a right-angled region's lattice) and meshed by the quadrilateral shell mesher on curve counts shared across the levels: four-sided regions mapped, right-angled ones submapped, a hole in four sides an O-grid, a ring or a disk a ring or a butterfly, the rest paved; nothing is added to the model), one-to-one sweeps through linking faces, or mapped blocks (including a seven-block mesh on a body bounded by one spherical face). Boundary element faces are tagged with their B-rep faces (named as in geometry.bodies; by index when a face has no name; `weld`, `weld_distance` and `feature_angle` as in mesh.tet.generate), so sets by geometry resolve. Edge seeds (mesh.seed.edge) set the counts and spacing of their edges: exact seeds are held, and seeds that cannot all hold (opposite sides of a mapped face, the layers between two levels) are an error naming them. Size controls (mesh.size.set) set the division counts and spacing of the other edges through the graded size field (a structured mesh carries a count across its block, so a control refines the whole layer or row it lies in). Reports per body the method, counts, quality and `size`; with several bodies, the edges on faces that touch another body's take one division count across the bodies (one interval assignment: edges that coincide alike, an edge tiled by equal edges of other bodies as many as they have together; free seeds each body's own counts may still raise), `shared_edges` their number, `interfaces` (each pair of touching faces, found on the tessellations as interaction.bond.find finds them: `merged`, with the nodes merged, where the element faces of one face are element faces of the other node for node; `apart`, with `why`, where no element face of either lies on the other's (they meet along an edge); else `not conforming`) and `warnings` (per pair of bodies whose touching faces do not match, so the mesh is cracked there). A body no structured method fits is an error that says why"#,
+    params: r#"{"body": "Body1" or "bodies": ["Body1", "Body2"] (not both; each listed body once, at most the design's body count, all in one step; default: every body of the open design; several bodies are meshed at one size and joined where their faces touch; an unknown name fails before anything is meshed; an imported surface, named as a body or by its index as "surface", is refused: triangles without a B-rep are never volume-meshed), "size": 2.0 (element size, a length; default the global size (mesh.size.global), else 1/25 of the joint bounding-box diagonal of the bodies meshed), "order": 1 (hex8) or 2 (hex20, mid-edge nodes on the geometry), "method": "auto" (default) | "swept" (any sweep) | "extrude" | "sweep" | "revolve" | "mapped" | "decompose", "sphere_cube_ratio": 0.5 (inner cube corner distance from centre divided by sphere radius, strictly between 0 and 1, for mapped spheres), "tolerance": 0.05 (chordal tolerance of the tessellation, a length; default 1e-3 of that diagonal), and, for one body, what the method is held to: "source": "F2:top" (the face a sweep starts from; for an extrusion, a planar cap whose normal is the direction), "target": "F2:start" (the face a sweep ends on: for an extrusion, a planar face across the sweep from the source, facing along the direction; a side face or the source itself is refused, and the methods that take no faces (revolve, mapped) are not tried), "direction": an edge name or [x, y, z] (the extrusion direction), "axis": a straight edge's name or a datum axis's (the axis of revolution), and, with "method": "extrude" or "sweep", "layers": 24 (the layers along the whole sweep, 1 to 10000, split at an extrusion's levels or a sweep's stages; default from the size), with "method": "extrude", "bias": 2.0 (the last layer's thickness over the first's, 0.001 to 1000; default 1), and with "method": "revolve", "segments": 36 (the segments round the whole turn, 1 to 10000, spread evenly and split at its levels, none more than a quarter turn; default from the size and the tolerance); a face, direction, axis or count the method cannot use, or a count an exact edge seed sets otherwise, is an error that says why} — replaces the meshes of the bodies it meshes (as mesh.tet.generate; other bodies keep theirs) with structured hexahedra: multi-level sweeps along a direction or around an axis (their cross-section cut into blocks by the quadrilateral mesher's block rules (a hole split from a window, a square frame round a round hole, an O-grid's cuts, a right-angled region's lattice) and meshed by the quadrilateral shell mesher on curve counts shared across the levels: four-sided regions mapped, right-angled ones submapped, a hole in four sides an O-grid, a ring or a disk a ring or a butterfly, the rest paved; nothing is added to the model), one-to-one sweeps through linking faces, or mapped blocks (including a seven-block mesh on a body bounded by one spherical face). Boundary element faces are tagged with their B-rep faces (named as in geometry.bodies; by index when a face has no name; `weld`, `weld_distance` and `feature_angle` as in mesh.tet.generate), so sets by geometry resolve. Edge seeds (mesh.seed.edge) set the counts and spacing of their edges: exact seeds are held, and seeds that cannot all hold (opposite sides of a mapped face, the layers between two levels) are an error naming them. Size controls (mesh.size.set) set the division counts and spacing of the other edges through the graded size field (a structured mesh carries a count across its block, so a control refines the whole layer or row it lies in). Reports per body the method, counts, quality and `size`; with several bodies, the edges on faces that touch another body's take one division count across the bodies (one interval assignment: edges that coincide alike, an edge tiled by equal edges of other bodies as many as they have together; free seeds each body's own counts may still raise), `shared_edges` their number, `interfaces` (each pair of touching faces, found on the tessellations as interaction.bond.find finds them: `merged`, with the nodes merged, where the element faces of one face are element faces of the other node for node; `apart`, with `why`, where no element face of either lies on the other's (they meet along an edge); else `not conforming`) and `warnings` (per pair of bodies whose touching faces do not match, so the mesh is cracked there). A body no structured method fits is an error that says why"#,
     form: Some(super::forms::HEX_GENERATE),
     kind: CommandKind::Model,
     requires: &[Requirement::Design],
@@ -183,7 +183,7 @@ pub(super) fn refuse_surface(s: &Session, p: &Value) -> EngineError {
 /// The bodies `body` or the list `bodies` names (each once, at most the open design's body count),
 /// checked for form only; `None` when neither is given (every body). The volume meshers' retired
 /// `surface` is refused.
-fn named<'p>(s: &Session, p: &'p Value) -> Result<Option<Vec<&'p str>>> {
+pub(super) fn named<'p>(s: &Session, p: &'p Value) -> Result<Option<Vec<&'p str>>> {
     if p.get("surface").is_some() {
         return Err(refuse_surface(s, p));
     }
@@ -231,13 +231,19 @@ pub(super) fn targets(s: &Session, p: &Value) -> Result<Vec<String>> {
 /// The bodies to mesh ([`named`], each a body of the open design, else every body), tessellated at
 /// `tolerance`, with the design's edge seeds.
 pub(super) fn inputs(s: &Session, p: &Value) -> Result<Vec<Input>> {
-    let shapes: Vec<&Shape> = match named(s, p)? {
-        Some(names) => names.into_iter().map(|n| s.design.as_deref().and_then(|d| d.body(n)).ok_or_else(|| no_body(s, n))).collect::<Result<_>>()?,
-        None => every_body(s)?.iter().collect(),
-    };
+    inputs_for(s, p, &targets(s, p)?, &super::seeds::edge_seeds(s)?)
+}
+
+/// Resolve the selection once, including selections inferred from named face pairs.
+pub(super) fn inputs_for(s: &Session, p: &Value, names: &[String], seeds: &[fieldcraft_mesh::seeds::EdgeSeed]) -> Result<Vec<Input>> {
     let tolerance = number(p, "tolerance")?;
-    let seeds = super::seeds::edge_seeds(s)?;
-    shapes.into_iter().map(|b| Ok(Input { seeds: seeds.clone(), ..shape_input(b, tolerance)? })).collect()
+    names
+        .iter()
+        .map(|name| {
+            let shape = s.design.as_deref().and_then(|d| d.body(name)).ok_or_else(|| no_body(s, name))?;
+            Ok(Input { seeds: seeds.to_vec(), ..shape_input(shape, tolerance)? })
+        })
+        .collect()
 }
 
 pub const HEX_SWEEP: CommandSpec = CommandSpec {
@@ -378,7 +384,7 @@ fn order(p: &Value) -> Result<bool> {
 }
 
 fn hex_generate(s: &mut Session, p: &Value) -> Result<Value> {
-    let all = [HexMethod::Auto, HexMethod::Swept, HexMethod::Extrude, HexMethod::Sweep, HexMethod::Revolve, HexMethod::Mapped];
+    let all = [HexMethod::Auto, HexMethod::Swept, HexMethod::Extrude, HexMethod::Sweep, HexMethod::Revolve, HexMethod::Mapped, HexMethod::Decompose];
     generate(s, p, HexMethod::Auto, &all)
 }
 
@@ -540,6 +546,10 @@ pub(super) fn one_size(s: &Session, p: &Value, names: &[String], relative_size: 
     Ok((out, Some(diagonal)))
 }
 
+pub(super) fn interface(bodies: [&str; 2], faces: [&str; 2]) -> Value {
+    json!({"bodies": bodies, "faces": faces})
+}
+
 /// Join the meshes of the bodies `names` (in `model`, meshed at the tolerance `p` gives) where
 /// their faces touch ([`super::cells::interfaces`]): the interfaces, each merged or not
 /// conforming, and a warning per pair of bodies whose touching faces do not match.
@@ -553,7 +563,7 @@ pub(super) fn join_bodies(s: &Session, model: &mut Model, p: &Value, names: &[St
     // Per pair of bodies, the touching faces that do not match.
     let mut apart: std::collections::BTreeMap<(String, String), usize> = std::collections::BTreeMap::new();
     for m in &meetings {
-        let mut entry = json!({"bodies": [m.a.body, m.b.body], "faces": [m.a.face, m.b.face]});
+        let mut entry = interface([&m.a.body, &m.b.body], [&m.a.face, &m.b.face]);
         match merge_matching(model, m, COINCIDENT * diagonal)? {
             Joined::Merged(nodes) => {
                 entry["joined"] = json!("merged");

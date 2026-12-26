@@ -40,7 +40,7 @@ const SAME_SURFACE: f64 = 1e-6; // unit-factors: relative to the coordinates' si
 pub const RELAX: CommandSpec = CommandSpec {
     id: "mesh.node.relax",
     label: "Relax Nodes",
-    params: r#"{"center": [x, y, z], "radius": length (the sphere of influence) | "around_element": label (a sphere round that element; radius default twice its longest edge) | "faces": [{"body": "Base", "face": "F3"}] (persistent B-rep face names, as model.set.create takes them: every node on those faces and the nodes of the elements touching them; pick faces in the view) | "nodes": [labels] | "elements": [labels] (their nodes), "bodies"?: ["Body1"] (only their nodes; a partitioned body's cells count as it), "iterations"?: 5 (1..=100), "strength"?: 1 (0..1], "falloff"?: "smooth" (default: weight 1 at the centre to 0 at the radius) | "linear" | "none", "field"?: "Name" (the relaxation field to keep; default Relax1, Relax2, …), "reapply"?: false (apply the field again after each remesh of these bodies), "mode"?: "guarded" (default) | "strong", "below"?: 0.7 (strong: the elements below this scaled Jacobian are the bad ones), "reach"?: length (strong: nodes this close to a bad node follow it; default five times the bad elements' mean edge length), "guards"?: "valid" (default) | "strict" (strong: when a cluster's morph is kept)} — moves the nodes to improve the worst elements around them (smart Laplacian, then optimization of the worst element; a move is kept only when the worst element around the node does not get worse, and never inverts one). `"mode": "strong"` morphs the region instead (`bodies` alone is the whole body, nothing listed the whole mesh; `iterations` are rounds, default 20, 1..=200): each round moves the corner nodes of the elements below `below` to better places (their own optimisation, the rest held) and carries that displacement to the nodes within `reach` by harmonic (graph Laplacian) interpolation, zero beyond; nodes on B-rep edges and vertices are held, nodes on faces put back on them, nodes outside the reach unchanged. A cluster's morph is kept whenever no element it touches inverts (`"guards": "valid"`); with `"guards": "strict"` it is kept (at full or a halved scale) only when besides no element gets longer than the longest was, and the worst element it touches improves. The result is the round with the highest smallest scaled Jacobian, never lower than the start. Its reply adds the mean scaled Jacobian and, per round, the bad elements and nodes, their clusters (bad nodes within the reach of each other, each morphed and checked on its own) and how many were kept, the region's nodes, the reach and the min and mean (`rounds`). Nodes on a B-rep face slide in its UV parameters and stay on it, nodes on a B-rep edge slide along it, nodes on vertices stay; nodes on partition cut faces move freely (shared by both cells); mid-side nodes follow, on the geometry. Reports the nodes moved, the largest displacement, the region's smallest scaled Jacobian, largest edge ratio and worst elements before and after, the field kept, and the listed faces no mesh is tagged with (`faces_without_mesh`; an error when none is). One undo step"#,
+    params: r#"{"center": [x, y, z], "radius": length (the sphere of influence) | "around_element": label (a sphere round that element; radius default twice its longest edge) | "faces": [{"body": "Base", "face": "F3"}] (persistent B-rep face names, as model.set.create takes them: every node on those faces and the nodes of the elements touching them; pick faces in the view) | "nodes": [labels] | "elements": [labels] (their nodes), "bodies"?: ["Body1"] (only their nodes; a partitioned body's cells count as it), "iterations"?: 5 (1..=100), "strength"?: 1 (0..1], "falloff"?: "smooth" (default: weight 1 at the centre to 0 at the radius) | "linear" | "none", "field"?: "Name" (the relaxation field to keep; default Relax1, Relax2, …), "reapply"?: false (apply the field again after each remesh of these bodies), "mode"?: "guarded" (default) | "strong", "below"?: 0.7 (strong: the elements below this scaled Jacobian are the bad ones), "reach"?: length (strong: nodes this close to a bad node follow it; default five times the bad elements' mean edge length), "guards"?: "valid" (default) | "strict" (strong: when a cluster's morph is kept)} — moves the nodes to improve the worst elements around them (smart Laplacian, then optimization of the worst element; a move is kept only when the worst element around the node does not get worse, and never inverts one). `"mode": "strong"` morphs the region instead (`bodies` alone is the whole body, nothing listed the whole mesh; `iterations` are rounds, default 20, 1..=200): each round moves the corner nodes of the elements below `below` to better places (their own optimisation, the rest held) and carries that displacement to the nodes within `reach` by harmonic (graph Laplacian) interpolation, zero beyond; nodes on B-rep edges and vertices are held, nodes on faces put back on them, nodes outside the reach unchanged. A cluster's morph is kept whenever no element it touches inverts (`"guards": "valid"`); with `"guards": "strict"` it is kept (at full or a halved scale) only when besides no element gets longer than the longest was, and the worst element it touches improves. The result is the round with the highest smallest scaled Jacobian, never lower than the start. Its reply adds the mean scaled Jacobian and, per round, the bad elements and nodes, their clusters (bad nodes within the reach of each other, each morphed and checked on its own) and how many were kept, the region's nodes, the reach and the min and mean (`rounds`). Nodes on a B-rep face slide in its UV parameters and stay on it, nodes on a B-rep edge slide along it, nodes on vertices stay; nodes on partition cut faces move freely (shared by both cells); mid-side nodes follow, on the geometry. Reports the nodes moved, the largest displacement, the region's smallest scaled Jacobian, largest edge ratio and worst elements before and after, the field kept, and the listed faces no mesh is tagged with (`faces_without_mesh`; an error when none is). Solid meshes only: a shell mesh (2D elements on a surface body) is refused as not supported yet. One undo step"#,
     form: Some(super::forms::NODE_RELAX),
     kind: CommandKind::Model,
     requires: &[Requirement::Mesh],
@@ -204,8 +204,10 @@ impl Constraints for DesignGeometry {
     }
 }
 
-/// The constraints of `nodes` from the mesh's tags and the open design.
-pub(crate) fn design_geometry(s: &Session, nodes: &BTreeSet<u32>) -> Result<DesignGeometry> {
+/// The constraints of `nodes` from the mesh's tags and the open design. With `refuse_shells`
+/// (relaxation), a node of a shell mesh's surface body is refused: that body is no closed boundary
+/// to slide on. mesh.node.move passes false and keeps the face it moves a node on.
+pub(crate) fn design_geometry(s: &Session, nodes: &BTreeSet<u32>, refuse_shells: bool) -> Result<DesignGeometry> {
     let tags = node_tags(&s.model, nodes);
     let mut g = DesignGeometry { bodies: Vec::new(), faces: Vec::new(), curves: Vec::new(), freedom: BTreeMap::new() };
     // Body name → (index into `g.bodies`, its exact surfaces), built when first needed.
@@ -213,6 +215,13 @@ pub(crate) fn design_geometry(s: &Session, nodes: &BTreeSet<u32>) -> Result<Desi
     let mut load = |name: &str, g: &mut DesignGeometry| -> Result<Option<(usize, Vec<Option<AnalyticSurface>>)>> {
         if let Some(l) = loaded.get(name) {
             return Ok(l.clone());
+        }
+        // A shell mesh's body is open: its tessellation is no closed boundary surface to relax on.
+        if refuse_shells && s.model.classification().body_dimension(name) == Some(2) {
+            return Err(EngineError::Params(format!(
+                "not supported yet: relaxing a shell mesh (surface body `{}`); mesh.node.relax moves the nodes of solid meshes",
+                name.chars().take(80).collect::<String>()
+            )));
         }
         let shape = s.design.as_deref().and_then(|d| d.body(name));
         let entry = match shape {
@@ -528,7 +537,7 @@ pub fn preview(s: &Session, params: &Value) -> Option<Preview> {
     let framed = crate::units::geometry_session(s).ok()?;
     let params = crate::units::geometry_params(s, RELAX.id, params).ok()?;
     let (w, sphere) = weights(&framed.model, &params).ok()?;
-    let g = design_geometry(&framed, &touched(&framed.model, &w)).ok()?;
+    let g = design_geometry(&framed, &touched(&framed.model, &w), true).ok()?;
     let mut relaxed = relax::relax(&framed.model, &w, iterations(&params).ok()?, &g).ok()?;
     for p in relaxed.positions.values_mut() {
         *p = crate::units::geometry_point(*p);
@@ -593,7 +602,7 @@ fn relax_strong(s: &mut Session, p: &Value) -> Result<Value> {
     if nodes.is_empty() {
         return Err(EngineError::Params("no mesh nodes in the region to relax".into()));
     }
-    let g = design_geometry(s, &touched(&s.model, &nodes.iter().map(|&n| (n, 1.0)).collect()))?;
+    let g = design_geometry(s, &touched(&s.model, &nodes.iter().map(|&n| (n, 1.0)).collect()), true)?;
     let r = relax::morph(&s.model, &nodes, relax::MorphOptions { below, reach, rounds, guards }, &g)?;
     let field_name = match super::opt::<String>(p, "field")? {
         Some(n) => n,
@@ -668,7 +677,7 @@ fn relax_nodes(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Params("no mesh nodes in the region to relax".into()));
     }
     let iterations = iterations(p)?;
-    let g = design_geometry(s, &touched(&s.model, &w))?;
+    let g = design_geometry(s, &touched(&s.model, &w), true)?;
     let r = relax::relax(&s.model, &w, iterations, &g)?;
     let field_name = match super::opt::<String>(p, "field")? {
         Some(n) => n,
@@ -710,7 +719,7 @@ fn relax_nodes(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Apply field `name` to the nodes of `bodies` (or of the whole mesh).
-fn apply_field(s: &mut Session, name: &str, bodies: &[String], polish: f64) -> Result<Relaxed> {
+fn apply_field(s: &mut Session, name: &str, bodies: &[String], polish: f64, locked: &BTreeSet<u32>) -> Result<Relaxed> {
     let field = s
         .model
         .relaxation(name)
@@ -730,8 +739,8 @@ fn apply_field(s: &mut Session, name: &str, bodies: &[String], polish: f64) -> R
         }
     }
     // Only nodes the field reaches need constraints.
-    nodes.retain(|n| s.model.node(*n).is_some_and(|p| relax::field_displacement(&field.cells, p.xyz).is_some()));
-    let g = design_geometry(s, &nodes)?;
+    nodes.retain(|n| !locked.contains(n) && s.model.node(*n).is_some_and(|p| relax::field_displacement(&field.cells, p.xyz).is_some()));
+    let g = design_geometry(s, &nodes, true)?;
     let r = relax::apply_field(&s.model, &field.cells, Some(&nodes), &g, polish)?;
     for (n, x) in &r.positions {
         s.model.set_node(*n, *x)?;
@@ -746,7 +755,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if !(0.0..=1.0).contains(&polish) {
         return Err(EngineError::param("polish", ProblemKind::NotInRange { min: 0.0, max: 1.0 }));
     }
-    let r = apply_field(s, &name, &bodies, polish)?;
+    let r = apply_field(s, &name, &bodies, polish, &BTreeSet::new())?;
     Ok(json!({
         "moved": r.moved,
         "nodes_changed": r.positions.len(),
@@ -755,15 +764,43 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// Keep the certified joint skin fixed when reapplying a saved field.
+pub(super) fn tet_remesh_locks(s: &Session, reply: &Value) -> BTreeSet<u32> {
+    let bodies: BTreeSet<&str> = reply["bodies"].as_array().into_iter().flatten().filter_map(|b| b["body"].as_str()).collect();
+    let tags = s.model.classification();
+    let mut skin = BTreeSet::new();
+    for (&element, c) in tags.elements() {
+        for (&face, &tag) in &c.faces {
+            if tags.entity(tag).is_some_and(|g| bodies.contains(g.body.as_str()))
+                && let Some(nodes) = s.model.face_nodes(fieldcraft_model::ElementFace { element, face })
+            {
+                skin.extend(nodes);
+            }
+        }
+    }
+    skin
+}
+
 /// After a remesh (`id`), apply again every field marked `reapply`; its reply lists them.
 pub(crate) fn after_remesh(s: &mut Session, id: &str, mut reply: Value) -> Result<Value> {
     if !REMESH.contains(&id) {
         return Ok(reply);
     }
     let fields: Vec<String> = s.model.relaxations().iter().filter(|(_, f)| f.reapply).map(|(n, _)| n.clone()).collect();
+    let tet_bodies = (id == "mesh.tet.generate" && reply["meshing"] == "together")
+        .then(|| reply["bodies"].as_array().into_iter().flatten().filter_map(|b| b["body"].as_str().map(str::to_owned)).collect::<Vec<_>>());
+    let locked = if tet_bodies.is_some() && !fields.is_empty() { tet_remesh_locks(s, &reply) } else { BTreeSet::new() };
     let mut applied = Vec::new();
     for name in fields {
-        let r = apply_field(s, &name, &[], 0.3)?;
+        let mut scope = Vec::new();
+        if let Some(bodies) = &tet_bodies {
+            let original = &s.model.relaxation(&name).ok_or_else(|| EngineError::Params(format!("no relaxation field `{name}`")))?.bodies;
+            scope.extend(bodies.iter().filter(|b| original.is_empty() || original.contains(b)).cloned());
+            if scope.is_empty() {
+                continue;
+            }
+        }
+        let r = apply_field(s, &name, &scope, 0.3, &locked)?;
         applied.push(json!({"field": name, "moved": r.moved}));
     }
     if !applied.is_empty()

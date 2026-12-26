@@ -4375,6 +4375,7 @@ mod tests {
             nonlinear: None,
             contacts: vec![],
             thermal_state: None,
+            plastic_strain: Vec::new(),
             table_ranges: vec![],
         };
 

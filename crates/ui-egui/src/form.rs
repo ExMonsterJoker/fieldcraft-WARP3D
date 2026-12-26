@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use egui::{Id, RichText, Ui};
 use fieldcraft_engine::schema::{self, Collection, Field, Kind, MAX_DEPTH, MAX_ROWS, join};
 use fieldcraft_model::DisplaySystem;
+use fieldcraft_model::units::{DENSITY_RANGE, Quantity, Unit, check_magnitude, choices};
 use serde_json::{Map, Value, json};
 
 use crate::fields::{self, NumberEdit, Style};
@@ -157,6 +158,20 @@ fn wrapped_width(ui: &Ui, label: &str, required: bool, help: bool, mut lo: f32, 
 /// Narrowest box of a vector component on a shared line: wide enough for `-12000.5`.
 const VECTOR_MIN: f32 = 64.0;
 
+/// The quantity of a `model.units` override field (`overrides/density`), whose value is a unit.
+fn override_quantity(path: &str) -> Option<Quantity> {
+    path.strip_prefix("overrides/").and_then(Quantity::from_name)
+}
+
+/// A value typed with its own unit (`7850 kg/m³`), of quantity `q`, in the unit `into` its field
+/// shows; `None` when the text is not a value of `q` with a unit it takes.
+fn typed_value(text: &str, q: Quantity, into: &Unit, display: &DisplaySystem) -> Option<f64> {
+    q.express(q.parse(text, display).ok()?, into).ok()
+}
+
+/// The option of a unit override that keeps the system's unit.
+const SYSTEM_UNIT: &str = "System's";
+
 /// A definition's name field (`name`, `new_name`), whose text must be a deck-safe name.
 fn is_name(f: &Field) -> bool {
     matches!(f.kind, Kind::Text) && matches!(f.key, "name" | "new_name")
@@ -193,6 +208,11 @@ fn each_label(fields: &[Field], units: &DisplaySystem, depth: usize, out: &mut d
             Kind::Group(inner) | Kind::Rows { fields: inner, .. } => each_label(inner, units, depth + 1, out),
             // Each element's row is the item's own.
             Kind::List { item, .. } => each_label(std::slice::from_ref(item), units, depth + 1, out),
+            // Its heading, then each entry's: the item's own row.
+            Kind::RefMap { item, .. } => {
+                out(f.label, f.required, help);
+                each_label(std::slice::from_ref(item), units, depth + 1, out);
+            }
             // Its heading, then each entry's row.
             Kind::Seq(items) => {
                 out(f.label, f.required, help);
@@ -500,14 +520,19 @@ impl<'f> Form<'_, 'f> {
         match f.kind {
             Kind::Group(_) | Kind::Variants { .. } | Kind::Rows { .. } => self.section(ui, f, obj, &path, depth),
             Kind::NameOr { name, object, fields } => self.name_or(ui, f, name, object, fields, obj, &path, depth),
-            Kind::List { item, max } => self.list(ui, f, item, max, obj, &path, depth),
+            Kind::List { item, max, .. } => self.list(ui, f, item, max, obj, &path, depth),
+            Kind::RefMap { collection, item, max } => self.reference_map(ui, f, collection, item, max, obj, &path, depth),
             Kind::Seq(items) => self.seq(ui, f, items, obj, &path, depth),
             Kind::NameOrValue { name, value } => self.name_or_value(ui, f, name, value, obj, &path, depth),
             Kind::Topology { entity, body_key } => self.topology(ui, f, entity, body_key, obj, &path),
             _ => {
                 let value = obj.get(f.key).cloned();
+                // The object holding a number whose quantity depends on its siblings (a
+                // rotational spring's stiffness, a rotational DOF's displacement): its unit and
+                // typed values follow them, as the engine reads them (`Dim::resolve`).
+                let parent = f.dim().filter(|d| d.quantity().is_none() && *d != schema::Dim::None).map(|_| Value::Object(obj.clone()));
                 let style = self.style;
-                let help = f.help_text(self.cx.units);
+                let help = f.help_text_in(self.cx.units, parent.as_ref());
                 let new = match self.choice_row(ui, f, value.as_ref(), &path) {
                     Some(picked) => picked,
                     None if stacked(ui, f, style.label_width) => {
@@ -516,9 +541,11 @@ impl<'f> Form<'_, 'f> {
                         if !help.is_empty() {
                             label.backing_on_hover_text(&help);
                         }
-                        self.scalar(ui, f, value.as_ref(), &path)
+                        self.scalar(ui, f, value.as_ref(), &path, parent.as_ref())
                     }
-                    None => fields::pictured_row(ui, &style, f.label, f.required, &help, f.picture, |ui| self.scalar(ui, f, value.as_ref(), &path)),
+                    None => fields::pictured_row(ui, &style, f.label, f.required, &help, f.picture, |ui| {
+                        self.scalar(ui, f, value.as_ref(), &path, parent.as_ref())
+                    }),
                 };
                 if let Some(new) = new {
                     match new {
@@ -533,6 +560,7 @@ impl<'f> Form<'_, 'f> {
                 if let Some(note) = f.note(obj.get(f.key).and_then(Value::as_str)) {
                     fields::note(ui, &self.style, note, self.style.dim);
                 }
+                self.magnitude_note(ui, f, obj.get(f.key));
                 if let Kind::Either(options) = f.kind {
                     self.either_value(ui, f, options, obj, &path);
                 }
@@ -541,15 +569,14 @@ impl<'f> Form<'_, 'f> {
         self.problem_note(ui, &path);
     }
 
-    /// A one-row field; returns its new value (`Null` removes it).
-    fn scalar(&mut self, ui: &mut Ui, f: &Field, value: Option<&Value>, path: &str) -> Option<Value> {
+    /// A one-row field; returns its new value (`Null` removes it). `parent` is the object holding
+    /// it, for a number whose quantity depends on its siblings.
+    fn scalar(&mut self, ui: &mut Ui, f: &Field, value: Option<&Value>, path: &str, parent: Option<&Value>) -> Option<Value> {
         let id = self.id(path);
         match f.kind {
-            Kind::Number { .. } => {
-                let unit = f.unit_label(self.cx.units);
-                self.number(ui, id, value, f.hint, false, fill(ui), unit.as_deref())
-            }
+            Kind::Number { .. } => self.number_with_unit(ui, id, value, f, parent),
             Kind::Integer { .. } => self.number(ui, id, value, f.hint, true, fill(ui), None),
+            Kind::Text if override_quantity(path).is_some() => self.unit_override(ui, id, value, path),
             Kind::Text | Kind::Path { .. } | Kind::Topology { .. } => {
                 let mut text = value.and_then(Value::as_str).unwrap_or_default().to_string();
                 let clear = f.clearable && kit::button(ui, "Clear", kit::Button::Small).clicked();
@@ -608,7 +635,7 @@ impl<'f> Form<'_, 'f> {
             }
             Kind::Vector { labels, nullable, .. } => self.vector(ui, id, value, f, labels, nullable, None),
             Kind::Tuple { labels, whole, .. } => self.tuple(ui, id, value, labels, whole),
-            Kind::Ref(c) => self.reference(ui, id, path, value, c, f.hint, f.required),
+            Kind::Ref(c) => self.reference(ui, id, path, value, c, f),
             Kind::RefList(c) => self.reference_list(ui, path, value, c),
             Kind::RefChoices(c, options) => self.reference_choices(ui, id, value, c, options),
             Kind::RefText(c) => self.reference_text(ui, id, value, c, f.hint),
@@ -643,9 +670,27 @@ impl<'f> Form<'_, 'f> {
             | Kind::Rows { .. }
             | Kind::NameOr { .. }
             | Kind::List { .. }
+            | Kind::RefMap { .. }
             | Kind::Seq(_)
             | Kind::NameOrValue { .. } => None,
         }
+    }
+
+    /// A unit override of `model.units` (`overrides/density`): a drop-down of the units its
+    /// quantity is offered in ([`choices`]) after the system's own, which is no override (#1592).
+    /// A unit typed elsewhere that the list lacks stays listed.
+    fn unit_override(&mut self, ui: &mut Ui, id: Id, value: Option<&Value>, path: &str) -> Option<Value> {
+        let q = override_quantity(path)?;
+        let current = value.and_then(Value::as_str).filter(|u| !u.is_empty());
+        let mut units: Vec<&str> = choices(q);
+        if let Some(c) = current.filter(|c| !units.contains(c)) {
+            units.push(c);
+        }
+        let labels: Vec<&str> = std::iter::once(SYSTEM_UNIT).chain(units.iter().copied()).collect();
+        let selected = current.unwrap_or(SYSTEM_UNIT);
+        let picked = fields::combo(ui, id, selected, &labels, fill(ui))?;
+        let next = picked.checked_sub(1).and_then(|i| units.get(i)).map_or(Value::Null, |u| json!(u));
+        (next.as_str() != current).then_some(next)
     }
 
     /// The chosen option's value of an [`Kind::Either`] field, on its own row.
@@ -674,6 +719,42 @@ impl<'f> Form<'_, 'f> {
                 None
             }
             NumberEdit::Unchanged => None,
+        }
+    }
+
+    /// A number field `f` of a quantity: shown with its unit, and taking a value typed with
+    /// another unit of the quantity (`7850 kg/m³`, `0.3 in`), which is converted (#1592). The
+    /// quantity and unit of a dependent dimension come from `parent`, the object holding it.
+    fn number_with_unit(&mut self, ui: &mut Ui, id: Id, value: Option<&Value>, f: &Field, parent: Option<&Value>) -> Option<Value> {
+        let unit = f.dim().and_then(|d| d.unit_in(self.cx.units, parent));
+        let current = value.and_then(Value::as_f64);
+        if let Some(v) = value.filter(|v| !v.is_null() && current.is_none()) {
+            return self.unshown(ui, v);
+        }
+        let quantity = f.dim().and_then(|d| d.resolve(parent, 0));
+        let units = self.cx.units;
+        let shown_in = unit.as_deref().and_then(|u| Unit::parse(u).ok());
+        let typed = |text: &str| -> Option<f64> { typed_value(text, quantity?, shown_in.as_ref()?, units) };
+        match fields::number_typed(ui, id, current, f.hint, false, fill(ui), unit.as_deref(), &typed) {
+            NumberEdit::Set(Some(x)) => Some(json!(x)),
+            NumberEdit::Set(None) => Some(Value::Null),
+            NumberEdit::Invalid => {
+                self.out.invalid += 1;
+                None
+            }
+            NumberEdit::Unchanged => None,
+        }
+    }
+
+    /// A warning under a density field whose value no material has (`units::check_magnitude`):
+    /// most often a number typed in another unit than the field's, such as kg/m³ in t/mm³ (#1592).
+    fn magnitude_note(&self, ui: &mut Ui, f: &Field, value: Option<&Value>) {
+        if !matches!(f.kind, Kind::Number { dim: schema::Dim::Density, .. }) {
+            return;
+        }
+        let Some(si) = value.and_then(Value::as_f64).and_then(|v| self.cx.units.to_si(Quantity::Density, v).ok()) else { return };
+        if let Some(warning) = check_magnitude("Density", Quantity::Density, si, DENSITY_RANGE, self.cx.units) {
+            fields::note(ui, &self.style, &warning, solidcraft_theme::Tokens::get().warning);
         }
     }
 
@@ -786,16 +867,19 @@ impl<'f> Form<'_, 'f> {
     }
 
     /// A drop-down of the collection's items; never free text. With none, the drop-down is
-    /// greyed and a button opens the command that makes one ([`Outcome::create`]).
-    #[allow(clippy::too_many_arguments)]
-    fn reference(&mut self, ui: &mut Ui, id: Id, path: &str, value: Option<&Value>, c: Collection, hint: &str, required: bool) -> Option<Value> {
+    /// greyed and a button opens the command that makes one ([`Outcome::create`]), unless the
+    /// field names one that exists already ([`Field::existing`]).
+    fn reference(&mut self, ui: &mut Ui, id: Id, path: &str, value: Option<&Value>, c: Collection, f: &Field) -> Option<Value> {
+        let (hint, required) = (f.hint, f.required);
         let current = value.and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_string);
         let names = self.names(c).to_vec();
         if names.is_empty() {
             ui.vertical(|ui| {
                 let none = format!("No {} yet", plural(c.label()));
                 ui.add_enabled_ui(false, |ui| fields::combo(ui, id, current.as_deref().unwrap_or(&none), &[], fill(ui)));
-                self.create_button(ui, c, path);
+                if !f.existing {
+                    self.create_button(ui, c, path);
+                }
             });
             return None;
         }
@@ -1026,6 +1110,106 @@ impl<'f> Form<'_, 'f> {
                 obj.remove(f.key);
             } else {
                 obj.insert(f.key.into(), Value::Array(list));
+            }
+            self.touch(path);
+        }
+    }
+
+    /// A [`Kind::RefMap`]: its label, then a row per entry (the item's name, which a drop-down
+    /// changes to another item not yet given, and a remove button, then the item's own widget),
+    /// then Add (the first item not yet given) while there are fewer than `max` and items left.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_map(
+        &mut self,
+        ui: &mut Ui,
+        f: &Field,
+        c: Collection,
+        item: &Field,
+        max: usize,
+        obj: &mut Map<String, Value>,
+        path: &str,
+        depth: usize,
+    ) {
+        let mut map = match obj.get(f.key) {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(o)) if o.len() <= MAX_ROWS => o.clone(),
+            Some(v) => {
+                let (style, v) = (self.style, v.clone());
+                if fields::row(ui, &style, f.label, f.required, &f.help_text(self.cx.units), |ui| self.unshown(ui, &v)).is_some() {
+                    obj.remove(f.key);
+                    self.touch(path);
+                }
+                return;
+            }
+        };
+        let help = f.help_text(self.cx.units);
+        let heading = ui.label(RichText::new(f.label).font(crate::theme::label_font(ui.ctx(), solidcraft_theme::Tokens::get().font_label)));
+        if !help.is_empty() {
+            heading.backing_on_hover_text(help);
+        }
+        let names = self.names(c).to_vec();
+        let id = self.id(path);
+        let taken: Vec<String> = map.keys().cloned().collect();
+        let (mut changed, mut remove, mut rename) = (false, None, None);
+        ui.horizontal(|ui| {
+            ui.add_space(INDENT);
+            ui.vertical(|ui| {
+                if names.is_empty() && map.is_empty() {
+                    ui.label(RichText::new(format!("No {} yet", plural(c.label()))).color(self.style.dim));
+                }
+                for (i, (name, v)) in map.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        // The item's own name, then the items not given yet.
+                        let offered: Vec<&str> = std::iter::once(name.as_str())
+                            .chain(names.iter().map(String::as_str).filter(|n| !taken.iter().any(|t| t == n)))
+                            .collect();
+                        if let Some(k) = fields::combo(ui, id.with(i), name, &offered, fill(ui))
+                            && let Some(&to) = offered.get(k)
+                            && to != name
+                        {
+                            rename = Some((name.clone(), to.to_string()));
+                        }
+                        if kit::button(ui, "×", kit::Button::Small).backing_on_hover_text("Remove").clicked() {
+                            remove = Some(name.clone());
+                        }
+                    });
+                    // The item's key is unused: each entry is drawn as the item at `path/name`.
+                    // An entry whose value is cleared (its table's last row removed) goes.
+                    match self.slot(ui, item, Some(&*v), &format!("{path}/{name}"), depth) {
+                        Some(Value::Null) => remove = Some(name.clone()),
+                        Some(new) => {
+                            *v = new;
+                            changed = true;
+                        }
+                        None => {}
+                    }
+                }
+                let next = names.iter().find(|n| !map.contains_key(n.as_str()));
+                if map.len() < max.min(MAX_ROWS)
+                    && let Some(n) = next
+                    && kit::button(ui, "+ Add", kit::Button::Small).backing_on_hover_text(format!("Give {n} its own")).clicked()
+                {
+                    let start = schema::prefill(&[Field { key: "v", required: true, ..*item }], &json!({}));
+                    map.insert(n.clone(), start.get("v").cloned().unwrap_or(Value::Null));
+                    changed = true;
+                }
+            });
+        });
+        if let Some(n) = remove {
+            map.remove(&n);
+            changed = true;
+        }
+        if let Some((from, to)) = rename
+            && let Some(v) = map.remove(&from)
+        {
+            map.insert(to, v);
+            changed = true;
+        }
+        if changed {
+            if map.is_empty() {
+                obj.remove(f.key);
+            } else {
+                obj.insert(f.key.into(), Value::Object(map));
             }
             self.touch(path);
         }
@@ -1495,7 +1679,8 @@ impl<'f> Form<'_, 'f> {
                 self.touch(path);
             }
         }
-        if !on {
+        // A required table with no rows yet is still drawn, for its "+ Add" ([`Self::rows`]).
+        if !on && !(f.required && matches!(f.kind, Kind::Rows { .. })) {
             return;
         }
         ui.horizontal(|ui| {
@@ -1537,11 +1722,21 @@ impl<'f> Form<'_, 'f> {
     #[allow(clippy::too_many_arguments)]
     fn rows(&mut self, ui: &mut Ui, fields: &'static [Field], max: usize, obj: &mut Map<String, Value>, key: &str, path: &str, depth: usize) {
         let Some(Value::Array(list)) = obj.get_mut(key) else {
-            if let Some(v) = obj.get(key).cloned()
-                && self.unshown(ui, &v).is_some()
-            {
-                obj.remove(key);
-                self.touch(path);
+            match obj.get(key).cloned() {
+                // No rows yet: "+ Add" starts the table, so a required one without a default (a
+                // tabular amplitude's points, #1585) can be filled in.
+                None => {
+                    if max > 0 && kit::button(ui, "+ Add", kit::Button::Small).clicked() {
+                        obj.insert(key.to_string(), json!([schema::prefill(fields, &json!({}))]));
+                        self.touch(path);
+                    }
+                }
+                Some(v) => {
+                    if self.unshown(ui, &v).is_some() {
+                        obj.remove(key);
+                        self.touch(path);
+                    }
+                }
             }
             return;
         };
@@ -1900,6 +2095,7 @@ pub(crate) mod tests {
             Kind::Tuple { .. } => "Tuple",
             Kind::NameOr { .. } => "NameOr",
             Kind::RefText(_) => "RefText",
+            Kind::RefMap { .. } => "RefMap",
             Kind::Sides(_) => "Sides",
             Kind::List { .. } => "List",
             Kind::NameOrValue { .. } => "NameOrValue",
@@ -1951,6 +2147,9 @@ pub(crate) mod tests {
             Kind::RefList(c) => json!([name_of(c)]),
             Kind::RefChoices(c, options) => options.first().map_or(Value::Null, |(v, _)| json!({name_of(c): v})),
             Kind::RefText(c) => json!({name_of(c): "y"}),
+            Kind::RefMap { collection, item, .. } => {
+                json!({name_of(collection): example(item, &format!("{path}/{}", name_of(collection)), depth + 1, cover)})
+            }
             Kind::Group(fields) => Value::Object(fields_example(fields, path, depth + 1, cover)),
             Kind::NameOr { name, fields, .. } => match cover.pick(path, 2) {
                 0 => {
@@ -2732,6 +2931,19 @@ pub(crate) mod tests {
         assert_eq!(after["walls"].as_array().map(Vec::len), Some(1), "{after}");
     }
 
+    /// A required table with no rows yet still shows "+ Add", which starts it with one row: the
+    /// tabular amplitude's points (#1585).
+    #[test]
+    fn a_table_with_no_rows_yet_shows_add() {
+        let form = fieldcraft_engine::find_command("model.amplitude.create").and_then(|c| c.form).unwrap();
+        let (_, changed, texts) = edit(form, json!({"name": "ramp", "type": "tabular"}), None, None);
+        assert!(!changed);
+        assert!(texts.iter().any(|t| t == "+ Add"), "{texts:?}");
+        let (after, changed, _) = edit(form, json!({"name": "ramp", "type": "tabular"}), None, Some("+ Add"));
+        assert!(changed, "{after}");
+        assert_eq!(after["points"].as_array().map(Vec::len), Some(1), "{after}");
+    }
+
     /// A name-or-value is a choice between the two, then the chosen one's widget (asks/P1-2).
     #[test]
     fn a_name_or_value_shows_the_chosen_side() {
@@ -2812,6 +3024,63 @@ pub(crate) mod tests {
         let load = drawn("model.load.create", &si, json!({"type": "force"}));
         let lines: Vec<&str> = load.lines().collect();
         assert!(["X", "Y", "Z", "N"].iter().all(|w| lines.contains(w)), "{load}");
+    }
+
+    /// A model's unit overrides are picked from the units each quantity is offered in, the
+    /// system's own first (#1592).
+    #[test]
+    fn unit_overrides_are_pickers() {
+        assert_eq!(override_quantity("overrides/density"), Some(Quantity::Density));
+        assert_eq!((override_quantity("density"), override_quantity("overrides/warp")), (None, None));
+        let units = drawn("model.units", &mm(), json!({"system": "mm-t-s-N-MPa", "overrides": {"density": "kg/m³", "energy": "lbf·in"}}));
+        let lines: Vec<&str> = units.lines().collect();
+        assert!(["kg/m³", "lbf·in", SYSTEM_UNIT].iter().all(|w| lines.contains(w)), "{units}");
+    }
+
+    /// A number typed with its own unit is converted into the field's (#1592): steel's density
+    /// in kg/m³ into a t/mm³ field, a length in inches into millimetres; text that is no value of
+    /// the quantity is not one.
+    #[test]
+    fn a_value_typed_with_its_unit_is_converted() {
+        let t_mm3 = Unit::parse("t/mm³").unwrap();
+        let steel = typed_value("7850 kg/m^3", Quantity::Density, &t_mm3, &mm()).unwrap();
+        assert!((steel - 7.85e-9).abs() <= 1e-21, "{steel}");
+        let g_cm3 = typed_value("7.85 g/cm³", Quantity::Density, &t_mm3, &mm()).unwrap();
+        assert!((g_cm3 - 7.85e-9).abs() <= 1e-21, "{g_cm3}");
+        let inch = typed_value("2 in", Quantity::Length, &Unit::parse("mm").unwrap(), &mm()).unwrap();
+        assert!((inch - 50.8).abs() <= 1e-9, "{inch}");
+        assert_eq!(typed_value("7850 MPa", Quantity::Density, &t_mm3, &mm()), None, "another dimension");
+        assert_eq!(typed_value("steel", Quantity::Density, &t_mm3, &mm()), None);
+    }
+
+    /// A dependent number takes its quantity from the object holding it (#1592): a rotational
+    /// spring's stiffness shows, and is typed in, the rotational stiffness unit; a spring along
+    /// a translation the translational one.
+    #[test]
+    fn a_dependent_number_follows_the_object_holding_it() {
+        let spring = |dof: u64| json!({"name": "k", "type": "spring", "first": {"set": "n"}, "direction": {"dof": dof}, "stiffness": 1.0});
+        let (rot, lin) = (mm().symbol(Quantity::RotationalStiffness).to_string(), mm().symbol(Quantity::Stiffness).to_string());
+        assert_ne!(rot, lin);
+        let rotational = drawn("model.spring.create", &mm(), spring(4));
+        assert!(rotational.lines().any(|l| l == rot) && !rotational.lines().any(|l| l == lin), "{rotational}");
+        let translational = drawn("model.spring.create", &mm(), spring(1));
+        assert!(translational.lines().any(|l| l == lin) && !translational.lines().any(|l| l == rot), "{translational}");
+        let parent = spring(4);
+        let q = schema::Dim::SpringStiffness.resolve(Some(&parent), 0).unwrap();
+        let typed = typed_value("2 N·m/rad", q, &Unit::parse(&rot).unwrap(), &mm()).unwrap();
+        assert!((mm().to_si(q, typed).unwrap() - 2.0).abs() <= 1e-9, "{typed} {rot}");
+    }
+
+    /// A density no material has is flagged under its field as it is typed (#1592): 7850 in a
+    /// t/mm³ field (kg/m³ meant) is, steel's 7.85e-9 is not.
+    #[test]
+    fn an_implausible_density_is_flagged_at_entry() {
+        let slip = drawn("model.material.create", &mm(), json!({"name": "Steel", "density": 7850.0}));
+        assert!(slip.contains("outside the plausible"), "{slip}");
+        let steel = drawn("model.material.create", &mm(), json!({"name": "Steel", "density": 7.85e-9}));
+        assert!(!steel.contains("outside the plausible"), "{steel}");
+        let si = DisplaySystem::new(fieldcraft_model::units::Preset::MKgS);
+        assert!(!drawn("model.material.create", &si, json!({"name": "Steel", "density": 7850.0})).contains("outside the plausible"));
     }
 
     /// Label lists, point lists, multi-choices and number-or-auto are typed fields (#169): a
@@ -2926,6 +3195,19 @@ pub(crate) mod tests {
         };
         assert!(draw(true).contains("Create set"));
         assert!(!draw(false).contains("Create set"));
+    }
+
+    /// A reference to one that exists already offers no Create button: the New Step form's
+    /// Insert before opens no second New Step form (#1588), while its other references keep theirs.
+    #[test]
+    fn a_reference_to_an_existing_one_offers_no_create_button() {
+        let form = fieldcraft_engine::find_command("model.step.create").and_then(|c| c.form).unwrap();
+        let before = form.iter().find(|f| f.key == "before").unwrap();
+        assert!(before.existing && matches!(before.kind, Kind::Ref(Collection::Step)));
+        let (_, _, texts) = edit(form, json!({"name": "Load", "procedure": {"type": "static"}}), None, None);
+        assert!(!texts.iter().any(|t| t.to_lowercase().starts_with("create step")), "{texts:?}");
+        let section = fieldcraft_engine::find_command("model.section.create").and_then(|c| c.form).unwrap();
+        assert!(section.iter().all(|f| !f.existing), "a section's set and material can still be made from its form");
     }
 
     /// `fields` drawn from `params` frame after frame at the context panel's width, clicking each
@@ -3060,7 +3342,7 @@ pub(crate) mod tests {
         let hex = fieldcraft_engine::find_command("mesh.hex.generate").and_then(|c| c.form).and_then(|f| f.iter().find(|f| f.key == "method"));
         let Some(Kind::Choice(options)) = hex.map(|f| f.kind) else { panic!("the hex method") };
         let (_, rows) = choice_rows(hex.unwrap(), options, None);
-        assert_eq!(rows, ["Automatic", "Extrude", "Sweep", "Revolve", "Mapped"]);
+        assert_eq!(rows, ["Automatic", "Extrude", "Sweep", "Revolve", "Mapped", "Decompose"]);
     }
 
     /// An exactly-one-of group is one row of options, then the chosen field alone; choosing
@@ -3099,8 +3381,8 @@ pub(crate) mod tests {
         let ctx = egui::Context::default();
         let waits = |p: &Value| {
             let mut out = None;
-            let mut res = ctx.run_ui(egui::RawInput::default(), |ui| out = one_of_waits(ui, Id::unique("t"), extrude, p.as_object().unwrap()));
-            res.textures_delta.clear();
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| out = one_of_waits(ui, Id::unique("t"), extrude, p.as_object().unwrap()));
+            frame.textures_delta.clear();
             out
         };
         assert_eq!(waits(&json!({})), None, "nothing chosen yet");

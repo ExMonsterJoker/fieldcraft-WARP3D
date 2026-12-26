@@ -62,6 +62,19 @@ pub fn row<R>(ui: &mut Ui, s: &Style, label: &str, required: bool, help: &str, a
     pictured_row(ui, s, label, required, help, "", add)
 }
 
+/// What the kit's hover text does besides showing it: `response`'s accessibility node gets `text`
+/// as its description, so a screen reader says the help of a label whose tip is drawn (a picture
+/// above its words) as it says a plain label's.
+fn describe(response: &egui::Response, text: &str) {
+    if response.ctx.has_accesskit_node(response.id) {
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            if node.description().is_none() {
+                node.set_description(text);
+            }
+        });
+    }
+}
+
 /// A [`row`] whose help shows the picture named `picture` ([`crate::pictures`]; none when empty):
 /// above the words on hovering the label, and in a tip of its own beside the kit's on hovering the
 /// icon, whose words are the kit's to draw. A click on the icon opens the kit's words alone.
@@ -76,6 +89,7 @@ pub fn pictured_row<R>(ui: &mut Ui, s: &Style, label: &str, required: bool, help
         if picture.is_empty() {
             response.backing_on_hover_text(&tip);
         } else {
+            describe(&response, &tip);
             response.backing_on_hover_ui(|ui| {
                 crate::pictures::show(ui, picture);
                 ui.label(tip.as_str());
@@ -127,13 +141,14 @@ pub enum NumberEdit {
     Invalid,
 }
 
-/// The typed text of a field and the value it was typed over: kept while the value stays the
-/// same, so a half-typed `1e-` survives frames and an outside change (undo, the JSON view)
-/// replaces it.
+/// The typed text of a field and the value and unit it was typed over: kept while both stay the
+/// same, so a half-typed `1e-` survives frames and an outside change (undo, the JSON view, a new
+/// unit picked in Settings) replaces it.
 #[derive(Clone, Debug, Default)]
 struct Draft {
     text: String,
     over: Option<f64>,
+    unit: Option<String>,
 }
 
 /// A number field: shows `value` (or the typed text), greys `hint` when empty, and reports a new
@@ -141,14 +156,36 @@ struct Draft {
 /// field's own (unique in the form, and differing between forms): it keys both the typed text and
 /// the widget, so focus and typing never move to another form's field at the same place.
 pub fn number(ui: &mut Ui, id: Id, value: Option<f64>, hint: &str, integer: bool, width: f32, unit: Option<&str>) -> NumberEdit {
+    number_typed(ui, id, value, hint, integer, width, unit, &|_| None)
+}
+
+/// A [`number`] that also takes a value typed with its own unit (`7850 kg/m³` in a t/mm³ field):
+/// `typed` reads such text into the field's unit, `None` when it is not one.
+#[allow(clippy::too_many_arguments)]
+pub fn number_typed(
+    ui: &mut Ui,
+    id: Id,
+    value: Option<f64>,
+    hint: &str,
+    integer: bool,
+    width: f32,
+    unit: Option<&str>,
+    typed: &dyn Fn(&str) -> Option<f64>,
+) -> NumberEdit {
     let shown = |v: Option<f64>| v.map(format_number).unwrap_or_default();
-    let mut draft = ui.data(|d| d.get_temp::<Draft>(id)).filter(|d| d.over == value).unwrap_or_else(|| Draft { text: shown(value), over: value });
+    // `210 GPa` typed in an MPa field holds 210000; once Settings shows pressure in GPa, that
+    // text no longer reads as the value held, so a unit change starts the text afresh (#1592).
+    let mut draft = ui.data(|d| d.get_temp::<Draft>(id)).filter(|d| d.over == value && d.unit.as_deref() == unit).unwrap_or_else(|| Draft {
+        text: shown(value),
+        over: value,
+        unit: unit.map(str::to_string),
+    });
     let parse = |t: &str| -> Option<Option<f64>> {
         let t = t.trim();
         if t.is_empty() {
             return Some(None);
         }
-        let x = t.parse::<f64>().ok().filter(|x| x.is_finite())?;
+        let x = t.parse::<f64>().ok().or_else(|| typed(t)).filter(|x| x.is_finite())?;
         (!integer || x.fract() == 0.0).then_some(Some(x))
     };
     let bad = parse(&draft.text).is_none();
@@ -351,6 +388,30 @@ pub fn caption(ui: &mut Ui, s: &Style, text: &str) {
 mod tests {
     use super::*;
 
+    /// A pictured row's label is described to a screen reader by its help, as a plain row's is.
+    #[test]
+    fn a_pictured_rows_label_is_described_by_its_help() {
+        crate::theme::install_look();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let s = crate::form::style(&crate::theme::Tokens::get(true), 120.0);
+            row(ui, &s, "Plain", false, "Its help", |_| ());
+            pictured_row(ui, &s, "Pictured", false, "Its help", "grid.cell_size", |_| ());
+        });
+        out.textures_delta.clear();
+        // The description of the label's node, as the frame hands it to the platform (a label's text is its node's value).
+        let described = |label: &str| {
+            let mut nodes = out.platform_output.accesskit_update.iter().flat_map(|update| update.nodes.iter().map(|(_, node)| node));
+            nodes
+                .find(|node| node.role() == egui::accesskit::Role::Label && node.label().or(node.value()) == Some(label))
+                .and_then(|node| node.description().map(str::to_string))
+        };
+        assert_eq!(described("Plain").as_deref(), Some("Plain\nIts help"));
+        assert_eq!(described("Pictured").as_deref(), Some("Pictured\nIts help"));
+    }
+
     /// A number field draws its unit inside its own rect, right of the typed value.
     #[test]
     fn a_number_field_holds_its_unit() {
@@ -372,6 +433,33 @@ mod tests {
         let (Some(unit), Some(value)) = (unit, value) else { panic!("unit {unit:?} value {value:?}") };
         assert!(field.contains_rect(unit), "{unit:?} in {field:?}");
         assert!(value.right() <= unit.left(), "{value:?} left of {unit:?}");
+    }
+
+    /// Text typed over a value in one unit (`210 GPa` held as 210000 MPa) is dropped once the
+    /// field shows another unit, so the field never shows text that disagrees with what it holds
+    /// (#1592); in the same unit the typed text stays.
+    #[test]
+    fn a_new_unit_drops_the_typed_text() {
+        crate::theme::install_look();
+        let shown = |unit: &str| {
+            let ctx = egui::Context::default();
+            let id = Id::unique("modulus");
+            ctx.data_mut(|d| d.insert_temp(id, Draft { text: "210 GPa".into(), over: Some(210000.0), unit: Some("MPa".into()) }));
+            let shapes = crate::components::test_support::frame(&ctx, 400.0, Vec::new(), |ui| {
+                number(ui, id, Some(210000.0), "", false, 160.0, Some(unit));
+            });
+            crate::components::test_support::flat(&shapes)
+                .into_iter()
+                .filter_map(|sh| match sh {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mpa = shown("MPa");
+        assert!(mpa.iter().any(|t| t == "210 GPa"), "{mpa:?}");
+        let gpa = shown("GPa");
+        assert!(gpa.iter().any(|t| t == "210000") && !gpa.iter().any(|t| t == "210 GPa"), "{gpa:?}");
     }
 
     #[test]

@@ -1300,6 +1300,7 @@ pub(super) mod tests {
             nonlinear: None,
             contacts: vec![],
             thermal_state: None,
+            plastic_strain: Vec::new(),
             table_ranges: vec![],
         };
 
@@ -1365,6 +1366,8 @@ pub(super) mod tests {
                 reference_points: vec![],
                 stress: vec![],
                 contacts: vec![],
+                plastic_strain: vec![],
+                element_plastic_strain: vec![],
             };
             let f1 = nonlinear::Frame {
                 load_factor: 0.5,
@@ -1373,6 +1376,8 @@ pub(super) mod tests {
                 reference_points: vec![],
                 stress: vec![],
                 contacts: vec![],
+                plastic_strain: vec![],
+                element_plastic_strain: vec![],
             };
             let f2 = nonlinear::Frame {
                 load_factor: 1.0,
@@ -1381,6 +1386,8 @@ pub(super) mod tests {
                 reference_points: vec![],
                 stress: vec![],
                 contacts: vec![],
+                plastic_strain: vec![],
+                element_plastic_strain: vec![],
             };
             sr.nonlinear = Some(nonlinear::History {
                 step0: None,
@@ -1747,6 +1754,7 @@ pub(super) mod tests {
             nonlinear: None,
             contacts: vec![],
             thermal_state: None,
+            plastic_strain: Vec::new(),
             table_ranges: vec![],
         };
         let make_e_dom = |domain_id: &str, node: u32, j_val: f64| DomainIntegralResult {
@@ -1959,6 +1967,7 @@ pub(super) mod tests {
             nonlinear: None,
             contacts: vec![],
             thermal_state: None,
+            plastic_strain: Vec::new(),
             table_ranges: vec![],
         };
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr2)));
@@ -2027,6 +2036,7 @@ pub(super) mod tests {
             nonlinear: None,
             contacts: vec![],
             thermal_state: None,
+            plastic_strain: Vec::new(),
             table_ranges: vec![],
         };
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Static(e_sr3)));

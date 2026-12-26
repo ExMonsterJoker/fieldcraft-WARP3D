@@ -213,6 +213,11 @@ fn scalar(f: &Field, v: &Value, units: &DisplaySystem) -> String {
             let parts: Vec<String> = fields.iter().filter_map(|f| o.get(f.key).filter(|x| !x.is_null()).map(|x| scalar(f, x, units))).collect();
             (!parts.is_empty()).then(|| parts.join(" "))
         }),
+        // `Gravity: 3 rows, Wind: 2 rows`.
+        Kind::RefMap { item, .. } => v.as_object().map_or_else(
+            || crate::context::value_text(v),
+            |o| o.iter().map(|(k, x)| format!("{k}: {}", scalar(item, x, units))).collect::<Vec<_>>().join(", "),
+        ),
         Kind::List { item, .. } => match v.as_array() {
             Some(a) => a.iter().map(|x| scalar(item, x, units)).collect::<Vec<_>>().join("; "),
             None => crate::context::value_text(v),
@@ -382,7 +387,7 @@ mod tests {
         use fieldcraft_model::{GeometryRef, SizeControl, SizeRegion};
         let mut m = Model::default();
         let faces = vec![GeometryRef::face("Case", "F3:+z").unwrap(), GeometryRef::face("Case", "F4:-z").unwrap()];
-        m.set_size_control("Top", SizeControl { region: SizeRegion::Geometry(faces), size: 0.002 }).unwrap();
+        m.set_size_control("Top", SizeControl { region: SizeRegion::Geometry(faces), size: 0.002, growth: None }).unwrap();
         let top = text(&rows(&m, Def::SizeControl, "Top", &DisplaySystem::default()).unwrap());
         assert!(top.contains("Faces: F3:+z of Case, F4:-z of Case"), "{top}");
         assert!(!top.contains("row"), "{top}");

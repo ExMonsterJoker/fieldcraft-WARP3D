@@ -57,15 +57,20 @@ fn with_run<T>(model: &Model, f: impl FnOnce(&mut Run<'_>) -> T) -> T {
     let step = model.step("Step").unwrap();
     let Procedure::NonlinearStatic(settings) = &step.procedure else { panic!("test step") };
     let mesh = Mesh::new(model, &resolved, limits.max_dofs).unwrap();
-    let (graph, order) = pattern(&mesh);
+    let graph = pattern(&mesh);
     let mut warnings = Vec::new();
-    let setup = Setup { model, resolved: &resolved, mesh: &mesh, step };
-    let red = reduction(&setup, true, &order, budget(&limits, &mesh, &graph, 1), &mut warnings).unwrap();
+    let setup = Setup { model, resolved: &resolved, mesh: &mesh, step, sector: None };
+    let red = reduction(&setup, true, &graph, budget(&limits, &mesh, &graph, 1), &mut warnings).unwrap();
     assert_eq!(red.neq(), 4);
     let kinds: Vec<_> = mesh.elements.iter().map(|e| e.kernel().unwrap().dofs().node).collect();
     let neq = red.neq();
     let pres_max = red.largest_prescribed();
     let dead = loads(model, &resolved, &mesh, step, &red.active).unwrap();
+    let element_dofs: Vec<Vec<usize>> = mesh.elements.iter().zip(&kinds).map(|(e, k)| mesh.layout.element_dofs(&e.nodes, *k).unwrap()).collect();
+    let materials: Vec<MaterialModel> = mesh.elements.iter().map(|e| MaterialModel::from_elasticity(&e.d, None)).collect();
+    let element_initial_stress = Vec::new();
+    let (mesh_tangent, nonlinear_elements) =
+        assemble_linear_stiffness(&mesh, false, &materials, &element_dofs, &kinds, &element_initial_stress, &graph).unwrap();
     let problem = Problem {
         mesh: &mesh,
         red,
@@ -79,16 +84,17 @@ fn with_run<T>(model: &Model, f: impl FnOnce(&mut Run<'_>) -> T) -> T {
         scheduled: Vec::new(),
         followers: Vec::new(),
         springs: None,
+        mesh_tangent,
+        nonlinear_elements,
         finite: false,
-        element_dofs: mesh.elements.iter().zip(&kinds).map(|(e, k)| mesh.layout.element_dofs(&e.nodes, *k).unwrap()).collect(),
+        element_dofs,
         element_kinds: kinds,
-        materials: mesh.elements.iter().map(|e| MaterialModel::from_elasticity(&e.d, None)).collect(),
+        materials,
         prev_temps: None,
         initial_temps: Vec::new(),
         field: None,
         thermal_frames: None,
         linear_elements: Vec::new(),
-        pattern: graph.zero_matrix(&mesh.layout),
         graph,
         contacts: Interface::all(model, &resolved, &mesh, false, &mut warnings).unwrap(),
         element_initial_stress: Vec::new(),

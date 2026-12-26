@@ -131,16 +131,8 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let flip = o.get("flip").and_then(Value::as_bool).unwrap_or(false);
         let unit = [Vec3::X, Vec3::Y, Vec3::Z].get(axis).copied().unwrap_or(Vec3::Z);
-        let mut middle = fieldcraft_render::Aabb3::EMPTY;
-        for n in s.model.nodes().values() {
-            middle.add(Vec3::from(n.xyz));
-        }
-        if middle.is_empty() {
-            middle = crate::view::display(s).0.bounds;
-        }
-        let centre = if middle.is_empty() { Vec3::ZERO } else { middle.center() };
-        let along = at.unwrap_or_else(|| centre.dot(unit));
-        Plane::new(centre + unit * (along - centre.dot(unit)), if flip { -unit } else { unit })
+        let bounds = crate::view::section_bounds(&crate::view::display(s).0);
+        crate::view::axis_section(bounds, unit, at, flip)
     } else {
         let (Some(origin), Some(normal)) = (triple("origin")?, triple("normal")?) else {
             return Err(EngineError::Params("give one of `plane` (x, y or z), `origin` and `normal`, or `off`".into()));
@@ -205,24 +197,13 @@ pub(crate) fn forget_missing(s: &mut Session) {
 }
 
 impl Session {
-    /// The analysis setup's symbols, without the definitions the view hides.
-    pub fn glyphs(&self) -> fieldcraft_render::glyphs::Glyphs {
-        self.glyphs_of(None)
-    }
-
-    /// The symbols of what solved step `step` used, over its results: its own boundary
-    /// conditions and loads (none for a frequency step, which has no loads) and its own initial
-    /// velocities and rigid walls; the interactions as always. Without the view's hidden items.
-    pub fn step_glyphs(&self, step: &str) -> fieldcraft_render::glyphs::Glyphs {
-        self.glyphs_of(Some(step))
-    }
-
-    fn glyphs_of(&self, step: Option<&str>) -> fieldcraft_render::glyphs::Glyphs {
+    /// Visible symbols for the analysis setup, or those used by the given results step.
+    pub fn glyphs(&self, display: &fieldcraft_render::DisplayMesh, step: Option<&str>) -> fieldcraft_render::glyphs::Glyphs {
         use fieldcraft_model::Procedure;
         use fieldcraft_render::glyphs::Definition;
         let step = step.map(|name| self.model.step(name));
         let frequency = matches!(step, Some(Some(s)) if matches!(s.procedure, Procedure::Frequency { .. }));
-        fieldcraft_render::glyphs::Glyphs::from_model_hiding(&self.model, &|definition, name| {
+        fieldcraft_render::glyphs::Glyphs::from_display_hiding(&self.model, display, &|definition, name| {
             let (kind, used) = match definition {
                 Definition::BoundaryCondition => (ItemKind::BoundaryCondition, step.map(|s| s.is_some_and(|s| s.boundary_conditions.contains(name)))),
                 Definition::Load => (ItemKind::Load, step.map(|s| !frequency && s.is_some_and(|s| s.loads.contains(name)))),
@@ -377,34 +358,35 @@ mod tests {
                 highlight: Rgb(255, 255, 0),
             };
             let mut scene = fieldcraft_render::Scene::default();
-            let view = GlyphView { show: GlyphShow::ALL, colors: &colors, unit: 0.05, highlight: None };
+            let view = GlyphView { show: GlyphShow::ALL, colors: &colors, unit: 0.05, extent: fieldcraft_render::Aabb3::EMPTY, highlight: None };
             let _ = g.draw(|nid| m.node(nid).map(|n| fieldcraft_render::Vec3::new(n.xyz[0], n.xyz[1], n.xyz[2])), &view, &mut scene);
             scene.lines.len()
         };
-        let both = drawn_count(&s.glyphs(), &s.model);
-        let both_step = drawn_count(&s.step_glyphs("Load"), &s.model);
+        let display = fieldcraft_render::DisplayMesh::from_model(&s.model);
+        let both = drawn_count(&s.glyphs(&display, None), &s.model);
+        let both_step = drawn_count(&s.glyphs(&display, Some("Load")), &s.model);
         assert!(both > 0 && both == both_step, "both={both}, both_step={both_step}");
 
         s.execute("view.hide", &json!({"items": [item(ItemKind::Tie, "t1")]})).unwrap();
-        let one = drawn_count(&s.glyphs(), &s.model);
-        let one_step = drawn_count(&s.step_glyphs("Load"), &s.model);
+        let one = drawn_count(&s.glyphs(&display, None), &s.model);
+        let one_step = drawn_count(&s.glyphs(&display, Some("Load")), &s.model);
         assert!(one > 0 && one < both, "expected hiding t1 to reduce drawn lines: one={one} both={both}");
         assert_eq!(one, one_step);
 
         // Renaming a hidden tie preserves its hidden state under the new name.
         s.execute("model.rename", &json!({"kind": "tie", "from": "t1", "to": "t1_renamed"})).unwrap();
         assert!(s.view.is_hidden(ItemKind::Tie, "t1_renamed") && !s.view.is_hidden(ItemKind::Tie, "t1"));
-        assert_eq!(drawn_count(&s.glyphs(), &s.model), one);
+        assert_eq!(drawn_count(&s.glyphs(&display, None), &s.model), one);
 
         s.execute("view.show", &json!({"items": [item(ItemKind::Tie, "t1_renamed")]})).unwrap();
-        assert_eq!(drawn_count(&s.glyphs(), &s.model), both);
+        assert_eq!(drawn_count(&s.glyphs(&display, None), &s.model), both);
 
         s.execute("view.isolate", &json!({"items": [item(ItemKind::Tie, "t1_renamed")]})).unwrap();
         assert!(!s.view.is_hidden(ItemKind::Tie, "t1_renamed") && s.view.is_hidden(ItemKind::Tie, "t2"));
-        assert_eq!(drawn_count(&s.glyphs(), &s.model), one);
+        assert_eq!(drawn_count(&s.glyphs(&display, None), &s.model), one);
 
         s.execute("view.show_all", &json!({})).unwrap();
         assert!(s.view.is_empty());
-        assert_eq!(drawn_count(&s.glyphs(), &s.model), both);
+        assert_eq!(drawn_count(&s.glyphs(&display, None), &s.model), both);
     }
 }

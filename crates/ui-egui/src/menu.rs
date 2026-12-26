@@ -190,6 +190,8 @@ pub enum Action {
     FitPart,
     /// Select the bodies of every instance of a part's component.
     SelectInstances,
+    /// Select the mesh on a body or a face (`mesh.on_geometry`), of the filter's mesh kind.
+    SelectMesh,
 }
 
 /// Whether `target` is active in each step (boundary conditions and loads; empty for the rest).
@@ -249,6 +251,12 @@ pub fn tip(target: &Target, action: &Action) -> Option<String> {
         (Action::AssignMaterial, Target::Part { .. }) => "Give this part's bodies a section with a material, in its form".to_string(),
         (Action::CreateSet, Target::Part { .. }) => "Make a set whose members are this part's bodies".to_string(),
         (Action::SelectInstances, Target::Part { .. }) => "Select the bodies of every instance of this part".to_string(),
+        (Action::SelectMesh, Target::Mesh(_)) => {
+            "Select the elements, element faces or nodes of this mesh, as the selection filter picks".to_string()
+        }
+        (Action::SelectMesh, Target::Body(_) | Target::SubGeometry(_)) => {
+            format!("Select the mesh on this {noun}, of the kind the selection filter picks (else its elements, element faces or nodes)")
+        }
         (Action::ShowAll, _) => "Show everything that is hidden".to_string(),
         (Action::FitView, _) => "Frame everything drawn in the viewport".to_string(),
         (Action::Active { step, .. }, Target::Def(..)) => format!("Apply this {noun} in step {step}, or leave it out of that step"),
@@ -380,6 +388,9 @@ pub fn items(app: &ModelApp, target: &Target) -> Vec<kit::Item> {
             push_entry(&mut items, target, rigid_wall_params(app, step, *index).is_some(), "edit", "Edit…", Action::Edit);
         }
         Target::Body(_) | Target::SubGeometry(_) => {
+            if mesh_geometry(app, target).is_some() {
+                push_entry(&mut items, target, true, "select_mesh", "Select Mesh on This", Action::SelectMesh);
+            }
             if runnable(app, "geometry.check") {
                 push_entry(&mut items, target, true, "check_geometry", "Check Geometry…", Action::CheckGeometry);
             }
@@ -403,6 +414,9 @@ pub fn items(app: &ModelApp, target: &Target) -> Vec<kit::Item> {
             }
         }
         Target::Mesh(_) => {
+            if mesh_geometry(app, target).is_some() {
+                push_entry(&mut items, target, true, "select_mesh", "Select Mesh", Action::SelectMesh);
+            }
             push_entry(&mut items, target, true, "inspect_quality", "Inspect Quality…", Action::InspectQuality);
             push_entry(&mut items, target, true, "export_stl", "Export STL…", Action::ExportStl);
         }
@@ -572,6 +586,7 @@ pub fn picked(item: &kit::Item) -> Option<Action> {
         "mesh_part" => Action::MeshPart,
         "fit_part" => Action::FitPart,
         "select_instances" => Action::SelectInstances,
+        "select_mesh" => Action::SelectMesh,
         id => Action::Active { step: id.strip_prefix(ACTIVE)?.to_string(), active: !item.checked? },
     })
 }
@@ -603,6 +618,17 @@ fn select_target(app: &mut ModelApp, target: &Target) {
         select_bodies(app, bodies.iter().cloned());
     } else if let Some(item) = target.picked() {
         app.select([item], Mode::Replace);
+    }
+}
+
+/// The geometry Select Mesh on This selects the mesh on: a body, face, edge or vertex of
+/// `target` that the mesh carries tags of (a mesh row stands for its body).
+pub(crate) fn mesh_geometry(app: &ModelApp, target: &Target) -> Option<GeometryRef> {
+    let c = app.session.model.classification();
+    match target {
+        Target::Body(body) | Target::Mesh(body) => GeometryRef::body(body.clone()).ok().filter(|_| c.body_dimension(body).is_some()),
+        Target::SubGeometry(g) => Some(g.clone()).filter(|g| !c.tags_selected_by(g).is_empty()),
+        _ => None,
     }
 }
 
@@ -832,6 +858,12 @@ pub fn apply(app: &mut ModelApp, target: Target, action: Action) {
                 && let Err(e) = app.fit_bodies(bodies)
             {
                 app.set_status(e, true);
+            }
+            Ok(Value::Null)
+        }
+        Action::SelectMesh => {
+            if let Some(on) = mesh_geometry(app, &target) {
+                app.select_mesh_on(on, Mode::Replace);
             }
             Ok(Value::Null)
         }
@@ -1166,6 +1198,7 @@ mod tests {
             Action::Restore,
             Action::Apply,
             Action::Delete,
+            Action::SelectMesh,
         ];
         let mut texts = vec![viewport::CREATE_SET_TIP.to_string()];
         for target in targets {
@@ -1819,6 +1852,47 @@ mod tests {
         app.session.view.current = None;
         apply(&mut app, Target::View("Front".into()), Action::Restore);
         assert_eq!(app.session.view.current.as_deref(), Some("Front"), "{:?}", app.status);
+    }
+
+    /// #1167: a nonlinear static step whose loads have their own load paths opens in its form
+    /// with them, the form checks each load's path (a malformed one is named by its load), and
+    /// running it unchanged keeps them. Before, the form had no `load_paths` field: it could not
+    /// show, create or check them.
+    #[test]
+    fn a_nonlinear_step_with_load_paths_is_edited_and_kept() {
+        let mut app = ModelApp::new(Session::default());
+        app.run("file.sample", json!({"name": "cantilever"})).unwrap();
+        let paths = json!({"Push": [[0.0, 0.0], [0.5, 1.0], [1.0, 0.25]]});
+        app.run(
+            "model.step.create",
+            json!({"name": "Cycle", "procedure": {"type": "nonlinear_static", "load_paths": paths}, "boundary_conditions": ["Clamp"], "loads": ["Push"]}),
+        )
+        .unwrap();
+        let before = definition_of(&app, Def::Step, "Cycle");
+        assert_eq!(before.as_ref().map(|d| d["procedure"]["load_paths"].clone()), Some(paths.clone()), "{before:?}");
+        apply(&mut app, Target::Def(Def::Step, "Cycle".into()), Action::Edit);
+        let d = app.dialog.as_ref().unwrap();
+        let params: Value = serde_json::from_str(&d.text).unwrap();
+        assert_eq!(params["procedure"]["load_paths"], paths, "{params}");
+        let form = fieldcraft_engine::find_command(d.command).and_then(|s| s.form).unwrap();
+        assert!(fieldcraft_engine::schema::problems(form, &params).is_empty(), "{params}");
+        let mut bad = params.clone();
+        bad["procedure"]["load_paths"]["Push"] = json!([[0.0, 1.0, 2.0]]);
+        let problems = fieldcraft_engine::schema::problems(form, &bad);
+        assert!(problems.iter().any(|p| p.path == "procedure/load_paths/Push"), "{problems:?}");
+        // One entry per load, at most MAX_LOAD_PATHS of them.
+        let mut many = params.clone();
+        let paths: serde_json::Map<String, Value> =
+            (0..=fieldcraft_model::MAX_LOAD_PATHS).map(|i| (format!("L{i}"), json!([[0.0, 0.0], [1.0, 1.0]]))).collect();
+        many["procedure"]["load_paths"] = Value::Object(paths);
+        let problems = fieldcraft_engine::schema::problems(form, &many);
+        assert!(
+            problems.iter().any(|p| p.path == "procedure/load_paths"
+                && p.kind == fieldcraft_engine::schema::ProblemKind::TooManyEntries { max: fieldcraft_model::MAX_LOAD_PATHS }),
+            "{problems:?}"
+        );
+        app.run_dialog().unwrap();
+        assert_eq!(definition_of(&app, Def::Step, "Cycle"), before);
     }
 
     fn definition_of(app: &ModelApp, kind: Def, name: &str) -> Option<Value> {
