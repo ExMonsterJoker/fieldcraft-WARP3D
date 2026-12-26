@@ -838,7 +838,7 @@ impl Problem<'_> {
                         Some((w, o)) => w.get(*n).copied().unwrap_or(1.0) * reference + o.get(*n).copied().unwrap_or(0.0),
                         None => t0,
                     };
-                    let end = self.field.as_ref().and_then(|f| f.get(*n).copied().flatten()).unwrap_or(start);
+                    let end = self.field.as_ref().and_then(|f| f.get(*n).copied().flatten()).unwrap_or(reference);
                     (1.0 - lambda) * start + lambda * end
                 };
                 if softens { temp } else { temp - t0 + reference }
@@ -870,7 +870,7 @@ impl Problem<'_> {
             };
             let (w1, o1) = match self.field.as_ref().and_then(|f| f.get(i).copied().flatten()) {
                 Some(t) => (0.0, t),
-                None => (w0, o0),
+                None => (1.0, 0.0),
             };
             weights.push((1.0 - lambda) * w0 + lambda * w1);
             offsets.push((1.0 - lambda) * o0 + lambda * o1);
@@ -2164,12 +2164,10 @@ fn solve_on(
     let mut warnings: Vec<String> =
         notes.into_iter().chain(resolved.warnings.iter().map(ToString::to_string)).chain(mesh.warnings.iter().cloned()).collect();
     check_supported(model, &resolved, &mesh, step, settings, &mut warnings)?;
+    warnings.extend(fieldcraft_model::initial::left_out(model, step));
     let has_model_stress = model.initial_fields().values().any(|f| matches!(f, fieldcraft_model::InitialField::Stress { .. }));
     if has_model_stress && options.initial.is_some_and(|i| i.stress.is_some()) {
         return Err(Error::Invalid("initial stress specified on both model.initial_fields() and NonlinearOptions::initial".into()));
-    }
-    if !has_model_stress {
-        warnings.extend(fieldcraft_model::initial::left_out(model, step));
     }
     let model_stress: Vec<Option<[f64; 6]>> = if has_model_stress {
         let (_, stress_map) = model.initial_state()?;
@@ -2289,7 +2287,7 @@ fn solve_on(
     let contacts = Interface::all(model, &resolved, &mesh, settings.nonlinear_geometry, &mut warnings)?;
     let element_kinds = mesh.elements.iter().map(|e| Ok(e.kernel()?.dofs().node)).collect::<Result<Vec<_>>>()?;
     let element_dofs = mesh.elements.iter().zip(&element_kinds).map(|(e, kinds)| e.dofs(&mesh.layout, *kinds)).collect::<Result<Vec<_>>>()?;
-    let linear_elements: Vec<bool> = materials.iter().map(|m| !settings.nonlinear_geometry && !m.is_path_dependent()).collect();
+    let linear_elements: Vec<bool> = materials.iter().map(|m| element_kinematics(settings.nonlinear_geometry, m).is_none()).collect();
     // Elements on their linear stiffness take the thermal strain as the equivalent nodal
     // forces, a dead load proportional to the load factor like the temperatures.
     if let Some(field) = field.as_ref() {

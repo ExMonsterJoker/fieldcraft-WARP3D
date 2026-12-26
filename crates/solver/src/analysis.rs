@@ -600,12 +600,12 @@ pub(crate) fn reduction_from(
     let mut symmetry = symmetry_rows(s.model, s.resolved, s.mesh, s.step, |d| d < node_dofs || used.contains(&d))?;
     symmetry.extend(support_rows(s.model, s.resolved, s.mesh, s.step, values, warnings)?);
     symmetry.extend(grounded_conn);
-    symmetry.extend(tip_tie_rows(s.resolved, s.mesh));
     if let Some(sector) = s.sector {
         // The ties first: they refuse pairs whose nodes do not move alike.
         rows.extend(sector.rows(s.mesh)?);
         symmetry = sector.supports(s.mesh, symmetry)?;
     }
+    symmetry.extend(tip_tie_rows(s.resolved, s.mesh));
     symmetry.append(&mut rows);
     let mut rows = symmetry;
     // Every row, ties and couplings too, is measured from `u0`: the step ends on its constraints
@@ -672,7 +672,7 @@ pub fn solve_static(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
 /// (in `mesh.labels` order, kelvin), used for peak-frame post-processing of transient thermal sweeps.
 pub fn solve_static_with_field(model: &Model, step: Option<&str>, limits: &Limits, external_field: Option<&[Option<f64>]>) -> Result<StaticResult> {
     fieldcraft_model::progress::check()?;
-    let resolved = model.resolve()?;
+    let resolved = model.resolve_sector()?;
     let step = model.select_step(
         step,
         |p| matches!(p, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {}),
@@ -690,7 +690,8 @@ pub fn solve_static_with_field(model: &Model, step: Option<&str>, limits: &Limit
             mesh.labels.len()
         )));
     }
-    static_on_with_field(&Setup { model, resolved: &resolved, mesh: &mesh, step, sector: None }, limits, external_field)
+    let sector = Sector::new(model, &resolved, &mesh, step)?;
+    static_on_with_field(&Setup { model, resolved: &resolved, mesh: &mesh, step, sector: sector.as_ref() }, limits, external_field)
 }
 
 /// Factor `kff` once for a linear `Static` step and solve a batch of nodal load vectors `rhs_loads`,
@@ -1069,9 +1070,16 @@ pub(crate) fn validate_thermal_references(model: &Model, step: &Step, log_ref: b
     let display = model.display_units();
     for (name, mat) in model.materials() {
         let Some(th) = &mat.thermal else { continue };
-        if !th.reference_temperature.is_finite() || th.reference_temperature <= 0.0 {
+        let needs_positive_kelvin = mat.temperature_dependent.is_some();
+        let invalid = if needs_positive_kelvin {
+            !th.reference_temperature.is_finite() || th.reference_temperature <= 0.0
+        } else {
+            !th.reference_temperature.is_finite() || th.reference_temperature < 0.0
+        };
+        if invalid {
+            let rule = if needs_positive_kelvin { "> 0 K" } else { ">= 0 K" };
             return Err(Error::Invalid(format!(
-                "step `{}`: material `{name}` has invalid thermal reference_temperature {} K (must be finite and > 0 K)",
+                "step `{}`: material `{name}` has invalid thermal reference_temperature {} K (must be finite and {rule})",
                 step.name, th.reference_temperature
             )));
         }
@@ -1315,7 +1323,7 @@ fn build_static_result(
     let ground = mesh.discrete.ground_force(u, mesh);
     let imbalance = (0..directions).map(|c| (applied_total[c] + reaction_total[c] + ground[c]).abs()).fold(0.0, f64::max);
     if let Some(sector) = sector {
-        warnings.extend(sector.imbalance(mesh, &f, &reactions));
+        warnings.extend(sector.imbalance(mesh, f, &reactions));
     } else if scale > 0.0 && imbalance > crate::system::BALANCE_TOLERANCE * scale {
         warnings.push(format!("loads and reactions differ by {imbalance:.3e} (relative {:.1e})", imbalance / scale));
     }

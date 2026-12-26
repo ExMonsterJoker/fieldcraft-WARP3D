@@ -852,6 +852,31 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
     assert_eq!(fmt_v7, FORMAT_VERSION);
     assert_eq!(back_v7.fracture, histories);
 
+    // Format-7 file (MCMESH02) carrying fracture.json must still be accepted for backward compatibility.
+    let mut v7_manifest = manifest_v7.clone();
+    v7_manifest["format"] = Value::from("fieldcraft/7");
+    let mut ps_compat_v7 = ps_v7.clone();
+    let mesh_v8 = &ps_compat_v7["mesh.bin"];
+    assert_eq!(&mesh_v8[..8], b"MCMESH03");
+    assert_eq!(&mesh_v8[48..56], &0u64.to_le_bytes());
+    let mut mesh_v7 = Vec::with_capacity(mesh_v8.len() - 8);
+    mesh_v7.extend_from_slice(b"MCMESH02");
+    mesh_v7.extend_from_slice(&mesh_v8[8..48]);
+    mesh_v7.extend_from_slice(&mesh_v8[56..]);
+    v7_manifest["parts"]["mesh.bin"]["bytes"] = Value::from(mesh_v7.len() as u64);
+    v7_manifest["parts"]["mesh.bin"]["sha256"] = Value::from(fieldcraft_io::sha256_hex(&mesh_v7));
+    ps_compat_v7.insert("fieldcraft.json".into(), serde_json::to_vec(&v7_manifest).unwrap());
+    ps_compat_v7.insert("mesh.bin".into(), mesh_v7);
+    let mut zip_v7 = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, b) in &ps_compat_v7 {
+        zip_v7.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip_v7, b).unwrap();
+    }
+    let compat_v7 = zip_v7.finish().unwrap().into_inner();
+    let (back_compat_v7, fmt_compat_v7) = read_versioned(&compat_v7).unwrap();
+    assert_eq!(fmt_compat_v7, 7);
+    assert_eq!(back_compat_v7.fracture, histories);
+
     // Format-6 file carrying fracture.json must be rejected as an unexpected part.
     let mut forged_manifest = manifest_v7;
     forged_manifest["format"] = Value::from("fieldcraft/6");
