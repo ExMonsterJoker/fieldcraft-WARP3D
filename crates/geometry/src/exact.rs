@@ -39,6 +39,8 @@ struct Seeded {
 /// not one B-rep face (a merge of several, or a face split by a cut).
 pub struct ExactFaces {
     faces: Vec<Option<Seeded>>,
+    /// The underlying B-rep face for each face tag (split virtual faces share the same entry).
+    brep: Vec<Option<usize>>,
 }
 
 impl std::fmt::Debug for ExactFaces {
@@ -52,12 +54,20 @@ impl ExactFaces {
     /// lies on (`None` for one with none to give). A face the kernel refuses, or whose surface
     /// does not evaluate on its grid, is left out (the mesher counts such faces as missing).
     pub(crate) fn new(body: &Body, brep_of: &[Option<usize>]) -> ExactFaces {
-        ExactFaces { faces: brep_of.iter().map(|b| b.and_then(|b| seeded(body, b))).collect() }
+        ExactFaces { faces: brep_of.iter().map(|b| b.and_then(|b| seeded(body, b))).collect(), brep: brep_of.to_vec() }
     }
 
     /// Whether face `face` has an exact surface here.
     pub fn has(&self, face: u32) -> bool {
         self.faces.get(face as usize).is_some_and(Option::is_some)
+    }
+
+    /// Whether faces `a` and `b` lie on the same underlying B-rep face (split virtual faces).
+    pub fn same_surface(&self, a: u32, b: u32) -> bool {
+        matches!(
+            (self.brep.get(a as usize).copied().flatten(), self.brep.get(b as usize).copied().flatten()),
+            (Some(ba), Some(bb)) if ba == bb
+        )
     }
 
     /// The point of face `face`'s exact surface nearest `p` (millimetres), searched from the

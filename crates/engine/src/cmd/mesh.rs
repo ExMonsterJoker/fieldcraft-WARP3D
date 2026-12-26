@@ -413,6 +413,13 @@ impl ExactFaceSurfaces for SoupFaces {
         self.original.get(face as usize).is_some_and(|&f| self.exact.has(f))
     }
 
+    fn same_surface(&self, a: u32, b: u32) -> bool {
+        let (Some(&oa), Some(&ob)) = (self.original.get(a as usize), self.original.get(b as usize)) else {
+            return false;
+        };
+        self.exact.same_surface(oa, ob)
+    }
+
     fn closest(&self, face: u32, p: [f64; 3]) -> Option<[f64; 3]> {
         self.exact.closest(*self.original.get(face as usize)?, p)
     }
