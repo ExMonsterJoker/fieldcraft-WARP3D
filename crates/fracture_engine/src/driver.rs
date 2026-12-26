@@ -868,8 +868,11 @@ fn build_pointwise_station(
         a_qs.push(compute_front_q_area(ctx, front, &fq)?);
     }
 
-    // Curvature fit from neighboring front nodes
-    let cur_indices = collect_curvature_indices(front, front_idx);
+    // Curvature fit from neighboring front nodes. On quadratic fronts whose midside nodes lie on
+    // the curve, keep the tight 5-point interleaved stencil; when any midside node sits on the
+    // straight chord (e.g. CollapsedQuarterPoint), fall back to on-curve corners to avoid quartic
+    // oscillation that can flip curvature and drive h3 = 1 + kappa * x_signed <= 0.
+    let cur_indices = collect_curvature_indices(ctx, front, corners, c_pos)?;
     let mut local_xz = Vec::with_capacity(cur_indices.len());
     for idx in cur_indices {
         let p_loc = triad.point_to_local(ctx.node_coords(front.front_nodes[idx])?);
@@ -924,25 +927,67 @@ fn verify_homogeneous_domain(ctx: &FractureContext, halo_elements: &[u32]) -> Re
     ref_e_nu.ok_or_else(|| FractureError::DegenerateFront("no elements found in Ring 1..=N+1 halo".to_string()))
 }
 
-fn collect_curvature_indices(front: &CrackFront, front_idx: usize) -> Vec<usize> {
-    let n = front.front_nodes.len();
-    if front.closed_loop {
+/// Relative midpoint deviation below which a quadratic front segment's midside node is treated
+/// as a straight-chord midpoint (e.g. `CollapsedQuarterPoint`) rather than an on-curve node.
+/// Set to `1e-6` so `f32` or 7-digit ASCII exports of chord midpoints are also caught while
+/// remaining orders of magnitude below curved-front sagittas (even 1,000 segments around a
+/// circle have `s/L ≈ 7.8e-4`).
+const CHORD_MIDPOINT_REL_TOL: f64 = 1.0e-6;
+
+fn collect_curvature_indices(ctx: &FractureContext, front: &CrackFront, corners: &[usize], c_pos: usize) -> Result<Vec<usize>> {
+    let front_idx = corners[c_pos];
+    let interleaved = select_stencil_positions(front.front_nodes.len(), front_idx, front.closed_loop);
+    if front.front_order == FrontOrder::Quadratic && stencil_has_chord_midpoint(ctx, front, &interleaved)? {
+        let positions = select_stencil_positions(corners.len(), c_pos, front.closed_loop);
+        return Ok(positions.into_iter().map(|i| corners[i]).collect());
+    }
+    Ok(interleaved)
+}
+
+fn select_stencil_positions(n: usize, pos: usize, closed_loop: bool) -> Vec<usize> {
+    if closed_loop {
         if n >= 5 {
-            vec![(front_idx + n - 2) % n, (front_idx + n - 1) % n, front_idx, (front_idx + 1) % n, (front_idx + 2) % n]
+            vec![(pos + n - 2) % n, (pos + n - 1) % n, pos, (pos + 1) % n, (pos + 2) % n]
+        } else if n >= 3 {
+            vec![(pos + n - 1) % n, pos, (pos + 1) % n]
         } else {
-            vec![(front_idx + n - 1) % n, front_idx, (front_idx + 1) % n]
+            (0..n).collect()
         }
-    } else if front_idx >= 2 && front_idx + 2 < n {
-        vec![front_idx - 2, front_idx - 1, front_idx, front_idx + 1, front_idx + 2]
-    } else if front_idx >= 1 && front_idx + 1 < n {
-        vec![front_idx - 1, front_idx, front_idx + 1]
-    } else if front_idx == 0 && n >= 3 {
+    } else if pos >= 2 && pos + 2 < n {
+        vec![pos - 2, pos - 1, pos, pos + 1, pos + 2]
+    } else if pos >= 1 && pos + 1 < n {
+        vec![pos - 1, pos, pos + 1]
+    } else if pos == 0 && n >= 3 {
         vec![0, 1, 2]
-    } else if front_idx + 1 == n && n >= 3 {
+    } else if pos + 1 == n && n >= 3 {
         vec![n - 3, n - 2, n - 1]
     } else {
-        vec![front_idx]
+        (pos < n).then_some(pos).into_iter().collect()
     }
+}
+
+fn stencil_has_chord_midpoint(ctx: &FractureContext, front: &CrackFront, indices: &[usize]) -> Result<bool> {
+    let n = front.front_nodes.len();
+    for &idx in indices {
+        if idx % 2 == 0 {
+            continue;
+        }
+        let seg = idx / 2;
+        let p0 = ctx.node_coords(front.front_nodes[2 * seg])?;
+        let pm = ctx.node_coords(front.front_nodes[idx])?;
+        let p2_idx = (2 * seg + 2) % n;
+        let p2 = ctx.node_coords(front.front_nodes[p2_idx])?;
+        let chord_len = fem::frame::norm(fem::frame::sub(p2, p0));
+        if chord_len <= 1.0e-30 {
+            continue;
+        }
+        let chord_mid = [0.5 * (p0[0] + p2[0]), 0.5 * (p0[1] + p2[1]), 0.5 * (p0[2] + p2[2])];
+        let dev = fem::frame::norm(fem::frame::sub(pm, chord_mid));
+        if dev <= CHORD_MIDPOINT_REL_TOL * chord_len {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn station_active_segments(front: &CrackFront, c_pos: usize, n_corners: usize) -> Vec<usize> {
