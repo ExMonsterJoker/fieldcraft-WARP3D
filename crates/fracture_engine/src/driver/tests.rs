@@ -760,3 +760,126 @@ fn combined_thermal_and_initial_state_j7_j8_evaluate_all_superposition() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn curvature_indices_skip_quadratic_chord_midpoints() -> Result<()> {
+    // Regression test for issue #30: on CollapsedQuarterPoint quadratic fronts, axial midside
+    // nodes lie at straight chord midpoints. Feeding them into the 5-point quartic fit creates
+    // wild negative curvature oscillation and drives h3 = 1 + kappa * x_signed <= 0.
+    let a = 0.010_f64;
+    let c = 0.020_f64;
+    let n_phi = 12usize;
+    let clustering = 1.75_f64;
+    let half = n_phi / 2;
+    let phi_knot = |u: f64| 0.5 * std::f64::consts::FRAC_PI_2 * (0.06 * u + 0.94 * u.powf(clustering));
+
+    let mut ctx = FractureContext::default();
+    let mut front_nodes = Vec::with_capacity(2 * n_phi + 1);
+    let mut corner_phis = Vec::with_capacity(n_phi + 1);
+    let mut next_id = 1_u32;
+
+    for i in 0..=n_phi {
+        let phi = if i == 0 {
+            0.0
+        } else if i == n_phi {
+            std::f64::consts::FRAC_PI_2
+        } else if i <= half {
+            phi_knot((i as f64) / (half as f64))
+        } else {
+            std::f64::consts::FRAC_PI_2 - phi_knot(((n_phi - i) as f64) / (half as f64))
+        };
+        corner_phis.push(phi);
+        if i > 0 {
+            let p_prev = ctx.nodes[&(next_id - 1)];
+            let p_curr = [c * phi.cos(), 0.0, a * phi.sin()];
+            let p_mid = [0.5 * (p_prev[0] + p_curr[0]), 0.0, 0.5 * (p_prev[2] + p_curr[2])];
+            ctx.nodes.insert(next_id, p_mid);
+            front_nodes.push(next_id);
+            next_id += 1;
+        }
+        ctx.nodes.insert(next_id, [c * phi.cos(), 0.0, a * phi.sin()]);
+        front_nodes.push(next_id);
+        next_id += 1;
+    }
+
+    let front = CrackFront::build(&ctx, front_nodes, false, FrontOrder::Quadratic, [0.0, 1.0, 0.0], SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
+    let corners = front.corner_indices();
+    let seg_len = front.total_length / (front.segment_count() as f64);
+
+    for (c_pos, &front_idx) in corners.iter().enumerate() {
+        let cur_indices = collect_curvature_indices(&ctx, &front, &corners, c_pos)?;
+        assert!(cur_indices.iter().all(|idx| idx % 2 == 0), "expected corner-only indices at c_pos={c_pos}, got {cur_indices:?}");
+
+        let origin = ctx.node_coords(front.front_nodes[front_idx])?;
+        let t_raw = compute_station_tangent(&front, &ctx, front_idx, None)?;
+        let triad = LocalTriad::from_normal_and_tangent(origin, [0.0, 1.0, 0.0], t_raw, origin)?;
+        let local_xz: Vec<[f64; 2]> = cur_indices
+            .iter()
+            .map(|&idx| {
+                let p_loc = triad.point_to_local(ctx.nodes[&front.front_nodes[idx]]);
+                [p_loc[0], p_loc[2]]
+            })
+            .collect();
+        let fit = fit_station_curvature(&local_xz, seg_len, CurvatureMode::Auto);
+        let phi = corner_phis[c_pos];
+        let k_true = (a * c) / ((a * phi.cos()).powi(2) + (c * phi.sin()).powi(2)).powf(1.5);
+        assert!(fit.kappa() > 0.0 && (fit.kappa() - k_true).abs() / k_true < 0.05, "corner {c_pos}: fitted kappa={} vs true={k_true}", fit.kappa());
+        // Check projection across the neighboring active segments keeps h3 well bounded.
+        let active_segs = station_active_segments(&front, c_pos, corners.len());
+        let front_segs = build_front_local_segments(&ctx, &front, &active_segs, &triad)?;
+        let z_min = front_segs.iter().flat_map(|(p0, p1)| [p0[2], p1[2]]).fold(f64::INFINITY, f64::min);
+        let z_max = front_segs.iter().flat_map(|(p0, p1)| [p0[2], p1[2]]).fold(f64::NEG_INFINITY, f64::max);
+        for s in 0..=10 {
+            let z = z_min + (z_max - z_min) * (s as f64) / 10.0;
+            let (_, _, k_loc) = fit.project_local([5.628e-4, 0.0, z], &front_segs);
+            let h3 = 1.0 + k_loc * 5.628e-4;
+            assert!(h3 > 0.5, "corner {c_pos} z={z:.3e}: unexpected metric h3={h3:.3e} (k_loc={k_loc:.3e})");
+        }
+    }
+
+    // Closed-loop quadratic with curved on-arc midside nodes keeps the tight interleaved 5-point stencil.
+    for n_seg in [4usize, 6] {
+        let mut lctx = FractureContext::default();
+        let mut lnodes = Vec::with_capacity(2 * n_seg);
+        let r = 0.010_f64;
+        for i in 0..(2 * n_seg) {
+            let th = 2.0 * std::f64::consts::PI * (i as f64) / ((2 * n_seg) as f64);
+            let id = (i + 1) as u32;
+            lctx.nodes.insert(id, [r * th.cos(), 0.0, r * th.sin()]);
+            lnodes.push(id);
+        }
+        let lfront = CrackFront::build(&lctx, lnodes, true, FrontOrder::Quadratic, [0.0, 1.0, 0.0], SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
+        let lcorners = lfront.corner_indices();
+        for c_pos in 0..lcorners.len() {
+            let idxs = collect_curvature_indices(&lctx, &lfront, &lcorners, c_pos)?;
+            assert_eq!(idxs.len(), 5, "curved closed n_seg={n_seg} c_pos={c_pos}: got {idxs:?}");
+            assert!(idxs.iter().any(|idx| idx % 2 == 1), "expected interleaved midside nodes for curved front");
+        }
+        // Closed-loop quadratic with straight-chord midside nodes exercises `(2 * seg + 2) % n`
+        // wrap-around in `stencil_has_chord_midpoint` and falls back to corners end-to-end.
+        let mut sctx = FractureContext::default();
+        let mut snodes = Vec::with_capacity(2 * n_seg);
+        for seg in 0..n_seg {
+            let th0 = 2.0 * std::f64::consts::PI * (seg as f64) / (n_seg as f64);
+            let th1 = 2.0 * std::f64::consts::PI * ((seg + 1) as f64) / (n_seg as f64);
+            let p0 = [r * th0.cos(), 0.0, r * th0.sin()];
+            let p1 = [r * th1.cos(), 0.0, r * th1.sin()];
+            let pm = [0.5 * (p0[0] + p1[0]), 0.0, 0.5 * (p0[2] + p1[2])];
+            let cid = (2 * seg + 1) as u32;
+            let mid = (2 * seg + 2) as u32;
+            sctx.nodes.insert(cid, p0);
+            sctx.nodes.insert(mid, pm);
+            snodes.extend([cid, mid]);
+        }
+        let sfront = CrackFront::build(&sctx, snodes, true, FrontOrder::Quadratic, [0.0, 1.0, 0.0], SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
+        let scorners = sfront.corner_indices();
+        for c_pos in 0..scorners.len() {
+            let idxs = collect_curvature_indices(&sctx, &sfront, &scorners, c_pos)?;
+            let expected_len = if n_seg >= 5 { 5 } else { 3 };
+            assert_eq!(idxs.len(), expected_len, "chord closed n_seg={n_seg} c_pos={c_pos}: got {idxs:?}");
+            assert!(idxs.iter().all(|idx| idx % 2 == 0), "chord closed n_seg={n_seg} c_pos={c_pos}: got {idxs:?}");
+        }
+    }
+
+    Ok(())
+}
