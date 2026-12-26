@@ -100,6 +100,14 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
         )
         .unwrap();
     let host_elems = tet_reply["elements"].as_u64().unwrap_or(0) as usize;
+    let q = &tet_reply["bodies"][0]["quality"];
+    eprintln!(
+        "[Ex 9.11] host_tet10={host_elems} exact_faces_missing={} exact_fallbacks={} straightened={} unsnapped={}",
+        q["exact_faces_missing"].as_u64().unwrap_or(0),
+        q["exact_fallbacks"].as_u64().unwrap_or(0),
+        q["straightened"].as_u64().unwrap_or(0),
+        q["unsnapped"].as_u64().unwrap_or(0),
+    );
     assert!(host_elems > 0, "expected non-empty host tet10 mesh: {tet_reply}");
 
     // Step 3: mesh.crack_block bound strictly by prefix with zero parameter re-entry.
@@ -411,6 +419,14 @@ fn build_ex9_11_session(n_sectors: usize, pure_crack_pressure: bool) -> (Session
         )
         .expect("mesh.tet.generate on Ex 9.11 cut solid");
     let host_elems = tet_reply["elements"].as_u64().unwrap_or(0) as usize;
+    let q = &tet_reply["bodies"][0]["quality"];
+    eprintln!(
+        "[Ex 9.11] host_tet10={host_elems} exact_faces_missing={} exact_fallbacks={} straightened={} unsnapped={}",
+        q["exact_faces_missing"].as_u64().unwrap_or(0),
+        q["exact_fallbacks"].as_u64().unwrap_or(0),
+        q["straightened"].as_u64().unwrap_or(0),
+        q["unsnapped"].as_u64().unwrap_or(0),
+    );
 
     // Step 3: mesh.crack_block bound by prefix (zero parameter re-entry).
     let cb_reply = s
