@@ -25,7 +25,7 @@ struct Body {
 }
 
 fn prepare(shape: &fieldcraft_geometry::Shape, input: &Input, p: &Value, options: QualityOptions) -> Result<Body> {
-    let mesh::TetBoundary { soup, surface, analytic } = mesh::tet_boundary(input, Some(shape), p, true)?;
+    let mesh::TetBoundary { soup, surface, analytic, .. } = mesh::tet_boundary(input, Some(shape), p, true)?;
     let faces = soup
         .faces
         .iter()

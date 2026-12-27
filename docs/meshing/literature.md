@@ -1499,7 +1499,7 @@ faces and bodies share an edge.
   edge of the finished tri3 or quad4 mesh (tri6, quad8), one per edge whatever the elements along
   it, on its chord unless asked to project (`"project_midside": true`, opt-in for its cost).
   Projected, the geometry is the kernel's (`shell::ExactGeometry`, answered from
-  `Shape::exact_surfaces` (the seeded closest-point search, from the nearest of a 12 × 12 grid) and `Shape::closest_edge_point`, SolidCraft's closest-point
+  `Shape::exact_surfaces` (the seeded closest-point search, started from up to the three nearest points of an arc-length-proportional grid bounded to 12–128 per side and 1,536 seeds total) and `Shape::closest_edge_point`, SolidCraft's closest-point
   queries): inside a face the chord's midpoint, put on the face's tessellation, goes onto the
   face's exact surface; on a curve, put on its polyline, onto the B-rep edge's own curve; any
   surface or curve, with no recogniser per kind. An answer is kept only within twice the

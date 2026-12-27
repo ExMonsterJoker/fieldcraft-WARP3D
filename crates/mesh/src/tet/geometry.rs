@@ -513,6 +513,15 @@ pub fn closest_on_segment(p: P, a: P, b: P) -> P {
 pub trait ExactFaceSurfaces: Send + Sync {
     /// Whether face `face` has an exact surface here.
     fn has(&self, face: u32) -> bool;
+    /// Whether faces `a` and `b` lie on the same underlying B-rep face (split virtual faces).
+    fn same_surface(&self, _a: u32, _b: u32) -> bool {
+        false
+    }
+    /// The unit normal of face `face`'s exact surface near `p` (sign may be arbitrary); `None` if
+    /// unavailable (e.g., degenerate partials or no convergence).
+    fn normal(&self, _face: u32, _p: P) -> Option<P> {
+        None
+    }
     /// The point of face `face`'s exact surface nearest `p`, not held to the face's trims;
     /// `None` where there is none (no surface, no convergence).
     fn closest(&self, face: u32, p: P) -> Option<P>;
@@ -916,13 +925,29 @@ impl Tessellation {
     /// The point of the feature curve between faces `faces` near `p` (`near` its polyline's
     /// point), where one face or both have only a free-form exact surface: the two faces' exact
     /// surfaces meet there, found by alternating projections when they cross transversally (their
-    /// normals, the tessellation's for a free-form face, at least 10° apart). Where they meet
-    /// tangentially (a face split along a cut, a smooth join) the curve lies on both, and the
-    /// point goes onto the first one's exact surface. The answer is kept within `tol` of `near`;
-    /// a miss is counted. `None` then, and where a face has no exact surface (counted with the
-    /// faces left on their tessellation).
+    /// normals — analytic when known, else the free-form exact surface's when available, else the
+    /// tessellation's — at least 10° apart). Where `faces` are
+    /// the same face or split pieces of one B-rep face (`same_surface`), the point goes onto
+    /// the first one's exact surface. Where two distinct faces meet tangentially (or a normal is
+    /// unavailable), the polyline point `near` is kept without counting a fallback (as in the
+    /// analytic branch). The answer is kept within `tol` of `near`; a miss is counted. `None`
+    /// then, and where a face has no exact surface (counted with the faces left on their
+    /// tessellation).
     fn freeform_curve(&self, faces: [u32; 2], p: P, near: P, tol: f64) -> Option<P> {
         let s = self.freeform.surfaces.as_ref()?;
+        let one_surface = faces[0] == faces[1] || s.same_surface(faces[0], faces[1]);
+        if !one_surface {
+            let normal = |f: u32| {
+                self.analytic(f)
+                    .and_then(|a| a.normal_at(near))
+                    .or_else(|| s.has(f).then(|| s.normal(f, near)).flatten())
+                    .or_else(|| self.face_normal(f, near))
+            };
+            let (Some(na), Some(nb)) = (normal(faces[0]), normal(faces[1])) else { return Some(near) };
+            if norm(cross(na, nb)) < TRANSVERSAL_SIN {
+                return Some(near);
+            }
+        }
         let onto = |f: u32| -> Option<Box<dyn Fn(P) -> Option<P> + '_>> {
             match self.analytic(f) {
                 Some(a) => Some(Box::new(move |x| a.project(x))),
@@ -930,13 +955,15 @@ impl Tessellation {
                 None => None,
             }
         };
-        let (pa, pb) = (onto(faces[0])?, onto(faces[1])?);
-        let normal = |f: u32| self.analytic(f).and_then(|a| a.normal_at(near)).or_else(|| self.face_normal(f, near));
-        let one_surface = faces[0] == faces[1] || norm(cross(normal(faces[0])?, normal(faces[1])?)) < TRANSVERSAL_SIN;
+        let pa = onto(faces[0])?;
+        let pb = if one_surface { None } else { Some(onto(faces[1])?) };
         // From `p`, then from the polyline's point when that answer strays; a search that does
         // not converge is not repeated (each step is a kernel search).
         let near_enough = |q: P| measure::dist(q, near) <= tol;
-        let attempt = |from: P| if one_surface { pa(from) } else { meet(&*pa, &*pb, from, true) };
+        let attempt = |from: P| match pb.as_deref() {
+            None => pa(from),
+            Some(pb) => meet(&*pa, pb, from, true),
+        };
         let found = match attempt(p) {
             Some(q) if near_enough(q) => Some(q),
             Some(_) => attempt(near).filter(|q| near_enough(*q)),
@@ -1450,6 +1477,80 @@ mod tests {
         assert!((q[2] - 1.9).abs() < 1e-12 && near.exact_fallbacks() == 1, "{q:?}");
         let inside = near.project_trimmed(0, [0.0, 0.0, 1.95]).unwrap();
         assert!(measure::dist(inside, [0.0, 0.0, 2.0]) < 1e-12 && near.exact_fallbacks() == 1, "{inside:?}");
+    }
+
+    struct SplitBall {
+        shared: bool,
+    }
+
+    impl ExactFaceSurfaces for SplitBall {
+        fn has(&self, face: u32) -> bool {
+            face == 0 || face == 1
+        }
+
+        fn same_surface(&self, a: u32, b: u32) -> bool {
+            self.shared && matches!((a, b), (0, 1) | (1, 0))
+        }
+
+        fn closest(&self, _face: u32, p: P) -> Option<P> {
+            unit(p).map(|u| scale(u, 2.0))
+        }
+    }
+
+    /// Tangential seams between distinct faces keep the polyline point without counting a
+    /// fallback; split pieces of the same underlying B-rep face (`same_surface == true`) still
+    /// project onto the exact surface.
+    #[test]
+    fn free_form_tangential_seam_keeps_polyline_unless_same_surface() {
+        let points = vec![[-0.5, 0.0, 1.9], [0.5, 0.0, 1.9], [0.0, -0.5, 1.9], [0.0, 0.5, 1.9]];
+        let triangles = vec![[0, 1, 3], [1, 0, 2]];
+        let segments = vec![([0, 1], [0, 1])];
+        let target = |shared: bool| {
+            Tessellation::build(points.clone(), triangles.clone(), vec![0, 1], segments.clone(), Vec::new())
+                .with_exact_faces(Some(std::sync::Arc::new(SplitBall { shared })))
+        };
+        let distinct = target(false);
+        let q = distinct.project_curve([0, 1], [0.0, 0.0, 1.95]).unwrap();
+        assert!(measure::dist(q, [0.0, 0.0, 1.9]) < 1e-12, "distinct tangential seam keeps polyline: {q:?}");
+        assert_eq!(distinct.exact_fallbacks(), 0);
+        let split = target(true);
+        let q = split.project_curve([0, 1], [0.0, 0.0, 1.95]).unwrap();
+        assert!(measure::dist(q, [0.0, 0.0, 2.0]) < 1e-12, "split face projects onto exact surface: {q:?}");
+        assert_eq!(split.exact_fallbacks(), 0);
+    }
+
+    struct TiltedFacetTangent;
+
+    impl ExactFaceSurfaces for TiltedFacetTangent {
+        fn has(&self, face: u32) -> bool {
+            face == 0
+        }
+
+        fn normal(&self, _face: u32, _p: P) -> Option<P> {
+            // Exact surface normal is tangent to the plane (face 1), parallel to +Z.
+            Some([0.0, 0.0, 1.0])
+        }
+
+        fn closest(&self, _face: u32, _p: P) -> Option<P> {
+            // Would fail meet() / drift if misclassified as transversal.
+            None
+        }
+    }
+
+    /// Even when a coarse free-form facet tilts the triangle normal well past TRANSVERSAL_SIN
+    /// (here ~45°), the exact surface normal from `ExactFaceSurfaces::normal` identifies the
+    /// seam as tangential and keeps the polyline point with zero fallbacks.
+    #[test]
+    fn free_form_exact_normal_overrides_tilted_facet_normal() {
+        let points = vec![[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.5], [0.0, -0.5, 0.0]];
+        let triangles = vec![[0, 1, 2], [1, 0, 3]];
+        let segments = vec![([0, 1], [0, 1])];
+        let plane = AnalyticSurface::Plane { point: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] };
+        let target = Tessellation::build(points, triangles, vec![0, 1], segments, vec![None, Some(plane)])
+            .with_exact_faces(Some(std::sync::Arc::new(TiltedFacetTangent)));
+        let q = target.project_curve([0, 1], [0.0, 0.0, 0.05]).unwrap();
+        assert!(measure::dist(q, [0.0, 0.0, 0.0]) < 1e-12, "exact normal keeps polyline: {q:?}");
+        assert_eq!(target.exact_fallbacks(), 0);
     }
 
     #[test]
