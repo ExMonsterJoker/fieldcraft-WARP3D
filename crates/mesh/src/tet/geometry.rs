@@ -517,6 +517,11 @@ pub trait ExactFaceSurfaces: Send + Sync {
     fn same_surface(&self, _a: u32, _b: u32) -> bool {
         false
     }
+    /// The unit normal of face `face`'s exact surface near `p` (sign may be arbitrary); `None` if
+    /// unavailable (e.g., degenerate partials or no convergence).
+    fn normal(&self, _face: u32, _p: P) -> Option<P> {
+        None
+    }
     /// The point of face `face`'s exact surface nearest `p`, not held to the face's trims;
     /// `None` where there is none (no surface, no convergence).
     fn closest(&self, face: u32, p: P) -> Option<P>;
@@ -920,7 +925,8 @@ impl Tessellation {
     /// The point of the feature curve between faces `faces` near `p` (`near` its polyline's
     /// point), where one face or both have only a free-form exact surface: the two faces' exact
     /// surfaces meet there, found by alternating projections when they cross transversally (their
-    /// normals, the tessellation's for a free-form face, at least 10° apart). Where `faces` are
+    /// normals — analytic when known, else the free-form exact surface's when available, else the
+    /// tessellation's — at least 10° apart). Where `faces` are
     /// the same face or split pieces of one B-rep face (`same_surface`), the point goes onto
     /// the first one's exact surface. Where two distinct faces meet tangentially (or a normal is
     /// unavailable), the polyline point `near` is kept without counting a fallback (as in the
@@ -931,7 +937,12 @@ impl Tessellation {
         let s = self.freeform.surfaces.as_ref()?;
         let one_surface = faces[0] == faces[1] || s.same_surface(faces[0], faces[1]);
         if !one_surface {
-            let normal = |f: u32| self.analytic(f).and_then(|a| a.normal_at(near)).or_else(|| self.face_normal(f, near));
+            let normal = |f: u32| {
+                self.analytic(f)
+                    .and_then(|a| a.normal_at(near))
+                    .or_else(|| s.has(f).then(|| s.normal(f, near)).flatten())
+                    .or_else(|| self.face_normal(f, near))
+            };
             let (Some(na), Some(nb)) = (normal(faces[0]), normal(faces[1])) else { return Some(near) };
             if norm(cross(na, nb)) < TRANSVERSAL_SIN {
                 return Some(near);
@@ -1506,6 +1517,40 @@ mod tests {
         let q = split.project_curve([0, 1], [0.0, 0.0, 1.95]).unwrap();
         assert!(measure::dist(q, [0.0, 0.0, 2.0]) < 1e-12, "split face projects onto exact surface: {q:?}");
         assert_eq!(split.exact_fallbacks(), 0);
+    }
+
+    struct TiltedFacetTangent;
+
+    impl ExactFaceSurfaces for TiltedFacetTangent {
+        fn has(&self, face: u32) -> bool {
+            face == 0
+        }
+
+        fn normal(&self, _face: u32, _p: P) -> Option<P> {
+            // Exact surface normal is tangent to the plane (face 1), parallel to +Z.
+            Some([0.0, 0.0, 1.0])
+        }
+
+        fn closest(&self, _face: u32, _p: P) -> Option<P> {
+            // Would fail meet() / drift if misclassified as transversal.
+            None
+        }
+    }
+
+    /// Even when a coarse free-form facet tilts the triangle normal well past TRANSVERSAL_SIN
+    /// (here ~45°), the exact surface normal from `ExactFaceSurfaces::normal` identifies the
+    /// seam as tangential and keeps the polyline point with zero fallbacks.
+    #[test]
+    fn free_form_exact_normal_overrides_tilted_facet_normal() {
+        let points = vec![[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.5], [0.0, -0.5, 0.0]];
+        let triangles = vec![[0, 1, 2], [1, 0, 3]];
+        let segments = vec![([0, 1], [0, 1])];
+        let plane = AnalyticSurface::Plane { point: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] };
+        let target = Tessellation::build(points, triangles, vec![0, 1], segments, vec![None, Some(plane)])
+            .with_exact_faces(Some(std::sync::Arc::new(TiltedFacetTangent)));
+        let q = target.project_curve([0, 1], [0.0, 0.0, 0.05]).unwrap();
+        assert!(measure::dist(q, [0.0, 0.0, 0.0]) < 1e-12, "exact normal keeps polyline: {q:?}");
+        assert_eq!(target.exact_fallbacks(), 0);
     }
 
     #[test]

@@ -19,8 +19,8 @@
 //! but converts the body on every call; the mesher asks once per node and mid-edge node.)
 
 use solidcraft_kernel::api::eval::SurfaceEval;
-use solidcraft_kernel::query::FaceSurface;
-use solidcraft_kernel::{Body, guard};
+use solidcraft_kernel::query::{FaceSurface, SurfacePoint};
+use solidcraft_kernel::{Body, RecordSurface, guard};
 
 /// Coarse grid per side used to probe physical `u` and `v` arc lengths before allocating seeds.
 const PROBE_PER_SIDE: usize = 8;
@@ -46,9 +46,11 @@ const SEED_SLACK_REL: f64 = 1e-12;
 /// Absolute rounding slack squared (mm²) for accepting a hit right on a seed (`best_seed_d2 == 0`).
 const SEED_SLACK_ABS2: f64 = 1e-24;
 
-/// One B-rep face's exact surface and the points its searches start from.
+/// One B-rep face's exact surface, its evaluator (for exact normals from partials), and the points
+/// its searches start from.
 struct Seeded {
     surface: FaceSurface,
+    eval: RecordSurface,
     /// Sample points of the surface and their (u, v).
     seeds: Vec<([f64; 2], [f64; 3])>,
 }
@@ -94,6 +96,32 @@ impl ExactFaces {
     /// fails or lands farther from `p` than the seed); `None` for a face with none here, or where
     /// the kernel's search does not converge (or panics: the call is guarded).
     pub fn closest(&self, face: u32, p: [f64; 3]) -> Option<[f64; 3]> {
+        self.closest_surface_point(face, p).map(|(_, hit)| hit.point)
+    }
+
+    /// The unit normal of face `face`'s exact surface at the point nearest `p` (sign may be
+    /// arbitrary), computed from `eval.derivs(uv)`. Returns `None` when the closest-point search
+    /// fails, the evaluator declines, or `du × dv` is degenerate or non-finite.
+    pub fn normal(&self, face: u32, p: [f64; 3]) -> Option<[f64; 3]> {
+        let (s, hit) = self.closest_surface_point(face, p)?;
+        if !hit.uv.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let (_, du, dv) = guard("face surface normal", || Ok(s.eval.derivs(hit.uv[0], hit.uv[1]))).ok().flatten()?;
+        let du_len = (du.x * du.x + du.y * du.y + du.z * du.z).sqrt();
+        let dv_len = (dv.x * dv.x + dv.y * dv.y + dv.z * dv.z).sqrt();
+        let n = [du.y * dv.z - du.z * dv.y, du.z * dv.x - du.x * dv.z, du.x * dv.y - du.y * dv.x];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if !(du_len > 0.0 && dv_len > 0.0 && len.is_finite() && len > 1e-12 * du_len * dv_len) {
+            return None;
+        }
+        let unit = [n[0] / len, n[1] / len, n[2] / len];
+        unit.iter().all(|x| x.is_finite()).then_some(unit)
+    }
+
+    /// Shared seeded closest-point search returning both the face entry and its [`SurfacePoint`]
+    /// (including `uv` for normal evaluation).
+    fn closest_surface_point(&self, face: u32, p: [f64; 3]) -> Option<(&Seeded, SurfacePoint)> {
         let s = self.faces.get(face as usize)?.as_ref()?;
         if !p.iter().all(|x| x.is_finite()) {
             return None;
@@ -118,7 +146,7 @@ impl ExactFaces {
                 }
             }
         }
-        let mut best: Option<(f64, [f64; 3])> = None;
+        let mut best: Option<(f64, SurfacePoint)> = None;
         for entry in nearest.into_iter().flatten() {
             let (_, seed_d2, start) = entry;
             let Some(found) = guarded("closest point on a face", || s.surface.closest_point(p, start)) else {
@@ -132,13 +160,13 @@ impl ExactFaces {
                 continue;
             }
             if best.is_none_or(|(bd2, _)| fd2.total_cmp(&bd2).is_lt()) {
-                best = Some((fd2, found.point));
+                best = Some((fd2, found));
             }
             if fd2 <= seed_d2 * (1.0 + SEED_SLACK_REL) + SEED_SLACK_ABS2 {
-                return best.map(|(_, q)| q);
+                return best.map(|(_, hit)| (s, hit));
             }
         }
-        best.map(|(_, q)| q)
+        best.map(|(_, hit)| (s, hit))
     }
 }
 
@@ -228,7 +256,7 @@ fn seeded_unguarded(body: &Body, face: usize) -> Option<Seeded> {
             }
         }
     }
-    (!seeds.is_empty()).then_some(Seeded { surface, seeds })
+    (!seeds.is_empty()).then_some(Seeded { surface, eval, seeds })
 }
 
 #[cfg(test)]

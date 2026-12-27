@@ -420,6 +420,10 @@ impl ExactFaceSurfaces for SoupFaces {
         self.exact.same_surface(oa, ob)
     }
 
+    fn normal(&self, face: u32, p: [f64; 3]) -> Option<[f64; 3]> {
+        self.exact.normal(*self.original.get(face as usize)?, p)
+    }
+
     fn closest(&self, face: u32, p: [f64; 3]) -> Option<[f64; 3]> {
         self.exact.closest(*self.original.get(face as usize)?, p)
     }
