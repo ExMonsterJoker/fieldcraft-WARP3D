@@ -351,22 +351,34 @@ impl BodyTets {
     }
 }
 
-/// Keep the face order, analytic data, and feature treatment identical in both recoveries.
+/// Keep the face order, exact surface data, and feature treatment identical in both recoveries.
 pub(super) struct TetBoundary {
     pub(super) soup: CanonicalSoup,
     pub(super) surface: BoundarySurface,
     pub(super) analytic: Vec<Option<AnalyticSurface>>,
+    pub(super) freeform: Option<std::sync::Arc<dyn ExactFaceSurfaces>>,
 }
 
 pub(super) fn tet_boundary(input: &super::hex::Input, shape: Option<&fieldcraft_geometry::Shape>, p: &Value, several: bool) -> Result<TetBoundary> {
     fieldcraft_model::progress::stage(&format!("{}: boundary", input.name), None, "");
     let soup = CanonicalSoup::new(&input.mesh.positions, &input.mesh.triangles, &input.mesh.tri_face)?;
     let analytic = soup.analytic(&shape.map(analytic_surfaces).unwrap_or_default());
+    let freeform = shape
+        .and_then(|s| s.exact_faces().ok())
+        .map(|exact| std::sync::Arc::new(SoupFaces { exact, original: soup.faces.clone() }) as std::sync::Arc<dyn ExactFaceSurfaces>);
+    let mut smooth = smooth_faces(&analytic);
+    if let Some(exact) = freeform.as_deref() {
+        for (f, is_smooth) in smooth.iter_mut().enumerate() {
+            if !*is_smooth && u32::try_from(f).is_ok_and(|f| exact.has(f)) {
+                *is_smooth = true;
+            }
+        }
+    }
     let surface = BoundarySurface::new(&soup.positions, &soup.triangles, &soup.tri_face, &surface_options(p, &input.mesh)?)
         .map_err(|e| super::hex::surface_body(input, e, !several))
         .map_err(tet_boundary_error)?
-        .smooth_inside(&smooth_faces(&analytic));
-    Ok(TetBoundary { soup, surface, analytic })
+        .smooth_inside(&smooth);
+    Ok(TetBoundary { soup, surface, analytic, freeform })
 }
 
 /// Mesh one body; the model is not touched. With `several` bodies an error names the body.
@@ -382,15 +394,12 @@ pub(super) fn mesh_body(
     let mesh = || -> Result<BodyTets> {
         // The exact faces of the body's B-rep: closed forms, and the kernel's surfaces of the rest.
         let shape = design.and_then(|d| d.body(&input.name));
-        let TetBoundary { soup, surface, analytic } = tet_boundary(&input, shape, p, several)?;
+        let TetBoundary { soup, surface, analytic, freeform } = tet_boundary(&input, shape, p, several)?;
         fieldcraft_model::progress::stage(&format!("{}: Delaunay", input.name), None, "");
         let tets = tetrahedralize(&surface, cdt)?;
         let mut mesh = if quality {
             let frozen_faces = options.frozen_faces.iter().filter_map(|&f| soup.canonical_tag(f)).collect();
             let options = QualityOptions { seeds: input.seeds.clone(), frozen_faces, ..options.clone() };
-            let freeform = shape
-                .and_then(|s| s.exact_faces().ok())
-                .map(|exact| std::sync::Arc::new(SoupFaces { exact, original: soup.faces.clone() }) as std::sync::Arc<dyn ExactFaceSurfaces>);
             quality_mesh_exact(&surface, &tets, analytic, freeform, &options)?
         } else {
             raw_mesh(&surface, &tets)?
