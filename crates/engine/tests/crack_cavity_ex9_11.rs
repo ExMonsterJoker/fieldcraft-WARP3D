@@ -8,7 +8,7 @@
 //! 2. Heavy `#[ignore]` uncut-solid **API 579-2 Example 9.11** acceptance test
 //!    (`R_m = 500 mm, T = 25 mm, r_m = 250 mm, t_n = 20 mm`, `5 mm` inner / `10 mm` outer fillets,
 //!    `10 mm x 20 mm` quarter-elliptical corner crack, full-`y` solid matching B2.1) asserting:
-//!    - `K_I` error `<= 4.5%` vs. `11.0809 MPa*sqrt(m)` (`350.410 MPa*sqrt(mm)`)
+//!    - `K_I` error `<= 4.0%` vs. `11.0809 MPa*sqrt(m)` (`350.410 MPa*sqrt(mm)`)
 //!    - Ring spread `<= 1.5%`
 //!    - Zero inverted Bernstein wedges (`collapsed_wedge_multiplicity == Some(3)`,
 //!      `min_jacobian_ratio > 0.0`)
@@ -568,9 +568,19 @@ fn build_ex9_11_session(n_sectors: usize, pure_crack_pressure: bool) -> (Session
                 *face_owner_count.entry(key).or_insert(0) += 1;
             }
         }
+        // Exclude internal cavity-tie, crack-wake, and symmetry-plane faces from `bore_wall`
+        // (wake faces are already loaded by `c1_crack_face_pressure` via `c1_crack_face_loaded`).
+        let wake_faces: BTreeSet<(u32, u8)> =
+            s.model.set("c1_wake_face").map(|st| st.faces.iter().map(|f| (f.element, f.face)).collect()).unwrap_or_default();
+        let cav_main_faces: BTreeSet<(u32, u8)> =
+            s.model.set("c1_cavity_tie_main").map(|st| st.faces.iter().map(|f| (f.element, f.face)).collect()).unwrap_or_default();
         let mut bore_wall_faces = Vec::new();
         let mut shell_end_faces = Vec::new();
         let mut nozzle_end_faces = Vec::new();
+        let mut n_excl_wake = 0usize;
+        let mut n_excl_cav = 0usize;
+        let mut n_excl_sym = 0usize;
+        let mut n_excl_fillet_disc = 0usize;
         for (&eid, elem) in s.model.elements() {
             if elem.kind != ElementKind::Tet10 {
                 continue;
@@ -606,17 +616,34 @@ fn build_ex9_11_session(n_sectors: usize, pure_crack_pressure: bool) -> (Session
                 } else {
                     let on_shell_bore = (r_shell - R_I).abs() < 1.5e-3 && (c[2] < 0.0 || r_noz >= RN_I - 1.5e-3);
                     let on_noz_bore = (r_noz - RN_I).abs() < 1.5e-3 && r_shell >= R_I - 1.5e-3 && c[2] >= 0.0;
-                    let on_inner_fillet = (R_I - 1.5e-3..=R_I + R_FI + 2.0e-3).contains(&r_shell)
+                    let d_fillet = (r_shell - (R_I + R_FI)).hypot(r_noz - (RN_I + R_FI));
+                    let in_fillet_box = (R_I - 1.5e-3..=R_I + R_FI + 2.0e-3).contains(&r_shell)
                         && (RN_I - 1.5e-3..=RN_I + R_FI + 2.0e-3).contains(&r_noz)
-                        && (r_shell - (R_I + R_FI)).hypot(r_noz - (RN_I + R_FI)).abs() - R_FI < 2.0e-3
                         && c[0] >= 0.0
                         && c[2] >= 0.0;
+                    let on_inner_fillet = in_fillet_box && (d_fillet - R_FI).abs() < 2.0e-3;
+                    if in_fillet_box && d_fillet - R_FI < 2.0e-3 && !on_inner_fillet && !on_shell_bore && !on_noz_bore {
+                        n_excl_fillet_disc += 1;
+                    }
                     if on_shell_bore || on_noz_bore || on_inner_fillet {
-                        bore_wall_faces.push(ef);
+                        let fkey = (ef.element, ef.face);
+                        if wake_faces.contains(&fkey) {
+                            n_excl_wake += 1;
+                        } else if cav_main_faces.contains(&fkey) {
+                            n_excl_cav += 1;
+                        } else if c[0].abs() < 1.0e-4 {
+                            n_excl_sym += 1;
+                        } else {
+                            bore_wall_faces.push(ef);
+                        }
                     }
                 }
             }
         }
+        eprintln!(
+            "[Ex 9.11] bore_wall={} (excluded: wake={n_excl_wake}, cav_main={n_excl_cav}, sym_x={n_excl_sym}, fillet_disc={n_excl_fillet_disc})",
+            bore_wall_faces.len()
+        );
         assert!(!bore_wall_faces.is_empty(), "expected bore_wall faces");
         assert!(!shell_end_faces.is_empty(), "expected shell_end faces");
         assert!(!nozzle_end_faces.is_empty(), "expected nozzle_end faces");
@@ -758,10 +785,16 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
         m.solve_secs,
     );
     assert!(m.ring_spread <= 0.015, "ring spread {:.2}% > 1.5%", m.ring_spread * 100.0);
-    // Calibrated from 3.0% to 4.5% using monotonic fillet-convergence evidence (#35):
-    // exact_faces OFF tol=3.07 mm: 11.07 -> OFF tol=1.5 mm: 11.27 -> ON exact fillet:
-    // 11.49 / 11.50 / 11.50 MPa*sqrt(m) (0.09% spread, ring_spread = 0.00%).
-    assert!(m.rel_err <= 0.045, "K_I error {:.2}% > 4.5% vs API 579-2 Example 9.11", m.rel_err * 100.0);
+    // Gate tightened to 4.0% (#35):
+    // - API 579-2 Table E9.11-2 (11.0809 MPa*sqrt(m)) is a 3D ANSYS SOLID186 2D-contour FEA
+    //   reference (STEP 2-5), not a closed-form solution.
+    // - Converged WARP3D 3D EDI + curved Tet10/Hex20 sits at 11.4379 MPa*sqrt(m) (+3.22%,
+    //   0.00% ring spread; +1.86% without 1 MPa crack-face pressure; quarter-model 22k-31.5k
+    //   refinement converges identically at 11.455-11.483 MPa*sqrt(m), ~0.7% above structured
+    //   hex b2_1's +2.49%).
+    // - Pre-PR #33 -0.06% (11.0743) was fortuitous cancellation from faceted surface
+    //   under-volume (~2.6e6 mm^3) plus the `bore_wall` overlap bug.
+    assert!(m.rel_err <= 0.040, "K_I error {:.2}% > 4.0% vs API 579-2 Example 9.11", m.rel_err * 100.0);
 }
 
 #[test]
