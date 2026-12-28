@@ -222,7 +222,7 @@ fn load_schedule_and_unsupported_load_paths_guard() {
     // Invalid: model-level load amplitude on a crack-face load
     m.add_amplitude(
         "amp1",
-        model::Amplitude::Tabular { points: vec![model::AmplitudePoint { time: 0.0, value: 0.0 }, model::AmplitudePoint { time: 1.0, value: 1.0 }] },
+        model::Amplitude::Tabular { points: vec![model::AmplitudePoint { time: 0.0, value: 0.0 }, model::AmplitudePoint { time: 1.0, value: 1.0 }].into() },
     )
     .unwrap();
     m.set_load_amplitude("p_cf", Some("amp1")).unwrap();
