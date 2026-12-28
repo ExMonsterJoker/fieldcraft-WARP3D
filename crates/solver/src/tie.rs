@@ -200,8 +200,12 @@ struct PairedTies<'m> {
 }
 
 /// Minimum `|n_sec . n_main|` (`cos(60 deg) = 0.5`) required to pair two mortar tie faces
-/// and to distinguish sharp solid creases (`dot < 0.5`, e.g. 90 deg cavity rims) from smooth
-/// curved surfaces (`n_phi = 16` cylinders have `dot ~ 0.924`).
+/// and to distinguish sharp solid creases (`dot < 0.5`, i.e., dihedral angles `> 60 deg`, such as
+/// `90 deg` cavity rims) from smooth curved surfaces (`n_phi = 16` cylinders have `22.5 deg`,
+/// `dot ~ 0.924`) and moderate bevels.
+///
+/// NOTE: `45 deg` chamfers (`cos(45 deg) ~ 0.707 >= 0.5`) are intentionally unflagged as creases
+/// and retain standard dual elimination.
 ///
 /// Rejects perpendicular (90 deg) corner cross-pairing on cylinder-cap cavity rims where
 /// `mortar::pieces` silently reverses negative-area projections, while preserving both
@@ -518,13 +522,17 @@ where
     while pruned {
         pruned = false;
         // 1. Degenerate all-crease face (I_F = empty, e.g. 1-element strip between two creases).
+        //    Collect across all faces before removing so adjacent all-crease faces prune
+        //    simultaneously, independent of face visitation order.
+        let mut all_crease_unmark: BTreeSet<usize> = BTreeSet::new();
         for rf in &recorded_faces {
             if rf.paired && !rf.nodes.is_empty() && rf.nodes.iter().all(|s| crease.contains(s)) {
-                for &s in &rf.nodes {
-                    if crease.remove(&s) {
-                        pruned = true;
-                    }
-                }
+                all_crease_unmark.extend(rf.nodes.iter().copied());
+            }
+        }
+        for s in all_crease_unmark {
+            if crease.remove(&s) {
+                pruned = true;
             }
         }
         // 2. Quadratic crease mid-side must keep both its corners in `crease` so expanding `û_c`
@@ -1222,6 +1230,93 @@ mod tests {
         assert_eq!(paired.diagnostics.ties[0].untied_nodes, 0);
         // Pruning must unmark the bottom strip so it never detaches.
         assert!(paired.follows.contains_key(&0) && paired.follows.contains_key(&1));
+    }
+
+    #[test]
+    fn all_crease_strip_pruning_is_independent_of_face_order() {
+        use fieldcraft_model::{Set, Tie};
+
+        let mut model = Model::default();
+        model.add_set("m", Set { nodes: vec![13], ..Set::default() }).unwrap();
+        model.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model.add_tie("u_channel_2", Tie { main: "m".into(), secondary: "s".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+
+        // 2-element-long, 1-element-wide U-channel (x in [0, 1], y in [0, 1], z in [0, 2]):
+        // Bottom strip (y=0) has 2 adjacent quad4 faces sharing edge (2, 3), flanked by walls
+        // at x=0 and x=1 so all 6 bottom-strip nodes (0..=5) initially trigger 90-degree creases.
+        let xyz = vec![
+            // Bottom nodes (0..=5)
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [0.0, 0.0, 1.0], // 2
+            [1.0, 0.0, 1.0], // 3
+            [0.0, 0.0, 2.0], // 4
+            [1.0, 0.0, 2.0], // 5
+            // Wall top nodes (6..=11)
+            [0.0, 1.0, 0.0], // 6
+            [0.0, 1.0, 1.0], // 7
+            [0.0, 1.0, 2.0], // 8
+            [1.0, 1.0, 0.0], // 9
+            [1.0, 1.0, 1.0], // 10
+            [1.0, 1.0, 2.0], // 11
+            // Matching main nodes (12..=23)
+            [0.0, 0.0, 0.0], // 12
+            [1.0, 0.0, 0.0], // 13
+            [0.0, 0.0, 1.0], // 14
+            [1.0, 0.0, 1.0], // 15
+            [0.0, 0.0, 2.0], // 16
+            [1.0, 0.0, 2.0], // 17
+            [0.0, 1.0, 0.0], // 18
+            [0.0, 1.0, 1.0], // 19
+            [0.0, 1.0, 2.0], // 20
+            [1.0, 1.0, 0.0], // 21
+            [1.0, 1.0, 1.0], // 22
+            [1.0, 1.0, 2.0], // 23
+        ];
+        let labels: Vec<u32> = (1..=24).collect();
+        let sec_fwd = vec![
+            vec![0, 1, 3, 2],   // bottom 0 (-Y)
+            vec![2, 3, 5, 4],   // bottom 1 (-Y)
+            vec![0, 2, 7, 6],   // left 0 (-X)
+            vec![2, 4, 8, 7],   // left 1 (-X)
+            vec![1, 9, 10, 3],  // right 0 (+X)
+            vec![3, 10, 11, 5], // right 1 (+X)
+        ];
+        let main_faces = vec![
+            vec![12, 14, 15, 13], // bottom 0 (+Y)
+            vec![14, 16, 17, 15], // bottom 1 (+Y)
+            vec![12, 18, 19, 14], // left 0 (+X)
+            vec![14, 19, 20, 16], // left 1 (+X)
+            vec![13, 15, 22, 21], // right 0 (-X)
+            vec![15, 17, 23, 22], // right 1 (-X)
+        ];
+        let run = |sec_order: Vec<Vec<usize>>| {
+            let faces = |_owner: &str, name: &str| -> Result<Vec<TieFace>> {
+                let src = if name == "s" { &sec_order } else { &main_faces };
+                Ok(src.iter().map(|n| TieFace { nodes: n.clone(), thickness: 1.0 }).collect())
+            };
+            pair_ties(&model, &TieNodes { xyz: &xyz, labels: &labels, faces: &faces }).unwrap()
+        };
+        let fwd = run(sec_fwd.clone());
+        let mut sec_rev = sec_fwd;
+        sec_rev.reverse();
+        let rev = run(sec_rev);
+
+        let (sf, sr) = (&fwd.diagnostics.ties[0], &rev.diagnostics.ties[0]);
+        assert_eq!(sf.untied_nodes, sr.untied_nodes);
+        assert_eq!(sf.negative_total_nodes, sr.negative_total_nodes);
+        assert_eq!(sf.min_coverage_ratio, sr.min_coverage_ratio);
+        assert_eq!(sf.max_coverage_ratio, sr.max_coverage_ratio);
+        assert_eq!(sf.max_normal_gap, sr.max_normal_gap);
+        assert_eq!(sf.max_chord_separation, sr.max_chord_separation);
+        assert_eq!(sf.max_stencil_width, sr.max_stencil_width);
+        assert_eq!(sf.tied_secondary_nodes, sr.tied_secondary_nodes);
+        assert_eq!(sf.untied_secondary_nodes, sr.untied_secondary_nodes);
+        assert_eq!(fwd.follows, rev.follows, "pruned crease set and tie weights must not depend on secondary face order");
+        for slot in 0..6 {
+            assert!(fwd.follows.contains_key(&slot), "forward order must unmark bottom-strip slot {slot}");
+            assert!(rev.follows.contains_key(&slot), "reversed order must unmark bottom-strip slot {slot}");
+        }
     }
 
     #[test]

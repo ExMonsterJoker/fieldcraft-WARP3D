@@ -13,10 +13,15 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
+use fieldcraft_fem::mortar::shape;
+use fieldcraft_fem::quadrature::gauss_legendre;
 use fieldcraft_model::{
-    BoundaryCondition, Directional, Elastic, ElementFace, ElementKind, Formulation, Load, Material, Model, Procedure, Section, SectionKind, Set,
-    Step, Target, Thermal, Tie,
+    BoundaryCondition, Directional, Distribution, Elastic, ElementFace, ElementKind, Formulation, Load, Material, Model, Procedure, Section,
+    SectionKind, Set, Step, Symmetry, Target, Thermal, Tie,
 };
+use fieldcraft_solver::analysis::reduction_for_step;
+use fieldcraft_solver::system::Mesh;
+use fieldcraft_solver::tie::rows as tie_rows;
 use fieldcraft_solver::{Limits, diagnose_heat, diagnose_structural, solve_heat, solve_static};
 
 const YOUNG: f64 = 195_000.0; // MPa
@@ -130,30 +135,33 @@ impl BlockBuilder {
 }
 
 /// Build a `[0, 2] x [0, 2] x [0, 1]` cube partitioned into:
-/// - Recessed secondary insert `[0, 1] x [0, 1] x [0, 1]` with `(3, 3, 3)` divisions
-/// - Conformal L-shaped host `[0, 2]^2 x [0, 1] \ [0, 1]^2 x [0, 1]` with `(2, 2, 2)` per block
+/// - Recessed secondary insert `[0, 1] x [0, 1] x [0, 1]` with `sec_divs` divisions
+/// - Conformal L-shaped host `[0, 2]^2 x [0, 1] \ [0, 1]^2 x [0, 1]` with `host_divs` per block
 ///
 /// tied across BOTH the horizontal cap (`y = 1`) and vertical wall (`x = 1`) by a single `Tie`.
-fn build_flat_l_crease_model(quadratic: bool) -> (Model, Vec<u32>, Vec<u32>) {
+fn build_flat_l_crease_model_with_divs(quadratic: bool, sec_divs: [usize; 3], host_divs: [usize; 3]) -> (Model, Vec<u32>, Vec<u32>) {
     let mut b = BlockBuilder::new();
     let s = if quadratic { 2 } else { 1 };
     let tol = 1.0e-9;
 
+    let [sx, sy, sz] = sec_divs;
+    let [hx, hy, hz] = host_divs;
+
     let mut sec_map = BTreeMap::new();
-    let sec_elems = b.add_hex_block_q(&mut sec_map, 3, 3, 3, quadratic, |ix, iy, iz| {
-        [(ix as f64) / ((3 * s) as f64), (iy as f64) / ((3 * s) as f64), (iz as f64) / ((3 * s) as f64)]
+    let sec_elems = b.add_hex_block_q(&mut sec_map, sx, sy, sz, quadratic, |ix, iy, iz| {
+        [(ix as f64) / ((sx * s) as f64), (iy as f64) / ((sy * s) as f64), (iz as f64) / ((sz * s) as f64)]
     });
     let sec_nodes: Vec<u32> = sec_map.into_values().collect();
 
     let mut host_map = BTreeMap::new();
-    let h_right = b.add_hex_block_q(&mut host_map, 2, 2, 2, quadratic, |ix, iy, iz| {
-        [1.0 + (ix as f64) / ((2 * s) as f64), (iy as f64) / ((2 * s) as f64), (iz as f64) / ((2 * s) as f64)]
+    let h_right = b.add_hex_block_q(&mut host_map, hx, hy, hz, quadratic, |ix, iy, iz| {
+        [1.0 + (ix as f64) / ((hx * s) as f64), (iy as f64) / ((hy * s) as f64), (iz as f64) / ((hz * s) as f64)]
     });
-    let h_top_l = b.add_hex_block_q(&mut host_map, 2, 2, 2, quadratic, |ix, iy, iz| {
-        [(ix as f64) / ((2 * s) as f64), 1.0 + (iy as f64) / ((2 * s) as f64), (iz as f64) / ((2 * s) as f64)]
+    let h_top_l = b.add_hex_block_q(&mut host_map, hx, hy, hz, quadratic, |ix, iy, iz| {
+        [(ix as f64) / ((hx * s) as f64), 1.0 + (iy as f64) / ((hy * s) as f64), (iz as f64) / ((hz * s) as f64)]
     });
-    let h_top_r = b.add_hex_block_q(&mut host_map, 2, 2, 2, quadratic, |ix, iy, iz| {
-        [1.0 + (ix as f64) / ((2 * s) as f64), 1.0 + (iy as f64) / ((2 * s) as f64), (iz as f64) / ((2 * s) as f64)]
+    let h_top_r = b.add_hex_block_q(&mut host_map, hx, hy, hz, quadratic, |ix, iy, iz| {
+        [1.0 + (ix as f64) / ((hx * s) as f64), 1.0 + (iy as f64) / ((hy * s) as f64), (iz as f64) / ((hz * s) as f64)]
     });
     let host_elems: Vec<u32> = [h_right, h_top_l, h_top_r].concat();
     let host_nodes: Vec<u32> = host_map.into_values().collect();
@@ -187,6 +195,10 @@ fn build_flat_l_crease_model(quadratic: bool) -> (Model, Vec<u32>, Vec<u32>) {
     b.model.add_tie("l_crease", Tie { main: "main_crease".into(), secondary: "sec_crease".into(), position_tolerance: Some(1.0e-3) }).unwrap();
 
     (b.model, sec_nodes, host_nodes)
+}
+
+fn build_flat_l_crease_model(quadratic: bool) -> (Model, Vec<u32>, Vec<u32>) {
+    build_flat_l_crease_model_with_divs(quadratic, [3, 3, 3], [2, 2, 2])
 }
 
 fn faces_on_plane(m: &Model, elems: &[u32], axis: usize, target_val: f64, tol: f64) -> Vec<ElementFace> {
@@ -647,4 +659,640 @@ fn thermal_90deg_crease_hex20_patch_test_and_parity() {
     let rel_err = max_err / 350.0;
     eprintln!("[thermal_crease hex20] max_abs_err={max_err:.3e} rel_err={rel_err:.3e}");
     assert!(rel_err < 1.0e-11, "thermal crease rel_err={rel_err:.3e}");
+}
+
+fn solve_pure_bending_level(label: &str, sec_divs: [usize; 3], host_divs: [usize; 3]) -> (f64, f64) {
+    let (mut m, _sec_nodes, host_nodes) = build_flat_l_crease_model_with_divs(true, sec_divs, host_divs);
+    let all_elems = m.set("all").unwrap().elements.clone();
+    let tol = 1.0e-9;
+
+    let mut diag_m = m.clone();
+    diag_m.add_step(Step::new("Diag", Procedure::Static {}), None).unwrap();
+    let diag = diagnose_structural(&diag_m, &Limits::default()).expect("diagnose_structural");
+    let st = &diag.ties[0];
+    assert_eq!(st.untied_nodes, 0, "{label}: untied={}", st.untied_nodes);
+    assert_eq!(st.negative_total_nodes, 0, "{label}: neg={}", st.negative_total_nodes);
+
+    let kappa = STRESS / YOUNG;
+    let exact_u = |p: [f64; 3]| -> [f64; 3] {
+        let ym = p[1] - 1.0;
+        [
+            kappa * p[0] * ym,
+            -0.5 * kappa * p[0] * p[0] - 0.5 * POISSON * kappa * ym * ym + 0.5 * POISSON * kappa * p[2] * p[2],
+            -POISSON * kappa * p[2] * ym,
+        ]
+    };
+    let exact_sig = |p: [f64; 3]| -> [f64; 6] { [STRESS * (p[1] - 1.0), 0.0, 0.0, 0.0, 0.0, 0.0] };
+
+    // Consistent 3x3 Gauss-Legendre nodal forces on flat x = 0 (t_x = -sigma_xx) and
+    // x = 2 (t_x = +sigma_xx) quad8 faces.
+    let gp = gauss_legendre(3);
+    let mut nodal_f: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
+    for (x_val, sign) in [(0.0_f64, -1.0_f64), (2.0_f64, 1.0_f64)] {
+        for ef in faces_on_plane(&m, &all_elems, 0, x_val, tol) {
+            let elem = m.element(ef.element).unwrap();
+            let local = elem.kind.faces()[(ef.face - 1) as usize];
+            assert_eq!(local.len(), 8);
+            let nids: Vec<u32> = local.iter().map(|&li| elem.nodes[li]).collect();
+            let xs: Vec<[f64; 3]> = nids.iter().map(|&nid| m.node(nid).unwrap().xyz).collect();
+            let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in &xs {
+                ymin = ymin.min(p[1]);
+                ymax = ymax.max(p[1]);
+                zmin = zmin.min(p[2]);
+                zmax = zmax.max(p[2]);
+            }
+            let jac = 0.25 * (ymax - ymin) * (zmax - zmin);
+            for &(xi, wx) in gp {
+                for &(eta, wy) in gp {
+                    let n = shape(8, [xi, eta]);
+                    let mut y_gp = 0.0;
+                    for a in 0..8 {
+                        y_gp += n[a] * xs[a][1];
+                    }
+                    let tx = sign * STRESS * (y_gp - 1.0);
+                    let wj = wx * wy * jac;
+                    for a in 0..8 {
+                        nodal_f.entry(nids[a]).or_insert([0.0; 3])[0] += wj * n[a] * tx;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut step = Step::new("Bend", Procedure::Static {});
+    for (nid, fvec) in nodal_f {
+        let sname = format!("fn_{nid}");
+        let lname = format!("ln_{nid}");
+        m.add_set(&sname, Set { nodes: vec![nid], ..Set::default() }).unwrap();
+        m.add_load(&lname, Load::Force { target: Target::Set(sname), vector: fvec, distribution: Distribution::Total }).unwrap();
+        step.loads.insert(lname);
+    }
+
+    // Pin exactly 6 rigid-body DOFs on 3 host-only outer corner nodes.
+    for (name, xyz, mask) in [
+        ("pin_a", [2.0, 2.0, 0.0], [true, true, true]),
+        ("pin_b", [2.0, 2.0, 1.0], [true, true, false]),
+        ("pin_c", [2.0, 0.0, 0.0], [true, false, false]),
+    ] {
+        let nid = find_node_at(&m, &host_nodes, xyz, tol);
+        let u = exact_u(xyz);
+        m.add_set(name, Set { nodes: vec![nid], ..Set::default() }).unwrap();
+        m.add_boundary_condition(
+            name,
+            BoundaryCondition::Displacement {
+                target: Target::Set(name.into()),
+                values: [mask[0].then_some(u[0]), mask[1].then_some(u[1]), mask[2].then_some(u[2]), None, None, None],
+            },
+        )
+        .unwrap();
+        step.boundary_conditions.insert(name.into());
+    }
+
+    m.add_step(step, None).unwrap();
+    let sol = solve_static(&m, Some("Bend"), &Limits::default()).expect("solve_static bending");
+
+    let mut max_u_err = 0.0_f64;
+    let mut max_u_ref = 0.0_f64;
+    let mut max_sig_err = 0.0_f64;
+    for (i, &nid) in sol.nodes.iter().enumerate() {
+        let p = m.node(nid).unwrap().xyz;
+        let ue = exact_u(p);
+        let se = exact_sig(p);
+        for (k, &u_val) in ue.iter().enumerate() {
+            max_u_err = max_u_err.max((sol.displacement[i][k] - u_val).abs());
+            max_u_ref = max_u_ref.max(u_val.abs());
+        }
+        for (k, &s_val) in se.iter().enumerate() {
+            max_sig_err = max_sig_err.max((sol.stress[i][k] - s_val).abs());
+        }
+    }
+    let rel_u = max_u_err / max_u_ref.max(1.0e-30);
+    let rel_sig = max_sig_err / STRESS;
+    eprintln!(
+        "[bending {label}] elems={} untied={} neg={} cov=[{:.5}, {:.5}] max_u_err={max_u_err:.3e} rel_u={rel_u:.3e} max_sig_err={max_sig_err:.3e} rel_sig={rel_sig:.3e}",
+        all_elems.len(),
+        st.untied_nodes,
+        st.negative_total_nodes,
+        st.min_coverage_ratio,
+        st.max_coverage_ratio
+    );
+    (rel_u, rel_sig)
+}
+
+#[test]
+fn linear_bending_hex20_90deg_crease_refinement_test() {
+    let (rel_u_c, rel_sig_c) = solve_pure_bending_level("coarse_3x3x2_vs_2x2x1", [3, 3, 2], [2, 2, 1]);
+    let (rel_u_f, rel_sig_f) = solve_pure_bending_level("fine_6x6x4_vs_4x4x2", [6, 6, 4], [4, 4, 2]);
+    let u_ratio = rel_u_c / rel_u_f.max(1.0e-30);
+    let sig_ratio = rel_sig_c / rel_sig_f.max(1.0e-30);
+    eprintln!("[bending refinement] u_ratio={u_ratio:.3} (order={:.2}) sig_ratio={sig_ratio:.3} (order={:.2})", u_ratio.log2(), sig_ratio.log2());
+    assert!(rel_u_c.is_finite() && rel_u_f.is_finite() && rel_sig_c.is_finite() && rel_sig_f.is_finite());
+    assert!(rel_u_c < 5.0e-3 && rel_u_f < 1.5e-3, "bending displacement error too large: coarse={rel_u_c:.3e}, fine={rel_u_f:.3e}");
+    assert!(u_ratio > 3.5, "bending displacement must converge ~O(h^2): ratio={u_ratio:.3}");
+    assert!(rel_sig_c < 1.0e-1 && rel_sig_f < 5.0e-2, "bending stress error too large: coarse={rel_sig_c:.3e}, fine={rel_sig_f:.3e}");
+    assert!(sig_ratio > 1.8, "bending stress must converge ~O(h^1): ratio={sig_ratio:.3}");
+}
+
+fn solve_inclined_symmetry_subcase(subcase: &str, fix_wall_x1: bool) {
+    let (mut m, sec_nodes, host_nodes) = build_flat_l_crease_model_with_divs(true, [3, 3, 2], [2, 2, 1]);
+    let tol = 1.0e-9;
+
+    // Shift origin to crease endpoint [1, 1, 0] and rotate by 30 deg about X.
+    let theta = 30.0_f64.to_radians();
+    let (st_ang, ct_ang) = theta.sin_cos();
+    let ex = [1.0_f64, 0.0, 0.0];
+    let ey = [0.0_f64, ct_ang, st_ang];
+    let ez = [0.0_f64, -st_ang, ct_ang];
+    let to_world = |pl: [f64; 3]| -> [f64; 3] {
+        [pl[0] * ex[0] + pl[1] * ey[0] + pl[2] * ez[0], pl[0] * ex[1] + pl[1] * ey[1] + pl[2] * ez[1], pl[0] * ex[2] + pl[1] * ey[2] + pl[2] * ez[2]]
+    };
+    let mut local_coords: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
+    let all_nids: Vec<u32> = m.nodes().keys().copied().collect();
+    for nid in all_nids {
+        let p = m.node(nid).unwrap().xyz;
+        let pl = [p[0] - 1.0, p[1] - 1.0, p[2]];
+        local_coords.insert(nid, pl);
+        m.set_node(nid, to_world(pl)).unwrap();
+    }
+
+    let all_elems = m.set("all").unwrap().elements.clone();
+    let z0_nodes: Vec<u32> = sec_nodes.iter().chain(&host_nodes).copied().filter(|nid| local_coords[nid][2].abs() < tol).collect();
+    let crease_origin = sec_nodes
+        .iter()
+        .copied()
+        .find(|nid| {
+            let pl = local_coords[nid];
+            pl[0].abs() < tol && pl[1].abs() < tol && pl[2].abs() < tol
+        })
+        .expect("crease origin node");
+    let host_pin = host_nodes
+        .iter()
+        .copied()
+        .find(|nid| {
+            let pl = local_coords[nid];
+            (pl[0] - 1.0).abs() < tol && pl[1].abs() < tol && pl[2].abs() < tol
+        })
+        .expect("host pin node");
+
+    let mut step = Step::new("InclSym", Procedure::Static {});
+    m.add_set("z0_all", Set { nodes: z0_nodes, ..Set::default() }).unwrap();
+    m.add_boundary_condition("sym_z0", BoundaryCondition::Symmetry { target: Target::Set("z0_all".into()), plane: Symmetry::Normal(ez) }).unwrap();
+    step.boundary_conditions.insert("sym_z0".into());
+
+    m.add_set("crease_origin", Set { nodes: vec![crease_origin], ..Set::default() }).unwrap();
+    m.add_boundary_condition("fix_origin", BoundaryCondition::Fixed { target: Target::Set("crease_origin".into()) }).unwrap();
+    step.boundary_conditions.insert("fix_origin".into());
+
+    m.add_set("host_pin", Set { nodes: vec![host_pin], ..Set::default() }).unwrap();
+    m.add_boundary_condition("sym_host_pin", BoundaryCondition::Symmetry { target: Target::Set("host_pin".into()), plane: Symmetry::Normal(ey) })
+        .unwrap();
+    step.boundary_conditions.insert("sym_host_pin".into());
+
+    if fix_wall_x1 {
+        let wall_x1: Vec<u32> = sec_nodes.iter().chain(&host_nodes).copied().filter(|nid| local_coords[nid][0].abs() < tol).collect();
+        m.add_set("wall_x1", Set { nodes: wall_x1, ..Set::default() }).unwrap();
+        m.add_boundary_condition(
+            "fix_wall_ux",
+            BoundaryCondition::Displacement { target: Target::Set("wall_x1".into()), values: [Some(0.0), None, None, None, None, None] },
+        )
+        .unwrap();
+        step.boundary_conditions.insert("fix_wall_ux".into());
+    }
+
+    // Uniform tension sigma = STRESS * (ez ⊗ ez) on rotated z_local = 1 face.
+    let mut z1_faces = Vec::new();
+    for &eid in &all_elems {
+        let elem = m.element(eid).unwrap();
+        for (fi, local) in elem.kind.faces().iter().enumerate() {
+            if local.iter().all(|&li| (local_coords[&elem.nodes[li]][2] - 1.0).abs() < tol) {
+                z1_faces.push(ElementFace { element: eid, face: (fi + 1) as u8 });
+            }
+        }
+    }
+    assert!(!z1_faces.is_empty());
+    m.add_set("z1_top", Set { faces: z1_faces, ..Set::default() }).unwrap();
+    m.add_load("tension_ez", Load::Pressure { set: "z1_top".into(), magnitude: -STRESS }).unwrap();
+    step.loads.insert("tension_ez".into());
+    m.add_step(step, None).unwrap();
+
+    // Inspect Reduction directly for growth, free DOF count, and warnings.
+    let limits = Limits::default();
+    let resolved = m.resolve().expect("resolve");
+    let mesh = Mesh::new(&m, &resolved, limits.max_dofs).expect("Mesh::new");
+    let step_ref = m.step("InclSym").unwrap();
+    let mut red_warns = Vec::new();
+    let red = reduction_for_step(&m, &resolved, &mesh, step_ref, &limits, &mut red_warns).expect("reduction_for_step");
+    let mut is_free_eq = vec![false; mesh.dofs()];
+    for &d in &red.eq_dof {
+        is_free_eq[d] = true;
+    }
+    let mut max_abs_t = 0.0_f64;
+    let mut dep_dofs = 0usize;
+    for (d, &is_free) in is_free_eq.iter().enumerate() {
+        let mut any = false;
+        for (_, w) in red.free_row(d) {
+            any = true;
+            max_abs_t = max_abs_t.max(w.abs());
+        }
+        if any && !is_free {
+            dep_dofs += 1;
+        }
+    }
+    assert!(dep_dofs > 0, "{subcase}: expected active tie/constraint eliminations");
+    assert!(max_abs_t.is_finite() && max_abs_t < 100.0, "{subcase}: max_abs_t={max_abs_t:.3e}");
+
+    let sol = solve_static(&m, Some("InclSym"), &limits).expect("solve_static inclined symmetry");
+    let exact_u = |pl: [f64; 3]| -> [f64; 3] {
+        let e_s = STRESS / YOUNG;
+        let nu_s = -POISSON * STRESS / YOUNG;
+        [
+            nu_s * pl[0] * ex[0] + nu_s * pl[1] * ey[0] + e_s * pl[2] * ez[0],
+            nu_s * pl[0] * ex[1] + nu_s * pl[1] * ey[1] + e_s * pl[2] * ez[1],
+            nu_s * pl[0] * ex[2] + nu_s * pl[1] * ey[2] + e_s * pl[2] * ez[2],
+        ]
+    };
+    let exact_sig = [0.0, STRESS * ez[1] * ez[1], STRESS * ez[2] * ez[2], 0.0, 0.0, STRESS * ez[1] * ez[2]];
+
+    let mut max_u_err = 0.0_f64;
+    let mut max_u_ref = 0.0_f64;
+    let mut max_sig_err = 0.0_f64;
+    for (i, &nid) in sol.nodes.iter().enumerate() {
+        let ue = exact_u(local_coords[&nid]);
+        for (k, &u_val) in ue.iter().enumerate() {
+            max_u_err = max_u_err.max((sol.displacement[i][k] - u_val).abs());
+            max_u_ref = max_u_ref.max(u_val.abs());
+        }
+        for (k, &s_val) in exact_sig.iter().enumerate() {
+            max_sig_err = max_sig_err.max((sol.stress[i][k] - s_val).abs());
+        }
+    }
+    let rel_u = max_u_err / max_u_ref.max(1.0e-30);
+    let rel_sig = max_sig_err / STRESS;
+    eprintln!(
+        "[incl_sym {subcase}] ndof={} neq={} dep_dofs={dep_dofs} max_abs_t={max_abs_t:.6} warns={} rel_u={rel_u:.3e} rel_sig={rel_sig:.3e}",
+        mesh.dofs(),
+        red.neq(),
+        red_warns.len()
+    );
+    for w in &red_warns {
+        eprintln!("  [incl_sym {subcase} warn] {w}");
+    }
+    assert!(rel_u < 1.0e-11, "{subcase}: rel_u={rel_u:.3e}");
+    assert!(rel_sig < 1.0e-11, "{subcase}: rel_sig={rel_sig:.3e}");
+}
+
+#[test]
+fn crease_node_inclined_symmetry_and_fixed_bc_test() {
+    solve_inclined_symmetry_subcase("subcase_a_k1_and_fixed_origin", false);
+    solve_inclined_symmetry_subcase("subcase_b_k1_k2_and_wall_ux0", true);
+}
+
+#[test]
+fn skewed_high_aspect_ratio_quad8_crease_conditioning_test() {
+    let mut b = BlockBuilder::new();
+    let lz = 16.0 / 3.0;
+    let tol = 1.0e-9;
+
+    // Secondary [0, 1] x [0, 1] x [0, Lz] with (3, 3, 2) -> nominal dx=dy=1/3, dz=8/3 (8:1 AR),
+    // with straight-edged non-affine skew + trapezoidal taper that keeps all 6 outer bounding
+    // planes exact flat planes and mid-side nodes at exact edge midpoints (`is_curved_quadratic == false`).
+    let corner_pos = |ic: usize, jc: usize, kc: usize| -> [f64; 3] {
+        let uc = (ic as f64) / 3.0;
+        let vc = (jc as f64) / 3.0;
+        let wc = (kc as f64) / 2.0;
+        let xc = uc + 0.18 * uc * (1.0 - uc) * (2.0 * wc - 1.0);
+        let yc = vc + 0.18 * vc * (1.0 - vc) * (1.0 - 2.0 * wc);
+        let zc = if kc == 1 { lz * (0.5 + 0.18 * (uc + vc - 1.0)) } else { lz * wc };
+        [xc, yc, zc]
+    };
+    let mut sec_map = BTreeMap::new();
+    let sec_elems = b.add_hex_block_q(&mut sec_map, 3, 3, 2, true, |ix, iy, iz| {
+        let p0 = corner_pos(ix / 2, iy / 2, iz / 2);
+        let p1 = corner_pos(ix.div_ceil(2), iy.div_ceil(2), iz.div_ceil(2));
+        [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2])]
+    });
+    let sec_nodes: Vec<u32> = sec_map.into_values().collect();
+
+    // Non-matching host blocks (2, 2, 1) per block.
+    let mut host_map = BTreeMap::new();
+    let h_right = b.add_hex_block_q(&mut host_map, 2, 2, 1, true, |ix, iy, iz| [1.0 + (ix as f64) / 4.0, (iy as f64) / 4.0, lz * (iz as f64) / 2.0]);
+    let h_top_l = b.add_hex_block_q(&mut host_map, 2, 2, 1, true, |ix, iy, iz| [(ix as f64) / 4.0, 1.0 + (iy as f64) / 4.0, lz * (iz as f64) / 2.0]);
+    let h_top_r =
+        b.add_hex_block_q(&mut host_map, 2, 2, 1, true, |ix, iy, iz| [1.0 + (ix as f64) / 4.0, 1.0 + (iy as f64) / 4.0, lz * (iz as f64) / 2.0]);
+    let host_elems: Vec<u32> = [h_right, h_top_l, h_top_r].concat();
+    let host_nodes: Vec<u32> = host_map.into_values().collect();
+
+    let on_interface = |pts: &[[f64; 3]]| {
+        let on_cap = pts.iter().all(|p| (p[1] - 1.0).abs() < tol && p[0] <= 1.0 + tol);
+        let on_wall = pts.iter().all(|p| (p[0] - 1.0).abs() < tol && p[1] <= 1.0 + tol);
+        on_cap || on_wall
+    };
+    let sec_faces = b.collect_faces(&sec_elems, on_interface);
+    let main_faces = b.collect_faces(&host_elems, on_interface);
+    assert!(!sec_faces.is_empty() && !main_faces.is_empty());
+
+    let mut all_elems = sec_elems;
+    all_elems.extend(host_elems);
+    b.model.add_set("all", Set { elements: all_elems.clone(), ..Set::default() }).unwrap();
+    b.model.add_set("sec_crease", Set { faces: sec_faces, ..Set::default() }).unwrap();
+    b.model.add_set("main_crease", Set { faces: main_faces, ..Set::default() }).unwrap();
+    b.model
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation::default(),
+                reference_point: None,
+            },
+        )
+        .unwrap();
+    b.model.add_tie("l_crease", Tie { main: "main_crease".into(), secondary: "sec_crease".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+
+    let limits = Limits::default();
+    let mut diag_m = b.model.clone();
+    diag_m.add_step(Step::new("Diag", Procedure::Static {}), None).unwrap();
+    let diag = diagnose_structural(&diag_m, &limits).expect("diagnose_structural");
+    let st = &diag.ties[0];
+    assert_eq!(st.untied_nodes, 0, "skewed 8:1: untied={}", st.untied_nodes);
+    assert_eq!(st.negative_total_nodes, 0, "skewed 8:1: neg={}", st.negative_total_nodes);
+    assert!(
+        st.min_coverage_ratio >= 0.999 && st.max_coverage_ratio <= 1.001,
+        "skewed 8:1: cov=[{}, {}]",
+        st.min_coverage_ratio,
+        st.max_coverage_ratio
+    );
+
+    let resolved = diag_m.resolve().expect("resolve");
+    let mesh = Mesh::new(&diag_m, &resolved, limits.max_dofs).expect("Mesh::new");
+    let mut tie_warns = Vec::new();
+    let rows = tie_rows(&diag_m, &resolved, &mesh, &mut tie_warns).expect("tie_rows");
+    let mut max_abs_w = 0.0_f64;
+    for row in &rows {
+        for &(dof, c) in &row.terms {
+            assert!(c.is_finite(), "non-finite tie weight on dof {dof}");
+            if dof != row.pivot {
+                max_abs_w = max_abs_w.max(c.abs());
+            }
+        }
+    }
+    eprintln!(
+        "[skewed_8to1] nominal_ar=8.0 untied={} neg={} cov=[{:.6}, {:.6}] max_stencil={} max_|w|={max_abs_w:.6} tie_warns={}",
+        st.untied_nodes,
+        st.negative_total_nodes,
+        st.min_coverage_ratio,
+        st.max_coverage_ratio,
+        st.max_stencil_width,
+        tie_warns.len()
+    );
+    assert!(max_abs_w.is_finite() && max_abs_w < 10.0, "skewed 8:1: max_|w|={max_abs_w:.3e}");
+
+    let all_nodes: Vec<u32> = sec_nodes.iter().chain(&host_nodes).copied().collect();
+    let e_s = STRESS / YOUNG;
+    let nu_s = -POISSON * STRESS / YOUNG;
+    for case in ["sigma_yy", "sigma_xx", "sigma_zz"] {
+        let mut m = b.model.clone();
+        let mut x0 = Vec::new();
+        let mut y0 = Vec::new();
+        let mut z0 = Vec::new();
+        for &nid in &all_nodes {
+            let p = m.node(nid).unwrap().xyz;
+            if p[0].abs() < tol {
+                x0.push(nid);
+            }
+            if p[1].abs() < tol {
+                y0.push(nid);
+            }
+            if p[2].abs() < tol {
+                z0.push(nid);
+            }
+        }
+        m.add_set("x0", Set { nodes: x0, ..Set::default() }).unwrap();
+        m.add_set("y0", Set { nodes: y0, ..Set::default() }).unwrap();
+        m.add_set("z0", Set { nodes: z0, ..Set::default() }).unwrap();
+        m.add_boundary_condition(
+            "sym_x",
+            BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+        )
+        .unwrap();
+        m.add_boundary_condition(
+            "sym_y",
+            BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+        )
+        .unwrap();
+        m.add_boundary_condition(
+            "sym_z",
+            BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+        )
+        .unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.extend(["sym_x".into(), "sym_y".into(), "sym_z".into()]);
+
+        let (axis, target_val, exact_sig) = match case {
+            "sigma_xx" => (0usize, 2.0, [STRESS, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            "sigma_yy" => (1usize, 2.0, [0.0, STRESS, 0.0, 0.0, 0.0, 0.0]),
+            _ => (2usize, lz, [0.0, 0.0, STRESS, 0.0, 0.0, 0.0]),
+        };
+        let load_faces = faces_on_plane(&m, &all_elems, axis, target_val, tol);
+        m.add_set("loaded", Set { faces: load_faces, ..Set::default() }).unwrap();
+        m.add_load("tension", Load::Pressure { set: "loaded".into(), magnitude: -STRESS }).unwrap();
+        step.loads.insert("tension".into());
+        m.add_step(step, None).unwrap();
+
+        let sol = solve_static(&m, Some("Load"), &limits).expect("solve_static skewed 8:1");
+        let mut max_u_err = 0.0_f64;
+        let mut max_u_ref = 0.0_f64;
+        let mut max_sig_err = 0.0_f64;
+        for (i, &nid) in sol.nodes.iter().enumerate() {
+            let p = m.node(nid).unwrap().xyz;
+            let ue = match case {
+                "sigma_xx" => [e_s * p[0], nu_s * p[1], nu_s * p[2]],
+                "sigma_yy" => [nu_s * p[0], e_s * p[1], nu_s * p[2]],
+                _ => [nu_s * p[0], nu_s * p[1], e_s * p[2]],
+            };
+            for (k, &u_val) in ue.iter().enumerate() {
+                max_u_err = max_u_err.max((sol.displacement[i][k] - u_val).abs());
+                max_u_ref = max_u_ref.max(u_val.abs());
+            }
+            for (k, &s_val) in exact_sig.iter().enumerate() {
+                max_sig_err = max_sig_err.max((sol.stress[i][k] - s_val).abs());
+            }
+        }
+        let rel_u = max_u_err / max_u_ref.max(1.0e-30);
+        let rel_sig = max_sig_err / STRESS;
+        eprintln!("[skewed_8to1_nonaffine {case}] rel_u={rel_u:.3e} rel_sig={rel_sig:.3e}");
+        // On non-affine tapered/skewed quad8 faces, pre-existing `mortar.rs` quadrature uses the
+        // flat sub-facet Jacobian `p.weight` instead of the exact quadratic `|dx/dxi x dx/deta|`
+        // Jacobian, introducing ~1e-4 displacement error (not tie-weight conditioning).
+        assert!(rel_u < 5.0e-4, "skewed_8to1_nonaffine {case}: rel_u={rel_u:.3e}");
+        assert!(rel_sig < 5.0e-3, "skewed_8to1_nonaffine {case}: rel_sig={rel_sig:.3e}");
+    }
+
+    // Subcase A: Affine ~8:1 skewed parallelogram Hex20 90-degree crease (`z' = z + 0.6*(x + y)`).
+    // Keeps `x = 1` and `y = 1` exact flat planes while every crease-adjacent quad8 face is a
+    // genuinely skewed ~31 deg parallelogram with ~8:1 aspect ratio, verifying exact machine-
+    // precision patch recovery independent of non-affine sub-facet Jacobian approximation.
+    let mut ab = BlockBuilder::new();
+    let shear_p = |x: f64, y: f64, z: f64| [x, y, z + 0.6 * (x + y)];
+    let mut a_sec_map = BTreeMap::new();
+    let a_sec_elems =
+        ab.add_hex_block_q(&mut a_sec_map, 3, 3, 2, true, |ix, iy, iz| shear_p((ix as f64) / 6.0, (iy as f64) / 6.0, lz * (iz as f64) / 4.0));
+    let mut a_host_map = BTreeMap::new();
+    let ah_r =
+        ab.add_hex_block_q(&mut a_host_map, 2, 2, 1, true, |ix, iy, iz| shear_p(1.0 + (ix as f64) / 4.0, (iy as f64) / 4.0, lz * (iz as f64) / 2.0));
+    let ah_tl =
+        ab.add_hex_block_q(&mut a_host_map, 2, 2, 1, true, |ix, iy, iz| shear_p((ix as f64) / 4.0, 1.0 + (iy as f64) / 4.0, lz * (iz as f64) / 2.0));
+    let ah_tr = ab.add_hex_block_q(&mut a_host_map, 2, 2, 1, true, |ix, iy, iz| {
+        shear_p(1.0 + (ix as f64) / 4.0, 1.0 + (iy as f64) / 4.0, lz * (iz as f64) / 2.0)
+    });
+    let a_host_elems: Vec<u32> = [ah_r, ah_tl, ah_tr].concat();
+    let a_host_nodes: Vec<u32> = a_host_map.into_values().collect();
+    let a_sec_faces = ab.collect_faces(&a_sec_elems, on_interface);
+    let a_main_faces = ab.collect_faces(&a_host_elems, on_interface);
+    assert!(!a_sec_faces.is_empty() && !a_main_faces.is_empty());
+
+    let mut a_all_elems = a_sec_elems;
+    a_all_elems.extend(a_host_elems);
+    ab.model.add_set("all", Set { elements: a_all_elems.clone(), ..Set::default() }).unwrap();
+    ab.model.add_set("sec_crease", Set { faces: a_sec_faces, ..Set::default() }).unwrap();
+    ab.model.add_set("main_crease", Set { faces: a_main_faces, ..Set::default() }).unwrap();
+    ab.model
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation::default(),
+                reference_point: None,
+            },
+        )
+        .unwrap();
+    ab.model.add_tie("l_crease", Tie { main: "main_crease".into(), secondary: "sec_crease".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+
+    let mut a_diag_m = ab.model.clone();
+    a_diag_m.add_step(Step::new("Diag", Procedure::Static {}), None).unwrap();
+    let a_diag = diagnose_structural(&a_diag_m, &limits).expect("diagnose_structural affine 8:1");
+    let a_st = &a_diag.ties[0];
+    assert_eq!(a_st.untied_nodes, 0, "skewed_8to1_affine: untied={}", a_st.untied_nodes);
+    assert_eq!(a_st.negative_total_nodes, 0, "skewed_8to1_affine: neg={}", a_st.negative_total_nodes);
+    assert!(
+        a_st.min_coverage_ratio >= 0.999999 && a_st.max_coverage_ratio <= 1.000001,
+        "skewed_8to1_affine: cov=[{}, {}]",
+        a_st.min_coverage_ratio,
+        a_st.max_coverage_ratio
+    );
+
+    let a_resolved = a_diag_m.resolve().expect("resolve affine 8:1");
+    let a_mesh = Mesh::new(&a_diag_m, &a_resolved, limits.max_dofs).expect("Mesh::new affine 8:1");
+    let mut a_tie_warns = Vec::new();
+    let a_rows = tie_rows(&a_diag_m, &a_resolved, &a_mesh, &mut a_tie_warns).expect("tie_rows affine 8:1");
+    let mut a_max_w = 0.0_f64;
+    for row in &a_rows {
+        for &(dof, c) in &row.terms {
+            assert!(c.is_finite(), "non-finite affine tie weight on dof {dof}");
+            if dof != row.pivot {
+                a_max_w = a_max_w.max(c.abs());
+            }
+        }
+    }
+    eprintln!(
+        "[skewed_8to1_affine] nominal_ar=8.0 shear=0.6 untied={} neg={} cov=[{:.6}, {:.6}] max_stencil={} max_|w|={a_max_w:.6} tie_warns={}",
+        a_st.untied_nodes,
+        a_st.negative_total_nodes,
+        a_st.min_coverage_ratio,
+        a_st.max_coverage_ratio,
+        a_st.max_stencil_width,
+        a_tie_warns.len()
+    );
+    assert!(a_max_w.is_finite() && a_max_w < 10.0, "skewed_8to1_affine: max_|w|={a_max_w:.3e}");
+
+    let n_tilt_len = (0.6_f64 * 0.6 + 0.6 * 0.6 + 1.0).sqrt();
+    let n_tilt_pos = [-0.6 / n_tilt_len, -0.6 / n_tilt_len, 1.0 / n_tilt_len];
+    let n_tilt_neg = [-n_tilt_pos[0], -n_tilt_pos[1], -n_tilt_pos[2]];
+    let faces_on_tilted_z = |m: &Model, target_z: f64| -> Vec<ElementFace> {
+        let mut out = Vec::new();
+        for &eid in &a_all_elems {
+            let elem = m.element(eid).unwrap();
+            for (fi, local) in elem.kind.faces().iter().enumerate() {
+                if local.iter().all(|&li| {
+                    let p = m.node(elem.nodes[li]).unwrap().xyz;
+                    ((p[2] - 0.6 * (p[0] + p[1])) - target_z).abs() < tol
+                }) {
+                    out.push(ElementFace { element: eid, face: (fi + 1) as u8 });
+                }
+            }
+        }
+        out
+    };
+
+    for case in ["sigma_yy", "sigma_xx"] {
+        let mut m = ab.model.clone();
+        let mut step = Step::new("Load", Procedure::Static {});
+        let (axis, exact_sig, t_tilt_pos, t_tilt_neg) = match case {
+            "sigma_xx" => (0usize, [STRESS, 0.0, 0.0, 0.0, 0.0, 0.0], [STRESS * n_tilt_pos[0], 0.0, 0.0], [STRESS * n_tilt_neg[0], 0.0, 0.0]),
+            _ => (1usize, [0.0, STRESS, 0.0, 0.0, 0.0, 0.0], [0.0, STRESS * n_tilt_pos[1], 0.0], [0.0, STRESS * n_tilt_neg[1], 0.0]),
+        };
+        let pos_faces = faces_on_plane(&m, &a_all_elems, axis, 2.0, tol);
+        let neg_faces = faces_on_plane(&m, &a_all_elems, axis, 0.0, tol);
+        let top_tilt = faces_on_tilted_z(&m, lz);
+        let bot_tilt = faces_on_tilted_z(&m, 0.0);
+        assert!(!top_tilt.is_empty() && !bot_tilt.is_empty());
+        m.add_set("load_pos", Set { faces: pos_faces, ..Set::default() }).unwrap();
+        m.add_set("load_neg", Set { faces: neg_faces, ..Set::default() }).unwrap();
+        m.add_set("load_top_tilt", Set { faces: top_tilt, ..Set::default() }).unwrap();
+        m.add_set("load_bot_tilt", Set { faces: bot_tilt, ..Set::default() }).unwrap();
+        m.add_load("t_pos", Load::Pressure { set: "load_pos".into(), magnitude: -STRESS }).unwrap();
+        m.add_load("t_neg", Load::Pressure { set: "load_neg".into(), magnitude: -STRESS }).unwrap();
+        m.add_load("t_top_tilt", Load::Traction { set: "load_top_tilt".into(), vector: t_tilt_pos }).unwrap();
+        m.add_load("t_bot_tilt", Load::Traction { set: "load_bot_tilt".into(), vector: t_tilt_neg }).unwrap();
+        step.loads.extend(["t_pos".into(), "t_neg".into(), "t_top_tilt".into(), "t_bot_tilt".into()]);
+
+        let exact_u = |p: [f64; 3]| match case {
+            "sigma_xx" => [e_s * p[0], nu_s * p[1], nu_s * p[2]],
+            _ => [nu_s * p[0], e_s * p[1], nu_s * p[2]],
+        };
+        for (name, xyz, mask) in [
+            ("pin_a", shear_p(2.0, 2.0, 0.0), [true, true, true]),
+            ("pin_b", shear_p(2.0, 2.0, lz), [true, true, false]),
+            ("pin_c", shear_p(2.0, 0.0, 0.0), [true, false, false]),
+        ] {
+            let nid = find_node_at(&m, &a_host_nodes, xyz, tol);
+            let u = exact_u(xyz);
+            m.add_set(name, Set { nodes: vec![nid], ..Set::default() }).unwrap();
+            m.add_boundary_condition(
+                name,
+                BoundaryCondition::Displacement {
+                    target: Target::Set(name.into()),
+                    values: [mask[0].then_some(u[0]), mask[1].then_some(u[1]), mask[2].then_some(u[2]), None, None, None],
+                },
+            )
+            .unwrap();
+            step.boundary_conditions.insert(name.into());
+        }
+        m.add_step(step, None).unwrap();
+
+        let sol = solve_static(&m, Some("Load"), &limits).expect("solve_static skewed 8:1 affine");
+        let mut max_u_err = 0.0_f64;
+        let mut max_u_ref = 0.0_f64;
+        let mut max_sig_err = 0.0_f64;
+        for (i, &nid) in sol.nodes.iter().enumerate() {
+            let ue = exact_u(m.node(nid).unwrap().xyz);
+            for (k, &u_val) in ue.iter().enumerate() {
+                max_u_err = max_u_err.max((sol.displacement[i][k] - u_val).abs());
+                max_u_ref = max_u_ref.max(u_val.abs());
+            }
+            for (k, &s_val) in exact_sig.iter().enumerate() {
+                max_sig_err = max_sig_err.max((sol.stress[i][k] - s_val).abs());
+            }
+        }
+        let rel_u = max_u_err / max_u_ref.max(1.0e-30);
+        let rel_sig = max_sig_err / STRESS;
+        eprintln!("[skewed_8to1_affine {case}] rel_u={rel_u:.3e} rel_sig={rel_sig:.3e}");
+        assert!(rel_u < 1.0e-11, "skewed_8to1_affine {case}: rel_u={rel_u:.3e}");
+        assert!(rel_sig < 1.0e-11, "skewed_8to1_affine {case}: rel_sig={rel_sig:.3e}");
+    }
 }
