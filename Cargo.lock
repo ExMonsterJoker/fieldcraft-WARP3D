@@ -9923,6 +9923,7 @@ name = "xtask"
 version = "0.11.0"
 dependencies = [
  "proc-macro2",
+ "serde",
  "serde_json",
  "syn 3.0.10",
 ]

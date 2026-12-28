@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "default_base_branch": "warp3d/develop",
+  "guard": {
+    "protected_paths": [
+      "fork/fea_ratchets.json",
+      "fork/verification_invariants.md",
+      "fork/goldfish_prompts.md",
+      "Cargo.toml",
+      "Cargo.lock",
+      ".cargo/**",
+      ".githooks/**",
+      "build.rs",
+      "**/build.rs",
+      "xtask/**",
+      ".github/**",
+      "AGENTS.md",
+      "docs/verification.md",
+      "docs/oracle.md",
+      "crates/fracture_engine/EGM.md",
+      "tests/oracle/**",
+      "crates/fracture_engine/tests/fixtures/**"
+    ],
+    "no_modify_existing_paths": [
+      "crates/fracture_engine/tests/**",
+      "crates/warp3d/tests/**",
+      "crates/ffs_part9/tests/**"
+    ],
+    "ratchet_override_allowed_paths": [
+      "fork/fea_ratchets.json"
+    ]
+  },
+  "numeric_lint_crates": [
+    "fracture_engine",
+    "fieldcraft-warp3d",
+    "ffs_part9"
+  ],
+  "checks": [
+    {
+      "id": "inv::j_ring_spread_pct",
+      "tier": "fast",
+      "metric": "ring_spread_pct",
+      "op": "lte",
+      "ratchet": 2.0,
+      "tol": 2.5,
+      "note": "Calibrated on coarse 6x4x2 Hex20 CCP fast mesh (measured 1.727%). Percentage scale matching crates/fracture_engine/src/assemble.rs:74 (ring_spread_pct), distinct from dimensionless ratio contract.rs:118 (ring_spread)."
+    },
+    {
+      "id": "inv::crack_face_superposition",
+      "tier": "fast",
+      "metric": "max_rel_diff",
+      "op": "lte",
+      "ratchet": 1e-10,
+      "tol": 1e-8,
+      "note": "Exact linear-elastic superposition (nonlinear_geometry: false; measured 1.883e-12). Catches nodal-load vs face_j quadrature or finite-strain mismatch immediately."
+    },
+    {
+      "id": "inv::unit_scaling_m_pa_vs_mm_mpa",
+      "tier": "fast",
+      "metric": "max_rel_err",
+      "op": "lte",
+      "tol": 1e-8,
+      "note": "(m, N, Pa) vs (mm, N, MPa) invariance exercising face_j.rs:213 and driver.rs:913-914."
+    },
+    {
+      "id": "inv::quarter_point_wedge_singularity",
+      "tier": "fast",
+      "metric": "min_det_j_ratio",
+      "op": "gt",
+      "tol": 0.0,
+      "extra_checks": [
+        {
+          "metric": "edge_r_inv_sqrt_slope_err",
+          "op": "lte",
+          "tol": 0.05
+        }
+      ],
+      "note": "Evaluate 3x3x3 Gauss det(J)/max_det(J) and straight radial edges (eta = +/-1)."
+    },
+    {
+      "id": "inv::hex20r_curved_patch_rank",
+      "tier": "gate",
+      "metric": "rank_def",
+      "op": "eq",
+      "expected": 6.0,
+      "extra_checks": [
+        {
+          "metric": "lambda1_ratio",
+          "op": "gt",
+          "tol": -1e-12
+        },
+        {
+          "metric": "lambda6_abs_ratio",
+          "op": "lt",
+          "tol": 1e-12
+        },
+        {
+          "metric": "lambda7_ratio",
+          "op": "gt",
+          "tol": 1e-4
+        }
+      ],
+      "note": "Pinned to AR=1, nu=0.3; recalibrate lambda7 floor if patch AR or nu increases."
+    },
+    {
+      "id": "bench::api579_ex9_11_release",
+      "tier": "gate",
+      "metric": "j_rel_err_pct",
+      "op": "lte",
+      "ratchet": 0.2,
+      "tol": 1.0,
+      "conditioning": {
+        "max_pcg_iters": 160.0,
+        "max_final_rel_residual": 1e-8,
+        "baseline_nnz": 100000.0,
+        "max_nnz_growth_pct": 5.0
+      },
+      "provenance": "Placeholder baseline; replace baseline_nnz/ratchet from verified fixture run."
+    }
+  ]
+}
