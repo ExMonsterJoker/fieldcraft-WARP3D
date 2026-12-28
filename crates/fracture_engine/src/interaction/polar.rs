@@ -194,6 +194,34 @@ mod tests {
         assert!((p.r - 0.0005).abs() < 1e-12, "r={}", p.r);
         assert!((p.theta - PI).abs() < 1e-12, "theta={}", p.theta);
         assert!((p.kappa_local - 1.0 / r_curv).abs() < 1e-14);
+
+        // Concave circular arc (kappa < 0): center at (+R, 0), chord bows slightly toward +x.
+        let concave = CurvatureFit::Circle { center_xz: [r_curv, 0.0], radius: r_curv, kappa: -1.0 / r_curv };
+        let cp0 = [r_curv * (1.0 - half_ang.cos()), 0.0, -r_curv * half_ang.sin()];
+        let cp2 = [r_curv * (1.0 - half_ang.cos()), 0.0, r_curv * half_ang.sin()];
+        let cp_mid_chord = [0.5 * (cp0[0] + cp2[0]), 0.0, 0.5 * (cp0[2] + cp2[2])];
+        let csegs = [(cp0, cp_mid_chord), (cp_mid_chord, cp2)];
+        assert!(is_straight_chord_front(&concave, &csegs));
+        let cp = chord_polar_coords([cp_mid_chord[0] - 0.0005, 0.0, 0.0], &concave, &csegs)?;
+        assert!((cp.r - 0.0005).abs() < 1e-12, "concave r={}", cp.r);
+        assert!((cp.theta - PI).abs() < 1e-12, "concave theta={}", cp.theta);
+        assert!((cp.kappa_local + 1.0 / r_curv).abs() < 1e-14);
+
+        // 3D Rodrigues rotation invariance of chord_polar_coords (performed in local triad frame).
+        let triad_rot_angle = 0.73_f64;
+        let (sa, ca) = triad_rot_angle.sin_cos();
+        let rot_xz = |v: [f64; 3]| [ca * v[0] + sa * v[2], v[1], -sa * v[0] + ca * v[2]];
+        let rot_center = rot_xz([-r_curv, 0.0, 0.0]);
+        let rot_circle = CurvatureFit::Circle { center_xz: [rot_center[0], rot_center[2]], radius: r_curv, kappa: 1.0 / r_curv };
+        let rp0 = rot_xz(p0);
+        let rp_mid = rot_xz(p_mid_chord);
+        let rp2 = rot_xz(p2);
+        let rsegs = [(rp0, rp_mid), (rp_mid, rp2)];
+        assert!(is_straight_chord_front(&rot_circle, &rsegs));
+        let rp = chord_polar_coords(rot_xz([p_mid_chord[0] - 0.0005, 0.0001, 0.0002]), &rot_circle, &rsegs)?;
+        let bp = chord_polar_coords([p_mid_chord[0] - 0.0005, 0.0001, 0.0002], &circle, &segs)?;
+        assert!((rp.r - bp.r).abs() < 1e-12, "rot r={} vs {}", rp.r, bp.r);
+        assert!((rp.theta - bp.theta).abs() < 1e-12, "rot theta={} vs {}", rp.theta, bp.theta);
         Ok(())
     }
 }
