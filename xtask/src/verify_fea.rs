@@ -14,30 +14,37 @@ use crate::{cargo, root};
 
 const DEFAULT_MANIFEST: &str = "fork/fea_ratchets.json";
 
-/// Numeric Clippy lints enforced via CLI. `cast_precision_loss` is intentionally `-D` (not `-F`)
-/// because existing kernels such as `n_nodes as f64` trigger it on 64-bit targets.
-const NUMERIC_CLIPPY_LINTS: &[&str] = &[
+/// Numeric Clippy lints enforced as fatal errors on changed `.rs` files via JSON filtering.
+///
+/// We pass `--no-deps` and `-W` (not `-D`/`-F`) to `cargo clippy` so neither dependency crates
+/// (such as `fieldcraft-model`) nor pre-existing findings in an upstream member (`ffs_part9`)
+/// abort compilation before `fracture_engine` and `fieldcraft-warp3d` are checked.
+/// `filter_clippy_json` promotes warnings for these lints in changed files to fatal errors while
+/// suppressing them in untouched files.
+const ENFORCED_NUMERIC_CLIPPY_LINTS: &[&str] = &[
     "clippy::lossy_float_literal",
     "clippy::cast_possible_truncation",
     "clippy::cast_precision_loss",
     "clippy::cast_sign_loss",
     "clippy::cast_possible_wrap",
     "clippy::approx_constant",
-    "clippy::imprecise_flops",
 ];
 
+/// Advisory numeric Clippy lints emitted as warnings only (never promoted to fatal errors).
+const WARN_NUMERIC_CLIPPY_LINTS: &[&str] = &["clippy::imprecise_flops"];
+
 const NUMERIC_CLIPPY_ARGS: &[&str] = &[
-    "-F",
+    "-W",
     "clippy::lossy_float_literal",
-    "-D",
+    "-W",
     "clippy::cast_possible_truncation",
-    "-D",
+    "-W",
     "clippy::cast_precision_loss",
-    "-D",
+    "-W",
     "clippy::cast_sign_loss",
-    "-D",
+    "-W",
     "clippy::cast_possible_wrap",
-    "-D",
+    "-W",
     "clippy::approx_constant",
     "-W",
     "clippy::imprecise_flops",
@@ -205,8 +212,13 @@ fn normalize_repo_rel(root: &Path, raw: &str) -> String {
     stripped.trim_start_matches("./").to_string()
 }
 
-/// Filter Clippy `--message-format=json` output to errors affecting `changed_rs` (while never
-/// suppressing non-Clippy compiler errors). Returns `(fatal_messages, suppressed_preexisting_count)`.
+/// Filter Clippy `--message-format=json` output to diagnostics affecting `changed_rs`:
+/// - `error` entries for `ENFORCED_NUMERIC_CLIPPY_LINTS` / `WARN_NUMERIC_CLIPPY_LINTS` in untouched
+///   files are suppressed; all other errors (including real compiler errors anywhere) are fatal.
+/// - `warning` entries for `ENFORCED_NUMERIC_CLIPPY_LINTS` are promoted to fatal on `changed_rs`
+///   and counted as suppressed on untouched files.
+///
+/// Returns `(fatal_messages, suppressed_preexisting_count)`.
 pub fn filter_clippy_json(root: &Path, stdout: &str, changed_rs: &BTreeSet<String>) -> (Vec<String>, usize) {
     let mut fatal = Vec::new();
     let mut suppressed = 0usize;
@@ -217,11 +229,12 @@ pub fn filter_clippy_json(root: &Path, stdout: &str, changed_rs: &BTreeSet<Strin
         }
         let Some(msg) = val.get("message") else { continue };
         let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
-        if level != "error" {
+        let code = msg.get("code").and_then(|c| c.get("code")).and_then(Value::as_str).unwrap_or("");
+        let is_enforced_numeric = ENFORCED_NUMERIC_CLIPPY_LINTS.contains(&code);
+        let is_warn_numeric = WARN_NUMERIC_CLIPPY_LINTS.contains(&code);
+        if level != "error" && !(level == "warning" && is_enforced_numeric) {
             continue;
         }
-        let code = msg.get("code").and_then(|c| c.get("code")).and_then(Value::as_str).unwrap_or("");
-        let is_scoped_numeric = NUMERIC_CLIPPY_LINTS.contains(&code);
         let spans = msg.get("spans").and_then(Value::as_array);
         let primary_files: Vec<String> = spans
             .into_iter()
@@ -231,8 +244,11 @@ pub fn filter_clippy_json(root: &Path, stdout: &str, changed_rs: &BTreeSet<Strin
             .map(|f| normalize_repo_rel(root, f))
             .collect();
         let hits_changed = primary_files.iter().any(|f| changed_rs.contains(f));
-        if is_scoped_numeric && !primary_files.is_empty() && !hits_changed {
+        if (is_enforced_numeric || is_warn_numeric) && !primary_files.is_empty() && !hits_changed {
             suppressed += 1;
+            continue;
+        }
+        if level == "warning" && !hits_changed {
             continue;
         }
         let text = msg.get("rendered").and_then(Value::as_str).or_else(|| msg.get("message").and_then(Value::as_str)).unwrap_or(code);
@@ -241,9 +257,16 @@ pub fn filter_clippy_json(root: &Path, stdout: &str, changed_rs: &BTreeSet<Strin
     (fatal, suppressed)
 }
 
+fn clippy_build_finished_ok(stdout: &str) -> bool {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|val| val.get("reason").and_then(Value::as_str) == Some("build-finished") && val.get("success").and_then(Value::as_bool) == Some(true))
+}
+
 fn run_numeric_clippy(ws_root: &Path, crates: &[String], changed_rs: &BTreeSet<String>, report_dir: &Path) -> Result<(), String> {
     let mut cmd = cargo();
-    cmd.args(["clippy", "--profile", "ci", "--lib", "--message-format=json"]);
+    cmd.args(["clippy", "--profile", "ci", "--lib", "--no-deps", "--message-format=json"]);
     for c in crates {
         cmd.args(["-p", c]);
     }
@@ -252,13 +275,16 @@ fn run_numeric_clippy(ws_root: &Path, crates: &[String], changed_rs: &BTreeSet<S
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let (fatal, suppressed) = filter_clippy_json(ws_root, &stdout, changed_rs);
+    let finished_ok = clippy_build_finished_ok(&stdout);
 
     let log_path = report_dir.join("numeric-clippy.log");
     let mut log = format!(
-        "changed_rs={} suppressed_preexisting={} fatal={}\n--- fatal ---\n{}\n--- stderr ---\n{}\n",
+        "changed_rs={} suppressed_preexisting={} fatal={} status={} finished_ok={}\n--- fatal ---\n{}\n--- stderr ---\n{}\n",
         changed_rs.len(),
         suppressed,
         fatal.len(),
+        out.status,
+        finished_ok,
         fatal.join("\n\n"),
         stderr
     );
@@ -270,8 +296,13 @@ fn run_numeric_clippy(ws_root: &Path, crates: &[String], changed_rs: &BTreeSet<S
     if !fatal.is_empty() {
         return Err(format!("verify-fea: numeric clippy failed with {} error(s) in changed/fatal code (see {})", fatal.len(), log_path.display()));
     }
-    if !out.status.success() && suppressed == 0 {
-        return Err(format!("verify-fea: clippy exited with {} and produced no filtered diagnostics (see {})", out.status, log_path.display()));
+    if !out.status.success() || !finished_ok {
+        return Err(format!(
+            "verify-fea: clippy did not finish cleanly (status={}, finished_ok={}; see {})",
+            out.status,
+            finished_ok,
+            log_path.display()
+        ));
     }
     eprintln!("[PASS] lint::numeric_casts ({} crate(s), {} changed .rs, {} pre-existing suppressed)", crates.len(), changed_rs.len(), suppressed);
     Ok(())
@@ -286,13 +317,25 @@ mod tests {
         let root = Path::new("/repo");
         let changed = BTreeSet::from(["crates/fracture_engine/src/domain/face_j.rs".to_string()]);
         let untouched_err = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"clippy::cast_precision_loss"},"message":"loss","spans":[{"file_name":"crates\\ffs_part9\\src\\fad\\mod.rs","is_primary":true}]}}"#;
+        let untouched_warn = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::cast_possible_truncation"},"message":"trunc","spans":[{"file_name":"crates/ffs_part9/src/fad/mod.rs","is_primary":true}]}}"#;
         let changed_err = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"clippy::cast_precision_loss"},"message":"changed loss","rendered":"changed loss","spans":[{"file_name":"/repo/crates/fracture_engine/src/domain/face_j.rs","is_primary":true}]}}"#;
+        let changed_warn = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::cast_sign_loss"},"message":"changed sign","rendered":"changed sign","spans":[{"file_name":"/repo/crates/fracture_engine/src/domain/face_j.rs","is_primary":true}]}}"#;
+        let changed_advisory = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"clippy::imprecise_flops"},"message":"flop","rendered":"flop","spans":[{"file_name":"/repo/crates/fracture_engine/src/domain/face_j.rs","is_primary":true}]}}"#;
         let compile_err = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","rendered":"mismatched types","spans":[{"file_name":"crates/ffs_part9/src/fad/mod.rs","is_primary":true}]}}"#;
-        let stdout = format!("{untouched_err}\n{changed_err}\n{compile_err}\n");
+        let stdout = format!("{untouched_err}\n{untouched_warn}\n{changed_err}\n{changed_warn}\n{changed_advisory}\n{compile_err}\n");
         let (fatal, suppressed) = filter_clippy_json(root, &stdout, &changed);
-        assert_eq!(suppressed, 1);
-        assert_eq!(fatal.len(), 2);
+        assert_eq!(suppressed, 2);
+        assert_eq!(fatal.len(), 3);
         assert!(fatal.iter().any(|m| m.contains("changed loss")));
+        assert!(fatal.iter().any(|m| m.contains("changed sign")));
         assert!(fatal.iter().any(|m| m.contains("mismatched types")));
+        assert!(!fatal.iter().any(|m| m.contains("flop")));
+    }
+
+    #[test]
+    fn clippy_build_finished_ok_requires_explicit_success() {
+        assert!(!clippy_build_finished_ok(""));
+        assert!(!clippy_build_finished_ok(r#"{"reason":"build-finished","success":false}"#));
+        assert!(clippy_build_finished_ok(r#"{"reason":"build-finished","success":true}"#));
     }
 }
