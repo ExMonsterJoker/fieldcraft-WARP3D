@@ -626,31 +626,72 @@ fn host_faces_for_geometry_face(model: &Model, body: &str, face_name: &str) -> V
     faces
 }
 
-fn minimum_face_edge_length(model: &Model, faces: &[ElementFace]) -> Option<f64> {
-    let mut min_sq = f64::INFINITY;
-    for ef in faces {
-        let Some(elem) = model.element(ef.element) else { continue };
-        let Some(face_idx) = usize::from(ef.face).checked_sub(1) else { continue };
-        let Some(local_face) = elem.kind.faces().get(face_idx) else { continue };
-        let corners = match local_face.len() {
-            6 => 3,
-            8 => 4,
-            n => n,
-        };
-        for i in 0..corners {
-            let (Some(&la), Some(&lb)) = (local_face.get(i), local_face.get((i + 1) % corners)) else { continue };
-            let (Some(&na), Some(&nb)) = (elem.nodes.get(la), elem.nodes.get(lb)) else { continue };
-            let (Some(pa), Some(pb)) = (model.node(na).map(|n| n.xyz), model.node(nb).map(|n| n.xyz)) else { continue };
-            let dx = pb[0] - pa[0];
-            let dy = pb[1] - pa[1];
-            let dz = pb[2] - pa[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2.is_finite() && d2 > 0.0 && d2 < min_sq {
-                min_sq = d2;
-            }
+fn min_face_corner_edge_sq(model: &Model, ef: &ElementFace) -> Option<f64> {
+    let elem = model.element(ef.element)?;
+    let face_idx = usize::from(ef.face).checked_sub(1)?;
+    let local_face = elem.kind.faces().get(face_idx)?;
+    let corners = match local_face.len() {
+        6 => 3,
+        8 => 4,
+        n => n,
+    };
+    let mut face_min_sq = f64::INFINITY;
+    for i in 0..corners {
+        let (Some(&la), Some(&lb)) = (local_face.get(i), local_face.get((i + 1) % corners)) else { continue };
+        let (Some(&na), Some(&nb)) = (elem.nodes.get(la), elem.nodes.get(lb)) else { continue };
+        let (Some(pa), Some(pb)) = (model.node(na).map(|n| n.xyz), model.node(nb).map(|n| n.xyz)) else { continue };
+        let dx = pb[0] - pa[0];
+        let dy = pb[1] - pa[1];
+        let dz = pb[2] - pa[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2.is_finite() && d2 > 0.0 && d2 < face_min_sq {
+            face_min_sq = d2;
         }
     }
-    min_sq.is_finite().then(|| min_sq.sqrt())
+    face_min_sq.is_finite().then_some(face_min_sq)
+}
+
+fn minimum_face_edge_length(model: &Model, faces: &[ElementFace]) -> Option<f64> {
+    faces.iter().filter_map(|ef| min_face_corner_edge_sq(model, ef)).reduce(f64::min).map(f64::sqrt)
+}
+
+/// Returns the median of per-face minimum corner edge lengths (`median_f(min_{e in f} len(e))`).
+///
+/// Immune to isolated sliver slices (up to 49% of faces) without inflating short-edge scale on
+/// high-aspect-ratio cracks where every face has one short circumferential edge.
+fn robust_face_edge_length(model: &Model, faces: &[ElementFace]) -> Option<f64> {
+    let mut face_mins: Vec<f64> = faces.iter().filter_map(|ef| min_face_corner_edge_sq(model, ef).map(f64::sqrt)).collect();
+    if face_mins.is_empty() {
+        return None;
+    }
+    face_mins.sort_by(f64::total_cmp);
+    let mid = face_mins.len() / 2;
+    if face_mins.len().is_multiple_of(2) { Some(0.5 * (face_mins[mid - 1] + face_mins[mid])) } else { Some(face_mins[mid]) }
+}
+
+/// Maximum fraction of `eps_slit` allowed for auto-computed cavity mortar tie `position_tolerance`
+/// so ties never bridge across the `2 * eps_slit` wake slit.
+const MAX_TIE_TOL_SLIT_RATIO: f64 = 0.4;
+
+fn cavity_tie_position_tolerance(
+    explicit_override: Option<f64>,
+    model: &Model,
+    tie_sec_faces: &[ElementFace],
+    host_cavity_edge_size: Option<f64>,
+    h_ref: f64,
+    cavity_eps_slit: Option<f64>,
+) -> f64 {
+    if let Some(tol) = explicit_override {
+        return tol;
+    }
+    if let Some(eps_slit) = cavity_eps_slit {
+        let h_robust = robust_face_edge_length(model, tie_sec_faces).or(host_cavity_edge_size).unwrap_or(h_ref);
+        let raw_tol = (DEFAULT_TIE_TOL_FRACTION * h_robust).max(1.0e-12);
+        raw_tol.min(MAX_TIE_TOL_SLIT_RATIO * eps_slit)
+    } else {
+        let h_min = host_cavity_edge_size.or_else(|| minimum_face_edge_length(model, tie_sec_faces)).unwrap_or(h_ref);
+        (DEFAULT_TIE_TOL_FRACTION * h_min).max(1.0e-12)
+    }
 }
 
 fn set_targets_any_patch(model: &Model, set_name: &str, patches: &[(String, String)], patch_faces: &BTreeSet<ElementFace>) -> bool {
@@ -1088,6 +1129,7 @@ fn check_cavity_dual_buffer(prefix: &str, r_start: f64, r_box: f64, n_rings: usi
 
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let cavity = p.get("prefix").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).and_then(|pfx| s.model.crack_cavity(pfx).cloned());
+    let cavity_eps_slit = cavity.as_ref().map(|cav| cav.eps_slit);
     let args = parse_args(p, cavity.as_ref())?;
     let prefix = args.prefix.clone();
 
@@ -1376,15 +1418,12 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         if !host_cavity_faces.is_empty() {
             let tie_sec_faces = model.set(&tie_faces_key).map(|s| s.faces.clone()).unwrap_or_default();
             if !tie_sec_faces.is_empty() {
-                // In cavity-box mode, tiny bore-intersection sliver faces on the host cavity can have
-                // sub-micron edges that collapse `DEFAULT_TIE_TOL_FRACTION * host_h_min` below the
-                // curved-element quadrature gap; use the secondary crack-block `h_min` first.
-                let h_min = if cavity.is_some() {
-                    minimum_face_edge_length(&model, &tie_sec_faces).or(host_cavity_edge_size).unwrap_or(h_ref)
-                } else {
-                    host_cavity_edge_size.or_else(|| minimum_face_edge_length(&model, &tie_sec_faces)).unwrap_or(h_ref)
-                };
-                let explicit_tol = args.position_tolerance.unwrap_or((DEFAULT_TIE_TOL_FRACTION * h_min).max(1.0e-12));
+                // In cavity-box mode, tiny sliver faces on the outer tie skin or host cavity must
+                // not collapse `DEFAULT_TIE_TOL_FRACTION * h_min` below the curved-face gap, and
+                // auto-computed tolerance must stay strictly below `0.4 * eps_slit` so mortar ties
+                // never bridge across the `2 * eps_slit` wake slit.
+                let explicit_tol =
+                    cavity_tie_position_tolerance(args.position_tolerance, &model, &tie_sec_faces, host_cavity_edge_size, h_ref, cavity_eps_slit);
                 model.add_set(&main_set_name, Set { faces: host_cavity_faces.clone(), ..Set::default() })?;
                 model.add_set(&sec_set_name, Set { faces: tie_sec_faces, ..Set::default() })?;
                 model.add_tie(&tie_name, Tie { main: main_set_name, secondary: sec_set_name, position_tolerance: Some(explicit_tol) })?;
@@ -1960,6 +1999,55 @@ mod tests {
         assert!(check_combined_budget("c1", 47_000, 3_000, MAX_CRACK_ELEMENTS_WASM).is_ok());
         let err = check_combined_budget("c1", 47_000, 3_001, MAX_CRACK_ELEMENTS_WASM).unwrap_err().to_string();
         assert!(err.contains("50001") && err.contains("exceeds budget 50000"), "{err}");
+    }
+
+    fn push_quad_hex8(model: &mut Model, next_nid: &mut u32, eid: u32, dx: f64, dy: f64, dz: f64) -> ElementFace {
+        let base = *next_nid;
+        let pts = [[0.0, 0.0, 0.0], [dx, 0.0, 0.0], [dx, dy, 0.0], [0.0, dy, 0.0], [0.0, 0.0, dz], [dx, 0.0, dz], [dx, dy, dz], [0.0, dy, dz]];
+        for (i, xyz) in pts.into_iter().enumerate() {
+            model.set_node(base + i as u32, xyz).unwrap();
+        }
+        *next_nid += 8;
+        let conn: Vec<u32> = (0..8).map(|i| base + i).collect();
+        model.set_element(eid, ElementKind::Hex8, conn).unwrap();
+        // Face 1 = bottom face (dx x dy).
+        ElementFace { element: eid, face: 1 }
+    }
+
+    #[test]
+    fn robust_face_edge_length_slit_cap_b1_aspect_ratio() {
+        // (a) B1-proportioned tie skin: axial 4 mm, circumferential 0.14 mm, eps_slit = 7.1 um.
+        let mut model_b1 = Model::default();
+        let mut nid = 1u32;
+        let mut faces_b1 = Vec::new();
+        for eid in 1..=16u32 {
+            faces_b1.push(push_quad_hex8(&mut model_b1, &mut nid, eid, 0.004, 0.00014, 0.001));
+        }
+        let h_b1 = robust_face_edge_length(&model_b1, &faces_b1).unwrap();
+        assert!((h_b1 - 0.00014).abs() < 1e-9, "B1 h_robust={h_b1:.6e} must match short circ edge 1.4e-4");
+        let eps_slit_b1 = 7.1e-6_f64;
+        let tol_b1 = cavity_tie_position_tolerance(None, &model_b1, &faces_b1, None, 0.001, Some(eps_slit_b1));
+        assert!(tol_b1 <= 0.4 * eps_slit_b1 + 1e-15, "B1 tol={tol_b1:.3e} must not bridge 2*eps_slit={:.3e}", 2.0 * eps_slit_b1);
+
+        // (b) B0-proportioned 96-face skin with 2 symmetric 11 um sliver slices (16/96 = 16.7% faces,
+        // 32/384 = 8.33% edges > p5): median of per-face mins must stay ~1.0 mm.
+        let mut model_b0 = Model::default();
+        let mut nid0 = 1u32;
+        let mut faces_b0 = Vec::new();
+        for eid in 1..=96u32 {
+            let short = if eid <= 16 { 11.0e-6 } else { 1.0e-3 };
+            faces_b0.push(push_quad_hex8(&mut model_b0, &mut nid0, eid, short, 1.0e-3, 1.0e-3));
+        }
+        let h_b0 = robust_face_edge_length(&model_b0, &faces_b0).unwrap();
+        assert!((h_b0 - 1.0e-3).abs() < 1e-9, "B0 h_robust={h_b0:.6e} collapsed due to sliver slices");
+        let eps_slit_b0 = 0.100e-3_f64;
+        let tol_b0 = cavity_tie_position_tolerance(None, &model_b0, &faces_b0, None, 0.001, Some(eps_slit_b0));
+        assert!(tol_b0 <= 0.4 * eps_slit_b0 + 1e-15 && tol_b0 > 1.0e-5, "unexpected B0 tol={tol_b0:.3e}");
+
+        // (c) Explicit position_tolerance override is honored verbatim.
+        let custom = 1.234e-5_f64;
+        let tol_custom = cavity_tie_position_tolerance(Some(custom), &model_b0, &faces_b0, None, 0.001, Some(eps_slit_b0));
+        assert_eq!(tol_custom, custom);
     }
 }
 

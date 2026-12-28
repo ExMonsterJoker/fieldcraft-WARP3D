@@ -229,40 +229,106 @@ fn wall_geometry_to_surface(geom: CavityWallGeometry) -> AnalyticSurface {
     }
 }
 
+/// Relative proximity fraction of adjacent base station spacing for snapping interior
+/// stations onto biarc knot planes without producing sliver slices.
+const KNOT_SNAP_FRAC: f64 = 0.25;
+
+fn arc_dist(a: f64, b: f64, curve_len: f64, closed: bool) -> f64 {
+    let d = (a - b).abs();
+    if closed { d.min((curve_len - d).abs()) } else { d }
+}
+
 /// Merges biarc knot arc-lengths `{s_k}` into `base_stations`, returning the sorted station
 /// vector and the set of indices that sit exactly on biarc knot planes.
+///
+/// Runs two sequential passes so exact matches are claimed before proximity snapping (within
+/// `KNOT_SNAP_FRAC * ds_local`) on non-endpoint, non-knot stations.
 fn merge_biarc_knot_stations(base_stations: &[f64], biarcs: &[BiarcSeg2], curve_len: f64, closed: bool) -> (Vec<f64>, BTreeSet<usize>) {
     let biarc_s0 = biarcs.first().map_or(0.0, BiarcSeg2::s0);
     let biarc_len = biarcs.last().map_or(0.0, BiarcSeg2::s1) - biarc_s0;
     let scale = if biarc_len > 0.0 { curve_len / biarc_len } else { 1.0 };
-    let tol = 1e-9 * curve_len.max(1e-15);
+    let exact_tol = 1e-9 * curve_len.max(1e-15);
 
     let mut raw_knots = Vec::with_capacity(biarcs.len() + 1);
     raw_knots.push(0.0);
     for seg in biarcs {
         let s_mapped = (seg.s1() - biarc_s0) * scale;
-        if closed && (s_mapped - curve_len).abs() <= tol {
+        if closed && (s_mapped - curve_len).abs() <= exact_tol {
             continue;
         }
         raw_knots.push(s_mapped.clamp(0.0, curve_len));
     }
 
-    let mut merged: Vec<(f64, bool)> = base_stations.iter().map(|&s| (s, false)).collect();
+    let n = base_stations.len();
+    let mut merged: Vec<(f64, bool, bool, f64)> = Vec::with_capacity(n + raw_knots.len());
+    for (i, &s) in base_stations.iter().enumerate() {
+        let (is_fixed_endpoint, ds_local) = if !closed {
+            let is_fixed = i == 0 || i + 1 == n;
+            let ds = if is_fixed || n < 3 {
+                0.0
+            } else {
+                let ds_prev = s - base_stations[i - 1];
+                let ds_next = base_stations[i + 1] - s;
+                ds_prev.min(ds_next).max(0.0)
+            };
+            (is_fixed, ds)
+        } else {
+            let is_fixed = i == 0;
+            let ds = if is_fixed || n < 2 {
+                0.0
+            } else {
+                let ds_prev = s - base_stations[i - 1];
+                let ds_next = if i + 1 < n { base_stations[i + 1] - s } else { curve_len - s + base_stations[0] };
+                ds_prev.min(ds_next).max(0.0)
+            };
+            (is_fixed, ds)
+        };
+        merged.push((s, false, is_fixed_endpoint, ds_local));
+    }
+
+    // Pass 1: claim exact matches across all knots before proximity snapping so an earlier
+    // knot cannot steal a base station that matches a later knot exactly.
+    let mut unmatched_knots = Vec::new();
     for k in raw_knots {
-        if let Some(entry) = merged.iter_mut().find(|(s, _)| (*s - k).abs() <= tol) {
-            entry.0 = k;
+        if let Some(entry) = merged.iter_mut().find(|(s, _, _, _)| arc_dist(*s, k, curve_len, closed) <= exact_tol) {
+            if !(closed && entry.0 <= exact_tol && k >= curve_len - exact_tol) {
+                entry.0 = k;
+            }
             entry.1 = true;
         } else {
-            merged.push((k, true));
+            unmatched_knots.push(k);
         }
     }
+
+    // Pass 2: snap remaining knots onto the closest unmatched interior base station within
+    // `KNOT_SNAP_FRAC * ds_local`; otherwise insert the knot station verbatim.
+    for k in unmatched_knots {
+        let best = merged
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(s, is_knot, is_fixed, ds_local))| {
+                if is_knot || is_fixed || ds_local <= 0.0 {
+                    return None;
+                }
+                let d = arc_dist(s, k, curve_len, closed);
+                (d <= KNOT_SNAP_FRAC * ds_local).then_some((idx, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some((idx, _)) = best {
+            merged[idx].0 = k;
+            merged[idx].1 = true;
+        } else {
+            merged.push((k, true, false, 0.0));
+        }
+    }
+
     merged.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut stations: Vec<f64> = Vec::with_capacity(merged.len());
     let mut knot_indices = BTreeSet::new();
-    for (s, is_knot) in merged {
+    for (s, is_knot, _, _) in merged {
         if let Some(&last) = stations.last()
-            && (s - last).abs() <= tol
+            && (s - last).abs() <= exact_tol
         {
             if is_knot {
                 knot_indices.insert(stations.len() - 1);
@@ -1289,4 +1355,208 @@ pub fn generate_crack_block(curve: &dyn CrackFrontCurve, params: &CrackBlockPara
         },
         r_tube_used,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crack::biarc::compile_crack_cavity_curve;
+    use crate::crack::curves::{embedded_elliptical, quarter_elliptical_corner};
+    use fieldcraft_model::CrackCurveInput;
+
+    fn min_station_spacing(stations: &[f64], curve_len: f64, closed: bool) -> f64 {
+        if stations.len() < 2 {
+            return curve_len;
+        }
+        let mut min_ds = f64::INFINITY;
+        for w in stations.windows(2) {
+            min_ds = min_ds.min(w[1] - w[0]);
+        }
+        if closed {
+            min_ds = min_ds.min(curve_len - stations[stations.len() - 1] + stations[0]);
+        }
+        min_ds
+    }
+
+    fn min_edge_length_in_mesh(mesh: &CrackBlockMesh) -> f64 {
+        let mut min_len = f64::INFINITY;
+        for conn in &mesh.elements {
+            for edge in ElementKind::Hex20.edges() {
+                let [a, b, _] = **edge else { continue };
+                let pa = mesh.points[conn[a] as usize];
+                let pb = mesh.points[conn[b] as usize];
+                let l = norm3(sub3(pb, pa));
+                if l > 0.0 && l < min_len {
+                    min_len = l;
+                }
+            }
+        }
+        min_len
+    }
+
+    fn make_seg(s0: f64, s1: f64) -> BiarcSeg2 {
+        BiarcSeg2::Line { start: [s0, 0.0], end: [s1, 0.0], s0, s1 }
+    }
+
+    #[test]
+    fn merge_biarc_knot_stations_adversarial_helper_sweep() {
+        // 1. Open quarter-circle and a/c=0.125 ellipse across phi_clustering sweep.
+        let qc = quarter_elliptical_corner(0.010, 0.010, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+        let el = quarter_elliptical_corner(0.005, 0.040, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+        let closed_el = embedded_elliptical(0.005, 0.020, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+
+        for clustering in [1.0, 1.35, 1.75, 2.25] {
+            // Open quarter-circle with 4 equal biarc knots.
+            let len_qc = qc.arc_length();
+            let base_qc = sample_curve_stations(&qc, 12, clustering);
+            let biarcs_qc: Vec<BiarcSeg2> = (0..4).map(|i| make_seg(i as f64 * len_qc / 4.0, (i + 1) as f64 * len_qc / 4.0)).collect();
+            let (st_qc, _) = merge_biarc_knot_stations(&base_qc, &biarcs_qc, len_qc, false);
+            assert!((st_qc[0] - 0.0).abs() < 1e-15);
+            assert!((st_qc[st_qc.len() - 1] - len_qc).abs() < 1e-12);
+            let min_base_qc = min_station_spacing(&base_qc, len_qc, false);
+            let min_st_qc = min_station_spacing(&st_qc, len_qc, false);
+            assert!(
+                min_st_qc >= KNOT_SNAP_FRAC * min_base_qc - 1e-12,
+                "qc clustering={clustering}: min_st={min_st_qc:.3e} < 0.25 * {min_base_qc:.3e}"
+            );
+
+            // Closed ellipse: station[0] == 0.0, no duplicate curve_len, wrap-around spacing bound.
+            let len_cl = closed_el.arc_length();
+            let base_cl = sample_curve_stations(&closed_el, 16, clustering);
+            let biarcs_cl: Vec<BiarcSeg2> = (0..4).map(|i| make_seg(i as f64 * len_cl / 4.0, (i + 1) as f64 * len_cl / 4.0)).collect();
+            let (st_cl, _) = merge_biarc_knot_stations(&base_cl, &biarcs_cl, len_cl, true);
+            assert_eq!(st_cl[0], 0.0);
+            assert!(st_cl[st_cl.len() - 1] < len_cl - 1e-9 * len_cl);
+            let min_base_cl = min_station_spacing(&base_cl, len_cl, true);
+            let min_st_cl = min_station_spacing(&st_cl, len_cl, true);
+            assert!(
+                min_st_cl >= KNOT_SNAP_FRAC * min_base_cl - 1e-12,
+                "closed clustering={clustering}: min_st={min_st_cl:.3e} < 0.25 * {min_base_cl:.3e}"
+            );
+
+            // Verify ellipse base stations keep endpoints exact.
+            let len_el = el.arc_length();
+            let base_el = sample_curve_stations(&el, 12, clustering);
+            let biarcs_el: Vec<BiarcSeg2> = (0..4).map(|i| make_seg(i as f64 * len_el / 4.0, (i + 1) as f64 * len_el / 4.0)).collect();
+            let (st_el, _) = merge_biarc_knot_stations(&base_el, &biarcs_el, len_el, false);
+            assert_eq!(st_el[0], 0.0);
+            assert!((st_el[st_el.len() - 1] - len_el).abs() < 1e-12);
+        }
+
+        // 2. Two distinct knots separated by 0.15 * ds_local must BOTH survive.
+        let base = vec![0.0, 1.0, 2.0, 3.0, 4.0];
+        let close_biarcs = vec![make_seg(0.0, 1.05), make_seg(1.05, 1.20), make_seg(1.20, 4.0)];
+        let (st, knots) = merge_biarc_knot_stations(&base, &close_biarcs, 4.0, false);
+        assert!(st.iter().any(|&s| (s - 1.05).abs() < 1e-12), "missing 1.05 in {st:?}");
+        assert!(st.iter().any(|&s| (s - 1.20).abs() < 1e-12), "missing 1.20 in {st:?}");
+        assert!(knots.len() >= 4, "expected both distinct knots in {knots:?}");
+
+        // 3. Earlier knot within 0.25 * ds_local must NOT steal a base station that matches a later knot exactly.
+        let steal_biarcs = vec![make_seg(0.0, 2.10), make_seg(2.10, 2.0), make_seg(2.0, 4.0)];
+        let (st_steal, knots_steal) = merge_biarc_knot_stations(&base, &steal_biarcs, 4.0, false);
+        assert!(st_steal.iter().any(|&s| (s - 2.0).abs() < 1e-12), "exact knot 2.0 was stolen: {st_steal:?}");
+        assert!(st_steal.iter().any(|&s| (s - 2.10).abs() < 1e-12), "nearby knot 2.10 missing: {st_steal:?}");
+        let idx_20 = st_steal.iter().position(|&s| (s - 2.0).abs() < 1e-12).unwrap();
+        let idx_21 = st_steal.iter().position(|&s| (s - 2.10).abs() < 1e-12).unwrap();
+        assert!(knots_steal.contains(&idx_20) && knots_steal.contains(&idx_21));
+    }
+
+    #[test]
+    fn generate_crack_block_clustered_biarc_end_to_end() {
+        let qc = quarter_elliptical_corner(0.010, 0.010, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+        let qc_in = CrackCurveInput::Constructor {
+            curve_kind: "quarter_elliptical_corner".into(),
+            a: 0.010,
+            c: 0.010,
+            t: 0.200,
+            point: [0.0, 0.0, 0.0],
+            tangent: [1.0, 0.0, 0.0],
+            crack_normal: [0.0, 1.0, 0.0],
+        };
+        let compiled_qc = compile_crack_cavity_curve(&qc_in, Some(0.004), 1e-6).unwrap();
+
+        for n_phi in [8_usize, 12, 16] {
+            let params = CrackBlockParams {
+                prefix: "qc".into(),
+                crack_plane_normal: [0.0, 1.0, 0.0],
+                r_tube: 0.004,
+                n_rings: 3,
+                n_sectors: 8,
+                n_phi,
+                ring_grading: 1.8,
+                phi_clustering: 1.75,
+                tip_mode: TipMode::CollapsedQuarterPoint,
+                core_rings: 2,
+                halo_rings: 2,
+                bore_faces: Vec::new(),
+                host_cavity_edge_size: None,
+                cavity_surface: None,
+                cavity_box: Some(CavityBoxSpec {
+                    r_box: compiled_qc.r_box,
+                    r_core: 0.75 * compiled_qc.r_box,
+                    eps_slit: compiled_qc.eps_slit,
+                    n_trans: MIN_TRANSITION_RINGS,
+                    biarcs: compiled_qc.biarcs.clone(),
+                    wall_descriptors: compiled_qc.wall_descriptors.clone(),
+                }),
+            };
+            let mesh = generate_crack_block(&qc, &params).unwrap();
+            let n_elem_phi = mesh.elements.len() / ((params.n_rings + MIN_TRANSITION_RINGS) * params.n_sectors);
+            assert!(n_elem_phi >= n_phi, "qc n_phi={n_phi}: n_elem_phi={n_elem_phi}");
+            if n_phi == 12 {
+                assert_eq!(n_elem_phi, 12, "quarter-circle n_phi=12 phi_clustering=1.75 must emit exact 12 slices (no sliver)");
+            }
+            assert!(mesh.diagnostics.min_jacobian_ratio > 0.2, "qc n_phi={n_phi}: min_jac={}", mesh.diagnostics.min_jacobian_ratio);
+            let min_edge = min_edge_length_in_mesh(&mesh);
+            let base_qc = sample_curve_stations(&qc, n_phi, 1.75);
+            let min_base = min_station_spacing(&base_qc, qc.arc_length(), false);
+            assert!(min_edge >= 0.05 * min_base, "qc n_phi={n_phi}: min_edge={min_edge:.3e}, min_base={min_base:.3e}");
+        }
+
+        // B1-like a/c = 0.125 ellipse: inspect biarc knot placement near phi = 0 and verify valid mesh.
+        let el = quarter_elliptical_corner(0.005, 0.040, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+        let el_in = CrackCurveInput::Constructor {
+            curve_kind: "quarter_elliptical_corner".into(),
+            a: 0.005,
+            c: 0.040,
+            t: 0.200,
+            point: [0.0, 0.0, 0.0],
+            tangent: [1.0, 0.0, 0.0],
+            crack_normal: [0.0, 1.0, 0.0],
+        };
+        let compiled_el = compile_crack_cavity_curve(&el_in, Some(0.00028), 1e-7).unwrap();
+        let el_len = el.arc_length();
+        let knot_fracs: Vec<f64> = compiled_el.biarcs.iter().map(|s| s.s1() / el_len).collect();
+        eprintln!("B1-like a/c=0.125 biarc knot count={} fracs={knot_fracs:.4?}", compiled_el.biarcs.len());
+        for n_phi in [8_usize, 12, 16] {
+            let params = CrackBlockParams {
+                prefix: "el".into(),
+                crack_plane_normal: [0.0, 1.0, 0.0],
+                r_tube: compiled_el.r_box,
+                n_rings: 3,
+                n_sectors: 8,
+                n_phi,
+                ring_grading: 1.8,
+                phi_clustering: 1.75,
+                tip_mode: TipMode::CollapsedQuarterPoint,
+                core_rings: 2,
+                halo_rings: 2,
+                bore_faces: Vec::new(),
+                host_cavity_edge_size: None,
+                cavity_surface: None,
+                cavity_box: Some(CavityBoxSpec {
+                    r_box: compiled_el.r_box,
+                    r_core: 0.75 * compiled_el.r_box,
+                    eps_slit: compiled_el.eps_slit,
+                    n_trans: MIN_TRANSITION_RINGS,
+                    biarcs: compiled_el.biarcs.clone(),
+                    wall_descriptors: compiled_el.wall_descriptors.clone(),
+                }),
+            };
+            let mesh = generate_crack_block(&el, &params).unwrap();
+            let n_elem_phi = mesh.elements.len() / ((params.n_rings + MIN_TRANSITION_RINGS) * params.n_sectors);
+            assert!(n_elem_phi >= n_phi, "el n_phi={n_phi}: n_elem_phi={n_elem_phi}");
+            assert!(mesh.diagnostics.min_jacobian_ratio > 0.2, "el n_phi={n_phi}: min_jac={}", mesh.diagnostics.min_jacobian_ratio);
+        }
+    }
 }

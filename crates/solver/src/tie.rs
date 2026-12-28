@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_fem::DofKind;
 use fieldcraft_fem::contact::{Aabb, Grid, bounds};
-use fieldcraft_fem::mortar::{FACE_NODES, alpha, integrate_faces_curved as integrate_faces, reversed};
+use fieldcraft_fem::mortar::{FACE_NODES, alpha, area_vector, integrate_faces_curved as integrate_faces, reversed};
 use fieldcraft_model::{Model, Resolved};
 
 use crate::constraints::{Row, Source};
@@ -199,6 +199,25 @@ struct PairedTies<'m> {
     diagnostics: TieDiagnostics,
 }
 
+/// Minimum `|n_sec . n_main|` (`cos(60 deg) = 0.5`) required to pair two mortar tie faces.
+///
+/// Rejects perpendicular (90 deg) corner cross-pairing on cylinder-cap cavity rims where
+/// `mortar::pieces` silently reverses negative-area projections, while preserving both
+/// opposite-facing solid-to-solid ties (`dot ~ -1`) and coplanar same-facing shell-to-shell
+/// ties (`dot ~ +1`).
+const MIN_TIE_NORMAL_ALIGNMENT: f64 = 0.5;
+
+fn unit_face_normal(x: &[Vec3]) -> Option<Vec3> {
+    let corners = match x.len() {
+        3 | 6 => 3,
+        4 | 8 => 4,
+        _ => return None,
+    };
+    let a = area_vector(x.get(..corners)?)?;
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    (len.is_finite() && len > 0.0).then(|| [a[0] / len, a[1] / len, a[2] / len])
+}
+
 /// Minimum corner-to-corner edge length of a secondary mortar face (`tri3`/`quad4`/`tri6`/`quad8`).
 fn secondary_face_min_edge(xs: &[Vec3]) -> Option<f64> {
     let corners = match xs.len() {
@@ -315,6 +334,12 @@ where
                 let (Some(m), Some(xm)) = (main.get(c as usize), main_x.get(c as usize)) else { continue };
                 if m.nodes.iter().any(|n| f.nodes.contains(n)) {
                     continue;
+                }
+                if let (Some(ns_hat), Some(nm_hat)) = (unit_face_normal(&xs), unit_face_normal(xm)) {
+                    let dot_n = ns_hat[0] * nm_hat[0] + ns_hat[1] * nm_hat[1] + ns_hat[2] * nm_hat[2];
+                    if dot_n.abs() < MIN_TIE_NORMAL_ALIGNMENT {
+                        continue;
+                    }
                 }
                 let (ns, nm) = (f.nodes.len().min(FACE_NODES), m.nodes.len().min(FACE_NODES));
                 let mut local = [[0.0; FACE_NODES]; FACE_NODES];
@@ -719,5 +744,67 @@ mod tests {
         let paired = pair_ties(&model, &nodes).unwrap();
         assert_eq!(paired.free.get("tie_a").map(Vec::as_slice), Some(&[1, 2, 3, 4][..]), "tie_a must list all untied shared nodes");
         assert_eq!(paired.free.get("tie_b").map(Vec::as_slice), Some(&[1, 2, 3, 4][..]), "tie_b must list all untied shared nodes");
+    }
+
+    #[test]
+    fn normal_alignment_rejects_90deg_rim_cross_pairing_and_keeps_coplanar_ties() {
+        use fieldcraft_model::{Set, Tie};
+
+        let mut model = Model::default();
+        model.add_set("m", Set { nodes: vec![5, 6, 7, 8], ..Set::default() }).unwrap();
+        model.add_set("s", Set { nodes: vec![1, 2, 3, 4], ..Set::default() }).unwrap();
+        model.add_tie("rim_tie", Tie { main: "m".into(), secondary: "s".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+        let labels: Vec<u32> = (1..=8).collect();
+        let faces = |_owner: &str, name: &str| -> Result<Vec<TieFace>> {
+            if name == "s" {
+                Ok(vec![TieFace { nodes: vec![0, 1, 2, 3], thickness: 1.0 }])
+            } else {
+                Ok(vec![TieFace { nodes: vec![4, 5, 6, 7], thickness: 1.0 }])
+            }
+        };
+
+        // 1. Nearly perpendicular (89.7 deg) side-wall face touching the cap edge must be rejected.
+        let xyz_perp = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0005, -0.1, 0.0],
+            [0.0005, -0.1, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let paired_perp = pair_ties(&model, &TieNodes { xyz: &xyz_perp, labels: &labels, faces: &faces }).unwrap();
+        let st_perp = paired_perp.diagnostics.ties.first().unwrap();
+        assert_eq!(st_perp.untied_nodes, 4, "90-degree rim face must not pair with perpendicular cap face");
+        assert_eq!(st_perp.max_normal_gap, 0.0);
+
+        // 2. Coplanar same-facing shell-to-shell tie (dot = +1) must be preserved.
+        let xyz_same = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let paired_same = pair_ties(&model, &TieNodes { xyz: &xyz_same, labels: &labels, faces: &faces }).unwrap();
+        assert_eq!(paired_same.diagnostics.ties[0].untied_nodes, 0, "coplanar same-facing tie must be preserved");
+
+        // 3. Opposite-facing solid-to-solid tie (dot = -1) must be preserved.
+        let xyz_opp = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let paired_opp = pair_ties(&model, &TieNodes { xyz: &xyz_opp, labels: &labels, faces: &faces }).unwrap();
+        assert_eq!(paired_opp.diagnostics.ties[0].untied_nodes, 0, "opposite-facing solid tie must be preserved");
     }
 }

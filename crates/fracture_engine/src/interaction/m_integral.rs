@@ -14,7 +14,7 @@ use crate::frame::front::CrackFront;
 use crate::frame::triad::LocalTriad;
 use crate::interaction::aux_fields::{ALL_AUX_MODES, AuxFieldPoint, eval_aux_field};
 use crate::interaction::face_i::evaluate_interaction_face_bar;
-use crate::interaction::polar::{PolarPoint, polar_coords};
+use crate::interaction::polar::{PolarPoint, chord_polar_coords, is_straight_chord_front, polar_coords};
 use crate::result::PlaneConstraint;
 use crate::snapshot::context::{DomainSubsetCache, ElementEntry, FractureContext};
 
@@ -77,6 +77,7 @@ pub fn evaluate_interaction_bar(
     let mut i_therm_bar = [0.0_f64; 4];
     let mut i_init_bar = [0.0_f64; 4];
     let has_vol_q_terms = nodal_eps_thermal.is_some() || nodal_eps_initial.is_some();
+    let use_chord_front = is_straight_chord_front(curvature, front_local_segments);
 
     for &elem_label in &ring_plan.elements {
         let entry =
@@ -93,6 +94,7 @@ pub fn evaluate_interaction_bar(
         if element_q_is_skippable(&q_elem, has_vol_q_terms, curvature) {
             continue;
         }
+        let mapped_front_edge = if is_ring1 { detect_mapped_front_edge(entry, &xyz_local, front) } else { None };
 
         let elem_eps_th = collect_nodal_voigt6(&entry.nodes, nodal_eps_thermal, "eps_thermal")?;
         let elem_eps_init = collect_nodal_voigt6(&entry.nodes, nodal_eps_initial, "eps_initial")?;
@@ -112,7 +114,13 @@ pub fn evaluate_interaction_bar(
             let (grad_u, dq_dx, dn_dx0_vec, dn_dx2_vec) = grad_u_and_dq(shape.derivatives(), &jac_inv, &u_local, &q_elem, has_vol_q_terms);
 
             let sig = triad.voigt_stress_to_local_mat3(&gp.sigma);
-            let polar = polar_coords(xyz_gp_local, curvature, front_local_segments)?;
+            let polar = if let Some(ref edge) = mapped_front_edge {
+                mapped_edge_polar(xyz_gp_local, edge.eval(pt.xi), curvature, front_local_segments, elem_label)?
+            } else if use_chord_front {
+                chord_polar_coords(xyz_gp_local, curvature, front_local_segments)?
+            } else {
+                polar_coords(xyz_gp_local, curvature, front_local_segments)?
+            };
             let (s_phi, c_phi) = polar.phi.sin_cos();
             let dq_tilde = [c_phi * dq_dx[0] + s_phi * dq_dx[2], dq_dx[1], -s_phi * dq_dx[0] + c_phi * dq_dx[2]];
             let sig_tilde = rotate_mat3_to_moving_triad(sig, c_phi, s_phi);
@@ -172,6 +180,90 @@ pub fn evaluate_interaction_bar(
     };
 
     Ok(InteractionBarTerms { i_mech_bar, i_therm_bar, i_init_bar, i_face_bar })
+}
+
+struct MappedFrontEdge {
+    axis: usize,
+    flip: bool,
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p_mid: Option<[f64; 3]>,
+}
+
+impl MappedFrontEdge {
+    fn eval(&self, xi: [f64; 3]) -> [f64; 3] {
+        let t = if self.flip { -xi[self.axis] } else { xi[self.axis] };
+        if let Some(pm) = self.p_mid {
+            let n0 = -0.5 * t * (1.0 - t);
+            let n1 = 0.5 * t * (1.0 + t);
+            let n2 = 1.0 - t * t;
+            [
+                n0 * self.p0[0] + n1 * self.p1[0] + n2 * pm[0],
+                n0 * self.p0[1] + n1 * self.p1[1] + n2 * pm[1],
+                n0 * self.p0[2] + n1 * self.p1[2] + n2 * pm[2],
+            ]
+        } else {
+            let n0 = 0.5 * (1.0 - t);
+            let n1 = 0.5 * (1.0 + t);
+            [n0 * self.p0[0] + n1 * self.p1[0], n0 * self.p0[1] + n1 * self.p1[1], n0 * self.p0[2] + n1 * self.p1[2]]
+        }
+    }
+}
+
+/// Detects the non-degenerate mapped crack-front edge on a Ring-1 element so volume `m_integral`
+/// measures `r_eff` from the same mapped front edge as `face_i`, eliminating chord-sagitta
+/// mismatch on `CollapsedQuarterPoint` wedges.
+fn detect_mapped_front_edge(entry: &ElementEntry, xyz_local: &[[f64; 3]], front: &CrackFront) -> Option<MappedFrontEdge> {
+    if !matches!(entry.kind, ElementKind::Hex8 | ElementKind::Hex20) {
+        return None;
+    }
+    for edge in entry.kind.edges() {
+        let (a, b, mid_opt) = match **edge {
+            [a, b] => (a, b, None),
+            [a, b, m] => (a, b, Some(m)),
+            _ => continue,
+        };
+        let (Some(&na), Some(&nb)) = (entry.nodes.get(a), entry.nodes.get(b)) else { continue };
+        if !front.all_front_nodes.contains(&na) || !front.all_front_nodes.contains(&nb) {
+            continue;
+        }
+        if let Some(m) = mid_opt
+            && !entry.nodes.get(m).is_some_and(|nm| front.all_front_nodes.contains(nm))
+        {
+            continue;
+        }
+        let (Some(&p0), Some(&p1)) = (xyz_local.get(a), xyz_local.get(b)) else { continue };
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let dz = p1[2] - p0[2];
+        if dx * dx + dy * dy + dz * dz <= 1.0e-24 {
+            continue;
+        }
+        let (Some(ca), Some(cb)) = (fem::shape::HEX_CORNERS.get(a), fem::shape::HEX_CORNERS.get(b)) else { continue };
+        let axis = (0..3).find(|&k| (ca[k] - cb[k]).abs() > 1.0)?;
+        let flip = ca[axis] > 0.0;
+        let p_mid = mid_opt.and_then(|m| xyz_local.get(m).copied());
+        return Some(MappedFrontEdge { axis, flip, p0, p1, p_mid });
+    }
+    None
+}
+
+fn mapped_edge_polar(
+    xyz_gp_local: [f64; 3],
+    xyz_front_l: [f64; 3],
+    curvature: &CurvatureFit,
+    front_local_segments: &[([f64; 3], [f64; 3])],
+    elem_label: u32,
+) -> Result<PolarPoint> {
+    let (_, phi, kappa_local) = curvature.project_local(xyz_gp_local, front_local_segments);
+    let (s_phi, c_phi) = phi.sin_cos();
+    let d = fem::frame::sub(xyz_gp_local, xyz_front_l);
+    let x_eff = c_phi * d[0] + s_phi * d[2];
+    let r_eff = x_eff.hypot(d[1]);
+    if !r_eff.is_finite() || r_eff <= 1.0e-15 {
+        return Err(FractureError::DegenerateFront(format!("singular front-edge radial distance r_eff={r_eff:.3e} in element {elem_label}")));
+    }
+    Ok(PolarPoint { r: r_eff, theta: d[1].atan2(x_eff), x_signed: x_eff, y_local: d[1], phi, kappa_local })
 }
 
 fn collect_element_local_data(
