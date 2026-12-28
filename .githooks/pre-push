@@ -21,6 +21,10 @@ trap 'rm -f "$TMP"' EXIT
 
 # Avoid consuming stdin when inspecting refs/diffs.
 while read -r local_ref local_sha remote_ref remote_sha; do
+  local_ref="${local_ref%$'\r'}"
+  local_sha="${local_sha%$'\r'}"
+  remote_ref="${remote_ref%$'\r'}"
+  remote_sha="${remote_sha%$'\r'}"
   if [ "$local_sha" = "$ZERO" ]; then
     continue
   fi
@@ -72,7 +76,7 @@ UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
 run_gate_wsl_cmd() {
   local wsl_repo="$1"
   local gate_base="$2"
-  wsl.exe bash -s -- "$wsl_repo" "$gate_base" <<'WSL_EOF'
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' wsl.exe bash -s -- "$wsl_repo" "$gate_base" <<'WSL_EOF'
 set -euo pipefail
 REPO="$1"
 BASE="$2"
@@ -95,7 +99,7 @@ case "$UNAME_S" in
       echo "[pre-push] ERROR: wsl.exe not found; refusing native Windows Cargo build (WSL-only rule)." >&2
       exit 1
     fi
-    WIN_ROOT="$(cygpath -w "$REPO_ROOT")"
+    WIN_ROOT="$(cygpath -m "$REPO_ROOT")"
     WSL_REPO="$(wsl.exe wslpath -u "$WIN_ROOT" < /dev/null | tr -d '\r')"
     run_gate_wsl_cmd "$WSL_REPO" "$GATE_BASE"
     ;;

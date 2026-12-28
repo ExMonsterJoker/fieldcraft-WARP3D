@@ -4,6 +4,8 @@
   "guard": {
     "protected_paths": [
       "fork/fea_ratchets.json",
+      "fork/verification_invariants.md",
+      "fork/goldfish_prompts.md",
       "Cargo.toml",
       "Cargo.lock",
       ".cargo/**",
@@ -48,9 +50,9 @@
       "tier": "fast",
       "metric": "max_rel_diff",
       "op": "lte",
-      "ratchet": 0.003,
-      "tol": 0.01,
-      "note": "Calibrated on coarse 6x4x2 Hex20 CCP fast mesh (measured 2.294e-3); tighten further on fine/direct-solver gate fixtures."
+      "ratchet": 1e-10,
+      "tol": 1e-8,
+      "note": "Exact linear-elastic superposition (nonlinear_geometry: false; measured 1.883e-12). Catches nodal-load vs face_j quadrature or finite-strain mismatch immediately."
     },
     {
       "id": "inv::unit_scaling_m_pa_vs_mm_mpa",

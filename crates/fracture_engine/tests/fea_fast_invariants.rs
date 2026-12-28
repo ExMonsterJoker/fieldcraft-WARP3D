@@ -171,8 +171,17 @@ fn solve_quarter_ccp(len_scale: f64, stress_scale: f64, use_face_pressure: bool)
         }
     }
 
-    let mut step =
-        Step::new("load", Procedure::NonlinearStatic(NonlinearStatic { initial_increment: 1.0, max_increments: 1, ..NonlinearStatic::default() }));
+    // Explicitly disable geometric nonlinearity (`NonlinearStatic::default()` enables finite strain
+    // and follower pressure, which breaks linear-elastic superposition).
+    let mut step = Step::new(
+        "load",
+        Procedure::NonlinearStatic(NonlinearStatic {
+            nonlinear_geometry: false,
+            initial_increment: 1.0,
+            max_increments: 1,
+            ..NonlinearStatic::default()
+        }),
+    );
     step.output.clear();
 
     let _ = m.add_set("x0", Set { nodes: x0, ..Set::default() });

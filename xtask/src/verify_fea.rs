@@ -3,7 +3,7 @@
 //! Full diagnostic logs and JSONL outputs go to `$CARGO_TARGET_DIR/fea-reports/` (never creating
 //! an ad-hoc `target/` folder inside a Windows checkout).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -146,44 +146,56 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         run_numeric_clippy(&ws_root, &manifest.numeric_lint_crates, &changed_rs, &report_dir)?;
     }
 
-    if let Some(metrics_path) = &args.metrics_file {
+    let (raw_metrics, process_exit_ok, report_source) = if let Some(metrics_path) = &args.metrics_file {
         let raw = std::fs::read_to_string(metrics_path).map_err(|e| format!("verify-fea: read {}: {e}", metrics_path.display()))?;
-        let records = fea_grader::parse_metrics(&raw)?;
-        if args.update_ratchets {
-            let changes = fea_grader::update_ratchets_monotonic(&mut manifest, &records, override_ok)?;
-            if !changes.is_empty() {
-                let encoded = serde_json::to_string_pretty(&manifest).map_err(|e| format!("verify-fea: encode manifest: {e}"))?;
-                std::fs::write(&args.manifest, format!("{encoded}\n")).map_err(|e| format!("verify-fea: write manifest: {e}"))?;
-                for c in &changes {
-                    println!("ratchet updated: {c}");
-                }
+        (raw, true, metrics_path.clone())
+    } else if args.update_ratchets {
+        return Err("verify-fea: --update-ratchets requires --metrics-file or a runnable metric source".to_string());
+    } else {
+        let (raw, ok, log_path) = run_fast_invariants(&report_dir)?;
+        (raw, ok, log_path)
+    };
+
+    let records = fea_grader::parse_metrics(&raw_metrics)?;
+    if args.update_ratchets {
+        let changes = fea_grader::update_ratchets_monotonic(&mut manifest, &records, override_ok)?;
+        if !changes.is_empty() {
+            let encoded = serde_json::to_string_pretty(&manifest).map_err(|e| format!("verify-fea: encode manifest: {e}"))?;
+            std::fs::write(&args.manifest, format!("{encoded}\n")).map_err(|e| format!("verify-fea: write manifest: {e}"))?;
+            for c in &changes {
+                println!("ratchet updated: {c}");
             }
-            return Ok(());
         }
-        let outcome = fea_grader::grade(&manifest, args.tier, &records, true);
-        let label = match args.tier {
-            Tier::Fast => "--fast",
-            Tier::Gate => "--gate",
-        };
-        let summary = fea_grader::format_summary(label, &outcome, &summary_log);
-        let _ = std::fs::write(&summary_log, &summary);
-        print!("{summary}");
-        if outcome.failures > 0 {
-            return Err(format!("verify-fea grader: {} check(s) failed (see {})", outcome.failures, summary_log.display()));
-        }
-    } else if !args.with_guard && !args.with_clippy {
-        // Explicit dry check when invoked with no metric source: fail closed if manifest expects metrics.
-        let empty = BTreeMap::new();
-        let outcome = fea_grader::grade(&manifest, args.tier, &empty, true);
-        let summary = fea_grader::format_summary("--check-manifest", &outcome, &summary_log);
-        let _ = std::fs::write(&summary_log, &summary);
-        print!("{summary}");
-        if outcome.failures > 0 {
-            return Err(format!("verify-fea: no --metrics-file supplied; {} required check(s) missing", outcome.failures));
-        }
+        return Ok(());
+    }
+
+    let outcome = fea_grader::grade(&manifest, args.tier, &records, process_exit_ok);
+    let label = match args.tier {
+        Tier::Fast => "--fast",
+        Tier::Gate => "--gate",
+    };
+    let summary = fea_grader::format_summary(label, &outcome, &report_source);
+    let _ = std::fs::write(&summary_log, &summary);
+    print!("{summary}");
+    if outcome.failures > 0 {
+        return Err(format!("verify-fea grader: {} check(s) failed (see {})", outcome.failures, summary_log.display()));
     }
 
     Ok(())
+}
+
+/// Execute the fast `FEA_METRIC` test binary under `--profile ci` with `--test-threads=1` and
+/// write full stdout/stderr to `$CARGO_TARGET_DIR/fea-reports/fea_fast_invariants.jsonl`.
+fn run_fast_invariants(report_dir: &Path) -> Result<(String, bool, PathBuf), String> {
+    let mut cmd = cargo();
+    cmd.args(["test", "--profile", "ci", "-p", "fracture_engine", "--test", "fea_fast_invariants", "--", "--test-threads=1", "--nocapture"]);
+    let out = cmd.output().map_err(|e| format!("verify-fea: spawn fea_fast_invariants: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let log_path = report_dir.join("fea_fast_invariants.jsonl");
+    let combined = format!("{stdout}{stderr}");
+    let _ = std::fs::write(&log_path, &combined);
+    Ok((stdout, out.status.success(), log_path))
 }
 
 fn normalize_repo_rel(root: &Path, raw: &str) -> String {
