@@ -199,13 +199,88 @@ struct PairedTies<'m> {
     diagnostics: TieDiagnostics,
 }
 
-/// Minimum `|n_sec . n_main|` (`cos(60 deg) = 0.5`) required to pair two mortar tie faces.
+/// Minimum `|n_sec . n_main|` (`cos(60 deg) = 0.5`) required to pair two mortar tie faces
+/// and to distinguish sharp solid creases (`dot < 0.5`, i.e., dihedral angles `> 60 deg`, such as
+/// `90 deg` cavity rims) from smooth curved surfaces (`n_phi = 16` cylinders have `22.5 deg`,
+/// `dot ~ 0.924`) and moderate bevels.
+///
+/// NOTE: `45 deg` chamfers (`cos(45 deg) ~ 0.707 >= 0.5`) are intentionally unflagged as creases
+/// and retain standard dual elimination.
 ///
 /// Rejects perpendicular (90 deg) corner cross-pairing on cylinder-cap cavity rims where
 /// `mortar::pieces` silently reverses negative-area projections, while preserving both
 /// opposite-facing solid-to-solid ties (`dot ~ -1`) and coplanar same-facing shell-to-shell
 /// ties (`dot ~ +1`).
 const MIN_TIE_NORMAL_ALIGNMENT: f64 = 0.5;
+
+/// Tie tolerance for equidistant nearest-interior nodes in parent-space squared distance.
+const CREASE_DIST2_TIE_TOL: f64 = 1.0e-12; // unit-factors: dimensionless parent coordinates
+
+/// One paired or unpaired secondary face retained between pairing and crease-modified assembly.
+struct RecordedSecFace {
+    nodes: Vec<usize>,
+    normal: Option<Vec3>,
+    diag: [f64; FACE_NODES],
+    paired: bool,
+    /// Per local node `a in 0..nodes.len()`: accumulated `M^{(F)}_{a, main_node}`.
+    local_m: Vec<BTreeMap<usize, f64>>,
+}
+
+/// Squared distance in symmetric parent coordinates between two local nodes of a face.
+///
+/// Triangles use 3-component barycentric coordinates (preserving exact 3-fold symmetry);
+/// quadrilaterals use `[-1, 1]^2`.
+fn parent_dist2(n: usize, a: usize, c: usize) -> Option<f64> {
+    const TRI_BARY: [[f64; 3]; 6] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5]];
+    const QUAD_PARENT: [[f64; 2]; 8] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+    match n {
+        3 | 6 => {
+            let la = TRI_BARY.get(a)?;
+            let lc = TRI_BARY.get(c)?;
+            Some((la[0] - lc[0]).powi(2) + (la[1] - lc[1]).powi(2) + (la[2] - lc[2]).powi(2))
+        }
+        4 | 8 => {
+            let pa = QUAD_PARENT.get(a)?;
+            let pc = QUAD_PARENT.get(c)?;
+            Some((pa[0] - pc[0]).powi(2) + (pa[1] - pc[1]).powi(2))
+        }
+        _ => None,
+    }
+}
+
+/// Symmetric parent-space weights `(a_local, c_local, gamma_ac)` redistributing each crease
+/// node's dual basis function `ψ_c` onto its equidistant nearest non-crease ("interior") nodes
+/// on the same face (B. I. Wohlmuth, *Discretization Methods and Iterative Solvers Based on
+/// Domain Decomposition*, Springer 2001; A. Popp et al., SIAM J. Sci. Comput. 34(4):B421–B446,
+/// 2012, §2.3 & §3.3).
+///
+/// For each `c` in `crease_local`, `gamma_ac >= 0` and `Σ_{a in interior} gamma_ac = 1`, so
+/// `ψ̃_a = ψ_a + Σ_c gamma_ac ψ_c` preserves partition of unity and biorthogonality on
+/// `interior × interior` with the same diagonal `D_{aa}`.
+fn crease_redistribution_weights(n: usize, interior: &[usize], crease_local: &[usize]) -> Vec<(usize, usize, f64)> {
+    let mut out = Vec::new();
+    for &c in crease_local {
+        let mut min_d2 = f64::INFINITY;
+        for &a in interior {
+            if let Some(d2) = parent_dist2(n, a, c) {
+                min_d2 = min_d2.min(d2);
+            }
+        }
+        if !min_d2.is_finite() {
+            continue;
+        }
+        let nearest: Vec<usize> =
+            interior.iter().copied().filter(|&a| parent_dist2(n, a, c).is_some_and(|d2| d2 <= min_d2 + CREASE_DIST2_TIE_TOL)).collect();
+        if nearest.is_empty() {
+            continue;
+        }
+        let w = 1.0 / (nearest.len() as f64);
+        for a in nearest {
+            out.push((a, c, w));
+        }
+    }
+    out
+}
 
 fn unit_face_normal(x: &[Vec3]) -> Option<Vec3> {
     let corners = match x.len() {
@@ -238,15 +313,18 @@ fn secondary_face_min_edge(xs: &[Vec3]) -> Option<f64> {
 
 /// Shared mortar pairing kernel used by both [`rows_of`] and [`diagnose_structural`] so the
 /// pre-solve gate and solved constraint system cannot drift.
+///
+/// Uses a crosspoint-modified dual basis (Wohlmuth 2001; Popp et al. 2012, §2.3 & §3.3) at
+/// sharp solid creases where paired secondary faces meet with `n1 · n2 < MIN_TIE_NORMAL_ALIGNMENT`:
+/// crease nodes stay uneliminated (free DOFs) and their dual functions `ψ_c` are redistributed
+/// symmetrically onto interior nodes of each incident paired face, preventing traction bleeding
+/// across the normal jump while preserving exact partition of unity and SPD `T`-elimination.
 fn pair_ties<'m, F>(model: &'m Model, nodes: &TieNodes<'_, F>) -> Result<PairedTies<'m>>
 where
     F: Fn(&str, &str) -> Result<Vec<TieFace>>,
 {
-    // Per secondary node (slot): the ties it is a secondary node of, and its main nodes'
-    // weights M_AJ summed over them.
-    let mut held: BTreeMap<usize, (Vec<&'m str>, BTreeMap<usize, f64>)> = BTreeMap::new();
-    // Per secondary node (slot): expected diagonal integral Σ ∫ Φ_a dA across its secondary faces.
-    let mut expected_diag: BTreeMap<usize, f64> = BTreeMap::new();
+    // Per secondary node (slot): the ties it is a secondary node of (in deterministic order).
+    let mut node_ties: BTreeMap<usize, Vec<&'m str>> = BTreeMap::new();
     // Per secondary quadratic mid-side node (slot): its two corner slots (sorted) and face node
     // count (6 for tri6, 8 for quad8), which fixes the basis transformation parameter α.
     let mut mid_sides: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new();
@@ -254,9 +332,11 @@ where
     let mut coverage_seen: BTreeMap<&'m str, bool> = BTreeMap::new();
     let mut tied_nodes_map: BTreeMap<&'m str, BTreeSet<u32>> = BTreeMap::new();
     let mut untied_nodes_map: BTreeMap<&'m str, BTreeSet<u32>> = BTreeMap::new();
+    let mut recorded_faces: Vec<RecordedSecFace> = Vec::new();
 
     let corners = |f: &TieFace| -> Vec<Vec3> { f.nodes.iter().map(|n| nodes.xyz.get(*n).copied().unwrap_or_default()).collect() };
     let label = |n: usize| nodes.labels.get(n).copied().unwrap_or(0);
+    // Phase 1: integrate overlaps per secondary face (without merging across sharp creases yet).
     for (name, tie) in model.ties() {
         let name_ref = name.as_str();
         stats_map.insert(
@@ -314,28 +394,28 @@ where
         let mut candidates = Vec::new();
         for (sec_face_idx, f) in secondary.iter().enumerate() {
             let xs = corners(f);
+            let face_normal = unit_face_normal(&xs);
             let face_h_min = secondary_face_min_edge(&xs);
             let first = f.nodes.first().map_or(0, |n| label(*n));
             let (coefficients, diag) = dual(&xs).ok_or_else(|| Error::Invalid(format!("{owner}: a secondary face at node {first} has no area")))?;
             // Partition of unity: sum(diag) == secondary face area. Ignore sub-picometer clipping dust
             // (e.g. two perpendicular faces touching at a corner) matching mortar's `NEGLIGIBLE = 1e-12`.
             let min_overlap_area = 1.0e-12 * diag.iter().sum::<f64>().abs();
-            for (a, n) in f.nodes.iter().enumerate() {
-                let (ties, _) = held.entry(*n).or_default();
+            for n in &f.nodes {
+                let ties = node_ties.entry(*n).or_default();
                 if ties.last() != Some(&name_ref) {
                     ties.push(name_ref);
                 }
-                if let Some(&d_a) = diag.get(a) {
-                    *expected_diag.entry(*n).or_insert(0.0) += d_a;
-                }
             }
+            let mut local_m: Vec<BTreeMap<usize, f64>> = (0..f.nodes.len()).map(|_| BTreeMap::new()).collect();
+            let mut face_paired = false;
             grid.candidates_in(&bounds(&xs, 0.0), &mut candidates);
             for &c in &candidates {
                 let (Some(m), Some(xm)) = (main.get(c as usize), main_x.get(c as usize)) else { continue };
                 if m.nodes.iter().any(|n| f.nodes.contains(n)) {
                     continue;
                 }
-                if let (Some(ns_hat), Some(nm_hat)) = (unit_face_normal(&xs), unit_face_normal(xm)) {
+                if let (Some(ns_hat), Some(nm_hat)) = (face_normal, unit_face_normal(xm)) {
                     let dot_n = ns_hat[0] * nm_hat[0] + ns_hat[1] * nm_hat[1] + ns_hat[2] * nm_hat[2];
                     if dot_n.abs() < MIN_TIE_NORMAL_ALIGNMENT {
                         continue;
@@ -371,6 +451,7 @@ where
                 if !(area > min_overlap_area) || gap / area > reach(m) {
                     continue;
                 }
+                face_paired = true;
                 if let Some(st) = stats_map.get_mut(name_ref) {
                     if let Some(xyz) = pair_worst_xyz
                         && (st.worst_normal_gap_node.is_none() || pair_max_normal_gap > st.max_normal_gap)
@@ -394,31 +475,156 @@ where
                     }
                     st.max_chord_separation = st.max_chord_separation.max(pair_max_chord_sep);
                 }
-                for (a, s) in f.nodes.iter().enumerate() {
-                    let (_, row) = held.entry(*s).or_default();
+                for a in 0..ns {
+                    let Some(row_a) = local_m.get_mut(a) else { continue };
                     for (j, mn) in m.nodes.iter().enumerate() {
-                        *row.entry(*mn).or_insert(0.0) += local[a][j];
+                        *row_a.entry(*mn).or_insert(0.0) += local[a][j];
+                    }
+                }
+            }
+            recorded_faces.push(RecordedSecFace { nodes: f.nodes.clone(), normal: face_normal, diag, paired: face_paired, local_m });
+        }
+    }
+
+    // Phase 2: classify sharp-crease secondary nodes across paired faces, then run monotone
+    // fixed-point pruning so no face becomes all-crease and no quadratic crease mid-side loses
+    // a crease corner.
+    let mut paired_normals: BTreeMap<usize, Vec<Vec3>> = BTreeMap::new();
+    for rf in &recorded_faces {
+        if !rf.paired {
+            continue;
+        }
+        let Some(n_hat) = rf.normal else { continue };
+        for &slot in &rf.nodes {
+            paired_normals.entry(slot).or_default().push(n_hat);
+        }
+    }
+    let mut crease: BTreeSet<usize> = BTreeSet::new();
+    for (&slot, norms) in &paired_normals {
+        let mut is_crease = false;
+        for (i, n1) in norms.iter().enumerate() {
+            for n2 in norms.iter().skip(i + 1) {
+                let dot = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2];
+                if dot < MIN_TIE_NORMAL_ALIGNMENT {
+                    is_crease = true;
+                    break;
+                }
+            }
+            if is_crease {
+                break;
+            }
+        }
+        if is_crease {
+            crease.insert(slot);
+        }
+    }
+    let mut pruned = true;
+    while pruned {
+        pruned = false;
+        // 1. Degenerate all-crease face (I_F = empty, e.g. 1-element strip between two creases).
+        //    Collect across all faces before removing so adjacent all-crease faces prune
+        //    simultaneously, independent of face visitation order.
+        let mut all_crease_unmark: BTreeSet<usize> = BTreeSet::new();
+        for rf in &recorded_faces {
+            if rf.paired && !rf.nodes.is_empty() && rf.nodes.iter().all(|s| crease.contains(s)) {
+                all_crease_unmark.extend(rf.nodes.iter().copied());
+            }
+        }
+        for s in all_crease_unmark {
+            if crease.remove(&s) {
+                pruned = true;
+            }
+        }
+        // 2. Quadratic crease mid-side must keep both its corners in `crease` so expanding `û_c`
+        //    from an interior row never introduces a self-reference or interior coupling.
+        let to_unmark: Vec<usize> =
+            crease.iter().copied().filter(|m| mid_sides.get(m).is_some_and(|&(c1, c2, _)| !crease.contains(&c1) || !crease.contains(&c2))).collect();
+        for m in to_unmark {
+            if crease.remove(&m) {
+                pruned = true;
+            }
+        }
+    }
+
+    // Phase 3: assemble modified mortar rows `M̃_{aJ}`, expected diagonal `Σ ∫ ψ̃_a dA`,
+    // own paired diagonal `D_a`, and crease coupling `B_{ac} = Σ γ_{ac} D_{cc}`.
+    let mut held: BTreeMap<usize, BTreeMap<usize, f64>> = BTreeMap::new();
+    let mut expected_diag: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut paired_diag_own: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut crease_b: BTreeMap<usize, BTreeMap<usize, f64>> = BTreeMap::new();
+    for rf in &recorded_faces {
+        if !rf.paired {
+            for (a, &s) in rf.nodes.iter().enumerate() {
+                if !crease.contains(&s)
+                    && let Some(&d_a) = rf.diag.get(a)
+                {
+                    *expected_diag.entry(s).or_insert(0.0) += d_a;
+                }
+            }
+            continue;
+        }
+        let interior: Vec<usize> = (0..rf.nodes.len()).filter(|&a| rf.nodes.get(a).is_some_and(|s| !crease.contains(s))).collect();
+        let crease_local: Vec<usize> = (0..rf.nodes.len()).filter(|&a| rf.nodes.get(a).is_some_and(|s| crease.contains(s))).collect();
+        for &a in &interior {
+            let Some(&s_a) = rf.nodes.get(a) else { continue };
+            let d_a = rf.diag.get(a).copied().unwrap_or(0.0);
+            *expected_diag.entry(s_a).or_insert(0.0) += d_a;
+            *paired_diag_own.entry(s_a).or_insert(0.0) += d_a;
+            if let Some(row_a) = rf.local_m.get(a)
+                && !row_a.is_empty()
+            {
+                let dst = held.entry(s_a).or_default();
+                for (&mn, &w) in row_a {
+                    *dst.entry(mn).or_insert(0.0) += w;
+                }
+            }
+        }
+        if !crease_local.is_empty() {
+            for (a, c, g) in crease_redistribution_weights(rf.nodes.len(), &interior, &crease_local) {
+                let (Some(&s_a), Some(&s_c)) = (rf.nodes.get(a), rf.nodes.get(c)) else { continue };
+                let d_c = rf.diag.get(c).copied().unwrap_or(0.0);
+                *expected_diag.entry(s_a).or_insert(0.0) += g * d_c;
+                *crease_b.entry(s_a).or_default().entry(s_c).or_insert(0.0) += g * d_c;
+                if let Some(m_c) = rf.local_m.get(c)
+                    && !m_c.is_empty()
+                {
+                    let dst = held.entry(s_a).or_default();
+                    for (&mn, &w) in m_c {
+                        *dst.entry(mn).or_insert(0.0) += g * w;
                     }
                 }
             }
         }
     }
-    // One constraint per secondary node, over the main faces of all its ties together: two ties
-    // holding one node (secondary surfaces meeting at an edge) would otherwise give it two
-    // constraints that nearly repeat each other (#389).
+
+    // Phase 4: emit one constraint per non-crease secondary node over the main faces of all its
+    // ties together (#389). Crease nodes stay uneliminated (free DOFs) and are still counted as
+    // tied because their dual moments are enforced by their adjacent interior rows.
     let mut free: BTreeMap<&'m str, Vec<u32>> = BTreeMap::new();
     let mut shared: BTreeMap<Vec<&'m str>, Vec<u32>> = BTreeMap::new();
-    // Per held node: its ties and the nodes it follows (main nodes, plus the two edge corners
-    // with weight α at quadratic mid-side nodes from u_m = α(u_c1 + u_c2) + (1 − 2α) û_m).
+    // Per held node: its ties and the nodes it follows (main nodes, crease coupling nodes, plus
+    // the two edge corners with weight α at quadratic mid-side nodes from
+    // u_m = α(u_c1 + u_c2) + (1 − 2α) û_m).
     let mut follows: BTreeMap<usize, (Vec<&'m str>, Vec<(usize, f64)>)> = BTreeMap::new();
-    for (node, (ties, row)) in &held {
+    for (&node, ties) in &node_ties {
         if ties.is_empty() {
             continue;
         }
-        // Out-of-tolerance node (no overlapping main face within position_tolerance): untied,
-        // distinct from a covered node whose α = 3/8 dual-basis total cancels or goes negative.
-        if row.is_empty() {
-            let nid = label(*node);
+        let nid = label(node);
+        if crease.contains(&node) {
+            if ties.len() > 1 {
+                shared.entry(ties.clone()).or_default().push(nid);
+            }
+            for &tname in ties {
+                if let Some(set) = tied_nodes_map.get_mut(tname) {
+                    set.insert(nid);
+                }
+            }
+            continue;
+        }
+        let Some(row) = held.get(&node).filter(|r| !r.is_empty()) else {
+            // Out-of-tolerance node (no overlapping main face within position_tolerance): untied,
+            // distinct from a covered node whose α = 3/8 dual-basis total cancels or goes negative.
             for &tname in ties {
                 free.entry(tname).or_default().push(nid);
                 if let Some(st) = stats_map.get_mut(tname) {
@@ -429,27 +635,13 @@ where
                 }
             }
             continue;
-        }
+        };
         let total: f64 = row.values().sum();
-        let exp_d = expected_diag.get(node).copied().unwrap_or(0.0);
+        let exp_d = expected_diag.get(&node).copied().unwrap_or(0.0);
+        let d_own = paired_diag_own.get(&node).copied().unwrap_or(0.0);
         // Guard against negative or cancelling totals produced by the α = 3/8 dual basis dipping
         // negative on partially covered faces.
-        if !(total > 0.0 && total.is_finite()) {
-            let nid = label(*node);
-            for &tname in ties {
-                free.entry(tname).or_default().push(nid);
-                if let Some(st) = stats_map.get_mut(tname) {
-                    st.untied_nodes += 1;
-                    st.negative_total_nodes += 1;
-                }
-                if let Some(set) = untied_nodes_map.get_mut(tname) {
-                    set.insert(nid);
-                }
-            }
-            continue;
-        }
-        if !(exp_d > 0.0 && exp_d.is_finite()) {
-            let nid = label(*node);
+        if !(total > 0.0 && total.is_finite() && exp_d > 0.0 && exp_d.is_finite() && d_own > 0.0 && d_own.is_finite()) {
             for &tname in ties {
                 free.entry(tname).or_default().push(nid);
                 if let Some(st) = stats_map.get_mut(tname) {
@@ -475,23 +667,61 @@ where
             }
         }
         if ties.len() > 1 {
-            shared.entry(ties.clone()).or_default().push(label(*node));
+            shared.entry(ties.clone()).or_default().push(nid);
         }
-        let terms: Vec<(usize, f64)> = if let Some(&(c1, c2, count)) = mid_sides.get(node) {
-            let a = alpha(count);
-            let scale = 1.0 - 2.0 * a;
-            let mut merged: BTreeMap<usize, f64> = BTreeMap::new();
-            for (j, w) in row {
-                *merged.entry(*j).or_insert(0.0) += scale * (w / total);
+        let b_map = crease_b.get(&node);
+        let b_sum: f64 = b_map.map_or(0.0, |m| m.values().sum());
+        let tilde_d = d_own + b_sum;
+        let (alpha_node, scale_u_hat) = match mid_sides.get(&node) {
+            Some(&(a1, a2, count)) => {
+                let a_n = alpha(count);
+                (Some((a1, a2, a_n)), 1.0 - 2.0 * a_n)
             }
-            *merged.entry(c1).or_insert(0.0) += a;
-            *merged.entry(c2).or_insert(0.0) += a;
-            merged.into_iter().filter(|(_, w)| w.abs() > NEGLIGIBLE).collect()
-        } else {
-            row.iter().map(|(j, w)| (*j, w / total)).filter(|(_, w)| w.abs() > NEGLIGIBLE).collect()
+            None => (None, 1.0),
         };
+        let mut merged: BTreeMap<usize, f64> = BTreeMap::new();
+        // When `b_sum == 0.0`, match the original `scale * (w / total)` expression bit for bit.
+        if b_sum == 0.0 {
+            for (&j, &w) in row {
+                *merged.entry(j).or_insert(0.0) += scale_u_hat * (w / total);
+            }
+        } else {
+            let master_factor = scale_u_hat * (tilde_d / d_own) / total;
+            for (&j, &w) in row {
+                *merged.entry(j).or_insert(0.0) += w * master_factor;
+            }
+            if let Some(bm) = b_map {
+                for (&c_slot, &b_ac) in bm {
+                    let coef = scale_u_hat * (b_ac / d_own);
+                    if let Some(&(c1, c2, count_c)) = mid_sides.get(&c_slot) {
+                        let a_c = alpha(count_c);
+                        let denom = 1.0 - 2.0 * a_c;
+                        *merged.entry(c_slot).or_insert(0.0) -= coef / denom;
+                        *merged.entry(c1).or_insert(0.0) += coef * a_c / denom;
+                        *merged.entry(c2).or_insert(0.0) += coef * a_c / denom;
+                    } else {
+                        *merged.entry(c_slot).or_insert(0.0) -= coef;
+                    }
+                }
+            }
+        }
+        if let Some((a1, a2, a_n)) = alpha_node {
+            *merged.entry(a1).or_insert(0.0) += a_n;
+            *merged.entry(a2).or_insert(0.0) += a_n;
+        }
+        // Provably zero after Phase 2 pruning; defend against any unexpected self-term.
+        if let Some(self_w) = merged.remove(&node)
+            && self_w.abs() > NEGLIGIBLE
+        {
+            let inv = 1.0 - self_w;
+            if inv.abs() > NEGLIGIBLE {
+                for val in merged.values_mut() {
+                    *val /= inv;
+                }
+            }
+        }
+        let terms: Vec<(usize, f64)> = merged.into_iter().filter(|(_, w)| w.abs() > NEGLIGIBLE).collect();
         let stencil_width = 1 + terms.len();
-        let nid = label(*node);
         for &tname in ties {
             if let Some(st) = stats_map.get_mut(tname) {
                 st.max_stencil_width = st.max_stencil_width.max(stencil_width);
@@ -500,7 +730,7 @@ where
                 set.insert(nid);
             }
         }
-        follows.insert(*node, (ties.clone(), terms));
+        follows.insert(node, (ties.clone(), terms));
     }
 
     let mut ties_out = Vec::with_capacity(stats_map.len());
@@ -806,5 +1036,333 @@ mod tests {
         ];
         let paired_opp = pair_ties(&model, &TieNodes { xyz: &xyz_opp, labels: &labels, faces: &faces }).unwrap();
         assert_eq!(paired_opp.diagnostics.ties[0].untied_nodes, 0, "opposite-facing solid tie must be preserved");
+    }
+
+    #[test]
+    fn crease_redistribution_weights_are_symmetric_and_partition_unity() {
+        // Check tri3, tri6, quad4, quad8 cases for non-negativity, unit column sum, and symmetry.
+        let cases: &[(usize, &[usize], &[usize])] =
+            &[(3, &[2], &[0, 1]), (4, &[2, 3], &[0, 1]), (6, &[2, 4, 5], &[0, 1, 3]), (8, &[2, 3, 5, 6, 7], &[0, 1, 4])];
+        for &(n, interior, crease_local) in cases {
+            let weights = crease_redistribution_weights(n, interior, crease_local);
+            for &c in crease_local {
+                let sum: f64 = weights.iter().filter(|&&(_, cc, _)| cc == c).map(|&(_, _, w)| w).sum();
+                assert!((sum - 1.0).abs() < 1.0e-14, "n={n} c={c}: sum={sum}");
+                assert!(weights.iter().all(|&(_, _, w)| w > 0.0));
+            }
+        }
+        // tri6 edge mid-side c=3 must split symmetrically 50/50 onto opposite mid-sides 4 and 5.
+        let tri6_w = crease_redistribution_weights(6, &[2, 4, 5], &[0, 1, 3]);
+        let w_4_3 = tri6_w.iter().find(|&&(a, c, _)| a == 4 && c == 3).map(|&(_, _, w)| w).unwrap();
+        let w_5_3 = tri6_w.iter().find(|&&(a, c, _)| a == 5 && c == 3).map(|&(_, _, w)| w).unwrap();
+        assert!((w_4_3 - 0.5).abs() < 1.0e-14);
+        assert!((w_5_3 - 0.5).abs() < 1.0e-14);
+        // quad8 edge mid-side c=4 must split symmetrically 50/50 onto adjacent side mid-sides 5 and 7.
+        let quad8_w = crease_redistribution_weights(8, &[2, 3, 5, 6, 7], &[0, 1, 4]);
+        let w_5_4 = quad8_w.iter().find(|&&(a, c, _)| a == 5 && c == 4).map(|&(_, _, w)| w).unwrap();
+        let w_7_4 = quad8_w.iter().find(|&&(a, c, _)| a == 7 && c == 4).map(|&(_, _, w)| w).unwrap();
+        assert!((w_5_4 - 0.5).abs() < 1.0e-14);
+        assert!((w_7_4 - 0.5).abs() < 1.0e-14);
+    }
+
+    #[test]
+    fn crease_node_stays_free_and_interior_rows_sum_to_one() {
+        use fieldcraft_model::{Set, Tie};
+
+        let mut model = Model::default();
+        model.add_set("m", Set { nodes: vec![10], ..Set::default() }).unwrap();
+        model.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model.add_tie("crease_tie", Tie { main: "m".into(), secondary: "s".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+
+        // Two perpendicular quad4 secondary faces sharing crease edge (nodes 1, 2 at x=1, y=1):
+        //   cap:  y = 1, x in [0, 1], z in [0, 1], normal +Y
+        //   wall: x = 1, y in [0, 1], z in [0, 1], normal +X
+        // Paired with matching opposite-facing main faces.
+        let xyz = vec![
+            [0.0, 1.0, 0.0], // 0 (cap interior)
+            [1.0, 1.0, 0.0], // 1 (crease)
+            [1.0, 1.0, 1.0], // 2 (crease)
+            [0.0, 1.0, 1.0], // 3 (cap interior)
+            [1.0, 0.0, 0.0], // 4 (wall interior)
+            [1.0, 0.0, 1.0], // 5 (wall interior)
+            // Main cap (normal -Y)
+            [0.0, 1.0, 0.0], // 6
+            [0.0, 1.0, 1.0], // 7
+            [1.0, 1.0, 1.0], // 8
+            [1.0, 1.0, 0.0], // 9
+            // Main wall (normal -X)
+            [1.0, 0.0, 0.0], // 10
+            [1.0, 1.0, 0.0], // 11
+            [1.0, 1.0, 1.0], // 12
+            [1.0, 0.0, 1.0], // 13
+        ];
+        let labels: Vec<u32> = (1..=14).collect();
+        let faces = |_owner: &str, name: &str| -> Result<Vec<TieFace>> {
+            if name == "s" {
+                Ok(vec![TieFace { nodes: vec![0, 3, 2, 1], thickness: 1.0 }, TieFace { nodes: vec![4, 1, 2, 5], thickness: 1.0 }])
+            } else {
+                Ok(vec![TieFace { nodes: vec![6, 9, 8, 7], thickness: 1.0 }, TieFace { nodes: vec![10, 13, 12, 11], thickness: 1.0 }])
+            }
+        };
+        let paired = pair_ties(&model, &TieNodes { xyz: &xyz, labels: &labels, faces: &faces }).unwrap();
+        let st = &paired.diagnostics.ties[0];
+        assert_eq!(st.untied_nodes, 0, "crease nodes must remain counted as tied");
+        assert!(!paired.follows.contains_key(&1), "crease node slot 1 must stay free");
+        assert!(!paired.follows.contains_key(&2), "crease node slot 2 must stay free");
+        assert!(st.tied_secondary_nodes.contains(&2) && st.tied_secondary_nodes.contains(&3));
+        for &slot in &[0usize, 3, 4, 5] {
+            let (_, terms) = paired.follows.get(&slot).expect("interior node must be eliminated");
+            let sum: f64 = terms.iter().map(|(_, w)| *w).sum();
+            assert!((sum - 1.0).abs() < 1.0e-12, "slot {slot}: weight sum={sum}");
+        }
+
+        // Quadratic quad8 crease: cap + wall sharing crease edge (corners 0, 1 and mid 8).
+        let xyz_q8 = vec![
+            // Crease edge at x=1, y=1, z in [0, 1]
+            [1.0, 1.0, 0.0], // 0 (crease corner)
+            [1.0, 1.0, 1.0], // 1 (crease corner)
+            [1.0, 1.0, 0.5], // 2 (crease mid)
+            // Cap other edge at x=0, y=1
+            [0.0, 1.0, 0.0], // 3
+            [0.0, 1.0, 1.0], // 4
+            [0.0, 1.0, 0.5], // 5
+            [0.5, 1.0, 0.0], // 6
+            [0.5, 1.0, 1.0], // 7
+            // Wall other edge at x=1, y=0
+            [1.0, 0.0, 0.0], // 8
+            [1.0, 0.0, 1.0], // 9
+            [1.0, 0.0, 0.5], // 10
+            [1.0, 0.5, 0.0], // 11
+            [1.0, 0.5, 1.0], // 12
+            // Main cap (13..20)
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.5, 1.0, 0.0],
+            [0.0, 1.0, 0.5],
+            [0.5, 1.0, 1.0],
+            [1.0, 1.0, 0.5],
+            // Main wall (21..28)
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.5],
+            [1.0, 0.5, 1.0],
+            [1.0, 1.0, 0.5],
+            [1.0, 0.5, 0.0],
+        ];
+        let labels_q8: Vec<u32> = (1..=29).collect();
+        let faces_q8 = |_owner: &str, name: &str| -> Result<Vec<TieFace>> {
+            if name == "s" {
+                Ok(vec![
+                    TieFace { nodes: vec![3, 4, 1, 0, 5, 7, 2, 6], thickness: 1.0 },
+                    TieFace { nodes: vec![8, 0, 1, 9, 11, 2, 12, 10], thickness: 1.0 },
+                ])
+            } else {
+                Ok(vec![
+                    TieFace { nodes: vec![13, 14, 15, 16, 17, 18, 19, 20], thickness: 1.0 },
+                    TieFace { nodes: vec![21, 22, 23, 24, 25, 26, 27, 28], thickness: 1.0 },
+                ])
+            }
+        };
+        let paired_q8 = pair_ties(&model, &TieNodes { xyz: &xyz_q8, labels: &labels_q8, faces: &faces_q8 }).unwrap();
+        let st_q8 = &paired_q8.diagnostics.ties[0];
+        assert_eq!(st_q8.untied_nodes, 0, "quad8 crease nodes must stay tied");
+        assert!(!paired_q8.follows.contains_key(&0));
+        assert!(!paired_q8.follows.contains_key(&1));
+        assert!(!paired_q8.follows.contains_key(&2));
+        for &slot in &[3usize, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            let (_, terms) = paired_q8.follows.get(&slot).expect("quad8 interior node must be eliminated");
+            let sum: f64 = terms.iter().map(|(_, w)| *w).sum();
+            assert!((sum - 1.0).abs() < 1.0e-11, "quad8 slot {slot}: weight sum={sum}");
+        }
+    }
+
+    #[test]
+    fn all_crease_face_falls_back_without_detaching() {
+        use fieldcraft_model::{Set, Tie};
+
+        let mut model = Model::default();
+        model.add_set("m", Set { nodes: vec![10], ..Set::default() }).unwrap();
+        model.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model.add_tie("u_channel", Tie { main: "m".into(), secondary: "s".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+
+        // U-channel with 1-element-wide bottom strip (y=0, x in [0,1]) between two vertical walls
+        // at x=0 and x=1: all 4 bottom-strip nodes initially hit 90-degree creases.
+        let xyz = vec![
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [1.0, 0.0, 1.0], // 2
+            [0.0, 0.0, 1.0], // 3
+            [0.0, 1.0, 0.0], // 4
+            [0.0, 1.0, 1.0], // 5
+            [1.0, 1.0, 0.0], // 6
+            [1.0, 1.0, 1.0], // 7
+            // Matching main faces (offset ids)
+            [0.0, 0.0, 0.0], // 8
+            [1.0, 0.0, 0.0], // 9
+            [1.0, 0.0, 1.0], // 10
+            [0.0, 0.0, 1.0], // 11
+            [0.0, 1.0, 0.0], // 12
+            [0.0, 1.0, 1.0], // 13
+            [1.0, 1.0, 0.0], // 14
+            [1.0, 1.0, 1.0], // 15
+        ];
+        let labels: Vec<u32> = (1..=16).collect();
+        let faces = |_owner: &str, name: &str| -> Result<Vec<TieFace>> {
+            if name == "s" {
+                Ok(vec![
+                    TieFace { nodes: vec![0, 1, 2, 3], thickness: 1.0 }, // bottom (-Y)
+                    TieFace { nodes: vec![0, 3, 5, 4], thickness: 1.0 }, // left (-X)
+                    TieFace { nodes: vec![1, 6, 7, 2], thickness: 1.0 }, // right (+X)
+                ])
+            } else {
+                Ok(vec![
+                    TieFace { nodes: vec![8, 11, 10, 9], thickness: 1.0 },
+                    TieFace { nodes: vec![8, 12, 13, 11], thickness: 1.0 },
+                    TieFace { nodes: vec![9, 10, 15, 14], thickness: 1.0 },
+                ])
+            }
+        };
+        let paired = pair_ties(&model, &TieNodes { xyz: &xyz, labels: &labels, faces: &faces }).unwrap();
+        assert_eq!(paired.diagnostics.ties[0].untied_nodes, 0);
+        // Pruning must unmark the bottom strip so it never detaches.
+        assert!(paired.follows.contains_key(&0) && paired.follows.contains_key(&1));
+    }
+
+    #[test]
+    fn all_crease_strip_pruning_is_independent_of_face_order() {
+        use fieldcraft_model::{Set, Tie};
+
+        let mut model = Model::default();
+        model.add_set("m", Set { nodes: vec![13], ..Set::default() }).unwrap();
+        model.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model.add_tie("u_channel_2", Tie { main: "m".into(), secondary: "s".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+
+        // 2-element-long, 1-element-wide U-channel (x in [0, 1], y in [0, 1], z in [0, 2]):
+        // Bottom strip (y=0) has 2 adjacent quad4 faces sharing edge (2, 3), flanked by walls
+        // at x=0 and x=1 so all 6 bottom-strip nodes (0..=5) initially trigger 90-degree creases.
+        let xyz = vec![
+            // Bottom nodes (0..=5)
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [0.0, 0.0, 1.0], // 2
+            [1.0, 0.0, 1.0], // 3
+            [0.0, 0.0, 2.0], // 4
+            [1.0, 0.0, 2.0], // 5
+            // Wall top nodes (6..=11)
+            [0.0, 1.0, 0.0], // 6
+            [0.0, 1.0, 1.0], // 7
+            [0.0, 1.0, 2.0], // 8
+            [1.0, 1.0, 0.0], // 9
+            [1.0, 1.0, 1.0], // 10
+            [1.0, 1.0, 2.0], // 11
+            // Matching main nodes (12..=23)
+            [0.0, 0.0, 0.0], // 12
+            [1.0, 0.0, 0.0], // 13
+            [0.0, 0.0, 1.0], // 14
+            [1.0, 0.0, 1.0], // 15
+            [0.0, 0.0, 2.0], // 16
+            [1.0, 0.0, 2.0], // 17
+            [0.0, 1.0, 0.0], // 18
+            [0.0, 1.0, 1.0], // 19
+            [0.0, 1.0, 2.0], // 20
+            [1.0, 1.0, 0.0], // 21
+            [1.0, 1.0, 1.0], // 22
+            [1.0, 1.0, 2.0], // 23
+        ];
+        let labels: Vec<u32> = (1..=24).collect();
+        let sec_fwd = vec![
+            vec![0, 1, 3, 2],   // bottom 0 (-Y)
+            vec![2, 3, 5, 4],   // bottom 1 (-Y)
+            vec![0, 2, 7, 6],   // left 0 (-X)
+            vec![2, 4, 8, 7],   // left 1 (-X)
+            vec![1, 9, 10, 3],  // right 0 (+X)
+            vec![3, 10, 11, 5], // right 1 (+X)
+        ];
+        let main_faces = vec![
+            vec![12, 14, 15, 13], // bottom 0 (+Y)
+            vec![14, 16, 17, 15], // bottom 1 (+Y)
+            vec![12, 18, 19, 14], // left 0 (+X)
+            vec![14, 19, 20, 16], // left 1 (+X)
+            vec![13, 15, 22, 21], // right 0 (-X)
+            vec![15, 17, 23, 22], // right 1 (-X)
+        ];
+        let run = |sec_order: Vec<Vec<usize>>| {
+            let faces = |_owner: &str, name: &str| -> Result<Vec<TieFace>> {
+                let src = if name == "s" { &sec_order } else { &main_faces };
+                Ok(src.iter().map(|n| TieFace { nodes: n.clone(), thickness: 1.0 }).collect())
+            };
+            pair_ties(&model, &TieNodes { xyz: &xyz, labels: &labels, faces: &faces }).unwrap()
+        };
+        let fwd = run(sec_fwd.clone());
+        let mut sec_rev = sec_fwd;
+        sec_rev.reverse();
+        let rev = run(sec_rev);
+
+        let (sf, sr) = (&fwd.diagnostics.ties[0], &rev.diagnostics.ties[0]);
+        assert_eq!(sf.untied_nodes, sr.untied_nodes);
+        assert_eq!(sf.negative_total_nodes, sr.negative_total_nodes);
+        assert_eq!(sf.min_coverage_ratio, sr.min_coverage_ratio);
+        assert_eq!(sf.max_coverage_ratio, sr.max_coverage_ratio);
+        assert_eq!(sf.max_normal_gap, sr.max_normal_gap);
+        assert_eq!(sf.max_chord_separation, sr.max_chord_separation);
+        assert_eq!(sf.max_stencil_width, sr.max_stencil_width);
+        assert_eq!(sf.tied_secondary_nodes, sr.tied_secondary_nodes);
+        assert_eq!(sf.untied_secondary_nodes, sr.untied_secondary_nodes);
+        assert_eq!(fwd.follows, rev.follows, "pruned crease set and tie weights must not depend on secondary face order");
+        for slot in 0..6 {
+            assert!(fwd.follows.contains_key(&slot), "forward order must unmark bottom-strip slot {slot}");
+            assert!(rev.follows.contains_key(&slot), "reversed order must unmark bottom-strip slot {slot}");
+        }
+    }
+
+    #[test]
+    fn smooth_curved_surface_triggers_no_crease_modification() {
+        use fieldcraft_model::{Set, Tie};
+
+        let mut model = Model::default();
+        model.add_set("m", Set { nodes: vec![10], ..Set::default() }).unwrap();
+        model.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        model.add_tie("cyl_smooth", Tie { main: "m".into(), secondary: "s".into(), position_tolerance: Some(0.05) }).unwrap();
+
+        // Two adjacent facets of an n_phi = 16 cylinder (22.5 deg dihedral -> dot ~ 0.924 >= 0.5).
+        let r = 1.0_f64;
+        let dth = std::f64::consts::TAU / 16.0;
+        let p = |k: usize, z: f64| -> Vec3 {
+            let th = (k as f64) * dth;
+            [r * th.cos(), r * th.sin(), z]
+        };
+        let xyz = vec![
+            p(0, 0.0),
+            p(1, 0.0),
+            p(2, 0.0),
+            p(0, 1.0),
+            p(1, 1.0),
+            p(2, 1.0),
+            // Duplicate main nodes
+            p(0, 0.0),
+            p(1, 0.0),
+            p(2, 0.0),
+            p(0, 1.0),
+            p(1, 1.0),
+            p(2, 1.0),
+        ];
+        let labels: Vec<u32> = (1..=12).collect();
+        let faces = |_owner: &str, name: &str| -> Result<Vec<TieFace>> {
+            if name == "s" {
+                Ok(vec![TieFace { nodes: vec![0, 1, 4, 3], thickness: 1.0 }, TieFace { nodes: vec![1, 2, 5, 4], thickness: 1.0 }])
+            } else {
+                Ok(vec![TieFace { nodes: vec![6, 9, 10, 7], thickness: 1.0 }, TieFace { nodes: vec![7, 10, 11, 8], thickness: 1.0 }])
+            }
+        };
+        let paired = pair_ties(&model, &TieNodes { xyz: &xyz, labels: &labels, faces: &faces }).unwrap();
+        assert_eq!(paired.diagnostics.ties[0].untied_nodes, 0);
+        // Every smooth cylinder node (including shared edge slots 1 and 4) must remain eliminated.
+        for slot in 0..6 {
+            assert!(paired.follows.contains_key(&slot), "smooth cylinder node {slot} should stay eliminated");
+        }
     }
 }
