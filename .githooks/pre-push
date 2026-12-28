@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fork-only fail-closed pre-push hook for fieldcraft-WARP3D.
+# Activate locally with: git config core.hooksPath .githooks
+#
+# - Uses POSIX `case` classification with `--no-renames -z` (no PCRE grep lookaheads).
+# - Reads `<local_ref> <local_sha> <remote_ref> <remote_sha>` from stdin.
+# - OS-aware: runs Cargo directly inside WSL/Linux, or delegates via `wsl.exe` from Git Bash/MSYS
+#   with single-quoted `$HOME` and `slot-4` so paths expand inside WSL rather than Windows.
+# - Uses diff-scoped `--with-clippy` so pre-existing findings in untouched files do not brick pushes.
+
+ZERO="0000000000000000000000000000000000000000"
+BASE_REF="${FEA_BASE_REF:-origin/warp3d/develop}"
+NEEDS_GATE=0
+CHECKED_ANY=0
+DIFF_BASE=""
+
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+
+# Avoid consuming stdin when inspecting refs/diffs.
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$local_sha" = "$ZERO" ]; then
+    continue
+  fi
+  CHECKED_ANY=1
+
+  if [ "$remote_sha" = "$ZERO" ]; then
+    if ! base=$(git merge-base "$local_sha" "$BASE_REF" < /dev/null); then
+      echo "[pre-push] ERROR: cannot resolve merge-base with $BASE_REF; failing closed to fast gate." >&2
+      NEEDS_GATE=1
+      DIFF_BASE="$BASE_REF"
+      break
+    fi
+    range="${base}..${local_sha}"
+    DIFF_BASE="$base"
+  else
+    range="${remote_sha}..${local_sha}"
+    DIFF_BASE="$remote_sha"
+  fi
+
+  if ! git diff --name-only --no-renames -z "$range" < /dev/null > "$TMP"; then
+    echo "[pre-push] ERROR: git diff failed for $range; failing closed to fast gate." >&2
+    NEEDS_GATE=1
+    break
+  fi
+
+  while IFS= read -r -d '' path; do
+    case "$path" in
+      docs/verification.md|docs/oracle.md|docs/designs/warp3d-vv10-verification-validation.md|AGENTS.md|fork/*)
+        NEEDS_GATE=1
+        ;;
+      web/src/ui/*|web/src/components/*|ui/*|docs/*|*.md)
+        ;;
+      *)
+        NEEDS_GATE=1
+        ;;
+    esac
+  done < "$TMP"
+done
+
+if [ "$CHECKED_ANY" -eq 0 ] || [ "$NEEDS_GATE" -eq 0 ]; then
+  echo "[pre-push] No Zone 1 changes detected; skipping FEA fast gate."
+  exit 0
+fi
+
+GATE_BASE="${DIFF_BASE:-$BASE_REF}"
+REPO_ROOT="$(git rev-parse --show-toplevel < /dev/null)"
+UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
+
+run_gate_wsl_cmd() {
+  local wsl_repo="$1"
+  local gate_base="$2"
+  wsl.exe bash -s -- "$wsl_repo" "$gate_base" <<'WSL_EOF'
+set -euo pipefail
+REPO="$1"
+BASE="$2"
+cd "$REPO"
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_PROFILE_TEST_DEBUG=0
+export CARGO_INCREMENTAL=0
+export CARGO_TARGET_DIR="$HOME/.cache/cargo-targets/slot-4"
+if [[ "$REPO" == /mnt/* ]] && command -v git.exe >/dev/null 2>&1; then
+  export GIT=git.exe
+fi
+cargo xtask verify-fea --fast --with-guard --with-clippy --base "$BASE"
+WSL_EOF
+}
+
+case "$UNAME_S" in
+  MINGW*|MSYS*|CYGWIN*)
+    if ! command -v wsl.exe >/dev/null 2>&1; then
+      echo "[pre-push] ERROR: wsl.exe not found; refusing native Windows Cargo build (WSL-only rule)." >&2
+      exit 1
+    fi
+    WIN_ROOT="$(cygpath -w "$REPO_ROOT")"
+    WSL_REPO="$(wsl.exe wslpath -u "$WIN_ROOT" < /dev/null | tr -d '\r')"
+    run_gate_wsl_cmd "$WSL_REPO" "$GATE_BASE"
+    ;;
+  Linux*)
+    export PATH="$HOME/.cargo/bin:$PATH"
+    export CARGO_PROFILE_DEV_DEBUG=0
+    export CARGO_PROFILE_TEST_DEBUG=0
+    export CARGO_INCREMENTAL=0
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/cargo-targets/slot-4}"
+    if [[ "$REPO_ROOT" == /mnt/* ]] && command -v git.exe >/dev/null 2>&1; then
+      export GIT=git.exe
+    fi
+    cargo xtask verify-fea --fast --with-guard --with-clippy --base "$GATE_BASE"
+    ;;
+  *)
+    echo "[pre-push] ERROR: unsupported shell/OS '$UNAME_S'; run verify-fea in WSL." >&2
+    exit 1
+    ;;
+esac
