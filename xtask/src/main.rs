@@ -9,6 +9,8 @@ mod affected;
 mod app_icon;
 mod assets;
 mod book;
+mod fea_grader;
+mod fea_guard;
 mod icons;
 mod layers;
 mod libm_calls;
@@ -17,6 +19,7 @@ mod rust_source;
 mod skill;
 mod test;
 mod unit_factors;
+mod verify_fea;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -84,6 +87,11 @@ commands:
                   (not the heavy ones) with the wasm check alongside (stops at the first failing
                   step); --affected REV lints and tests only the crates `affected --base REV`
                   lists, and checks wasm only when it flags wasm
+  verify-fea [--fast|--gate] [--base REV] [--with-guard] [--with-clippy]
+                  [--config PATH] [--metrics-file PATH] [--update-ratchets]
+                  [--accept-ratchet-update]
+                  fork-only anti-gaming diff/AST guard, numeric-cast clippy check, and strict
+                  JSON metric grader (reports go to $CARGO_TARGET_DIR/fea-reports/)
 ";
 
 fn main() -> ExitCode {
@@ -130,6 +138,7 @@ fn main() -> ExitCode {
         Some("unit-factors") => unit_factors::run(&root()),
         Some("libm") => libm_calls::run(&root()),
         Some("wasm") => cmd_wasm(),
+        Some("verify-fea") => verify_fea::run(&rest),
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
             Ok(())

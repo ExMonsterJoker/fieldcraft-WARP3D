@@ -1,0 +1,182 @@
+//! `cargo xtask verify-fea`: fork-only FEA guard, numeric Clippy, and JSON metric grader.
+//!
+//! Full diagnostic logs and JSONL outputs go to `$CARGO_TARGET_DIR/fea-reports/` (never creating
+//! an ad-hoc `target/` folder inside a Windows checkout).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::fea_grader::{self, Tier};
+use crate::fea_guard;
+use crate::{cargo, root};
+
+const DEFAULT_MANIFEST: &str = "fork/fea_ratchets.json";
+
+/// Numeric Clippy lints enforced via CLI. `cast_precision_loss` is intentionally `-D` (not `-F`)
+/// because existing kernels such as `n_nodes as f64` trigger it on 64-bit targets.
+const NUMERIC_CLIPPY_ARGS: &[&str] = &[
+    "-F",
+    "clippy::lossy_float_literal",
+    "-D",
+    "clippy::cast_possible_truncation",
+    "-D",
+    "clippy::cast_precision_loss",
+    "-D",
+    "clippy::cast_sign_loss",
+    "-D",
+    "clippy::cast_possible_wrap",
+    "-D",
+    "clippy::approx_constant",
+    "-W",
+    "clippy::imprecise_flops",
+];
+
+struct Args {
+    tier: Tier,
+    base: Option<String>,
+    manifest: PathBuf,
+    metrics_file: Option<PathBuf>,
+    with_guard: bool,
+    with_clippy: bool,
+    accept_ratchet_update: bool,
+    update_ratchets: bool,
+}
+
+fn parse_args(root: &Path, rest: &[&str]) -> Result<Args, String> {
+    let mut tier = Tier::Fast;
+    let mut base = None;
+    let mut manifest = root.join(DEFAULT_MANIFEST);
+    let mut metrics_file = None;
+    let mut with_guard = false;
+    let mut with_clippy = false;
+    let mut accept_ratchet_update = false;
+    let mut update_ratchets = false;
+
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i] {
+            "--fast" => tier = Tier::Fast,
+            "--gate" => {
+                tier = Tier::Gate;
+                with_guard = true;
+                with_clippy = true;
+            }
+            "--with-guard" => with_guard = true,
+            "--with-clippy" => with_clippy = true,
+            "--accept-ratchet-update" => accept_ratchet_update = true,
+            "--update-ratchets" => update_ratchets = true,
+            "--base" => {
+                i += 1;
+                let v = rest.get(i).ok_or("verify-fea: --base requires a revision")?;
+                base = Some((*v).to_string());
+            }
+            "--config" => {
+                i += 1;
+                let v = rest.get(i).ok_or("verify-fea: --config requires a path")?;
+                manifest = PathBuf::from(v);
+            }
+            "--metrics-file" => {
+                i += 1;
+                let v = rest.get(i).ok_or("verify-fea: --metrics-file requires a path")?;
+                metrics_file = Some(PathBuf::from(v));
+            }
+            other => return Err(format!("verify-fea: unknown flag `{other}`")),
+        }
+        i += 1;
+    }
+
+    Ok(Args { tier, base, manifest, metrics_file, with_guard, with_clippy, accept_ratchet_update, update_ratchets })
+}
+
+pub fn run(rest: &[&str]) -> Result<(), String> {
+    let ws_root = root();
+    let args = parse_args(&ws_root, rest)?;
+    let mut manifest = fea_grader::load_manifest(&args.manifest)?;
+
+    let report_dir = fea_grader::reports_dir(&ws_root);
+    std::fs::create_dir_all(&report_dir).map_err(|e| format!("verify-fea: create {}: {e}", report_dir.display()))?;
+    let summary_log = report_dir.join("summary.log");
+
+    let override_ok = if args.accept_ratchet_update {
+        fea_guard::verify_human_override()?;
+        true
+    } else {
+        false
+    };
+
+    if args.with_guard {
+        let base = fea_guard::resolve_base_ref(&ws_root, args.base.as_deref(), &manifest.default_base_branch)?;
+        let violations = fea_guard::run_guard_with_auth(&ws_root, &manifest.guard, &base, override_ok)?;
+        if !violations.is_empty() {
+            let mut log = format!("guard failed against base {base} ({} violation(s)):\n", violations.len());
+            for v in &violations {
+                log.push_str(&format!("  - {v}\n"));
+            }
+            let _ = std::fs::write(&summary_log, &log);
+            eprint!("{log}");
+            return Err(format!("verify-fea guard: {} violation(s) (see {})", violations.len(), summary_log.display()));
+        }
+        eprintln!("[PASS] guard::anti_gaming_and_ast (base={})", &base[..base.len().min(12)]);
+    }
+
+    if args.with_clippy && !manifest.numeric_lint_crates.is_empty() {
+        run_numeric_clippy(&manifest.numeric_lint_crates, &report_dir)?;
+    }
+
+    if let Some(metrics_path) = &args.metrics_file {
+        let raw = std::fs::read_to_string(metrics_path).map_err(|e| format!("verify-fea: read {}: {e}", metrics_path.display()))?;
+        let records = fea_grader::parse_metrics(&raw)?;
+        if args.update_ratchets {
+            let changes = fea_grader::update_ratchets_monotonic(&mut manifest, &records, override_ok)?;
+            if !changes.is_empty() {
+                let encoded = serde_json::to_string_pretty(&manifest).map_err(|e| format!("verify-fea: encode manifest: {e}"))?;
+                std::fs::write(&args.manifest, format!("{encoded}\n")).map_err(|e| format!("verify-fea: write manifest: {e}"))?;
+                for c in &changes {
+                    println!("ratchet updated: {c}");
+                }
+            }
+            return Ok(());
+        }
+        let outcome = fea_grader::grade(&manifest, args.tier, &records, true);
+        let label = match args.tier {
+            Tier::Fast => "--fast",
+            Tier::Gate => "--gate",
+        };
+        let summary = fea_grader::format_summary(label, &outcome, &summary_log);
+        let _ = std::fs::write(&summary_log, &summary);
+        print!("{summary}");
+        if outcome.failures > 0 {
+            return Err(format!("verify-fea grader: {} check(s) failed (see {})", outcome.failures, summary_log.display()));
+        }
+    } else if !args.with_guard && !args.with_clippy {
+        // Explicit dry check when invoked with no metric source: fail closed if manifest expects metrics.
+        let empty = BTreeMap::new();
+        let outcome = fea_grader::grade(&manifest, args.tier, &empty, true);
+        let summary = fea_grader::format_summary("--check-manifest", &outcome, &summary_log);
+        let _ = std::fs::write(&summary_log, &summary);
+        print!("{summary}");
+        if outcome.failures > 0 {
+            return Err(format!("verify-fea: no --metrics-file supplied; {} required check(s) missing", outcome.failures));
+        }
+    }
+
+    Ok(())
+}
+
+fn run_numeric_clippy(crates: &[String], report_dir: &Path) -> Result<(), String> {
+    let mut cmd = cargo();
+    cmd.args(["clippy", "--profile", "ci", "--lib"]);
+    for c in crates {
+        cmd.args(["-p", c]);
+    }
+    cmd.arg("--").args(NUMERIC_CLIPPY_ARGS);
+    let out = cmd.output().map_err(|e| format!("verify-fea: spawn clippy: {e}"))?;
+    let log_path = report_dir.join("numeric-clippy.log");
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::write(&log_path, &combined);
+    if !out.status.success() {
+        return Err(format!("verify-fea: numeric clippy failed (see {})", log_path.display()));
+    }
+    eprintln!("[PASS] lint::numeric_casts ({} crate(s))", crates.len());
+    Ok(())
+}
