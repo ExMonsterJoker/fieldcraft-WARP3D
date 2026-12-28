@@ -112,6 +112,23 @@ fn merge_base(root: &Path, target: &str) -> Result<String, String> {
     Ok(sha.to_string())
 }
 
+/// Return all added, modified, renamed (new path), or untracked `.rs` paths relative to `root`,
+/// normalized with forward slashes.
+pub fn collect_changed_rust_paths(root: &Path, base: &str) -> Result<BTreeSet<String>, String> {
+    let mut paths = BTreeSet::new();
+    for entry in collect_diff_entries(root, base)? {
+        if !matches!(entry.kind, ChangeKind::Deleted) && entry.path.ends_with(".rs") {
+            paths.insert(normalize_path(&entry.path));
+        }
+    }
+    for path in collect_untracked_paths(root)? {
+        if path.ends_with(".rs") {
+            paths.insert(normalize_path(&path));
+        }
+    }
+    Ok(paths)
+}
+
 /// Run all guard checks with pre-verified `override_ok` authorization.
 pub fn run_guard_with_auth(root: &Path, config: &GuardConfig, base: &str, override_ok: bool) -> Result<Vec<GuardViolation>, String> {
     let mut entries = collect_diff_entries(root, base)?;

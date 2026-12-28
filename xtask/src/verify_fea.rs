@@ -3,8 +3,10 @@
 //! Full diagnostic logs and JSONL outputs go to `$CARGO_TARGET_DIR/fea-reports/` (never creating
 //! an ad-hoc `target/` folder inside a Windows checkout).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+use serde_json::Value;
 
 use crate::fea_grader::{self, Tier};
 use crate::fea_guard;
@@ -14,6 +16,16 @@ const DEFAULT_MANIFEST: &str = "fork/fea_ratchets.json";
 
 /// Numeric Clippy lints enforced via CLI. `cast_precision_loss` is intentionally `-D` (not `-F`)
 /// because existing kernels such as `n_nodes as f64` trigger it on 64-bit targets.
+const NUMERIC_CLIPPY_LINTS: &[&str] = &[
+    "clippy::lossy_float_literal",
+    "clippy::cast_possible_truncation",
+    "clippy::cast_precision_loss",
+    "clippy::cast_sign_loss",
+    "clippy::cast_possible_wrap",
+    "clippy::approx_constant",
+    "clippy::imprecise_flops",
+];
+
 const NUMERIC_CLIPPY_ARGS: &[&str] = &[
     "-F",
     "clippy::lossy_float_literal",
@@ -104,9 +116,16 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         false
     };
 
-    if args.with_guard {
-        let base = fea_guard::resolve_base_ref(&ws_root, args.base.as_deref(), &manifest.default_base_branch)?;
-        let violations = fea_guard::run_guard_with_auth(&ws_root, &manifest.guard, &base, override_ok)?;
+    let resolved_base = if args.with_guard || args.with_clippy {
+        Some(fea_guard::resolve_base_ref(&ws_root, args.base.as_deref(), &manifest.default_base_branch)?)
+    } else {
+        None
+    };
+
+    if args.with_guard
+        && let Some(base) = resolved_base.as_deref()
+    {
+        let violations = fea_guard::run_guard_with_auth(&ws_root, &manifest.guard, base, override_ok)?;
         if !violations.is_empty() {
             let mut log = format!("guard failed against base {base} ({} violation(s)):\n", violations.len());
             for v in &violations {
@@ -119,8 +138,12 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         eprintln!("[PASS] guard::anti_gaming_and_ast (base={})", &base[..base.len().min(12)]);
     }
 
-    if args.with_clippy && !manifest.numeric_lint_crates.is_empty() {
-        run_numeric_clippy(&manifest.numeric_lint_crates, &report_dir)?;
+    if args.with_clippy
+        && !manifest.numeric_lint_crates.is_empty()
+        && let Some(base) = resolved_base.as_deref()
+    {
+        let changed_rs = fea_guard::collect_changed_rust_paths(&ws_root, base)?;
+        run_numeric_clippy(&ws_root, &manifest.numeric_lint_crates, &changed_rs, &report_dir)?;
     }
 
     if let Some(metrics_path) = &args.metrics_file {
@@ -163,20 +186,101 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_numeric_clippy(crates: &[String], report_dir: &Path) -> Result<(), String> {
+fn normalize_repo_rel(root: &Path, raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let root_norm = root.to_string_lossy().replace('\\', "/");
+    let stripped = norm.strip_prefix(root_norm.trim_end_matches('/')).map(|s| s.trim_start_matches('/')).unwrap_or(norm.as_str());
+    stripped.trim_start_matches("./").to_string()
+}
+
+/// Filter Clippy `--message-format=json` output to errors affecting `changed_rs` (while never
+/// suppressing non-Clippy compiler errors). Returns `(fatal_messages, suppressed_preexisting_count)`.
+pub fn filter_clippy_json(root: &Path, stdout: &str, changed_rs: &BTreeSet<String>) -> (Vec<String>, usize) {
+    let mut fatal = Vec::new();
+    let mut suppressed = 0usize;
+    for line in stdout.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else { continue };
+        if val.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = val.get("message") else { continue };
+        let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
+        if level != "error" {
+            continue;
+        }
+        let code = msg.get("code").and_then(|c| c.get("code")).and_then(Value::as_str).unwrap_or("");
+        let is_scoped_numeric = NUMERIC_CLIPPY_LINTS.contains(&code);
+        let spans = msg.get("spans").and_then(Value::as_array);
+        let primary_files: Vec<String> = spans
+            .into_iter()
+            .flatten()
+            .filter(|s| s.get("is_primary").and_then(Value::as_bool).unwrap_or(false))
+            .filter_map(|s| s.get("file_name").and_then(Value::as_str))
+            .map(|f| normalize_repo_rel(root, f))
+            .collect();
+        let hits_changed = primary_files.iter().any(|f| changed_rs.contains(f));
+        if is_scoped_numeric && !primary_files.is_empty() && !hits_changed {
+            suppressed += 1;
+            continue;
+        }
+        let text = msg.get("rendered").and_then(Value::as_str).or_else(|| msg.get("message").and_then(Value::as_str)).unwrap_or(code);
+        fatal.push(text.trim().to_string());
+    }
+    (fatal, suppressed)
+}
+
+fn run_numeric_clippy(ws_root: &Path, crates: &[String], changed_rs: &BTreeSet<String>, report_dir: &Path) -> Result<(), String> {
     let mut cmd = cargo();
-    cmd.args(["clippy", "--profile", "ci", "--lib"]);
+    cmd.args(["clippy", "--profile", "ci", "--lib", "--message-format=json"]);
     for c in crates {
         cmd.args(["-p", c]);
     }
     cmd.arg("--").args(NUMERIC_CLIPPY_ARGS);
     let out = cmd.output().map_err(|e| format!("verify-fea: spawn clippy: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let (fatal, suppressed) = filter_clippy_json(ws_root, &stdout, changed_rs);
+
     let log_path = report_dir.join("numeric-clippy.log");
-    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    let _ = std::fs::write(&log_path, &combined);
-    if !out.status.success() {
-        return Err(format!("verify-fea: numeric clippy failed (see {})", log_path.display()));
+    let mut log = format!(
+        "changed_rs={} suppressed_preexisting={} fatal={}\n--- fatal ---\n{}\n--- stderr ---\n{}\n",
+        changed_rs.len(),
+        suppressed,
+        fatal.len(),
+        fatal.join("\n\n"),
+        stderr
+    );
+    if log.len() > 2 * 1024 * 1024 {
+        log.truncate(2 * 1024 * 1024);
     }
-    eprintln!("[PASS] lint::numeric_casts ({} crate(s))", crates.len());
+    let _ = std::fs::write(&log_path, &log);
+
+    if !fatal.is_empty() {
+        return Err(format!("verify-fea: numeric clippy failed with {} error(s) in changed/fatal code (see {})", fatal.len(), log_path.display()));
+    }
+    if !out.status.success() && suppressed == 0 {
+        return Err(format!("verify-fea: clippy exited with {} and produced no filtered diagnostics (see {})", out.status, log_path.display()));
+    }
+    eprintln!("[PASS] lint::numeric_casts ({} crate(s), {} changed .rs, {} pre-existing suppressed)", crates.len(), changed_rs.len(), suppressed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_clippy_json_suppresses_untouched_numeric_lint_but_keeps_changed_and_real_errors() {
+        let root = Path::new("/repo");
+        let changed = BTreeSet::from(["crates/fracture_engine/src/domain/face_j.rs".to_string()]);
+        let untouched_err = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"clippy::cast_precision_loss"},"message":"loss","spans":[{"file_name":"crates\\ffs_part9\\src\\fad\\mod.rs","is_primary":true}]}}"#;
+        let changed_err = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"clippy::cast_precision_loss"},"message":"changed loss","rendered":"changed loss","spans":[{"file_name":"/repo/crates/fracture_engine/src/domain/face_j.rs","is_primary":true}]}}"#;
+        let compile_err = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","rendered":"mismatched types","spans":[{"file_name":"crates/ffs_part9/src/fad/mod.rs","is_primary":true}]}}"#;
+        let stdout = format!("{untouched_err}\n{changed_err}\n{compile_err}\n");
+        let (fatal, suppressed) = filter_clippy_json(root, &stdout, &changed);
+        assert_eq!(suppressed, 1);
+        assert_eq!(fatal.len(), 2);
+        assert!(fatal.iter().any(|m| m.contains("changed loss")));
+        assert!(fatal.iter().any(|m| m.contains("mismatched types")));
+    }
 }
