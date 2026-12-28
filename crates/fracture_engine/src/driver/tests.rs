@@ -197,7 +197,10 @@ fn mechanical_only_and_combined_face_thermal_guards() -> Result<()> {
         schedule: LoadSchedule::GlobalLoadFactor,
         kinematics: crate::FaceLoadKinematics::ReferenceDead,
     });
-    let dom_cf = PreparedDomain::new(&ctx_cf, cfg.clone())?;
+    let mut cfg_cf = cfg.clone();
+    // Place the loaded face of element 1 (x in [0, 1]) behind the crack front at x = 0.
+    cfg_cf.advance_hint = AdvanceHint::Direction([-1.0, 0.0, 0.0]);
+    let dom_cf = PreparedDomain::new(&ctx_cf, cfg_cf)?;
     let snap_th = AnalyticalSnapshot::from_fields(
         &ctx_cf,
         1.0,
