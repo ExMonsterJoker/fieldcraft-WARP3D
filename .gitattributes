@@ -18,3 +18,6 @@ crates/geometry/tests/names/*.txt text eol=lf
 # Preserve signed payload/signature bytes without Git text normalization.
 crates/update/tests/data/SHA256SUMS.txt -text
 crates/update/tests/data/SHA256SUMS.txt.minisig -text
+
+# Shell hooks must stay LF so WSL/Linux bash can execute them on Windows checkouts.
+.githooks/* text eol=lf
