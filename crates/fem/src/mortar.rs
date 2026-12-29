@@ -60,6 +60,146 @@ fn rule() -> [([f64; 2], f64); 7] {
     [([1.0 / 3.0, 1.0 / 3.0], 0.225), ([a, a], wa), ([b, a], wa), ([a, b], wa), ([c, c], wc), ([d, c], wc), ([c, d], wc)]
 }
 
+/// Five-point Gauss–Legendre abscissae and weights on [−1, 1], exact for degree 9 (Abramowitz
+/// and Stegun, *Handbook of Mathematical Functions*, 1964, Table 25.4).
+const GAUSS5: [(f64, f64); 5] = [
+    (-0.906_179_845_938_664, 0.236_926_885_056_189),
+    (-0.538_469_310_105_683_1, 0.478_628_670_499_366_47),
+    (0.0, 0.568_888_888_888_888_9),
+    (0.538_469_310_105_683_1, 0.478_628_670_499_366_47),
+    (0.906_179_845_938_664, 0.236_926_885_056_189),
+];
+
+/// Six-point Gauss–Legendre abscissae and weights on [−1, 1], exact for degree 11 (Abramowitz
+/// and Stegun, *Handbook of Mathematical Functions*, 1964, Table 25.4).
+const GAUSS6: [(f64, f64); 6] = [
+    (-0.932_469_514_203_152, 0.171_324_492_379_170_5),
+    (-0.661_209_386_466_264_6, 0.360_761_573_048_138_6),
+    (-0.238_619_186_083_196_93, 0.467_913_934_572_691_04),
+    (0.238_619_186_083_196_93, 0.467_913_934_572_691_04),
+    (0.661_209_386_466_264_6, 0.360_761_573_048_138_6),
+    (0.932_469_514_203_152, 0.171_324_492_379_170_5),
+];
+
+/// Eight-point Gauss–Legendre abscissae and weights on [−1, 1], exact for degree 15 (Abramowitz
+/// and Stegun, *Handbook of Mathematical Functions*, 1964, Table 25.4).
+const GAUSS8: [(f64, f64); 8] = [
+    (-0.960_289_856_497_536_3, 0.101_228_536_290_376_18),
+    (-0.796_666_477_413_626_8, 0.222_381_034_453_374_45),
+    (-0.525_532_409_916_329, 0.313_706_645_877_887_4),
+    (-0.183_434_642_495_649_78, 0.362_683_783_378_362),
+    (0.183_434_642_495_649_78, 0.362_683_783_378_362),
+    (0.525_532_409_916_329, 0.313_706_645_877_887_4),
+    (0.796_666_477_413_626_8, 0.222_381_034_453_374_45),
+    (0.960_289_856_497_536_3, 0.101_228_536_290_376_18),
+];
+
+/// Dunavant's 12-point symmetric degree-6 rule on a triangle (D. A. Dunavant, *High degree
+/// efficient symmetrical Gaussian quadrature rules for the triangle*, IJNME 21:1129–1148, 1985,
+/// Table I): barycentric coordinates `(r, s)` and weights summing to one.
+const fn tri_rule_deg6() -> [([f64; 2], f64); 12] {
+    let a1 = 0.249_286_745_170_910_43;
+    let b1 = 1.0 - 2.0 * a1;
+    let w1 = 0.116_786_275_726_379_37;
+    let a2 = 0.063_089_014_491_502_23;
+    let b2 = 1.0 - 2.0 * a2;
+    let w2 = 0.050_844_906_370_206_82;
+    let c1 = 0.053_145_049_844_816_95;
+    let c2 = 0.310_352_451_033_784_4;
+    let c3 = 1.0 - c1 - c2;
+    let w3 = 0.082_851_075_618_373_58;
+    [
+        ([a1, a1], w1),
+        ([b1, a1], w1),
+        ([a1, b1], w1),
+        ([a2, a2], w2),
+        ([b2, a2], w2),
+        ([a2, b2], w2),
+        ([c1, c2], w3),
+        ([c2, c1], w3),
+        ([c1, c3], w3),
+        ([c3, c1], w3),
+        ([c2, c3], w3),
+        ([c3, c2], w3),
+    ]
+}
+
+/// Stroud's 5×5 conical product rule on a triangle, exact for degree 8 (A. H. Stroud,
+/// *Approximate Calculation of Multiple Integrals*, Prentice-Hall 1971, §2.7), with positive
+/// weights summing to one.
+const fn tri_rule_deg8() -> [([f64; 2], f64); 25] {
+    let mut out = [([0.0; 2], 0.0); 25];
+    let mut i = 0;
+    let mut idx = 0;
+    while i < GAUSS5.len() {
+        let (gu, wu) = GAUSS5[i];
+        let u = 0.5 * (gu + 1.0);
+        let one_minus_u = 1.0 - u;
+        let mut j = 0;
+        while j < GAUSS5.len() {
+            let (gv, wv) = GAUSS5[j];
+            let v = 0.5 * (gv + 1.0);
+            out[idx] = ([u, v * one_minus_u], 0.5 * wu * wv * one_minus_u);
+            idx += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Stroud's 6×6 conical product rule on a triangle, exact for degree 10 (Stroud 1971, §2.7),
+/// with positive weights summing to one.
+const fn tri_rule_deg10() -> [([f64; 2], f64); 36] {
+    let mut out = [([0.0; 2], 0.0); 36];
+    let mut i = 0;
+    let mut idx = 0;
+    while i < GAUSS6.len() {
+        let (gu, wu) = GAUSS6[i];
+        let u = 0.5 * (gu + 1.0);
+        let one_minus_u = 1.0 - u;
+        let mut j = 0;
+        while j < GAUSS6.len() {
+            let (gv, wv) = GAUSS6[j];
+            let v = 0.5 * (gv + 1.0);
+            out[idx] = ([u, v * one_minus_u], 0.5 * wu * wv * one_minus_u);
+            idx += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Stroud's 8×8 conical product rule on a triangle, exact for degree 14 (Stroud 1971, §2.7),
+/// with positive weights summing to one. Used only when physical-space clipping integrates a
+/// strongly non-affine quadrilateral whose inverse bilinear map is irrational.
+const fn tri_rule_deg14() -> [([f64; 2], f64); 64] {
+    let mut out = [([0.0; 2], 0.0); 64];
+    let mut i = 0;
+    let mut idx = 0;
+    while i < GAUSS8.len() {
+        let (gu, wu) = GAUSS8[i];
+        let u = 0.5 * (gu + 1.0);
+        let one_minus_u = 1.0 - u;
+        let mut j = 0;
+        while j < GAUSS8.len() {
+            let (gv, wv) = GAUSS8[j];
+            let v = 0.5 * (gv + 1.0);
+            out[idx] = ([u, v * one_minus_u], 0.5 * wu * wv * one_minus_u);
+            idx += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+const TRI_RULE_DEG6: [([f64; 2], f64); 12] = tri_rule_deg6();
+const TRI_RULE_DEG8: [([f64; 2], f64); 25] = tri_rule_deg8();
+const TRI_RULE_DEG10: [([f64; 2], f64); 36] = tri_rule_deg10();
+const TRI_RULE_DEG14: [([f64; 2], f64); 64] = tri_rule_deg14();
+
 /// One integration point of a segment.
 #[derive(Debug, Clone, Copy)]
 pub struct Sample<T> {
@@ -582,17 +722,17 @@ fn parent_at_coords<T: Real>(parents: &[[f64; 2]], n: &[T; 4]) -> [T; 2] {
 /// floating-point rounding noise) stay below this threshold and incur no extra sub-facets.
 const CURVED_SAGITTA_TOL: f64 = 1e-6; // unit-factors: dimensionless ratio relative to edge length
 
-/// Returns `true` when any edge of quadratic face `face` (`Tri6` or `Quad8`) deviates from the
-/// straight chord between its corners by more than [`CURVED_SAGITTA_TOL`] times the edge length.
-fn is_curved_quadratic<T: Real>(face: &[Point<T>]) -> bool {
+/// Maximum relative edge sagitta `||x_mid - 0.5 (x_a + x_b)|| / ||x_b - x_a||` across all edges
+/// of a quadratic face (`Tri6` or `Quad8`); returns `0.0` for linear faces.
+fn max_relative_sagitta<T: Real>(face: &[Point<T>]) -> f64 {
     const TRI6_EDGES: [(usize, usize, usize); 3] = [(0, 1, 3), (1, 2, 4), (2, 0, 5)];
     const QUAD8_EDGES: [(usize, usize, usize); 4] = [(0, 1, 4), (1, 2, 5), (2, 3, 6), (3, 0, 7)];
     let edges: &[(usize, usize, usize)] = match face.len() {
         6 => &TRI6_EDGES,
         8 => &QUAD8_EDGES,
-        _ => return false,
+        _ => return 0.0,
     };
-    let tol_sq = CURVED_SAGITTA_TOL * CURVED_SAGITTA_TOL;
+    let mut max_sq = 0.0_f64;
     for &(a, b, m) in edges {
         let (Some(pa), Some(pb), Some(pm)) = (face.get(a), face.get(b), face.get(m)) else { continue };
         let ex = pb[0].val() - pa[0].val();
@@ -606,42 +746,68 @@ fn is_curved_quadratic<T: Real>(face: &[Point<T>]) -> bool {
         let sy = pm[1].val() - 0.5 * (pa[1].val() + pb[1].val());
         let sz = pm[2].val() - 0.5 * (pa[2].val() + pb[2].val());
         let sag_sq = sx * sx + sy * sy + sz * sz;
-        if sag_sq > tol_sq * edge_len_sq {
-            return true;
+        if sag_sq.is_finite() {
+            max_sq = max_sq.max(sag_sq / edge_len_sq);
         }
     }
-    false
+    max_sq.sqrt()
+}
+
+/// Returns `true` when any edge of quadratic face `face` (`Tri6` or `Quad8`) deviates from the
+/// straight chord between its corners by more than [`CURVED_SAGITTA_TOL`] times the edge length.
+fn is_curved_quadratic<T: Real>(face: &[Point<T>]) -> bool {
+    max_relative_sagitta(face) > CURVED_SAGITTA_TOL
+}
+
+/// Relative bilinear distortion threshold above which a 4-node quadrilateral is non-affine
+/// (tapered, trapezoidal, or warped), requiring exact parametric Jacobian quadrature.
+const NON_AFFINE_TOL: f64 = 1e-12; // unit-factors: dimensionless ratio relative to edge lengths
+
+/// Relative bilinear distortion threshold separating mildly non-affine quads (degree 8/10
+/// triangle quadrature) from strongly distorted quads (degree 14 quadrature).
+const NON_AFFINE_HIGH_TOL: f64 = 1e-2;
+
+/// Relative bilinear distortion ratio `||p0 - p1 + p2 - p3|| / (||p1 - p0|| + ||p3 - p0||)`
+/// for a 4-node quadrilateral; returns `0.0` for non-quads or degenerate quads.
+fn quad_distortion_ratio<T: Real>(face: &[Point<T>]) -> f64 {
+    let [p0, p1, p2, p3] = face else { return 0.0 };
+    let b = [p1[0].val() - p0[0].val(), p1[1].val() - p0[1].val(), p1[2].val() - p0[2].val()];
+    let c = [p3[0].val() - p0[0].val(), p3[1].val() - p0[1].val(), p3[2].val() - p0[2].val()];
+    let d = [
+        p0[0].val() - p1[0].val() + p2[0].val() - p3[0].val(),
+        p0[1].val() - p1[1].val() + p2[1].val() - p3[1].val(),
+        p0[2].val() - p1[2].val() + p2[2].val() - p3[2].val(),
+    ];
+    let scale = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt() + (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+    if !(scale > 0.0 && scale.is_finite()) {
+        return 0.0;
+    }
+    let d_norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if d_norm.is_finite() { d_norm / scale } else { 0.0 }
 }
 
 /// Number of chords per edge used to tessellate curved `Tri6`/`Quad8` faces in
 /// [`integrate_faces_curved`] (vs. 2 chords per edge on flat faces).
 const CURVED_EDGE_SUBDIVISIONS: usize = 4;
 
-/// A flat sub-facet of a quadratic face together with the parent coordinates of its vertices.
+/// A flat sub-facet of a face together with the parent coordinates of its vertices.
 struct SubFacet<T> {
     verts: Vec<Point<T>>,
     parents: Vec<[f64; 2]>,
 }
 
-/// Build the flat sub-facets of a face for [`integrate_faces_curved`]: uses the standard 4-facet
-/// split (2 chords per edge) on flat faces and linear faces, and subdivides curved quadratic faces
-/// into `CURVED_EDGE_SUBDIVISIONS` chords per edge evaluated directly on the quadratic surface.
-fn curved_subfacets<T: Real>(face: &[Point<T>]) -> Option<Vec<SubFacet<T>>> {
+/// Subdivide any face (`Tri3`, `Quad4`, `Tri6`, `Quad8`) into `div × div` flat sub-facets with
+/// their parent coordinates evaluated directly on the face's own map.
+fn subfacets_with_div<T: Real>(face: &[Point<T>], div: usize) -> Option<Vec<SubFacet<T>>> {
     let n = face.len();
-    if n <= 4 || !is_curved_quadratic(face) {
-        let pts = facet_points(face)?;
-        let out =
-            facets(n)?.iter().map(|f| SubFacet { verts: facet_vertices(&pts, f), parents: f.iter().map(|&v| parent(n, v)).collect() }).collect();
-        return Some(out);
-    }
-    let div = CURVED_EDGE_SUBDIVISIONS;
+    let div = div.max(1);
     let mut out = Vec::with_capacity(div * div);
     let eval_pt = |c: [f64; 2]| -> Point<T> {
         let w = shape(n, c.map(T::cst));
         interpolate(face, &w)
     };
     match n {
-        6 => {
+        3 | 6 => {
             let inv = 1.0 / (div as f64);
             let mut grid_c = Vec::with_capacity((div + 1) * (div + 2) / 2);
             let mut grid_p = Vec::with_capacity((div + 1) * (div + 2) / 2);
@@ -673,7 +839,7 @@ fn curved_subfacets<T: Real>(face: &[Point<T>]) -> Option<Vec<SubFacet<T>>> {
                 }
             }
         }
-        8 => {
+        4 | 8 => {
             let step = 2.0 / (div as f64);
             let stride = div + 1;
             let mut grid_c = Vec::with_capacity(stride * stride);
@@ -699,6 +865,20 @@ fn curved_subfacets<T: Real>(face: &[Point<T>]) -> Option<Vec<SubFacet<T>>> {
         _ => return None,
     }
     Some(out)
+}
+
+/// Build the flat sub-facets of a face for [`integrate_faces_curved`]: uses the standard 4-facet
+/// split (2 chords per edge) on flat faces and linear faces, and subdivides curved quadratic faces
+/// into `CURVED_EDGE_SUBDIVISIONS` chords per edge evaluated directly on the quadratic surface.
+fn curved_subfacets<T: Real>(face: &[Point<T>]) -> Option<Vec<SubFacet<T>>> {
+    let n = face.len();
+    if n <= 4 || !is_curved_quadratic(face) {
+        let pts = facet_points(face)?;
+        let out =
+            facets(n)?.iter().map(|f| SubFacet { verts: facet_vertices(&pts, f), parents: f.iter().map(|&v| parent(n, v)).collect() }).collect();
+        return Some(out);
+    }
+    subfacets_with_div(face, CURVED_EDGE_SUBDIVISIONS)
 }
 
 /// Integrate over the overlap of facet `fs` of a secondary face of `ns` nodes (its vertices
@@ -993,37 +1173,740 @@ pub fn integrate_faces<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f
     Some(())
 }
 
-/// Like [`integrate_faces`], but for curved quadratic tie interfaces projects each sub-facet onto
-/// the smooth quadratic secondary centroid normal plane and refines `main` parent coordinates by
-/// projecting `xs(cs)` along the exact quadratic secondary normal onto the curved quadratic main
-/// surface (Puso, Laursen & Solberg, CMAME 197:555–566, 2008, §3). On flat faces this reduces
-/// identically to [`integrate_faces`].
+/// Exact surface Jacobian magnitude `||∂x/∂r × ∂x/∂s||` and unit normal at parent coordinates
+/// `c` of `face` (`Tri3`, `Quad4`, `Tri6`, or `Quad8`). Returns `None` if degenerate or non-finite.
+fn surface_jacobian_and_normal<T: Real>(face: &[Point<T>], c: [T; 2]) -> Option<(T, Point<T>)> {
+    let n = face.len();
+    let (dr, ds) = dshape(n, c);
+    let tr = interpolate(face, &dr);
+    let ts = interpolate(face, &ds);
+    let cr = cross(tr, ts);
+    let jac = dot(cr, cr).sqrt();
+    if !(jac.val() > 0.0 && jac.val().is_finite()) {
+        return None;
+    }
+    Some((jac, scale(cr, T::cst(1.0) / jac)))
+}
+
+/// Integrate directly over the exact parametric reference domain of a single face (`Tri3`,
+/// `Quad4`, `Tri6`, or `Quad8`) using its exact surface Jacobian `||∂x/∂r × ∂x/∂s||`, calling
+/// `f(weight, shape, multiplier)` at each quadrature point. Returns `None` if the face has an
+/// unsupported node count or is degenerate.
+///
+/// Exact to machine precision for the self-mass and diagonal integrals `M_ab = ∫ Φ_a Φ_b dA` and
+/// `D_a = ∫ Φ_a dA` on flat straight-edged, non-affine tapered, and flat curved-edge faces, and
+/// accurate to `< 1e-10` on curved 3D quadratic faces (no chordal sub-facet drift).
+pub fn integrate_self<T: Real>(face: &[Point<T>], mut f: impl FnMut(T, &[T; FACE_NODES], &[T; FACE_NODES])) -> Option<()> {
+    let n = face.len();
+    if !matches!(n, 3 | 4 | 6 | 8) {
+        return None;
+    }
+    let area = face_area_vector(face)?;
+    let area_len = dot(area, area).sqrt();
+    if !(area_len.val() > 0.0 && area_len.val().is_finite()) {
+        return None;
+    }
+    let mut visit = |c_f: [f64; 2], rw: f64| -> Option<()> {
+        let c = c_f.map(T::cst);
+        let n_val = shape(n, c);
+        let phi = multiplier(n, &n_val);
+        let (jac, _) = surface_jacobian_and_normal(face, c)?;
+        f(jac * rw, &n_val, &phi);
+        Some(())
+    };
+    match n {
+        3 => {
+            for (c, w) in rule() {
+                visit(c, 0.5 * w)?;
+            }
+        }
+        6 => {
+            if is_curved_quadratic(face) {
+                for (c, w) in TRI_RULE_DEG8 {
+                    visit(c, 0.5 * w)?;
+                }
+            } else {
+                for (c, w) in TRI_RULE_DEG6 {
+                    visit(c, 0.5 * w)?;
+                }
+            }
+        }
+        4 => {
+            let g3 = crate::quadrature::gauss_legendre(3);
+            for &(eta, we) in g3 {
+                for &(xi, wx) in g3 {
+                    visit([xi, eta], wx * we)?;
+                }
+            }
+        }
+        8 => {
+            for &(eta, we) in &GAUSS5 {
+                for &(xi, wx) in &GAUSS5 {
+                    visit([xi, eta], wx * we)?;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Dimensionless clip tolerance in secondary reference coordinates.
+const REF_ON_EDGE: f64 = 1e-11;
+
+/// Dimensionless sagitta threshold above which curved reference-space clipping uses finer main
+/// sub-facets (`div_m = 4` linear / `6` quadratic instead of `2` / `4`). Placed at `0.055` (~12%
+/// above an `n_phi = 16` arc's `0.04925` relative sagitta) so minor node perturbations do not flip
+/// `div_m` discontinuously, while still refining coarser `n_phi <= 12` arcs (`>= 0.0658`) and
+/// `>= 6%` shifted mid-sides.
+const HIGH_CURVATURE_SAGITTA: f64 = 0.055;
+
+/// Dimensionless convexity tolerance relative to polygon bounding-box area.
+const CONVEX_TOL: f64 = 1e-10;
+
+/// Maximum safe extrapolation bound outside the secondary reference domain during projection.
+const REF_QUAD_LIMIT: f64 = 3.0;
+const REF_TRI_MIN: f64 = -2.0;
+const REF_TRI_SUM_MAX: f64 = 3.0;
+
+/// Minimum Jacobian ratio relative to the face center and minimum normal alignment during
+/// reference-space projection (guards against folded quadratic maps outside the element).
+const MIN_PROJ_JAC_RATIO: f64 = 1e-4;
+const MIN_PROJ_NORMAL_DOT: f64 = 0.25;
+
+/// Maximum allowed tangent-orthogonality residual relative to element scale.
+const PROJ_ORTHO_TOL: f64 = 1e-8;
+
+/// Sutherland–Hodgman clipping carrying auxiliary `[T; 2]` coordinates (main parent parameters)
+/// linearly along cut edges.
+fn clip_with_aux<T: Real>(subject: &[(Flat<T>, [T; 2])], clip_poly: &[Flat<T>], on_edge_tol: f64) -> Vec<(Flat<T>, [T; 2])> {
+    let mut out = subject.to_vec();
+    for (i, a) in clip_poly.iter().enumerate() {
+        let Some(b) = clip_poly.get((i + 1) % clip_poly.len()).copied() else { break };
+        let input = std::mem::take(&mut out);
+        let edge = sub2(b, *a);
+        let eps = on_edge_tol * (edge[0].val() * edge[0].val() + edge[1].val() * edge[1].val());
+        let side = |p: Flat<T>| cross2(edge, sub2(p, *a));
+        for (j, &(p, ap)) in input.iter().enumerate() {
+            let Some(&(q, aq)) = input.get((j + 1) % input.len()) else { break };
+            let (sp, sq) = (side(p), side(q));
+            if sp.val() >= -eps {
+                out.push((p, ap));
+            }
+            if (sp.val() > eps && sq.val() < -eps) || (sp.val() < -eps && sq.val() > eps) {
+                let t = sp / (sp - sq);
+                let pos = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])];
+                let aux = [ap[0] + t * (aq[0] - ap[0]), ap[1] + t * (aq[1] - ap[1])];
+                out.push((pos, aux));
+            }
+        }
+        if out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// Closest-point Gauss–Newton projection of 3D point `xm` onto the parametric surface `secondary`,
+/// validated against folding and tangent-orthogonality tolerances.
+fn project_onto_surface<T: Real>(
+    secondary: &[Point<T>],
+    seeds: &[([f64; 2], Point<T>)],
+    xm: Point<T>,
+    h_scale: f64,
+    j_center: f64,
+    n_ref: Point<T>,
+) -> Option<[T; 2]> {
+    let ns = secondary.len();
+    let &(best_c, _) = seeds.iter().min_by(|(_, a), (_, b)| {
+        let da = (xm[0].val() - a[0].val()).powi(2) + (xm[1].val() - a[1].val()).powi(2) + (xm[2].val() - a[2].val()).powi(2);
+        let db = (xm[0].val() - b[0].val()).powi(2) + (xm[1].val() - b[1].val()).powi(2) + (xm[2].val() - b[2].val()).powi(2);
+        da.total_cmp(&db)
+    })?;
+    let mut c = best_c.map(T::cst);
+    let h4 = h_scale * h_scale * h_scale * h_scale;
+    for _ in 0..16 {
+        let n_s = shape(ns, c);
+        let xs = interpolate(secondary, &n_s);
+        let (dr, ds) = dshape(ns, c);
+        let tr = interpolate(secondary, &dr);
+        let ts = interpolate(secondary, &ds);
+        let r = sub(xm, xs);
+        let g00 = dot(tr, tr);
+        let g01 = dot(tr, ts);
+        let g11 = dot(ts, ts);
+        let det = g00 * g11 - g01 * g01;
+        if !(det.val().abs() > 1e-16 * h4 && det.val().is_finite()) {
+            return None;
+        }
+        let rhs0 = dot(tr, r);
+        let rhs1 = dot(ts, r);
+        let mut d0 = (g11 * rhs0 - g01 * rhs1) / det;
+        let mut d1 = (g00 * rhs1 - g01 * rhs0) / det;
+        let step = d0.val().hypot(d1.val());
+        if !step.is_finite() {
+            return None;
+        }
+        if step > 0.5 {
+            let s = T::cst(0.5 / step);
+            d0 = d0 * s;
+            d1 = d1 * s;
+        }
+        c = [c[0] + d0, c[1] + d1];
+        if step <= 1e-13 {
+            break;
+        }
+    }
+    let (u, v) = (c[0].val(), c[1].val());
+    if !(u.is_finite() && v.is_finite()) {
+        return None;
+    }
+    let in_bounds = match ns {
+        3 | 6 => u >= REF_TRI_MIN && v >= REF_TRI_MIN && u + v <= REF_TRI_SUM_MAX,
+        4 | 8 => u.abs() <= REF_QUAD_LIMIT && v.abs() <= REF_QUAD_LIMIT,
+        _ => false,
+    };
+    if !in_bounds {
+        return None;
+    }
+    let (jac, n_s) = surface_jacobian_and_normal(secondary, c)?;
+    if !(jac.val() > MIN_PROJ_JAC_RATIO * j_center && dot(n_s, n_ref).val() > MIN_PROJ_NORMAL_DOT) {
+        return None;
+    }
+    let n_s_shape = shape(ns, c);
+    let xs = interpolate(secondary, &n_s_shape);
+    let (dr, ds) = dshape(ns, c);
+    let tr = interpolate(secondary, &dr);
+    let ts = interpolate(secondary, &ds);
+    let r = sub(xm, xs);
+    let tr_len = dot(tr, tr).sqrt().val();
+    let ts_len = dot(ts, ts).sqrt().val();
+    let ortho0 = dot(r, tr).val().abs();
+    let ortho1 = dot(r, ts).val().abs();
+    if !(ortho0 <= PROJ_ORTHO_TOL * h_scale * tr_len && ortho1 <= PROJ_ORTHO_TOL * h_scale * ts_len) {
+        return None;
+    }
+    Some(c)
+}
+
+/// Project `xs` along unit `normal` onto the parametric surface `main`, starting from `cm_init`.
+fn project_along_normal<T: Real>(main: &[Point<T>], xs: Point<T>, normal: Point<T>, cm_init: [T; 2], h_scale_m: f64) -> Option<[T; 2]> {
+    let nm = main.len();
+    let zero = T::cst(0.0);
+    let one = T::cst(1.0);
+    let seed = if normal[0].val().abs() < 0.9 { [one, zero, zero] } else { [zero, one, zero] };
+    let e1_raw = cross(normal, seed);
+    let e1_len = dot(e1_raw, e1_raw).sqrt();
+    if !(e1_len.val() > NEGLIGIBLE && e1_len.val().is_finite()) {
+        return None;
+    }
+    let e1 = scale(e1_raw, one / e1_len);
+    let e2 = cross(normal, e1);
+    let res = |xm: Point<T>| {
+        let d = sub(xm, xs);
+        [dot(e1, d), dot(e2, d)]
+    };
+    let xm0 = interpolate(main, &shape(nm, cm_init));
+    let r0 = res(xm0);
+    let r0_norm = r0[0].val().hypot(r0[1].val());
+    if !r0_norm.is_finite() {
+        return None;
+    }
+    if r0_norm <= NEGLIGIBLE * h_scale_m {
+        return Some(cm_init);
+    }
+    let mut cm = cm_init;
+    for _ in 0..12 {
+        let xm = interpolate(main, &shape(nm, cm));
+        let f = res(xm);
+        let f_norm = f[0].val().hypot(f[1].val());
+        if !f_norm.is_finite() {
+            return None;
+        }
+        if f_norm <= 1e-13 * h_scale_m {
+            break;
+        }
+        let (dm_r, dm_s) = dshape(nm, cm);
+        let xr = interpolate(main, &dm_r);
+        let xt = interpolate(main, &dm_s);
+        let j00 = dot(e1, xr);
+        let j01 = dot(e1, xt);
+        let j10 = dot(e2, xr);
+        let j11 = dot(e2, xt);
+        let det = j00 * j11 - j01 * j10;
+        if !(det.val().abs() > 1e-16 * h_scale_m * h_scale_m && det.val().is_finite()) {
+            return None;
+        }
+        let mut dr = (j01 * f[1] - j11 * f[0]) / det;
+        let mut ds = (j10 * f[0] - j00 * f[1]) / det;
+        let step = dr.val().hypot(ds.val());
+        if !step.is_finite() {
+            return None;
+        }
+        if step > 0.5 {
+            let s = T::cst(0.5 / step);
+            dr = dr * s;
+            ds = ds * s;
+        }
+        cm = [cm[0] + dr, cm[1] + ds];
+        if step <= 1e-13 {
+            break;
+        }
+    }
+    let drift = (cm[0].val() - cm_init[0].val()).hypot(cm[1].val() - cm_init[1].val());
+    if !drift.is_finite() || drift > 0.5 {
+        return None;
+    }
+    let rf = res(interpolate(main, &shape(nm, cm)));
+    let rf_norm = rf[0].val().hypot(rf[1].val());
+    if rf_norm.is_finite() && (rf_norm <= NEGLIGIBLE * h_scale_m || rf_norm < r0_norm) { Some(cm) } else { None }
+}
+
+/// Tie sub-facet integration using tiered triangle quadrature keyed on maximum quad bilinear
+/// distortion ratio (`< 1e-12` → degree 6 affine fast path, `< 1e-2` → degree 8 linear / degree 10
+/// quadratic, `>= 1e-2` → degree 14) and the exact surface-to-projected Jacobian ratio
+/// `||∂x_s/∂r × ∂x_s/∂s|| · Δ_parent / J_proj_sub`.
+fn integrate_tie_subfacet<T: Real>(
+    secondary: &[Point<T>],
+    sf_s: &SubFacet<T>,
+    nm: usize,
+    sf_m: &SubFacet<T>,
+    proj_normal: Option<Point<T>>,
+    mut f: impl FnMut(&FaceSample<T>, [T; 2], [T; 2]),
+) -> Option<()> {
+    let ns = secondary.len();
+    let area = area_vector(&sf_s.verts)?;
+    let length = dot(area, area).sqrt();
+    if !(length.val() > 0.0 && length.val().is_finite()) {
+        return None;
+    }
+    let flat_normal = scale(area, T::cst(1.0) / length);
+    let (normal, cos_a) = match proj_normal {
+        Some(n) if dot(n, flat_normal).val() > 0.5 => (n, dot(flat_normal, n)),
+        _ => (flat_normal, T::cst(1.0)),
+    };
+    let count = T::cst(sf_s.verts.len() as f64);
+    let mut center = [T::cst(0.0); 3];
+    for x in &sf_s.verts {
+        for k in 0..3 {
+            center[k] = center[k] + x[k] / count;
+        }
+    }
+    let r = sub(*sf_s.verts.first()?, center);
+    let r = sub(r, scale(normal, dot(r, normal)));
+    let rl = dot(r, r).sqrt();
+    if !(rl.val() > 0.0) {
+        return None;
+    }
+    let e1 = scale(r, T::cst(1.0) / rl);
+    let e2 = cross(normal, e1);
+    let flat = |x: &Point<T>| -> Flat<T> {
+        let d = sub(*x, center);
+        [dot(d, e1), dot(d, e2)]
+    };
+    let own: Vec<Flat<T>> = sf_s.verts.iter().map(flat).collect();
+    let theirs: Vec<Flat<T>> = sf_m.verts.iter().map(flat).collect();
+    let distortion = quad_distortion_ratio(&sf_s.verts).max(quad_distortion_ratio(&sf_m.verts));
+    let tri_pts: &[([f64; 2], f64)] = if distortion < NON_AFFINE_TOL {
+        &TRI_RULE_DEG6
+    } else if distortion < NON_AFFINE_HIGH_TOL {
+        if ns <= 4 && nm <= 4 { &TRI_RULE_DEG8 } else { &TRI_RULE_DEG10 }
+    } else {
+        &TRI_RULE_DEG14
+    };
+
+    let delta_parent: Option<f64> = match sf_s.parents.as_slice() {
+        [p0, p1, p2] => Some(((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])).abs()),
+        [p0, p1, _p2, p3] => Some(((p1[0] - p0[0]) * (p3[1] - p0[1]) - (p1[1] - p0[1]) * (p3[0] - p0[0])).abs()),
+        _ => None,
+    };
+    let area_scale = length.val();
+    let zero = T::cst(0.0);
+    let one = T::cst(1.0);
+
+    let (own_pieces, their_pieces) = (pieces(&own), pieces(&theirs));
+    for s in &own_pieces {
+        for m in &their_pieces {
+            let overlap = clip(m, s);
+            let Some(o) = overlap.first().copied() else { continue };
+            for w in overlap.windows(2).skip(1) {
+                let (p, q) = (w[0], w[1]);
+                let td = cross2(sub2(p, o), sub2(q, o));
+                if !(td.val() > 0.0) {
+                    continue;
+                }
+                for &(bary, weight) in tri_pts {
+                    let y = [0, 1].map(|k| o[k] + (p[k] - o[k]) * bary[0] + (q[k] - o[k]) * bary[1]);
+                    let (Some(ns_sub), Some(nm_sub)) = (shape_at(&own, y), shape_at(&theirs, y)) else { continue };
+                    let cs = parent_at_coords(&sf_s.parents, &ns_sub);
+                    let cm = if nm > 4 { parent_at_coords(&sf_m.parents, &nm_sub) } else { [zero, zero] };
+                    let jac_opt = surface_jacobian_and_normal(secondary, cs).map(|(j, _)| j);
+                    let j_proj_sub: Option<T> = match own.as_slice() {
+                        [o0, o1, o2] => {
+                            let det = cross2(sub2(*o1, *o0), sub2(*o2, *o0));
+                            Some(if det.val() < 0.0 { -det } else { det })
+                        }
+                        [o0, o1, o2, o3] => {
+                            let u = ns_sub[1] + ns_sub[2];
+                            let v = ns_sub[2] + ns_sub[3];
+                            let du = [(one - v) * (o1[0] - o0[0]) + v * (o2[0] - o3[0]), (one - v) * (o1[1] - o0[1]) + v * (o2[1] - o3[1])];
+                            let dv = [(one - u) * (o3[0] - o0[0]) + u * (o2[0] - o1[0]), (one - u) * (o3[1] - o0[1]) + u * (o2[1] - o1[1])];
+                            let det = cross2(du, dv);
+                            Some(if det.val() < 0.0 { -det } else { det })
+                        }
+                        _ => None,
+                    };
+                    let w_base = td * (0.5 * weight);
+                    let w_area = match (j_proj_sub, delta_parent, jac_opt) {
+                        (Some(jp), Some(dp), Some(jq)) if jp.val() > 1e-16 * area_scale && jp.val().is_finite() => w_base * (jq * dp / jp),
+                        _ => {
+                            if cos_a.val() > 0.5 {
+                                w_base / cos_a
+                            } else {
+                                w_base
+                            }
+                        }
+                    };
+                    let (sec_n, mult_n) = if ns > 4 {
+                        let sn = shape(ns, cs);
+                        let mn = multiplier(ns, &sn);
+                        (sn, mn)
+                    } else {
+                        let pad = std::array::from_fn(|k| ns_sub.get(k).copied().unwrap_or(zero));
+                        (pad, pad)
+                    };
+                    let main_n = if nm > 4 { shape(nm, cm) } else { std::array::from_fn(|k| nm_sub.get(k).copied().unwrap_or(zero)) };
+                    let sample = FaceSample {
+                        weight: w_area,
+                        secondary: sec_n,
+                        multiplier: mult_n,
+                        main: main_n,
+                        xs: interpolate(&sf_s.verts, &ns_sub),
+                        xm: interpolate(&sf_m.verts, &nm_sub),
+                        normal,
+                    };
+                    f(&sample, cs, cm);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Integrate over the overlap of two faces for mortar ties:
+/// - Linear affine pairs (`quad_distortion_ratio < 1e-12`) delegate directly to [`integrate`].
+/// - Straight-edged quadratic/mixed and non-affine linear pairs clip on exact straight facets and
+///   integrate with distortion-tiered triangle quadrature (`< 1e-12` → degree 6, `< 1e-2` →
+///   degree 8 linear / degree 10 quadratic, `>= 1e-2` → degree 14) and the exact
+///   surface-to-projected Jacobian ratio.
+/// - Curved quadratic pairs clip each main sub-facet directly inside the secondary face's exact
+///   parametric reference space (with edge-aligned per-axis padded tangent-plane pre-clipping,
+///   adaptive subdivision, exact secondary surface Jacobian, and normal refinement onto `main`),
+///   falling back cleanly to [`integrate_tie_subfacet`] if any individual sub-facet fails
+///   projection or convexity.
 pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f: impl FnMut(&FaceSample<T>)) -> Option<()> {
     let (ns, nm) = (secondary.len(), main.len());
+    // Branch A: both linear.
     if ns <= 4 && nm <= 4 {
-        return integrate(secondary, main, |p| f(&FaceSample::linear(p)));
+        if quad_distortion_ratio(secondary) < NON_AFFINE_TOL && quad_distortion_ratio(main) < NON_AFFINE_TOL {
+            return integrate(secondary, main, |p| f(&FaceSample::linear(p)));
+        }
+        let sf_s = SubFacet { verts: secondary.to_vec(), parents: (0..ns).map(|v| parent(ns, v)).collect() };
+        let sf_m = SubFacet { verts: main.to_vec(), parents: (0..nm).map(|v| parent(nm, v)).collect() };
+        return integrate_tie_subfacet(secondary, &sf_s, nm, &sf_m, None, |p, _, _| f(p));
     }
-    let sec_facets = curved_subfacets(secondary)?;
-    let main_facets = curved_subfacets(main)?;
-    for sf_s in &sec_facets {
-        let smooth_n = subfacet_smooth_normal(secondary, sf_s);
-        for sf_m in &main_facets {
-            integrate_subfacet_with_parents(ns, sf_s, nm, sf_m, smooth_n, |p, cs, cm| {
-                // The points of the quadratic faces themselves (on a facet's plane only where the
-                // face is flat), then refined onto the curved main surface along the secondary
-                // normal so tangential offset from flat-sub-facet projection is eliminated.
-                let mut q = *p;
-                if ns > 4 {
-                    q.xs = interpolate(secondary, &p.secondary);
+
+    // Branch B: straight-edged quadratic / mixed pairs (zero curved-boundary error).
+    if !is_curved_quadratic(secondary) && !is_curved_quadratic(main) {
+        let (ps, pm) = (facet_points(secondary)?, facet_points(main)?);
+        let sec_facets: Vec<SubFacet<T>> =
+            facets(ns)?.iter().map(|fv| SubFacet { verts: facet_vertices(&ps, fv), parents: fv.iter().map(|&v| parent(ns, v)).collect() }).collect();
+        let main_facets: Vec<SubFacet<T>> =
+            facets(nm)?.iter().map(|fv| SubFacet { verts: facet_vertices(&pm, fv), parents: fv.iter().map(|&v| parent(nm, v)).collect() }).collect();
+        for sf_s in &sec_facets {
+            let smooth_n = subfacet_smooth_normal(secondary, sf_s);
+            for sf_m in &main_facets {
+                integrate_tie_subfacet(secondary, sf_s, nm, sf_m, smooth_n, |p, cs, cm| {
+                    let mut q = *p;
+                    if ns > 4 {
+                        q.xs = interpolate(secondary, &p.secondary);
+                    }
+                    if nm > 4 {
+                        q.xm = interpolate(main, &p.main);
+                    }
+                    if ns > 4 && nm > 4 {
+                        refine_curved_sample(secondary, cs, main, cm, &mut q);
+                    }
+                    f(&q)
+                })?;
+            }
+        }
+        return Some(());
+    }
+
+    // Branch C: curved quadratic pairs — secondary reference-space clipping & exact Jacobian.
+    let area = face_area_vector(secondary)?;
+    let area_len = dot(area, area).sqrt();
+    if !(area_len.val() > 0.0 && area_len.val().is_finite()) {
+        return None;
+    }
+    let n_ref = scale(area, T::cst(1.0) / area_len);
+    let inv_ns = T::cst(1.0 / (ns as f64));
+    let mut center = [T::cst(0.0); 3];
+    for x in secondary {
+        for k in 0..3 {
+            center[k] = center[k] + x[k] * inv_ns;
+        }
+    }
+    let mut h_scale = 0.0_f64;
+    if let Some(s0) = secondary.first() {
+        for sk in secondary.iter().skip(1) {
+            let d = ((sk[0].val() - s0[0].val()).powi(2) + (sk[1].val() - s0[1].val()).powi(2) + (sk[2].val() - s0[2].val()).powi(2)).sqrt();
+            h_scale = h_scale.max(d);
+        }
+    }
+    let mut h_scale_m = 0.0_f64;
+    if let Some(m0) = main.first() {
+        for mk in main.iter().skip(1) {
+            let d = ((mk[0].val() - m0[0].val()).powi(2) + (mk[1].val() - m0[1].val()).powi(2) + (mk[2].val() - m0[2].val()).powi(2)).sqrt();
+            h_scale_m = h_scale_m.max(d);
+        }
+    }
+    if !(h_scale > 0.0 && h_scale.is_finite() && h_scale_m > 0.0 && h_scale_m.is_finite()) {
+        return None;
+    }
+    let zero = T::cst(0.0);
+    let one = T::cst(1.0);
+    // Align e1 with secondary's longest corner edge projected onto the tangent plane so high-aspect
+    // curved faces stay tightly bounded and clipped vertices remain inside REF_QUAD_LIMIT.
+    let n_corners = match ns {
+        3 | 6 => 3,
+        4 | 8 => 4,
+        _ => ns,
+    };
+    let mut best_edge: Option<(usize, usize)> = None;
+    let mut best_len_sq = 0.0_f64;
+    for i in 0..n_corners {
+        let j = (i + 1) % n_corners;
+        let (Some(&pi), Some(&pj)) = (secondary.get(i), secondary.get(j)) else { continue };
+        let d = sub(pj, pi);
+        let t = sub(d, scale(n_ref, dot(d, n_ref)));
+        let len_sq = dot(t, t).val();
+        if len_sq.is_finite() && len_sq > NEGLIGIBLE * NEGLIGIBLE && len_sq > best_len_sq {
+            best_len_sq = len_sq;
+            best_edge = Some((i, j));
+        }
+    }
+    let e1_raw = if let Some((i, j)) = best_edge
+        && let (Some(&pi), Some(&pj)) = (secondary.get(i), secondary.get(j))
+    {
+        let d = sub(pj, pi);
+        sub(d, scale(n_ref, dot(d, n_ref)))
+    } else {
+        let seed_vec = if n_ref[0].val().abs() < 0.9 { [one, zero, zero] } else { [zero, one, zero] };
+        cross(n_ref, seed_vec)
+    };
+    let e1_len = dot(e1_raw, e1_raw).sqrt();
+    if !(e1_len.val() > NEGLIGIBLE && e1_len.val().is_finite()) {
+        return None;
+    }
+    let e1 = scale(e1_raw, one / e1_len);
+    let e2 = cross(n_ref, e1);
+    let flat_sec = |x: &Point<T>| -> Flat<T> {
+        let d = sub(*x, center);
+        [dot(d, e1), dot(d, e2)]
+    };
+
+    let (mut umin, mut umax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut vmin, mut vmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for x in secondary {
+        let p2 = flat_sec(x);
+        umin = umin.min(p2[0].val());
+        umax = umax.max(p2[0].val());
+        vmin = vmin.min(p2[1].val());
+        vmax = vmax.max(p2[1].val());
+    }
+    let du = (umax - umin).max(NEGLIGIBLE);
+    let dv = (vmax - vmin).max(NEGLIGIBLE);
+    let pad_u = 0.25 * du;
+    let pad_v = 0.25 * dv;
+    let (p_umin, p_umax, p_vmin, p_vmax) = (umin - pad_u, umax + pad_u, vmin - pad_v, vmax + pad_v);
+    let padded_box: [Flat<T>; 4] =
+        [[T::cst(p_umin), T::cst(p_vmin)], [T::cst(p_umax), T::cst(p_vmin)], [T::cst(p_umax), T::cst(p_vmax)], [T::cst(p_umin), T::cst(p_vmax)]];
+
+    let ref_quad: [Flat<T>; 4] = [[T::cst(-1.0), T::cst(-1.0)], [one, T::cst(-1.0)], [one, one], [T::cst(-1.0), one]];
+    let ref_tri: [Flat<T>; 3] = [[zero, zero], [one, zero], [zero, one]];
+    let ref_poly: &[Flat<T>] = if matches!(ns, 3 | 6) { &ref_tri } else { &ref_quad };
+    let ref_centroid: [T; 2] = if matches!(ns, 3 | 6) { [T::cst(1.0 / 3.0), T::cst(1.0 / 3.0)] } else { [zero, zero] };
+    let (j_center_t, _) = surface_jacobian_and_normal(secondary, ref_centroid)?;
+    let j_center = j_center_t.val();
+
+    // Seed coordinates for `project_onto_surface` (all face nodes, plus quad8 centre).
+    let seed_pts = facet_points(secondary)?;
+    let seeds: Vec<([f64; 2], Point<T>)> = seed_pts.into_iter().enumerate().map(|(idx, pt)| (parent(ns, idx), pt)).collect();
+
+    let max_rel_sag = max_relative_sagitta(secondary).max(max_relative_sagitta(main));
+    let div_m = if nm <= 4 {
+        if max_rel_sag > HIGH_CURVATURE_SAGITTA { 4 } else { 2 }
+    } else if max_rel_sag > HIGH_CURVATURE_SAGITTA {
+        6
+    } else {
+        4
+    };
+    let main_facets = subfacets_with_div(main, div_m)?;
+
+    let tri_pts: &[([f64; 2], f64)] = match ns {
+        8 => &TRI_RULE_DEG10,
+        6 => &TRI_RULE_DEG8,
+        _ => &TRI_RULE_DEG6,
+    };
+
+    // Lazy physical-space fallback sub-facets of `secondary` (only built if projection fails).
+    let mut fallback_sec_facets: Option<Vec<SubFacet<T>>> = None;
+
+    let try_integrate_poly = |verts: &[Point<T>], parents: &[[f64; 2]], visit: &mut dyn FnMut(&FaceSample<T>)| -> bool {
+        let mut m_2d: Vec<(Flat<T>, [T; 2])> = Vec::with_capacity(verts.len());
+        let (mut m_umin, mut m_umax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut m_vmin, mut m_vmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (v, par) in verts.iter().zip(parents) {
+            let p2 = flat_sec(v);
+            m_umin = m_umin.min(p2[0].val());
+            m_umax = m_umax.max(p2[0].val());
+            m_vmin = m_vmin.min(p2[1].val());
+            m_vmax = m_vmax.max(p2[1].val());
+            m_2d.push((p2, par.map(T::cst)));
+        }
+        if m_umax < p_umin || m_umin > p_umax || m_vmax < p_vmin || m_vmin > p_vmax {
+            return true;
+        }
+        let pos_only: Vec<Flat<T>> = m_2d.iter().map(|&(p, _)| p).collect();
+        if signed_area(&pos_only).val() < 0.0 {
+            m_2d.reverse();
+        }
+        let pre_clipped = clip_with_aux(&m_2d, &padded_box, ON_EDGE);
+        if pre_clipped.len() < 3 {
+            return true;
+        }
+        let mut mapped: Vec<(Flat<T>, [T; 2])> = Vec::with_capacity(pre_clipped.len());
+        for &(_, cm) in &pre_clipped {
+            let xm = interpolate(main, &shape(nm, cm));
+            let Some(cs) = project_onto_surface(secondary, &seeds, xm, h_scale, j_center, n_ref) else {
+                return false;
+            };
+            mapped.push((cs, cm));
+        }
+        let map_pos: Vec<Flat<T>> = mapped.iter().map(|&(p, _)| p).collect();
+        if signed_area(&map_pos).val() < 0.0 {
+            mapped.reverse();
+        }
+        // Check convexity of mapped polygon in secondary reference space.
+        let (mut r_umin, mut r_umax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut r_vmin, mut r_vmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(p, _) in &mapped {
+            r_umin = r_umin.min(p[0].val());
+            r_umax = r_umax.max(p[0].val());
+            r_vmin = r_vmin.min(p[1].val());
+            r_vmax = r_vmax.max(p[1].val());
+        }
+        let scale_sq = (r_umax - r_umin).powi(2) + (r_vmax - r_vmin).powi(2);
+        if !(scale_sq > 0.0) {
+            return true;
+        }
+        let m_len = mapped.len();
+        for i in 0..m_len {
+            let (Some(&(a, _)), Some(&(b, _)), Some(&(c, _))) = (mapped.get(i), mapped.get((i + 1) % m_len), mapped.get((i + 2) % m_len)) else {
+                return false;
+            };
+            if cross2(sub2(b, a), sub2(c, b)).val() < -CONVEX_TOL * scale_sq {
+                return false;
+            }
+        }
+        let ov = clip_with_aux(&mapped, ref_poly, REF_ON_EDGE);
+        let Some(&(o_cs, o_cm)) = ov.first() else {
+            return true;
+        };
+        if ov.len() < 3 {
+            return true;
+        }
+        for w in ov.windows(2).skip(1) {
+            let (&(p_cs, p_cm), &(q_cs, q_cm)) = (&w[0], &w[1]);
+            let td = cross2(sub2(p_cs, o_cs), sub2(q_cs, o_cs));
+            if !(td.val() > 1e-15) {
+                continue;
+            }
+            for &(bary, weight) in tri_pts {
+                let b1 = bary[0];
+                let b2 = bary[1];
+                let b0 = 1.0 - b1 - b2;
+                let cs = [o_cs[0] * b0 + p_cs[0] * b1 + q_cs[0] * b2, o_cs[1] * b0 + p_cs[1] * b1 + q_cs[1] * b2];
+                let cm0 = [o_cm[0] * b0 + p_cm[0] * b1 + q_cm[0] * b2, o_cm[1] * b0 + p_cm[1] * b1 + q_cm[1] * b2];
+                let Some((jac, mut normal)) = surface_jacobian_and_normal(secondary, cs) else {
+                    continue;
+                };
+                if dot(normal, n_ref).val() < 0.0 {
+                    normal = scale(normal, T::cst(-1.0));
                 }
-                if nm > 4 {
-                    q.xm = interpolate(main, &p.main);
+                let n_s_shape = shape(ns, cs);
+                let phi = multiplier(ns, &n_s_shape);
+                let xs = interpolate(secondary, &n_s_shape);
+                let cm = project_along_normal(main, xs, normal, cm0, h_scale_m).unwrap_or(cm0);
+                let n_m_shape = shape(nm, cm);
+                let xm = interpolate(main, &n_m_shape);
+                let sample_w = td * (0.5 * weight) * jac;
+                visit(&FaceSample { weight: sample_w, secondary: n_s_shape, multiplier: phi, main: n_m_shape, xs, xm, normal });
+            }
+        }
+        true
+    };
+
+    for sf_m in &main_facets {
+        if try_integrate_poly(&sf_m.verts, &sf_m.parents, &mut f) {
+            continue;
+        }
+        // If a quad sub-facet failed projection or convexity, retry as two triangles.
+        let mut remaining_fallback: Vec<SubFacet<T>> = Vec::new();
+        if sf_m.verts.len() == 4 {
+            for tri in [[0usize, 1, 2], [0, 2, 3]] {
+                let (Some(&v0), Some(&v1), Some(&v2)) = (sf_m.verts.get(tri[0]), sf_m.verts.get(tri[1]), sf_m.verts.get(tri[2])) else { continue };
+                let (Some(&p0), Some(&p1), Some(&p2)) = (sf_m.parents.get(tri[0]), sf_m.parents.get(tri[1]), sf_m.parents.get(tri[2])) else {
+                    continue;
+                };
+                let tv = [v0, v1, v2];
+                let tp = [p0, p1, p2];
+                if !try_integrate_poly(&tv, &tp, &mut f) {
+                    remaining_fallback.push(SubFacet { verts: tv.to_vec(), parents: tp.to_vec() });
                 }
-                if ns > 4 && nm > 4 {
-                    refine_curved_sample(secondary, cs, main, cm, &mut q);
-                }
-                f(&q)
-            })?;
+            }
+        } else {
+            remaining_fallback.push(SubFacet { verts: sf_m.verts.clone(), parents: sf_m.parents.clone() });
+        }
+        if remaining_fallback.is_empty() {
+            continue;
+        }
+        let sec_facets = match &fallback_sec_facets {
+            Some(v) => v,
+            None => {
+                let built = curved_subfacets(secondary)?;
+                fallback_sec_facets.insert(built)
+            }
+        };
+        for fb_m in &remaining_fallback {
+            for sf_s in sec_facets {
+                let smooth_n = subfacet_smooth_normal(secondary, sf_s);
+                integrate_tie_subfacet(secondary, sf_s, nm, fb_m, smooth_n, |p, cs, cm| {
+                    let mut q = *p;
+                    if ns > 4 {
+                        q.xs = interpolate(secondary, &p.secondary);
+                    }
+                    if nm > 4 {
+                        q.xm = interpolate(main, &p.main);
+                    }
+                    if ns > 4 && nm > 4 {
+                        refine_curved_sample(secondary, cs, main, cm, &mut q);
+                    }
+                    f(&q)
+                })?;
+            }
         }
     }
     Some(())
@@ -1510,5 +2393,504 @@ mod tests {
         assert!(sec_rel_err < 1e-12, "secondary partition of unity err {sec_rel_err:.3e}");
         assert!(main_rel_err < 1e-12, "main partition of unity err {main_rel_err:.3e}");
         assert!(gap_rel_err < 1e-3, "curved normal gap / R = {gap_rel_err:.3e} >= 0.1%");
+    }
+
+    #[test]
+    fn quadrature_rules_integrate_monomials_to_exact_degree() {
+        let fact = |n: u32| (1..=n).map(f64::from).product::<f64>();
+        for (label, rule_pts, deg) in [("GAUSS5", &GAUSS5[..], 9), ("GAUSS6", &GAUSS6[..], 11), ("GAUSS8", &GAUSS8[..], 15)] {
+            for k in 0..=deg {
+                let got: f64 = rule_pts.iter().map(|&(x, w)| w * x.powi(k)).sum();
+                let exact = if k % 2 == 1 { 0.0 } else { 2.0 / f64::from(k + 1) };
+                assert!((got - exact).abs() < 1e-14, "{label} x^{k}: {got} vs {exact}");
+            }
+        }
+        for (label, pts, deg) in [
+            ("tri_deg6", &TRI_RULE_DEG6[..], 6u32),
+            ("tri_deg8", &TRI_RULE_DEG8[..], 8),
+            ("tri_deg10", &TRI_RULE_DEG10[..], 10),
+            ("tri_deg14", &TRI_RULE_DEG14[..], 14),
+        ] {
+            let w_sum: f64 = pts.iter().map(|&(_, w)| w).sum();
+            assert!((w_sum - 1.0).abs() < 1e-14, "{label} weight sum={w_sum}");
+            assert!(pts.iter().all(|&(_, w)| w > 0.0), "{label} must have strictly positive weights");
+            for a in 0..=deg {
+                for b in 0..=(deg - a) {
+                    let got: f64 = pts.iter().map(|&(c, w)| w * c[0].powi(a as i32) * c[1].powi(b as i32)).sum();
+                    let exact = 2.0 * fact(a) * fact(b) / fact(a + b + 2);
+                    assert!((got - exact).abs() < 1e-14, "{label} r^{a} s^{b}: {got} vs {exact}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integrate_self_matches_face_normal_weights_on_curved_and_tapered_faces() {
+        // 1. Straight-edged non-affine tapered Quad8.
+        let tapered = quadratic_face(&[[0.0, 0.0, 0.0], [0.33, 0.0, 0.0], [0.37, 2.95, 0.0], [0.04, 2.65, 0.0]]);
+        // 2. Flat curved-edge circular-cap Quad8 (Issue #43: r in [10, 14] mm at y = 4 mm).
+        let (r_in, r_out, y_cap) = (10.0e-3_f64, 14.0e-3_f64, 4.0e-3_f64);
+        let dth = std::f64::consts::TAU / 16.0;
+        let pt_cap = |r: f64, th: f64| [r * th.cos(), y_cap, r * th.sin()];
+        let cap_quad8 = vec![
+            pt_cap(r_in, 0.0),
+            pt_cap(r_out, 0.0),
+            pt_cap(r_out, dth),
+            pt_cap(r_in, dth),
+            pt_cap(0.5 * (r_in + r_out), 0.0),
+            pt_cap(r_out, 0.5 * dth),
+            pt_cap(0.5 * (r_in + r_out), dth),
+            pt_cap(r_in, 0.5 * dth),
+        ];
+        // 3. Flat curved-edge Tri6 on the same circular rim.
+        let cap_tri6 = vec![
+            pt_cap(r_in, 0.0),
+            pt_cap(r_out, 0.0),
+            pt_cap(r_out, dth),
+            pt_cap(0.5 * (r_in + r_out), 0.0),
+            pt_cap(r_out, 0.5 * dth),
+            pt_cap(0.5 * (r_in + r_out), 0.5 * dth),
+        ];
+        // 4. Curved 3D cylinder Quad8 & Tri6 (r = 14 mm).
+        let pt_wall = |th: f64, y: f64| [r_out * th.cos(), y, r_out * th.sin()];
+        let wall_quad8 = vec![
+            pt_wall(0.0, 0.0),
+            pt_wall(dth, 0.0),
+            pt_wall(dth, 4.0e-3),
+            pt_wall(0.0, 4.0e-3),
+            pt_wall(0.5 * dth, 0.0),
+            pt_wall(dth, 2.0e-3),
+            pt_wall(0.5 * dth, 4.0e-3),
+            pt_wall(0.0, 2.0e-3),
+        ];
+        let wall_tri6 = vec![
+            pt_wall(0.0, 0.0),
+            pt_wall(dth, 0.0),
+            pt_wall(dth, 4.0e-3),
+            pt_wall(0.5 * dth, 0.0),
+            pt_wall(dth, 2.0e-3),
+            pt_wall(0.5 * dth, 2.0e-3),
+        ];
+        for (label, face) in
+            [("tapered_q8", &tapered), ("cap_q8", &cap_quad8), ("cap_t6", &cap_tri6), ("wall_q8", &wall_quad8), ("wall_t6", &wall_tri6)]
+        {
+            let ref_w = fieldcraft_model::nodal::face_normal_weights(face).unwrap();
+            let mut got = vec![0.0_f64; face.len()];
+            let mut area_self = 0.0_f64;
+            integrate_self(face, |w, s, _phi| {
+                area_self += w;
+                for (g, &sa) in got.iter_mut().zip(s.iter().take(face.len())) {
+                    *g += w * sa;
+                }
+            })
+            .unwrap();
+            for (a, (&g, rw)) in got.iter().zip(&ref_w).enumerate() {
+                // Flat faces have constant normal so |∫ N_a n dA| == |∫ N_a dA| with matching sign.
+                if label.starts_with("tapered") || label.starts_with("cap") {
+                    let ref_signed = {
+                        let a_vec = face_area_vector(face).unwrap();
+                        let len = crate::frame::norm(a_vec);
+                        (rw[0] * a_vec[0] + rw[1] * a_vec[1] + rw[2] * a_vec[2]) / len
+                    };
+                    let err = (g - ref_signed).abs() / area_self.max(1e-30);
+                    assert!(err < 1e-13, "{label} node {a}: {g:.15e} vs {ref_signed:.15e} (rel {err:.3e})");
+                }
+            }
+            if label.starts_with("wall") {
+                // Curved wall: compare against high-order parametric reference quadrature
+                // (`GAUSS8×GAUSS8` for `Quad8`, `TRI_RULE_DEG14` for `Tri6`).
+                let mut ref_got = vec![0.0_f64; face.len()];
+                let mut area_ref = 0.0_f64;
+                if face.len() == 8 {
+                    for &(eta, we) in &GAUSS8 {
+                        for &(xi, wx) in &GAUSS8 {
+                            let (jac, _) = surface_jacobian_and_normal(face, [xi, eta]).unwrap();
+                            let n_val = shape(8, [xi, eta]);
+                            let w = wx * we * jac;
+                            area_ref += w;
+                            for (rg, &na) in ref_got.iter_mut().zip(n_val.iter().take(8)) {
+                                *rg += w * na;
+                            }
+                        }
+                    }
+                } else {
+                    for &(c, rw) in &TRI_RULE_DEG14 {
+                        let (jac, _) = surface_jacobian_and_normal(face, c).unwrap();
+                        let n_val = shape(6, c);
+                        let w = 0.5 * rw * jac;
+                        area_ref += w;
+                        for (rg, &na) in ref_got.iter_mut().zip(n_val.iter().take(6)) {
+                            *rg += w * na;
+                        }
+                    }
+                }
+                let sum_n: f64 = got.iter().sum();
+                assert!((sum_n - area_self).abs() / area_self < 1e-14, "{label}: {sum_n} vs {area_self}");
+                let area_err = (area_self - area_ref).abs() / area_ref;
+                assert!(area_err < 1e-10, "{label}: area {area_self:.15e} vs {area_ref:.15e} (rel {area_err:.3e})");
+                for (a, (&g, &rg)) in got.iter().zip(&ref_got).enumerate() {
+                    let err = (g - rg).abs() / area_ref;
+                    assert!(err < 1e-10, "{label} node {a}: {g:.15e} vs {rg:.15e} (rel {err:.3e})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn curved_edge_cap_quad8_cov_and_virtual_work_issue43() {
+        let (r_in, r_out, y_cap) = (10.0e-3_f64, 14.0e-3_f64, 4.0e-3_f64);
+        let pt = |r: f64, th: f64| [r * th.cos(), y_cap, r * th.sin()];
+        let cap_face = |th0: f64, th1: f64, flip: bool| -> Vec<[f64; 3]> {
+            let tm = 0.5 * (th0 + th1);
+            let rm = 0.5 * (r_in + r_out);
+            let c = vec![pt(r_in, th0), pt(r_out, th0), pt(r_out, th1), pt(r_in, th1), pt(rm, th0), pt(r_out, tm), pt(rm, th1), pt(r_in, tm)];
+            if flip { reversed(&c) } else { c }
+        };
+        let solve_dual = |face: &[[f64; 3]]| -> ([[f64; 8]; 8], [f64; 8], f64) {
+            let mut m = [[0.0_f64; 8]; 8];
+            let mut d = [0.0_f64; 8];
+            let mut area = 0.0_f64;
+            integrate_self(face, |w, _s, phi| {
+                area += w;
+                for a in 0..8 {
+                    d[a] += w * phi[a];
+                    for b in 0..8 {
+                        m[a][b] += w * phi[a] * phi[b];
+                    }
+                }
+            })
+            .unwrap();
+            let mut a_mat = [[0.0_f64; 8]; 8];
+            for r in 0..8 {
+                let mut aug = m;
+                let mut rhs = [0.0_f64; 8];
+                rhs[r] = d[r];
+                for c in 0..8 {
+                    let p = (c..8).max_by(|&i, &j| aug[i][c].abs().total_cmp(&aug[j][c].abs())).unwrap();
+                    aug.swap(c, p);
+                    rhs.swap(c, p);
+                    for rr in 0..8 {
+                        if rr != c {
+                            let f = aug[rr][c] / aug[c][c];
+                            for k in c..8 {
+                                aug[rr][k] -= f * aug[c][k];
+                            }
+                            rhs[rr] -= f * rhs[c];
+                        }
+                    }
+                }
+                for c in 0..8 {
+                    a_mat[r][c] = rhs[c] / aug[c][c];
+                }
+            }
+            (a_mat, d, area)
+        };
+
+        for (label, n_sec, n_main, th_off, cov_tol, lin_tol, vw_tot_tol) in [
+            ("16v16_shifted", 16usize, 16usize, std::f64::consts::TAU / 32.0, 1e-4, 1e-6, 0.05_f64),
+            ("20v16_mismatch", 20usize, 16usize, 0.1, 2e-3, 1e-5, 1.0_f64),
+        ] {
+            let dth_s = std::f64::consts::TAU / (n_sec as f64);
+            let dth_m = std::f64::consts::TAU / (n_main as f64);
+            let sec = cap_face(th_off, th_off + dth_s, false);
+            let mains: Vec<Vec<[f64; 3]>> = (0..n_main)
+                .filter(|&k| (k + 1) as f64 * dth_m > th_off - 0.01 && (k as f64) * dth_m < th_off + dth_s + 0.01)
+                .map(|k| cap_face(k as f64 * dth_m, (k + 1) as f64 * dth_m, true))
+                .collect();
+            let (a_mat, d_self, area_self) = solve_dual(&sec);
+            // Cross-check D_self against exact 5×5 GL reference integral.
+            let mut d_pf = [0.0_f64; 8];
+            for &(eta, we) in &GAUSS5 {
+                for &(xi, wx) in &GAUSS5 {
+                    let (jac, _) = surface_jacobian_and_normal(&sec, [xi, eta]).unwrap();
+                    let phi = multiplier(8, &shape(8, [xi, eta]));
+                    for a in 0..8 {
+                        d_pf[a] += wx * we * jac * phi[a];
+                    }
+                }
+            }
+            let d_rel = (0..8).map(|a| (d_self[a] - d_pf[a]).abs() / d_pf[a]).fold(0.0_f64, f64::max);
+            assert!(d_rel < 1e-13, "{label}: D_self vs D_pf rel err = {d_rel:.3e}");
+
+            let mut main_ids: std::collections::BTreeMap<(i64, i64, i64), usize> = std::collections::BTreeMap::new();
+            let mut m_mat: Vec<[f64; 8]> = Vec::new();
+            let mut d_m: Vec<f64> = Vec::new();
+            let mut tot = [0.0_f64; 8];
+            let mut lin = [[0.0_f64; 3]; 8];
+            let mut area_ov = 0.0_f64;
+            for m in &mains {
+                let ids: Vec<usize> = m
+                    .iter()
+                    .map(|p| {
+                        let key = ((p[0] * 1.0e9).round() as i64, (p[1] * 1.0e9).round() as i64, (p[2] * 1.0e9).round() as i64);
+                        if let Some(&id) = main_ids.get(&key) {
+                            id
+                        } else {
+                            let id = m_mat.len();
+                            main_ids.insert(key, id);
+                            m_mat.push([0.0; 8]);
+                            d_m.push(0.0);
+                            id
+                        }
+                    })
+                    .collect();
+                integrate_faces_curved(&sec, m, |p| {
+                    area_ov += p.weight;
+                    for (j, &mid) in ids.iter().enumerate() {
+                        d_m[mid] += p.weight * p.main[j];
+                    }
+                    for a in 0..8 {
+                        let psi: f64 = (0..8).map(|b| a_mat[a][b] * p.multiplier[b]).sum();
+                        tot[a] += p.weight * psi;
+                        for (j, &mid) in ids.iter().enumerate() {
+                            m_mat[mid][a] += p.weight * psi * p.main[j];
+                        }
+                        for k in 0..3 {
+                            lin[a][k] += p.weight * psi * p.xm[k];
+                        }
+                    }
+                })
+                .unwrap();
+            }
+            let p_load = 100.0e6_f64;
+            let max_dm_n = d_m.iter().map(|&v| (p_load * v).abs()).fold(0.0_f64, f64::max);
+            assert!(max_dm_n > 100.0, "{label}: vacuous cap nodal force max|p*d_m| = {max_dm_n:.3e} N");
+            let mut vw_err_d = 0.0_f64;
+            let mut vw_err_tot = 0.0_f64;
+            for (mid, row) in m_mat.iter().enumerate() {
+                let mut f_d = 0.0_f64;
+                let mut f_tot = 0.0_f64;
+                for a in 0..8 {
+                    f_d += (row[a] / d_self[a]) * d_self[a];
+                    f_tot += (row[a] / tot[a]) * d_self[a];
+                }
+                vw_err_d = vw_err_d.max((p_load * (f_d - d_m[mid])).abs());
+                vw_err_tot = vw_err_tot.max((p_load * (f_tot - d_m[mid])).abs());
+            }
+            let max_cov_err = (0..8).map(|a| (tot[a] / d_self[a] - 1.0).abs()).fold(0.0_f64, f64::max);
+            let mut x_hat = sec.clone();
+            for k in 0..4 {
+                let (c1, c2) = (k, (k + 1) % 4);
+                for d in 0..3 {
+                    x_hat[4 + k][d] = (sec[4 + k][d] - 0.375 * (sec[c1][d] + sec[c2][d])) / 0.25;
+                }
+            }
+            let mut max_lin_err = 0.0_f64;
+            for a in 0..8 {
+                for d in 0..3 {
+                    max_lin_err = max_lin_err.max((lin[a][d] / tot[a] - x_hat[a][d]).abs());
+                }
+            }
+            eprintln!(
+                "[{label}] area_rel={:.3e} max_cov_err={max_cov_err:.3e} max_lin_err={max_lin_err:.3e} max_dm={max_dm_n:.2} N vw_D={vw_err_d:.3e} N vw_tot={vw_err_tot:.3e} N",
+                (area_ov / area_self - 1.0).abs()
+            );
+            assert!((area_ov / area_self - 1.0).abs() < 2e-4, "{label}: area_ov/area_self = {:.8}", area_ov / area_self);
+            assert!(max_cov_err < cov_tol, "{label}: max|cov-1| = {max_cov_err:.3e} >= {cov_tol:.3e}");
+            assert!(max_lin_err < lin_tol, "{label}: max_lin_err = {max_lin_err:.3e} >= {lin_tol:.3e}");
+            assert!(vw_err_d < 1.0e-10, "{label}: virtual_work(D_a) = {vw_err_d:.3e} N >= 1e-10 N");
+            assert!(vw_err_tot < vw_tot_tol, "{label}: virtual_work(total_a) = {vw_err_tot:.3e} N >= {vw_tot_tol:.3e} N");
+        }
+    }
+
+    #[test]
+    fn non_affine_quad_distortion_tiers_and_accuracy() {
+        // Test all three distortion tiers (< 1e-12, 1e-12..1e-2, >= 1e-2) on Quad4 and Quad8.
+        let cases = [
+            ("affine", [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], 0.0_f64, 1.0e-12),
+            ("mild", [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.01, 1.0, 0.0], [0.0, 1.0, 0.0]], 1.0e-12, 1.0e-2),
+            ("strong", [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.25, 1.0, 0.0], [0.0, 1.0, 0.0]], 1.0e-2, f64::INFINITY),
+        ];
+        for (tier, corners, lo, hi) in cases {
+            let ratio = quad_distortion_ratio(&corners);
+            assert!(ratio >= lo && ratio < hi, "{tier}: distortion ratio {ratio:.3e} not in [{lo:.3e}, {hi:.3e})");
+            let q4_sec = corners.to_vec();
+            let q4_main = reversed(&corners);
+            let mut area_self_4 = 0.0_f64;
+            let mut d_self_4 = [0.0_f64; 4];
+            integrate_self(&q4_sec, |w, _s, phi| {
+                area_self_4 += w;
+                for a in 0..4 {
+                    d_self_4[a] += w * phi[a];
+                }
+            })
+            .unwrap();
+            let mut area_ov_4 = 0.0_f64;
+            let mut d_ov_4 = [0.0_f64; 4];
+            let mut lin_4 = [[0.0_f64; 3]; 4];
+            integrate_faces_curved(&q4_sec, &q4_main, |p| {
+                area_ov_4 += p.weight;
+                for a in 0..4 {
+                    d_ov_4[a] += p.weight * p.multiplier[a];
+                    for k in 0..3 {
+                        lin_4[a][k] += p.weight * p.multiplier[a] * p.xm[k];
+                    }
+                }
+            })
+            .unwrap();
+            assert!((area_ov_4 / area_self_4 - 1.0).abs() < 1e-11, "quad4 {tier}: area rel err");
+            let d_err_4 = (0..4).map(|a| (d_ov_4[a] / d_self_4[a] - 1.0).abs()).fold(0.0_f64, f64::max);
+            assert!(d_err_4 < 1e-11, "quad4 {tier}: D rel err {d_err_4:.3e}");
+            let mut lin_self_4 = [[0.0_f64; 3]; 4];
+            let mut area_check_4 = 0.0_f64;
+            for &(eta, we) in crate::quadrature::gauss_legendre(3) {
+                for &(xi, wx) in crate::quadrature::gauss_legendre(3) {
+                    let (jac, _) = surface_jacobian_and_normal(&q4_sec, [xi, eta]).unwrap();
+                    let n_val = shape(4, [xi, eta]);
+                    let x = interpolate(&q4_sec, &n_val);
+                    let phi = multiplier(4, &n_val);
+                    area_check_4 += wx * we * jac;
+                    for a in 0..4 {
+                        for k in 0..3 {
+                            lin_self_4[a][k] += wx * we * jac * phi[a] * x[k];
+                        }
+                    }
+                }
+            }
+            assert!((area_self_4 / area_check_4 - 1.0).abs() < 1e-13);
+            let mut lin_err_4 = 0.0_f64;
+            for a in 0..4 {
+                for k in 0..3 {
+                    lin_err_4 = lin_err_4.max((lin_4[a][k] - lin_self_4[a][k]).abs() / area_self_4);
+                }
+            }
+            assert!(lin_err_4 < 1e-11, "quad4 {tier}: lin err {lin_err_4:.3e}");
+
+            // Straight-edged Quad8 pair.
+            let q8_sec = quadratic_face(&corners);
+            let q8_main = reversed(&q8_sec);
+            let mut area_self_8 = 0.0_f64;
+            let mut d_self_8 = [0.0_f64; 8];
+            integrate_self(&q8_sec, |w, _s, phi| {
+                area_self_8 += w;
+                for a in 0..8 {
+                    d_self_8[a] += w * phi[a];
+                }
+            })
+            .unwrap();
+            let mut area_ov_8 = 0.0_f64;
+            let mut d_ov_8 = [0.0_f64; 8];
+            let mut lin_8 = [[0.0_f64; 3]; 8];
+            integrate_faces_curved(&q8_sec, &q8_main, |p| {
+                area_ov_8 += p.weight;
+                for a in 0..8 {
+                    d_ov_8[a] += p.weight * p.multiplier[a];
+                    for k in 0..3 {
+                        lin_8[a][k] += p.weight * p.multiplier[a] * p.xm[k];
+                    }
+                }
+            })
+            .unwrap();
+            assert!((area_ov_8 / area_self_8 - 1.0).abs() < 1e-11, "quad8 {tier}: area rel err");
+            let d_err_8 = (0..8).map(|a| (d_ov_8[a] / d_self_8[a] - 1.0).abs()).fold(0.0_f64, f64::max);
+            assert!(d_err_8 < 1e-11, "quad8 {tier}: D rel err {d_err_8:.3e}");
+            let mut lin_self_8 = [[0.0_f64; 3]; 8];
+            for &(eta, we) in &GAUSS5 {
+                for &(xi, wx) in &GAUSS5 {
+                    let (jac, _) = surface_jacobian_and_normal(&q8_sec, [xi, eta]).unwrap();
+                    let n_val = shape(8, [xi, eta]);
+                    let x = interpolate(&q8_sec, &n_val);
+                    let phi = multiplier(8, &n_val);
+                    for a in 0..8 {
+                        for k in 0..3 {
+                            lin_self_8[a][k] += wx * we * jac * phi[a] * x[k];
+                        }
+                    }
+                }
+            }
+            let mut lin_err_8 = 0.0_f64;
+            for a in 0..8 {
+                for k in 0..3 {
+                    lin_err_8 = lin_err_8.max((lin_8[a][k] - lin_self_8[a][k]).abs() / area_self_8);
+                }
+            }
+            assert!(lin_err_8 < 1e-11, "quad8 {tier}: lin err {lin_err_8:.3e}");
+        }
+    }
+
+    #[test]
+    fn high_aspect_ratio_rotated_curved_face_stays_inside_ref_quad_limit() {
+        // 15:1 aspect-ratio curved cylindrical Quad8 rotated 45° in 3D so world axes are diagonal
+        // to the long edge; covered by a 4× larger coarse curved main face.
+        let r = 14.0e-3_f64;
+        let c45 = std::f64::consts::FRAC_1_SQRT_2;
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        let rot = |p: [f64; 3]| -> [f64; 3] {
+            let x1 = c45 * p[0] - s45 * p[1];
+            let y1 = s45 * p[0] + c45 * p[1];
+            let z1 = p[2];
+            [x1, c45 * y1 - s45 * z1, s45 * y1 + c45 * z1]
+        };
+        let pt = |th: f64, y: f64| rot([r * th.cos(), y, r * th.sin()]);
+        let patch = |t0: f64, t1: f64, y0: f64, y1: f64, flip: bool| -> Vec<[f64; 3]> {
+            let tm = 0.5 * (t0 + t1);
+            let ym = 0.5 * (y0 + y1);
+            let c = vec![pt(t0, y0), pt(t1, y0), pt(t1, y1), pt(t0, y1), pt(tm, y0), pt(t1, ym), pt(tm, y1), pt(t0, ym)];
+            if flip { reversed(&c) } else { c }
+        };
+        // Circumferential arc ≈ 14 mm * 0.02 = 0.28 mm; axial length = 4.2 mm (AR = 15:1).
+        let sec = patch(0.01, 0.03, 0.0, 4.2e-3, false);
+        let main = patch(-0.08, 0.12, -2.0e-3, 6.2e-3, true);
+        let mut area_self = 0.0_f64;
+        let mut d_self = [0.0_f64; 8];
+        integrate_self(&sec, |w, _s, phi| {
+            area_self += w;
+            for a in 0..8 {
+                d_self[a] += w * phi[a];
+            }
+        })
+        .unwrap();
+        let mut area_ov = 0.0_f64;
+        let mut d_ov = [0.0_f64; 8];
+        integrate_faces_curved(&sec, &main, |p| {
+            assert!(p.weight.is_finite() && p.weight >= 0.0);
+            area_ov += p.weight;
+            for a in 0..8 {
+                d_ov[a] += p.weight * p.multiplier[a];
+            }
+        })
+        .unwrap();
+        let area_rel = (area_ov / area_self - 1.0).abs();
+        let d_rel = (0..8).map(|a| (d_ov[a] / d_self[a] - 1.0).abs()).fold(0.0_f64, f64::max);
+        assert!(area_rel < 1e-4, "rotated AR=15 area_ov/area_self rel err = {area_rel:.3e}");
+        assert!(d_rel < 1e-4, "rotated AR=15 D rel err = {d_rel:.3e}");
+    }
+
+    #[test]
+    fn coarse_main_covering_small_curved_secondary_patch() {
+        // 12× larger curved cylindrical main face covering a small curved secondary face.
+        let r = 14.0e-3_f64;
+        let pt = |th: f64, y: f64| [r * th.cos(), y, r * th.sin()];
+        let patch = |t0: f64, t1: f64, y0: f64, y1: f64, flip: bool| -> Vec<[f64; 3]> {
+            let tm = 0.5 * (t0 + t1);
+            let ym = 0.5 * (y0 + y1);
+            let c = vec![pt(t0, y0), pt(t1, y0), pt(t1, y1), pt(t0, y1), pt(tm, y0), pt(t1, ym), pt(tm, y1), pt(t0, ym)];
+            if flip { reversed(&c) } else { c }
+        };
+        let sec = patch(0.02, 0.05, 1.0e-3, 1.4e-3, false);
+        let main = patch(-0.15, 0.21, -1.0e-3, 3.8e-3, true);
+        let mut area_self = 0.0_f64;
+        let mut d_self = [0.0_f64; 8];
+        integrate_self(&sec, |w, _s, phi| {
+            area_self += w;
+            for a in 0..8 {
+                d_self[a] += w * phi[a];
+            }
+        })
+        .unwrap();
+        let mut area_ov = 0.0_f64;
+        let mut d_ov = [0.0_f64; 8];
+        integrate_faces_curved(&sec, &main, |p| {
+            assert!(p.weight.is_finite() && p.weight >= 0.0);
+            area_ov += p.weight;
+            for a in 0..8 {
+                d_ov[a] += p.weight * p.multiplier[a];
+            }
+        })
+        .unwrap();
+        let area_rel = (area_ov / area_self - 1.0).abs();
+        let d_rel = (0..8).map(|a| (d_ov[a] / d_self[a] - 1.0).abs()).fold(0.0_f64, f64::max);
+        assert!(area_rel < 1e-4, "coarse main area_ov/area_self rel err = {area_rel:.3e}");
+        assert!(d_rel < 1e-4, "coarse main D rel err = {d_rel:.3e}");
     }
 }
