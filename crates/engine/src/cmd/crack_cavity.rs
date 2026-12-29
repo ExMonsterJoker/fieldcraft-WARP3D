@@ -90,10 +90,8 @@ fn parse_dir3(v: &Value, path: &str, stage: &str) -> Result<[f64; 3]> {
 
 fn parse_curve_input(v: &Value) -> Result<CrackCurveInput> {
     let obj = v.as_object().ok_or_else(|| EngineError::invalid("curve", "curve_validation: `curve` must be an object"))?;
-    let kind = obj
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| EngineError::invalid("curve/kind", "curve_validation: `curve.kind` is required"))?;
+    let kind =
+        obj.get("kind").and_then(Value::as_str).ok_or_else(|| EngineError::invalid("curve/kind", "curve_validation: `curve.kind` is required"))?;
 
     match kind {
         "constructor" => {
@@ -200,11 +198,7 @@ fn parse_constructor_curve(obj: &serde_json::Map<String, Value>, curve_kind: Str
 
 fn stage_mesh_error(path: &str, err: fieldcraft_mesh::Error) -> EngineError {
     let msg = err.to_string();
-    let staged = if msg.starts_with("curve_validation:") || msg.starts_with("cavity_cutter:") {
-        msg
-    } else {
-        format!("curve_validation: {msg}")
-    };
+    let staged = if msg.starts_with("curve_validation:") || msg.starts_with("cavity_cutter:") { msg } else { format!("curve_validation: {msg}") };
     EngineError::invalid(path, staged)
 }
 
@@ -271,10 +265,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
 
-    let design = s
-        .design
-        .clone()
-        .ok_or_else(|| EngineError::invalid("host_body", "host_surface_check: no design is open"))?;
+    let design = s.design.clone().ok_or_else(|| EngineError::invalid("host_body", "host_surface_check: no design is open"))?;
     if design.body(&host_body).is_none() {
         return Err(EngineError::invalid("host_body", format!("host_surface_check: host body `{host_body}` not found in the open design")));
     }
@@ -291,8 +282,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Geometry kernel linear tolerance converted from mm to SI metres.
     let weld_distance = geometry_length(fieldcraft_geometry::LINEAR_TOLERANCE);
-    let compiled = compile_crack_cavity_curve_with_prefix(&prefix, &curve_input, r_box_override, weld_distance)
-        .map_err(|e| stage_mesh_error("curve", e))?;
+    let compiled =
+        compile_crack_cavity_curve_with_prefix(&prefix, &curve_input, r_box_override, weld_distance).map_err(|e| stage_mesh_error("curve", e))?;
 
     let delta_out = delta_out_override.unwrap_or(compiled.delta_out);
     let placeholder_fp = CavityFingerprint { volume_delta: 0.0, cavity_face_count: 0, wake_face_count: 0, surface_checksum: 0 };
@@ -337,9 +328,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 
     candidate.fingerprint = report.fingerprint;
     candidate.validate().map_err(|e| EngineError::invalid("prefix", format!("cavity_face_naming: {e}")))?;
-    candidate_model
-        .replace_crack_cavity(candidate.clone())
-        .map_err(|e| EngineError::invalid("prefix", format!("cavity_face_naming: {e}")))?;
+    candidate_model.replace_crack_cavity(candidate.clone()).map_err(|e| EngineError::invalid("prefix", format!("cavity_face_naming: {e}")))?;
 
     // Commit staged Model and Design only after cut + face naming + validation succeed.
     super::instances::sync_model_instances(&mut candidate_model, &cut_design, true)?;
@@ -365,18 +354,17 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
-    let prefix = p
-        .get("prefix")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .ok_or_else(|| EngineError::invalid("prefix", "curve_validation: `prefix` is required"))?
-        .to_string();
+    let prefix = match p.get("prefix") {
+        None | Some(Value::Null) => return Err(EngineError::param("prefix", crate::schema::ProblemKind::Required)),
+        Some(v) => match v.as_str().map(str::trim) {
+            Some("") => return Err(EngineError::param("prefix", crate::schema::ProblemKind::Required)),
+            Some(name) => name.to_string(),
+            None => return Err(EngineError::param("prefix", crate::schema::ProblemKind::NotAName)),
+        },
+    };
 
     let mut candidate_model = s.model.clone();
-    candidate_model
-        .remove_crack_cavity(&prefix)
-        .map_err(|e| EngineError::invalid("prefix", format!("cavity_cutter: {e}")))?;
+    candidate_model.remove_crack_cavity(&prefix)?;
 
     if let Some(design) = s.design.clone() {
         let cut_design = super::datum::partitioned(&design, &candidate_model).map_err(|e| match e {
