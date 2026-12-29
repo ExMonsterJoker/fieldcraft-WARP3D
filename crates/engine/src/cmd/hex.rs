@@ -102,6 +102,13 @@ fn diagonal(lo: [f64; 3], hi: [f64; 3]) -> f64 {
 /// [`MIN_RELATIVE_TOLERANCE`]), each face's classification surface, and the B-rep pieces of
 /// its merged faces.
 pub(super) fn shape_input(shape: &Shape, tolerance: Option<f64>) -> Result<Input> {
+    shape_input_sized(shape, tolerance, None)
+}
+
+/// Like [`shape_input`], forwarding an optional spatial target triangle size callback (mm) to
+/// [`Shape::tessellate_pieces_sized`] so locally refined curved regions are tessellated tightly
+/// without refining far curved walls.
+pub(super) fn shape_input_sized(shape: &Shape, tolerance: Option<f64>, size_at: Option<&(dyn Fn([f64; 3]) -> f64 + Sync)>) -> Result<Input> {
     let diag = shape.size()?;
     let tol = tolerance.unwrap_or(DEFAULT_RELATIVE_TOLERANCE * diag);
     if tol < MIN_RELATIVE_TOLERANCE * diag {
@@ -113,7 +120,7 @@ pub(super) fn shape_input(shape: &Shape, tolerance: Option<f64>) -> Result<Input
     // face's nodes onto a claimed surface only where the face's own vertices lie on it.
     let surfaces = shape.face_surfaces()?.into_iter().map(|f| f.map(analytic)).collect();
     let face_names = shape.faces().iter().map(|f| f.name.clone()).collect();
-    let (mesh, pieces) = shape.tessellate_pieces(tol)?;
+    let (mesh, pieces) = shape.tessellate_pieces_sized(tol, size_at)?;
     let one_face = mesh.edge_faces.iter().filter(|f| f.len() == 1).count();
     let sheet = if one_face == 0 || encloses_volume(shape, tol) { 0 } else { one_face };
     Ok(Input { name: shape.name.clone(), mesh, surfaces, face_names, diagonal: diag, seeds: Vec::new(), pieces, sheet, hints: HexHints::default() })
@@ -236,12 +243,24 @@ pub(super) fn inputs(s: &Session, p: &Value) -> Result<Vec<Input>> {
 
 /// Resolve the selection once, including selections inferred from named face pairs.
 pub(super) fn inputs_for(s: &Session, p: &Value, names: &[String], seeds: &[fieldcraft_mesh::seeds::EdgeSeed]) -> Result<Vec<Input>> {
+    inputs_for_with(s, p, names, seeds, shape_input)
+}
+
+/// Like [`inputs_for`], letting the caller build each body's [`Input`] from its resolved
+/// [`Shape`] and optional explicit `tolerance` (e.g. curvature-aware local tessellation).
+pub(super) fn inputs_for_with(
+    s: &Session,
+    p: &Value,
+    names: &[String],
+    seeds: &[fieldcraft_mesh::seeds::EdgeSeed],
+    mut build: impl FnMut(&Shape, Option<f64>) -> Result<Input>,
+) -> Result<Vec<Input>> {
     let tolerance = number(p, "tolerance")?;
     names
         .iter()
         .map(|name| {
             let shape = s.design.as_deref().and_then(|d| d.body(name)).ok_or_else(|| no_body(s, name))?;
-            Ok(Input { seeds: seeds.to_vec(), ..shape_input(shape, tolerance)? })
+            Ok(Input { seeds: seeds.to_vec(), ..build(shape, tolerance)? })
         })
         .collect()
 }

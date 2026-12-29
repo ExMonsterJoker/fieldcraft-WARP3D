@@ -296,19 +296,16 @@ pub(crate) struct Sizing {
     pub(crate) growth: f64,
 }
 
-/// The triangles of `shape`'s faces that `select` picks.
-fn triangles(shape: &Shape, select: impl Fn(&str) -> bool) -> Result<Vec<[[f64; 3]; 3]>> {
-    let tolerance = FACE_TOLERANCE * shape.size()?;
-    let mesh = shape.tessellate(tolerance)?;
+/// The triangles of `shape`'s faces that `select` picks from a cached tessellation.
+fn triangles_from_mesh(mesh: &fieldcraft_geometry::SurfaceMesh, shape: &Shape, select: impl Fn(&str) -> bool) -> Vec<[[f64; 3]; 3]> {
     let names = shape.faces();
     let point = |i: u32| mesh.positions.get(i as usize).copied();
-    Ok(mesh
-        .triangles
+    mesh.triangles
         .iter()
         .zip(&mesh.tri_face)
         .filter(|(_, f)| names.get(**f as usize).is_some_and(|n| select(&n.name)))
         .filter_map(|(t, _)| Some([point(t[0])?, point(t[1])?, point(t[2])?]))
-        .collect())
+        .collect()
 }
 
 /// Resolve the model's size controls on the open design. Face controls on faces the design does
@@ -316,6 +313,7 @@ fn triangles(shape: &Shape, select: impl Fn(&str) -> bool) -> Result<Vec<[[f64; 
 /// them as stale).
 pub(crate) fn sizing(s: &Session) -> Result<Sizing> {
     let mut out = Sizing { growth: s.model.size_growth(), ..Sizing::default() };
+    let mut cached_meshes: BTreeMap<String, fieldcraft_geometry::SurfaceMesh> = BTreeMap::new();
     for c in s.model.size_controls().values() {
         let region = match &c.region {
             SizeRegion::Box { min, max } => Region::Box { lo: *min, hi: *max },
@@ -325,15 +323,22 @@ pub(crate) fn sizing(s: &Session) -> Result<Sizing> {
                 let mut tris = Vec::new();
                 for r in refs {
                     let Some(shape) = design.body(&r.body) else { continue };
+                    let mesh = match cached_meshes.entry(shape.name.clone()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let tolerance = FACE_TOLERANCE * shape.size()?;
+                            e.insert(shape.tessellate(tolerance)?)
+                        }
+                    };
                     if r.entity == Entity::Body {
                         let size = out.bodies.entry(shape.name.clone()).or_insert(c.size);
                         *size = size.min(c.size);
                         out.body_controls.entry(shape.name.clone()).or_default().push((c.size, c.growth));
                         if !out.surfaces.contains_key(&shape.name) {
-                            out.surfaces.insert(shape.name.clone(), triangles(shape, |_| true)?);
+                            out.surfaces.insert(shape.name.clone(), triangles_from_mesh(mesh, shape, |_| true));
                         }
                     } else {
-                        tris.extend(triangles(shape, |f| selects(r, &shape.name, f))?);
+                        tris.extend(triangles_from_mesh(mesh, shape, |f| selects(r, &shape.name, f)));
                     }
                 }
                 if tris.is_empty() {

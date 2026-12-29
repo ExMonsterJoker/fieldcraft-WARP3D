@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fieldcraft_geometry::{Design, SurfaceMesh};
 use fieldcraft_mesh::shell::overlap::Remainder;
 use fieldcraft_mesh::shell::{DEFAULT_MAX_ELEMENTS, ShellInput, ShellOptions, shell_mesh};
+use fieldcraft_mesh::size::SizeField;
 use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_mesh::tet::geometry::closest_on_triangle;
 
@@ -167,8 +168,28 @@ pub(super) fn share(s: &Session, mode: &Mode, request: &Request<'_>) -> Result<(
         _ => &[],
     };
     let (seeds, refs) = resolved_seeds(s, strict_pairs)?;
-    let mut inputs = hex::inputs_for(s, p, request.names, &seeds)?;
     let mut sizing = sizes::sizing(s)?;
+    let growth = if p.get("grading").is_some() { request.options.grading } else { sizing.growth };
+    let mut inputs = hex::inputs_for_with(s, p, request.names, &seeds, |shape, explicit_tol| {
+        if sizing.locals.is_empty() || explicit_tol.is_some() {
+            return hex::shape_input(shape, explicit_tol);
+        }
+        let diag = shape.size()?;
+        let tol = fieldcraft_mesh::DEFAULT_RELATIVE_TOLERANCE * diag;
+        let default_h = diag / fieldcraft_mesh::tet::DEFAULT_ELEMENTS_ACROSS;
+        let cutoff = sizing.body_size(&shape.name, request.options.size.unwrap_or(default_h));
+        let cap = cutoff.min(tol / fieldcraft_geometry::LOCAL_CHORD_RATIO);
+        let field = fieldcraft_mesh::size::RegionSize::new(cap, growth, sizing.locals.clone())?;
+        if field.is_uniform() {
+            hex::shape_input_sized(shape, None, None)
+        } else {
+            let size_at = move |pt: [f64; 3]| {
+                let h = field.size(pt);
+                if h < cap { h } else { f64::INFINITY }
+            };
+            hex::shape_input_sized(shape, None, Some(&size_at))
+        }
+    })?;
     if let Mode::Together(pairs) = mode {
         let graded = sizing.with_graded_bodies(&request.names.iter().map(String::as_str).collect::<Vec<_>>());
         let bodies = strict::recover(s, request, &inputs, pairs, &refs, graded)?;

@@ -114,6 +114,202 @@ pub const LINEAR_TOLERANCE: f64 = solidcraft_geom::LINEAR_TOL;
 /// J. R. Shewchuk, CGTA 22:21–74, 2002).
 const TESS_MIN_ANGLE: f64 = 25.0;
 
+/// Target chordal sagitta as a fraction of the local element size `h(p)` when spatial local
+/// sizing refines curved faces during B-rep tessellation (Frey & George 2008, §6.2:
+/// `L = sqrt(8 * R * delta)` with `delta = LOCAL_CHORD_RATIO * h(p)`).
+pub const LOCAL_CHORD_RATIO: f64 = 0.05;
+
+/// Radius-proportional proximity band for matching a surface evaluation point to a curved face.
+/// A valid chord spanning at most a quarter turn on a curve of radius `r` sags by at most
+/// `(1 - cos(pi/4)) * r ≈ 0.293 * r` and at most `tolerance`.
+fn curved_band(tolerance: f64, radius: f64) -> f64 {
+    tolerance.min(0.35 * radius).max(10.0 * LINEAR_TOLERANCE)
+}
+
+/// Axial `[z_min, z_max]` bounds of `face`'s boundary loop vertices along `axis` from `origin`.
+///
+/// Known approximation (Phase 2 `B1`/`B4` context): loop-vertex-only bounds can clip curved
+/// mid-edge axial extrema slightly outside `[z_min, z_max]` (partially cushioned by `band`).
+fn face_axial_range(face: &solidcore_record::brep::Face, record: &solidcore_record::brep::Brep, origin: [f64; 3], axis: [f64; 3]) -> (f64, f64) {
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut extend = |v: u32| {
+        if let Some(vert) = record.vertices.get(v as usize) {
+            let z = (vert.point[0] - origin[0]) * axis[0] + (vert.point[1] - origin[1]) * axis[1] + (vert.point[2] - origin[2]) * axis[2];
+            if z.is_finite() {
+                z_min = z_min.min(z);
+                z_max = z_max.max(z);
+            }
+        }
+    };
+    for lp in &face.loops {
+        match lp {
+            solidcore_record::brep::Loop::Edges { edges } => {
+                for oe in edges {
+                    if let Some(edge) = record.edges.get(oe.edge as usize) {
+                        extend(edge.vertices[0]);
+                        extend(edge.vertices[1]);
+                    }
+                }
+            }
+            solidcore_record::brep::Loop::Vertex { vertex } => extend(*vertex),
+        }
+    }
+    if z_min.is_finite() && z_max.is_finite() && z_min <= z_max { (z_min, z_max) } else { (f64::NEG_INFINITY, f64::INFINITY) }
+}
+
+/// Lightweight curvature proxy for one non-planar B-rep face, used to translate a spatial target
+/// element size `h(p)` into a curvature-aware chord-sagitta edge length on curved faces only.
+enum CurvedFace {
+    Cylinder {
+        origin: [f64; 3],
+        axis: [f64; 3],
+        radius: f64,
+        z_min: f64,
+        z_max: f64,
+        band: f64,
+    },
+    Sphere {
+        center: [f64; 3],
+        radius: f64,
+        band: f64,
+    },
+    Torus {
+        center: [f64; 3],
+        axis: [f64; 3],
+        major: f64,
+        minor: f64,
+        band: f64,
+    },
+    Cone {
+        apex: [f64; 3],
+        axis: [f64; 3],
+        half_angle: f64,
+        z_min: f64,
+        z_max: f64,
+        band: f64,
+    },
+    /// Freeform face proxy using a loop-vertex AABB and median-extent radius.
+    ///
+    /// Known approximations (Phase 2 `B1`/`B4` context):
+    /// 1. 3D AABB matching can touch nearby planar faces inside `[lo, hi]`.
+    /// 2. Loop-vertex-only bounds can clip curved mid-edge extrema.
+    /// 3. `0.5 * ext[1]` overestimates the local tube radius on high-aspect-ratio swept NURBS faces.
+    Freeform {
+        lo: [f64; 3],
+        hi: [f64; 3],
+        radius: f64,
+    },
+}
+
+impl CurvedFace {
+    fn radius_near(&self, p: [f64; 3], delta: f64) -> Option<f64> {
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        match *self {
+            Self::Cylinder { origin, axis, radius, z_min, z_max, band } => {
+                let d = sub(p, origin);
+                let z = dot(d, axis);
+                if z < z_min - band || z > z_max + band {
+                    return None;
+                }
+                let perp = [d[0] - z * axis[0], d[1] - z * axis[1], d[2] - z * axis[2]];
+                let r_perp = norm3(perp);
+                ((r_perp - radius).abs() <= band).then_some(radius)
+            }
+            Self::Sphere { center, radius, band } => ((norm3(sub(p, center)) - radius).abs() <= band).then_some(radius),
+            Self::Torus { center, axis, major, minor, band } => {
+                let d = sub(p, center);
+                let z = dot(d, axis);
+                if z.abs() > minor + band {
+                    return None;
+                }
+                let perp = [d[0] - z * axis[0], d[1] - z * axis[1], d[2] - z * axis[2]];
+                let r_xy = norm3(perp);
+                (((r_xy - major).hypot(z) - minor).abs() <= band).then_some(minor)
+            }
+            Self::Cone { apex, axis, half_angle, z_min, z_max, band } => {
+                let d = sub(p, apex);
+                let z = dot(d, axis);
+                if z < z_min - band || z > z_max + band {
+                    return None;
+                }
+                let perp = [d[0] - z * axis[0], d[1] - z * axis[1], d[2] - z * axis[2]];
+                let r_perp = norm3(perp);
+                let (s, c) = (libm::sin(half_angle), libm::cos(half_angle));
+                (z >= -band && (r_perp * c - z * s).abs() <= band).then_some((r_perp / c.abs().max(1e-6)).max(delta))
+            }
+            Self::Freeform { lo, hi, radius } => ((0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k])).then_some(radius),
+        }
+    }
+}
+
+/// Collect curvature proxies for all non-planar B-rep faces of `record`.
+fn curved_faces_of(surfaces: &[Option<FaceSurface>], record: &solidcore_record::brep::Brep, tolerance: f64) -> Vec<CurvedFace> {
+    let mut out = Vec::new();
+    let cone_band = tolerance.max(10.0 * LINEAR_TOLERANCE);
+    for (surf, face) in surfaces.iter().zip(&record.faces) {
+        match *surf {
+            Some(FaceSurface::Plane { .. }) => {}
+            Some(FaceSurface::Cylinder { origin, axis, radius }) if radius > 0.0 && radius.is_finite() => {
+                let (z_min, z_max) = face_axial_range(face, record, origin, axis);
+                let band = curved_band(tolerance, radius);
+                out.push(CurvedFace::Cylinder { origin, axis, radius, z_min, z_max, band });
+            }
+            Some(FaceSurface::Sphere { center, radius }) if radius > 0.0 && radius.is_finite() => {
+                let band = curved_band(tolerance, radius);
+                out.push(CurvedFace::Sphere { center, radius, band });
+            }
+            Some(FaceSurface::Torus { center, axis, major, minor }) if minor > 0.0 && minor.is_finite() => {
+                let band = curved_band(tolerance, minor);
+                out.push(CurvedFace::Torus { center, axis, major, minor, band });
+            }
+            Some(FaceSurface::Cone { apex, axis, half_angle }) if half_angle.is_finite() => {
+                let (z_min, z_max) = face_axial_range(face, record, apex, axis);
+                out.push(CurvedFace::Cone { apex, axis, half_angle, z_min, z_max, band: cone_band });
+            }
+            Some(_) => {}
+            None => {
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                let mut extend = |v: u32| {
+                    if let Some(vert) = record.vertices.get(v as usize) {
+                        for k in 0..3 {
+                            if vert.point[k].is_finite() {
+                                lo[k] = lo[k].min(vert.point[k]);
+                                hi[k] = hi[k].max(vert.point[k]);
+                            }
+                        }
+                    }
+                };
+                for lp in &face.loops {
+                    match lp {
+                        solidcore_record::brep::Loop::Edges { edges } => {
+                            for oe in edges {
+                                if let Some(edge) = record.edges.get(oe.edge as usize) {
+                                    extend(edge.vertices[0]);
+                                    extend(edge.vertices[1]);
+                                }
+                            }
+                        }
+                        solidcore_record::brep::Loop::Vertex { vertex } => extend(*vertex),
+                    }
+                }
+                if lo.iter().chain(&hi).all(|x| x.is_finite()) && lo[0] <= hi[0] {
+                    let mut ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+                    ext.sort_by(f64::total_cmp);
+                    let r = if ext[1] > 0.0 { 0.5 * ext[1] } else { 0.5 * ext[2] };
+                    if r > 0.0 && r.is_finite() {
+                        let band = curved_band(tolerance, r);
+                        out.push(CurvedFace::Freeform { lo: lo.map(|x| x - band), hi: hi.map(|x| x + band), radius: r });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A solid body.
 #[derive(Debug, Clone)]
 pub struct Shape {
@@ -423,20 +619,34 @@ impl Shape {
     /// by face index ([`Shape::faces`]): merged faces are one face, without the edges between
     /// their B-rep faces.
     pub fn tessellate(&self, tolerance: f64) -> Result<SurfaceMesh> {
-        Ok(self.virtual_mesh(self.tessellate_brep(tolerance)?))
+        self.tessellate_sized(tolerance, None)
+    }
+
+    /// Like [`Shape::tessellate`], with an optional spatial target element size callback `h(p)`
+    /// in mm. On curved faces, `h(p)` is converted to a curvature-aware chord-sagitta edge length
+    /// `sqrt(8 * R * LOCAL_CHORD_RATIO * h(p))` (floored at `h(p)`), leaving planar faces and
+    /// regions where the global `tolerance` is already finer untouched.
+    pub fn tessellate_sized(&self, tolerance: f64, size_at: Option<&(dyn Fn([f64; 3]) -> f64 + Sync)>) -> Result<SurfaceMesh> {
+        Ok(self.virtual_mesh(self.tessellate_brep(tolerance, size_at)?))
     }
 
     /// [`Shape::tessellate`], and per triangle the B-rep face it lies on: its piece of a merged
     /// face, whose surface is in [`Shape::brep_face_surfaces`] (the same as its tag when no face
     /// is merged).
     pub fn tessellate_pieces(&self, tolerance: f64) -> Result<(SurfaceMesh, Vec<u32>)> {
-        let brep = self.tessellate_brep(tolerance)?;
+        self.tessellate_pieces_sized(tolerance, None)
+    }
+
+    /// Like [`Shape::tessellate_pieces`], with an optional spatial target element size callback
+    /// `h(p)` in mm; see [`Shape::tessellate_sized`] for the curvature-aware chord mapping.
+    pub fn tessellate_pieces_sized(&self, tolerance: f64, size_at: Option<&(dyn Fn([f64; 3]) -> f64 + Sync)>) -> Result<(SurfaceMesh, Vec<u32>)> {
+        let brep = self.tessellate_brep(tolerance, size_at)?;
         let pieces = brep.tri_face.clone();
         Ok((self.virtual_mesh(brep), pieces))
     }
 
     /// The B-rep's own tessellation, tagged by B-rep face.
-    fn tessellate_brep(&self, tolerance: f64) -> Result<SurfaceMesh> {
+    fn tessellate_brep(&self, tolerance: f64, size_at: Option<&(dyn Fn([f64; 3]) -> f64 + Sync)>) -> Result<SurfaceMesh> {
         if !(tolerance > 0.0 && tolerance.is_finite()) {
             // Its value is in the geometry's millimetres, which the caller may not show: not named.
             return Err(Error::Invalid("the tessellation tolerance must be a finite, positive length".into()));
@@ -444,18 +654,50 @@ impl Shape {
         if self.body.is_mesh() {
             return self.tessellate_mesh_body(tolerance);
         }
-        self.analysis_mesh(tolerance)
+        self.analysis_mesh(tolerance, size_at)
     }
 
     /// The analysis mesh of the B-rep's faces (`solidcore_tess::mesh`): each face meshed by
     /// constrained Delaunay in its own parameters to the chordal `tolerance`, shaped to
     /// [`TESS_MIN_ANGLE`], every edge sampled once so the faces share their boundary nodes. No
-    /// size is asked: the volume mesher grades its own; the surface gives the shape.
-    fn analysis_mesh(&self, tolerance: f64) -> Result<SurfaceMesh> {
+    /// size is asked unless `size_at` refines locally: the volume mesher grades its own; the
+    /// surface gives the shape. When `size_at` is given, it supplies local target element sizes
+    /// `h(p)` (mm) and is mapped to curvature-aware chord edge lengths
+    /// `sqrt(8 * R * LOCAL_CHORD_RATIO * h(p)).max(h(p))` on curved faces only (Frey & George
+    /// 2008, §6.2), leaving planar faces (including thin wake slits) and far curved walls at the
+    /// global chord tolerance.
+    fn analysis_mesh(&self, tolerance: f64, size_at: Option<&(dyn Fn([f64; 3]) -> f64 + Sync)>) -> Result<SurfaceMesh> {
         let record = self.body.record();
         let spec = solidcore_tess::MeshSpec { chord: tolerance, size: None, min_angle: TESS_MIN_ANGLE };
         let size = self.body.size();
-        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(tess_error))?;
+        let curved_faces = if size_at.is_some() { curved_faces_of(&self.brep_face_surfaces()?, record, tolerance) } else { Vec::new() };
+        let field = size_at.filter(|_| !curved_faces.is_empty()).map(|local_size| {
+            move |p: solidcore_record::Vec3| -> f64 {
+                let pt = xyz(p);
+                let h = local_size(pt);
+                if !(h.is_finite() && h > 0.0) {
+                    return f64::INFINITY;
+                }
+                let delta = LOCAL_CHORD_RATIO * h;
+                if delta >= tolerance {
+                    return f64::INFINITY;
+                }
+                let mut r_min = f64::INFINITY;
+                for cf in &curved_faces {
+                    if let Some(r) = cf.radius_near(pt, delta) {
+                        r_min = r_min.min(r);
+                    }
+                }
+                if !r_min.is_finite() {
+                    return f64::INFINITY;
+                }
+                let target = (8.0 * r_min * delta).sqrt().max(h);
+                let coarse = (8.0 * r_min * tolerance).sqrt();
+                if target < coarse { target } else { f64::INFINITY }
+            }
+        });
+        let field_ref = field.as_ref().map(|f| f as &(dyn Fn(solidcore_record::Vec3) -> f64 + Sync));
+        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, field_ref).map_err(tess_error))?;
         let name = |face: usize| {
             let v = if self.face_map.is_empty() { Some(face) } else { self.face_map.get(face).map(|&v| v as usize) };
             v.and_then(|v| self.faces.get(v)).map_or_else(|| format!("#{face}"), |f| format!("`{}`", f.name))
