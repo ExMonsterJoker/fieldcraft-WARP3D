@@ -1596,7 +1596,7 @@ fn fracture_table(step: &str, history: &fieldcraft_io::results::StepFractureHist
                 (titled("j_mean", Some(j_unit)), express(Quantity::ForcePerLength, d.j_mean)?),
                 (titled("j_min", Some(j_unit)), express(Quantity::ForcePerLength, d.j_min)?),
                 (titled("j_max", Some(j_unit)), express(Quantity::ForcePerLength, d.j_max)?),
-                ("ring_spread".into(), if d.ring_spread.is_finite() { Cell::Number(d.ring_spread) } else { Cell::Empty }),
+                ("ring_spread".into(), d.ring_spread.filter(|v| v.is_finite()).map_or(Cell::Empty, Cell::Number)),
                 (titled("j_total", Some(j_unit)), opt_express(Quantity::ForcePerLength, d.j_total)?),
                 (titled("k_j_plane_strain", Some(&k_unit)), opt_k(d.k_j_plane_strain)),
                 (titled("k_j_plane_stress", Some(&k_unit)), opt_k(d.k_j_plane_stress)),

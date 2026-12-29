@@ -66,12 +66,13 @@ pub fn assemble_station_j(
 
     let k_j = if j_mean == 0.0 { 0.0 } else { j_mean.signum() * (j_mean.abs() * e_eff).sqrt() };
 
-    let ring_spread_pct = if summary_vals.len() < 2 || j_mean.abs() <= f64::EPSILON {
+    let ring_spread_pct = if summary_vals.len() < 2 || !j_mean.is_finite() || j_mean.abs() <= crate::contract::MIN_J_DENOM {
         None
     } else {
         let min = summary_vals.iter().copied().fold(f64::INFINITY, f64::min);
         let max = summary_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        Some(100.0 * (max - min) / j_mean.abs())
+        let pct = 100.0 * (max - min) / j_mean.abs();
+        pct.is_finite().then_some(pct)
     };
 
     StationResult {

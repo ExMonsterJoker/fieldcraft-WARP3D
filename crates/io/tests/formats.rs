@@ -820,7 +820,7 @@ fn conditional_format_6_vs_7_fracture_json_round_trip_and_format_6_rejection() {
                     j_mean: 1200.0,
                     j_min: 1180.0,
                     j_max: 1220.0,
-                    ring_spread: 0.03,
+                    ring_spread: Some(0.03),
                     j_total: Some(1200.0),
                     k_j_plane_strain: Some(16.0e6),
                     k_j_plane_stress: Some(15.0e6),
@@ -911,6 +911,21 @@ fn format7_fracture_json_backward_compat_and_split_round_trip() {
     assert!(decoded_legacy[0].crack_set.is_none());
     assert!(decoded_legacy[0].domains_truncated.is_none());
     assert!(decoded_legacy[0].step1_is_elastic.is_none());
+    assert_eq!(decoded_legacy[0].frames[0].stations[0].domain.ring_spread, Some(0.0));
+
+    // Verify `ring_spread: None` serializes as JSON null and decodes cleanly back to `None`.
+    let mut none_hist = decoded_legacy.clone();
+    none_hist[0].frames[0].stations[0].domain.ring_spread = None;
+    let encoded_none = encode_fracture_history(&none_hist).unwrap();
+    let encoded_none_str = std::str::from_utf8(&encoded_none).unwrap();
+    assert!(encoded_none_str.contains("\"ring_spread\":null"), "expected explicit null: {encoded_none_str}");
+    let decoded_none = decode_fracture_history(&encoded_none).unwrap();
+    assert_eq!(decoded_none[0].frames[0].stations[0].domain.ring_spread, None);
+
+    // Omitted `ring_spread` key also decodes cleanly to `None` via `#[serde(default)]`.
+    let omitted_json = br#"[{"step":"Load","frames":[{"frame_index":0,"time_s":1.5,"stations":[{"domain_id":"cf_0001","temperature_k":300.0,"domain":{"domain_id":"cf_0001","step":1,"front_nodes":[1,2],"s_position":0.0,"normal":[0.0,1.0,0.0],"tangent":[0.0,0.0,1.0],"advance":[1.0,0.0,0.0],"area_aq":1e-4,"rings":[],"j_mean":100.0,"j_min":100.0,"j_max":100.0,"j_total":100.0,"k_j_plane_strain":null,"k_j_plane_stress":null,"k_i_mean":null,"k_ii_mean":null,"k_iii_mean":null,"t_11_mean":null,"t_33_mean":null,"interaction_stress_state":null}}]}]}]"#;
+    let decoded_omitted = decode_fracture_history(omitted_json).unwrap();
+    assert_eq!(decoded_omitted[0].frames[0].stations[0].domain.ring_spread, None);
     assert!(decoded_legacy[0].backend.is_none());
     assert!(decoded_legacy[0].step0.is_none());
 
@@ -1000,7 +1015,7 @@ fn budgeted_fracture_encoding_and_open_degradation() {
                     j_mean: 100.0,
                     j_min: 100.0,
                     j_max: 100.0,
-                    ring_spread: 0.0,
+                    ring_spread: None,
                     j_total: Some(100.0),
                     k_j_plane_strain: None,
                     k_j_plane_stress: None,

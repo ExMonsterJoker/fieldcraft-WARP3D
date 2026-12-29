@@ -274,13 +274,15 @@ fn ring_exclusion_spread_boundaries_empty_rings_and_multi_material_defaults() {
         sample_station("b_zero", vec![10], &[(2, 1e-15), (3, -1e-15)], None),
     ];
     let series = single_step_series("Load", stations);
-    let (profs, _, worst, diags) = build_station_profiles(&series, &mat, RingExclusion::Auto, None);
+    let (profs, max_spread, worst, diags) = build_station_profiles(&series, &mat, RingExclusion::Auto, None);
     assert_eq!(profs[0].total_rings, 0);
     assert_eq!(profs[0].kept_rings, 0);
     assert_eq!(profs[0].focus_node, None);
+    assert_eq!(profs[0].ring_spread, None);
     assert_eq!(profs[0].spread_status, SpreadStatus::Unverified);
 
     assert_eq!(profs[1].kept_rings, 1);
+    assert_eq!(profs[1].ring_spread, None);
     assert_eq!(profs[1].spread_status, SpreadStatus::Unverified);
 
     assert_eq!(profs[2].focus_node, Some(11));
@@ -289,6 +291,7 @@ fn ring_exclusion_spread_boundaries_empty_rings_and_multi_material_defaults() {
 
     assert_eq!(profs[3].excluded_rings, vec![1]);
     assert_eq!(profs[3].kept_rings, 2);
+    assert!(profs[3].ring_spread.is_some());
     assert_eq!(profs[3].spread_status, SpreadStatus::Good);
     assert_eq!(profs[4].excluded_rings, vec![1]);
     assert_eq!(profs[4].kept_rings, 4);
@@ -298,15 +301,19 @@ fn ring_exclusion_spread_boundaries_empty_rings_and_multi_material_defaults() {
     assert_eq!(profs[7].spread_status, SpreadStatus::Caution);
     assert_eq!(profs[8].spread_status, SpreadStatus::Poor);
     assert_eq!(profs[9].spread_status, SpreadStatus::Good);
+    assert_eq!(profs[10].ring_spread, None);
     assert_eq!(profs[10].spread_status, SpreadStatus::Unverified);
+    assert!(max_spread.is_some());
     assert_eq!(worst, SpreadStatus::Poor);
     assert!(diags.iter().any(|d| d.code == "ffs.multiple_crack_materials"));
     assert!(diags.iter().any(|d| d.code == "ffs.insufficient_rings"));
     assert!(diags.iter().any(|d| d.code == "ffs.nonpositive_j"));
 
     let single = single_step_series("Load", vec![sample_station("one_r", vec![10], &[(1, 10.0)], None)]);
-    let (p_clamp, _, _, d_clamp) = build_station_profiles(&single, &mat, RingExclusion::Count { count: 99 }, None);
+    let (p_clamp, clamp_max_spread, _, d_clamp) = build_station_profiles(&single, &mat, RingExclusion::Count { count: 99 }, None);
     assert_eq!(p_clamp[0].kept_rings, 1);
+    assert_eq!(p_clamp[0].ring_spread, None);
+    assert_eq!(clamp_max_spread, None);
     assert!(d_clamp.iter().any(|d| d.code == "ffs.rings_clamped"));
 
     // Auto excludes Ring 1 only when Ring 1 is present.

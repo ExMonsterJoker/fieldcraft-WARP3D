@@ -119,7 +119,7 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
             "mesh.crack_block",
             &json!({
                 "prefix": "c1",
-                "n_rings": 3,
+                "n_rings": 4,
                 "n_sectors": 8,
                 "n_phi": 16,
                 "crack_face_pressure": "1 MPa"
@@ -212,7 +212,7 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
         set: "c1_front".into(),
         normal: Some([0.0, 1.0, 0.0]),
         symmetric: Some(false),
-        rings: Some(2),
+        rings: Some(3),
         ring_start: Some(1),
         interaction_integral: Some(true),
         interaction_stress_state: None,
@@ -222,7 +222,12 @@ fn two_step_crack_cavity_command_workflow_and_delete_cleanup() {
     };
     let sol = run_native_fracture(&s.model, "Load", Some(&crack), None, &Limits::default()).expect("native fracture solve");
     assert!(!sol.fracture.is_empty(), "expected fracture stations from solve");
-    assert!(sol.fracture.iter().all(|st| st.k_i_mean.unwrap_or(0.0).is_finite()));
+    for st in &sol.fracture {
+        assert!(st.k_i_mean.unwrap_or(0.0).is_finite());
+        let summary_count = st.rings.iter().filter(|r| (2..=3).contains(&r.ring)).count();
+        assert!(summary_count >= 2, "expected >= 2 summary rings in 2..=3 on {}, got {summary_count}", st.domain_id);
+        assert!(st.ring_spread.is_some_and(f64::is_finite), "expected finite ring_spread on {}, got {:?}", st.domain_id, st.ring_spread);
+    }
 
     // Step 5: geometry.crack_cavity.delete restores the uncut body and removes the record.
     let del = s.execute("geometry.crack_cavity.delete", &json!({"prefix": "c1"})).unwrap();
@@ -439,7 +444,7 @@ fn build_ex9_11_session(n_sectors: usize, pure_crack_pressure: bool) -> (Session
             "mesh.crack_block",
             &json!({
                 "prefix": "c1",
-                "n_rings": 3,
+                "n_rings": 4,
                 "n_sectors": n_sectors,
                 "n_phi": 12,
                 "crack_face_pressure": "1 MPa"
@@ -694,7 +699,7 @@ fn solve_ex9_11_station(model: &fieldcraft_model::Model) -> (f64, f64, f64) {
         set: "c1_front".into(),
         normal: Some([0.0, 1.0, 0.0]),
         symmetric: Some(false),
-        rings: Some(2),
+        rings: Some(3),
         ring_start: Some(1),
         interaction_integral: Some(true),
         interaction_stress_state: None,
@@ -729,8 +734,14 @@ fn solve_ex9_11_station(model: &fieldcraft_model::Model) -> (f64, f64, f64) {
             da.total_cmp(&db)
         })
         .expect("1/3 assessment station");
+    let summary_rings: Vec<_> = station.rings.iter().filter(|r| (2..=3).contains(&r.ring)).collect();
+    assert!(summary_rings.len() >= 2, "expected >= 2 summary rings in 2..=3 at 1/3 station, got {}", summary_rings.len());
+    for r in &summary_rings {
+        eprintln!("[Ex 9.11 station {}] R{}: J={:.6e} N/m, K_I={:.6} MPa*sqrt(m)", station.domain_id, r.ring, r.j, r.k_i.unwrap_or(f64::NAN) * 1e-6);
+    }
+    let ring_spread = station.ring_spread.expect("Ex 9.11 ring_spread across rings 2..=3");
     let ki = station.k_i_mean.or(station.k_j_plane_strain).expect("K_I at 1/3 station");
-    (ki * 1e-6, station.ring_spread, solve_secs)
+    (ki * 1e-6, ring_spread, solve_secs)
 }
 
 fn run_ex9_11_case(n_sectors: usize, pure_crack_pressure: bool) -> Ex911Metrics {
@@ -788,10 +799,11 @@ fn api_579_ex9_11_uncut_solid_acceptance() {
     // Gate tightened to 4.0% (#35):
     // - API 579-2 Table E9.11-2 (11.0809 MPa*sqrt(m)) is a 3D ANSYS SOLID186 2D-contour FEA
     //   reference (STEP 2-5), not a closed-form solution.
-    // - Converged WARP3D 3D EDI + curved Tet10/Hex20 sits at 11.4379 MPa*sqrt(m) (+3.22%,
-    //   0.00% ring spread; +1.86% without 1 MPa crack-face pressure; quarter-model 22k-31.5k
-    //   refinement converges identically at 11.455-11.483 MPa*sqrt(m), ~0.7% above structured
-    //   hex b2_1's +2.49%).
+    // - With n_rings=4 / rings=3 (summary rings R2..=R3), WARP3D 3D EDI + curved Tet10/Hex20 sits
+    //   at 11.3981 MPa*sqrt(m) (+2.86%, 0.17% R2-vs-R3 ring spread; prior n_rings=3 / rings=2
+    //   reported 11.4379 MPa*sqrt(m), +3.22%, with a vacuous single-ring 0.00% spread; +1.86%
+    //   without 1 MPa crack-face pressure; quarter-model 22k-31.5k refinement converges identically
+    //   at 11.455-11.483 MPa*sqrt(m), ~0.7% above structured hex b2_1's +2.49%).
     // - Pre-PR #33 -0.06% (11.0743) was fortuitous cancellation from faceted surface
     //   under-volume (~2.6e6 mm^3) plus the `bore_wall` overlap bug.
     assert!(m.rel_err <= 0.040, "K_I error {:.2}% > 4.0% vs API 579-2 Example 9.11", m.rel_err * 100.0);
@@ -809,9 +821,9 @@ fn pure_crack_pressure_wake_slit_acceptance() {
     let n_tet_loaded = loaded_set.faces.iter().filter(|ef| s.model.element(ef.element).is_some_and(|e| e.kind == ElementKind::Tet10)).count();
     assert!(n_hex_loaded > 0 && n_tet_loaded > 0, "expected union set to hold Hex20 and Tet10 faces: hex={n_hex_loaded} tet={n_tet_loaded}");
 
-    // Verify no transition-ring Hex20 node (rings 4..=5) overlaps the rings=2 crack-face halo.
+    // Verify no transition-ring Hex20 node (rings 5..=6) overlaps the rings=3 crack-face halo.
     let mut trans_nodes = BTreeSet::new();
-    for set_name in ["c1_ring_4", "c1_ring_5"] {
+    for set_name in ["c1_ring_5", "c1_ring_6"] {
         if let Some(st) = s.model.set(set_name) {
             for &eid in &st.elements {
                 if let Some(e) = s.model.element(eid) {
@@ -821,7 +833,7 @@ fn pure_crack_pressure_wake_slit_acceptance() {
         }
     }
     let mut halo_nodes = BTreeSet::new();
-    for set_name in ["c1_ring_1", "c1_ring_2"] {
+    for set_name in ["c1_ring_1", "c1_ring_2", "c1_ring_3"] {
         if let Some(st) = s.model.set(set_name) {
             for &eid in &st.elements {
                 if let Some(e) = s.model.element(eid) {
@@ -831,14 +843,14 @@ fn pure_crack_pressure_wake_slit_acceptance() {
         }
     }
     trans_nodes.retain(|nid| {
-        !["c1_ring_1", "c1_ring_2", "c1_ring_3"]
+        !["c1_ring_1", "c1_ring_2", "c1_ring_3", "c1_ring_4"]
             .iter()
             .any(|rn| s.model.set(rn).is_some_and(|st| st.elements.iter().any(|&eid| s.model.element(eid).is_some_and(|e| e.nodes.contains(nid)))))
     });
     assert!(!trans_nodes.is_empty(), "expected transition-ring Hex20 nodes");
-    assert!(trans_nodes.is_disjoint(&halo_nodes), "transition-ring nodes must not overlap rings=2 halo");
+    assert!(trans_nodes.is_disjoint(&halo_nodes), "transition-ring nodes must not overlap rings=3 halo");
 
-    // Baseline pure-p_crack solve (default compute_eps_slit = 0.025 * r_box, 5.71° flare; 0.000% ring spread).
+    // Baseline pure-p_crack solve (default compute_eps_slit = 0.025 * r_box, 5.71° flare; 0.172% R2-vs-R3 ring spread).
     // A CAD-matched eps_slit sweep was deferred to avoid public schema churn on geometry.crack_cavity.
     let (ki_base, spread_base, t_base) = solve_ex9_11_station(&s.model);
     eprintln!(

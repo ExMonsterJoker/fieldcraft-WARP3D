@@ -279,4 +279,32 @@ mod tests {
         assert_eq!(d.j_path_independent, Some(false));
         Ok(())
     }
+
+    #[test]
+    fn ring_spread_pct_none_for_single_ring_and_near_zero_j() -> Result<()> {
+        let triad = LocalTriad::from_normal_and_tangent([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        // 1 summary ring: (2, 2) out of rings [1, 2].
+        let bars_two: Vec<SmallStrainVolumeJBar> =
+            [10.0, 12.0].iter().map(|&j| SmallStrainVolumeJBar { j_mech_bar: j, j_therm_bar: 0.0, j_init_bar: 0.0 }).collect();
+        let single =
+            crate::assemble::assemble_station_j(0, 1, [0.0; 3], 0.0, triad, 0.0, 0.0, &[1, 2], &bars_two, &[0.0; 2], &[1.0; 2], 1.0, 1.0, (2, 2));
+        assert_eq!(single.ring_spread_pct, None);
+
+        // >= 2 summary rings with |j_mean| <= MIN_J_DENOM.
+        let tiny = 0.5 * crate::contract::MIN_J_DENOM;
+        let bars_zero: Vec<SmallStrainVolumeJBar> =
+            [0.0, tiny, -tiny].iter().map(|&j| SmallStrainVolumeJBar { j_mech_bar: j, j_therm_bar: 0.0, j_init_bar: 0.0 }).collect();
+        let near_zero =
+            crate::assemble::assemble_station_j(0, 1, [0.0; 3], 0.0, triad, 0.0, 0.0, &[1, 2, 3], &bars_zero, &[0.0; 3], &[1.0; 3], 1.0, 1.0, (2, 3));
+        assert_eq!(near_zero.ring_spread_pct, None);
+
+        // >= 2 summary rings with normal j_mean.
+        let bars_ok: Vec<SmallStrainVolumeJBar> =
+            [50.0, 100.0, 104.0].iter().map(|&j| SmallStrainVolumeJBar { j_mech_bar: j, j_therm_bar: 0.0, j_init_bar: 0.0 }).collect();
+        let ok =
+            crate::assemble::assemble_station_j(0, 1, [0.0; 3], 0.0, triad, 0.0, 0.0, &[1, 2, 3], &bars_ok, &[0.0; 3], &[1.0; 3], 1.0, 1.0, (2, 3));
+        let pct = ok.ring_spread_pct.expect("ring_spread_pct for 2 summary rings");
+        assert!((pct - (100.0 * 4.0 / 102.0)).abs() < 1e-12);
+        Ok(())
+    }
 }

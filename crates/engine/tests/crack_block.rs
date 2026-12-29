@@ -1325,7 +1325,7 @@ mod b2_1 {
                 p[2],
                 st.k_i_mean.unwrap_or(0.0) * 1e-6,
                 st.k_j_plane_strain.unwrap_or(0.0) * 1e-6,
-                st.ring_spread * 100.0
+                st.ring_spread.expect("B2.1 station ring_spread") * 100.0
             );
         }
 
@@ -1343,14 +1343,15 @@ mod b2_1 {
             .expect("1/3 assessment station");
         let ki = station.k_i_mean.or(station.k_j_plane_strain).expect("K_I at 1/3 station");
         let rel_err = (ki - KI_REF_PA_SQRT_M).abs() / KI_REF_PA_SQRT_M;
+        let station_spread = station.ring_spread.expect("B2.1 ring_spread");
         eprintln!(
             "[B2.1] 1/3 station K_I={:.4} MPa*sqrt(m) ({:.2} MPa*sqrt(mm)), ref=11.0809 MPa*sqrt(m) (350.410 MPa*sqrt(mm)), err={:.2}%, ring_spread={:.2}%",
             ki * 1e-6,
             ki * 1e-6 * 1000.0_f64.sqrt(),
             rel_err * 100.0,
-            station.ring_spread * 100.0
+            station_spread * 100.0
         );
-        assert!(station.ring_spread <= 0.015, "ring spread {:.2}% > 1.5%", station.ring_spread * 100.0);
+        assert!(station_spread <= 0.015, "ring spread {:.2}% > 1.5%", station_spread * 100.0);
         assert!(rel_err <= 0.030, "K_I error {:.2}% > 3.0% vs API 579-2 Example 9.11", rel_err * 100.0);
     }
 

@@ -1223,14 +1223,15 @@ mod tests {
         let e_prime = e_mod / (1.0 - nu * nu);
         let expected_s = [0.0, 0.5, 1.0];
         for (i, d) in sol.fracture.iter().enumerate() {
+            let spread = d.ring_spread.expect("ring_spread");
             println!(
                 "{}: s={:?}, J={:.3e} N/m, spread={:.4}, K_J(pstrn)={:?}, K_I={:?}, T11={:?}, T33={:?}",
-                d.domain_id, d.s_position, d.j_mean, d.ring_spread, d.k_j_plane_strain, d.k_i_mean, d.t_11_mean, d.t_33_mean
+                d.domain_id, d.s_position, d.j_mean, spread, d.k_j_plane_strain, d.k_i_mean, d.t_11_mean, d.t_33_mean
             );
             assert_eq!(d.rings.len(), 4);
             assert!(d.area_aq > 0.0);
             assert!(d.j_mean > 0.0 && d.j_min > 0.0 && d.j_max >= d.j_min);
-            assert!(d.ring_spread.is_finite() && d.ring_spread >= 0.0);
+            assert!(spread.is_finite() && spread >= 0.0);
             assert_eq!(d.front_nodes.len(), 1);
             assert!((d.s_position.unwrap() - expected_s[i]).abs() < 1e-9);
             assert!((d.normal[0]).abs() < 1e-6 && (d.normal[1] - 1.0).abs() < 1e-6 && (d.normal[2]).abs() < 1e-6);

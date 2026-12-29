@@ -40,7 +40,8 @@ pub struct StationProfile {
     pub j_mean: f64,
     pub j_min: f64,
     pub j_max: f64,
-    pub ring_spread: f64,
+    #[serde(default)]
+    pub ring_spread: Option<f64>,
     pub spread_status: SpreadStatus,
     pub k_i_mean: Option<f64>,
     pub k_ii_mean: Option<f64>,
@@ -187,7 +188,7 @@ pub fn build_station_profiles(
     material: &MaterialInput,
     ring_exclusion: RingExclusion,
     elastic_override: Option<(f64, f64)>,
-) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
+) -> (Vec<StationProfile>, Option<f64>, SpreadStatus, Vec<FfsDiagnostic>) {
     let mut diags = Vec::new();
     if material.material_names.len() > 1 {
         push_diag(
@@ -259,7 +260,7 @@ pub fn build_station_profiles(
                     f64::NAN,
                     f64::NAN,
                     f64::NAN,
-                    f64::NAN,
+                    None,
                     SpreadStatus::Unverified,
                     None,
                     None,
@@ -305,24 +306,26 @@ pub fn build_station_profiles(
                 }
                 let (j_mean, j_min, j_max, ring_spread) = if finite_j_cnt > 0 && finite_j_cnt == kept_count {
                     let jm = j_sum / (finite_j_cnt as f64);
-                    let spread = (j_hi - j_lo).abs() / jm.abs().max(MIN_J_DENOM);
+                    let spread = if kept_count >= 2 && jm.is_finite() && jm.abs() > MIN_J_DENOM {
+                        let s = (j_hi - j_lo).abs() / jm.abs();
+                        s.is_finite().then_some(s)
+                    } else {
+                        None
+                    };
                     (jm, j_lo, j_hi, spread)
                 } else {
-                    (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+                    (f64::NAN, f64::NAN, f64::NAN, None)
                 };
 
                 if j_mean.is_finite() && j_mean < -MIN_J_DENOM {
                     push_bounded(&mut nonpositive_j_ids, &mut nonpositive_j_extra, &st.domain_id);
                 }
 
-                let status = if kept_count < 2 || !j_mean.is_finite() || j_mean.abs() <= MIN_J_DENOM || !ring_spread.is_finite() {
-                    SpreadStatus::Unverified
-                } else if ring_spread <= 0.05 {
-                    SpreadStatus::Good
-                } else if ring_spread <= 0.10 {
-                    SpreadStatus::Caution
-                } else {
-                    SpreadStatus::Poor
+                let status = match ring_spread {
+                    None => SpreadStatus::Unverified,
+                    Some(s) if s <= 0.05 => SpreadStatus::Good,
+                    Some(s) if s <= 0.10 => SpreadStatus::Caution,
+                    Some(_) => SpreadStatus::Poor,
                 };
 
                 let k_i_mean = kept_ring_mean(&kept_refs, |r| r.k_i);
@@ -474,7 +477,7 @@ pub fn build_station_profiles(
         );
     }
 
-    let max_ring_spread = profiles.iter().map(|p| p.ring_spread).filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
+    let max_ring_spread = profiles.iter().filter_map(|p| p.ring_spread).filter(|v| v.is_finite()).reduce(f64::max);
     let worst_spread_status = profiles.iter().map(|p| p.spread_status).max_by_key(|&s| spread_rank(s)).unwrap_or(SpreadStatus::Unverified);
 
     (profiles, max_ring_spread, worst_spread_status, diags)
@@ -513,7 +516,7 @@ pub(crate) struct PreparedStationSet {
     pub all_profiles: Vec<StationProfile>,
     pub stations: Vec<PreparedStation>,
     pub steps: Vec<PreparedStep>,
-    pub max_ring_spread: f64,
+    pub max_ring_spread: Option<f64>,
     pub worst_spread_status: SpreadStatus,
     pub diags: Vec<FfsDiagnostic>,
 }

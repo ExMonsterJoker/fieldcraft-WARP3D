@@ -81,6 +81,9 @@ impl CrackFrontSpec {
     }
 }
 
+/// Denominator floor for path-independence ring spread calculations.
+pub const MIN_J_DENOM: f64 = 1.0e-12; // unit-factors: denominator floor for path-independence ring spread
+
 /// Values extracted for one ring of a domain integral evaluation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RingIntegral {
@@ -114,8 +117,10 @@ pub struct DomainIntegralResult {
     pub j_mean: f64,
     pub j_min: f64,
     pub j_max: f64,
-    /// Dimensionless path-independence spread: `(j_max - j_min).abs() / j_mean.abs().max(MIN_J_DENOM)`.
-    pub ring_spread: f64,
+    /// Dimensionless path-independence spread: `(j_max - j_min).abs() / j_mean.abs()`,
+    /// or `None` when fewer than 2 summary rings are available or `|j_mean| <= MIN_J_DENOM`.
+    #[serde(default)]
+    pub ring_spread: Option<f64>,
     pub j_total: Option<f64>,
     pub k_j_plane_strain: Option<f64>,
     pub k_j_plane_stress: Option<f64>,

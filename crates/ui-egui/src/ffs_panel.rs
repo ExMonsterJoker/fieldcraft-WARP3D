@@ -2137,7 +2137,7 @@ fn draw_profile_section(
         _ => ("s / L".to_string(), false),
     };
 
-    let spread_pct = if report.max_ring_spread.is_finite() { format!("{:.1}%", report.max_ring_spread * 100.0) } else { "—".into() };
+    let spread_pct = report.max_ring_spread.filter(|v| v.is_finite()).map_or_else(|| "—".into(), |s| format!("{:.1}%", s * 100.0));
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
@@ -2296,15 +2296,15 @@ fn draw_profile_section(
         painter.line_segment([pos2(pt.x, rect.top()), pos2(pt.x, rect.bottom())], Stroke::new(1.0, t.border));
         let j_unit = plot.units.symbol(Quantity::ForcePerLength);
         let s_text = p.s_length.map_or_else(|| format!("s/L {}", number(p.s_norm)), |s| with_unit(number(s), Some(len_unit)));
+        let spread_pct = p.ring_spread.filter(|v| v.is_finite()).map_or_else(|| "—".into(), |s| format!("{:.1}%", s * 100.0));
         let mut tip = format!(
-            "{} ({s_text})\nJ = {} ({}..{})\nRings: {}/{} · Spread {:.1}% ({})",
+            "{} ({s_text})\nJ = {} ({}..{})\nRings: {}/{} · Spread {spread_pct} ({})",
             p.domain_id,
             with_unit(number(p.j_mean), Some(j_unit)),
             number(p.j_min),
             number(p.j_max),
             p.kept_rings,
             p.total_rings,
-            p.ring_spread * 100.0,
             spread_label(p.spread_status)
         );
         if let Some(ki) = p.k_i_mean {
@@ -2402,7 +2402,7 @@ fn draw_ring_convergence_section(ui: &mut egui::Ui, state: &mut FfsState, report
             } else {
                 ui.label(RichText::new(&prof.domain_id).small().color(t.text_dim));
             }
-            let spread_pct = if prof.ring_spread.is_finite() { format!("{:.1}%", prof.ring_spread * 100.0) } else { "—".into() };
+            let spread_pct = prof.ring_spread.filter(|v| v.is_finite()).map_or_else(|| "—".into(), |s| format!("{:.1}%", s * 100.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("Spread: {} ({spread_pct})", spread_label(prof.spread_status)))
