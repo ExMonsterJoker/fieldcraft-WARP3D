@@ -1540,6 +1540,16 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+fn check_combined_budget(prefix: &str, host_elems: usize, block_elems: usize, budget: usize) -> Result<()> {
+    let actual_combined = host_elems.saturating_add(block_elems);
+    if actual_combined > budget {
+        return Err(EngineError::Params(format!(
+            "cavity crack block `{prefix}` combined element count ({actual_combined}) exceeds budget {budget} (host={host_elems}, block={block_elems})"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -2049,14 +2059,4 @@ mod tests {
         let tol_custom = cavity_tie_position_tolerance(Some(custom), &model_b0, &faces_b0, None, 0.001, Some(eps_slit_b0));
         assert_eq!(tol_custom, custom);
     }
-}
-
-fn check_combined_budget(prefix: &str, host_elems: usize, block_elems: usize, budget: usize) -> Result<()> {
-    let actual_combined = host_elems.saturating_add(block_elems);
-    if actual_combined > budget {
-        return Err(EngineError::Params(format!(
-            "cavity crack block `{prefix}` combined element count ({actual_combined}) exceeds budget {budget} (host={host_elems}, block={block_elems})"
-        )));
-    }
-    Ok(())
 }
