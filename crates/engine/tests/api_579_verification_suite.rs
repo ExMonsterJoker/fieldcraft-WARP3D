@@ -897,3 +897,566 @@ fn b0_penny_crack_superposition_and_convergence_heavy() {
     assert_cauchy_convergence("B0a", &b0a_coarse, &b0a_medium, &b0a_fine);
     assert_cauchy_convergence("B0b", &b0b_coarse, &b0b_medium, &b0b_fine);
 }
+
+fn q8_shape_and_dshape(c: [f64; 2]) -> ([f64; 8], [f64; 8], [f64; 8]) {
+    const CORNERS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    const MIDS: [[f64; 2]; 4] = [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+    let [r, s] = c;
+    let mut n = [0.0_f64; 8];
+    let mut dr = [0.0_f64; 8];
+    let mut ds = [0.0_f64; 8];
+    for k in 0..4 {
+        let [a, b] = CORNERS[k];
+        let (u, v) = (1.0 + r * a, 1.0 + s * b);
+        let w = r * a + s * b - 1.0;
+        n[k] = u * v * w * 0.25;
+        dr[k] = v * (w + u) * (a * 0.25);
+        ds[k] = u * (w + v) * (b * 0.25);
+    }
+    for k in 0..4 {
+        let [a, b] = MIDS[k];
+        if a == 0.0 {
+            n[4 + k] = (1.0 - r * r) * (1.0 + s * b) * 0.5;
+            dr[4 + k] = -(1.0 + s * b) * r;
+            ds[4 + k] = (1.0 - r * r) * (b * 0.5);
+        } else {
+            n[4 + k] = (1.0 + r * a) * (1.0 - s * s) * 0.5;
+            dr[4 + k] = (1.0 - s * s) * (a * 0.5);
+            ds[4 + k] = -(1.0 + r * a) * s;
+        }
+    }
+    (n, dr, ds)
+}
+
+fn q8_multiplier(n: &[f64; 8]) -> [f64; 8] {
+    let a = fieldcraft_fem::mortar::alpha(8);
+    let mut phi = [0.0_f64; 8];
+    for k in 0..4 {
+        phi[k] = n[k] + a * (n[4 + k] + n[4 + (k + 3) % 4]);
+        phi[4 + k] = (1.0 - 2.0 * a) * n[4 + k];
+    }
+    phi
+}
+
+fn q8_exact_jac(face: &[[f64; 3]], c: [f64; 2]) -> (f64, [f64; 3]) {
+    let (_, dr, ds) = q8_shape_and_dshape(c);
+    let mut tr = [0.0_f64; 3];
+    let mut ts = [0.0_f64; 3];
+    for k in 0..8 {
+        for d in 0..3 {
+            tr[d] += dr[k] * face[k][d];
+            ts[d] += ds[k] * face[k][d];
+        }
+    }
+    let cr = [tr[1] * ts[2] - tr[2] * ts[1], tr[2] * ts[0] - tr[0] * ts[2], tr[0] * ts[1] - tr[1] * ts[0]];
+    let jac = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+    (jac, [cr[0] / jac, cr[1] / jac, cr[2] / jac])
+}
+
+fn face_unit_normal(xs: &[[f64; 3]]) -> Option<[f64; 3]> {
+    let corners = match xs.len() {
+        3 | 6 => 3,
+        4 | 8 => 4,
+        _ => return None,
+    };
+    let a = fieldcraft_fem::mortar::area_vector(&xs[..corners])?;
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    (len.is_finite() && len > 0.0).then_some([a[0] / len, a[1] / len, a[2] / len])
+}
+
+fn solve_8x8(m: &[[f64; 8]; 8], rhs_in: [f64; 8]) -> [f64; 8] {
+    let mut aug = *m;
+    let mut rhs = rhs_in;
+    for c in 0..8 {
+        let p = (c..8).max_by(|&i, &j| aug[i][c].abs().total_cmp(&aug[j][c].abs())).unwrap();
+        aug.swap(c, p);
+        rhs.swap(c, p);
+        for r in 0..8 {
+            if r != c {
+                let f = aug[r][c] / aug[c][c];
+                let pivot_row = aug[c];
+                for (dst, &src) in aug[r].iter_mut().zip(&pivot_row).skip(c) {
+                    *dst -= f * src;
+                }
+                rhs[r] -= f * rhs[c];
+            }
+        }
+    }
+    std::array::from_fn(|c| rhs[c] / aug[c][c])
+}
+
+/// Exact `A0m_4x8` residual & virtual-work audit cited in Issues #42, #43, and #49.
+///
+/// Measures runtime, Issue #43 curved-edge cap metrics (`elem=10458 f=4` and worst flat
+/// `y = +4.00 mm` cap face), tie constraint residuals `r_tie`, and Issue #49 `T^T(-K u0)`
+/// residuals under both axial `sigma_yy` and lateral `sigma_xx`.
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (monthly heavy run)"]
+fn b0_a0m_4x8_residuals() {
+    let t_total = Instant::now();
+    let t_build = Instant::now();
+    let script = json!({
+        "commands": [
+            {
+                "command": "solid.box",
+                "params": {
+                    "length": B0_HALF_L_MM,
+                    "width": 2.0 * B0_HALF_L_MM,
+                    "height": B0_HALF_L_MM,
+                    "corner": [0.0, -B0_HALF_L_MM, 0.0],
+                    "body_name": "Block"
+                }
+            }
+        ]
+    });
+    let design_bytes = script_design(&script.to_string()).expect("build A0m_4x8 quarter-symmetry block");
+    let path = temp_design_path("a0m-4x8");
+    std::fs::write(&path, design_bytes).unwrap();
+    let mut s = Session::default();
+    let open_res = s.execute("geometry.open", &json!({"path": path.to_str().unwrap()}));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    open_res.unwrap();
+    let body = s.design.as_ref().unwrap().bodies[0].name.clone();
+
+    let cav_reply = s
+        .execute(
+            "geometry.crack_cavity",
+            &json!({
+                "prefix": "c1",
+                "host_body": body,
+                "r_box": format!("{} mm", B0_R_BOX_MM),
+                "curve": {
+                    "kind": "constructor",
+                    "curve_kind": "quarter_elliptical_corner",
+                    "a": "10 mm",
+                    "c": "10 mm",
+                    "t": "200 mm",
+                    "point": ["0 mm", "0 mm", "0 mm"],
+                    "tangent": [1.0, 0.0, 0.0],
+                    "crack_normal": [0.0, -1.0, 0.0]
+                }
+            }),
+        )
+        .expect("geometry.crack_cavity for A0m_4x8");
+    let eps_slit_m = cav_reply["eps_slit"].as_f64().unwrap_or(0.0);
+    let r_box_m = cav_reply["r_box"].as_f64().unwrap_or(0.0);
+    let cav_faces: Vec<&str> = cav_reply["cavity_faces"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    let cav_refs: Vec<_> = cav_faces.iter().map(|f| json!({"body": body, "face": f})).collect();
+    s.execute("mesh.size.set", &json!({"name": "cavity_local", "size": 1.00, "faces": cav_refs})).unwrap();
+
+    let tet_reply =
+        s.execute("mesh.tet.generate", &json!({"body": body, "order": "quadratic", "size": 32.0, "grading": 0.40})).expect("mesh.tet.generate");
+    let host_tet10 = tet_reply["elements"].as_u64().unwrap_or(0) as usize;
+    let q = &tet_reply["bodies"][0]["quality"];
+    let tet_straightened = q["straightened"].as_u64().unwrap_or(0);
+
+    let cb_reply = s
+        .execute(
+            "mesh.crack_block",
+            &json!({
+                "prefix": "c1",
+                "n_rings": 4,
+                "n_sectors": 8,
+                "n_phi": 16,
+                "phi_clustering": 1.0,
+                "crack_face_pressure": format!("{} Pa", B0_LOAD_PA)
+            }),
+        )
+        .expect("mesh.crack_block A0m_4x8");
+    let cb_hex20 = cb_reply["elements"].as_u64().unwrap_or(0) as usize;
+    let build_secs = t_build.elapsed().as_secs_f64();
+
+    configure_b0_model(&mut s, B0LoadMode::RemoteTension);
+    let limits = Limits::default();
+    let t_diag = Instant::now();
+    let diag = diagnose_structural(&s.model, &limits).expect("diagnose_structural");
+    let diag_secs = t_diag.elapsed().as_secs_f64();
+    let st = &diag.ties[0];
+    let tie = s.model.tie(&st.name).expect("c1_cavity_tie").clone();
+    let tol = tie.position_tolerance.unwrap_or(1.0e-4);
+
+    let t_red = Instant::now();
+    let resolved = s.model.resolve().expect("resolve");
+    let mesh = fieldcraft_solver::system::Mesh::new(&s.model, &resolved, limits.max_dofs).expect("Mesh::new");
+    let step_ref = s.model.step("Load").unwrap();
+    let mut warns = Vec::new();
+    let red = fieldcraft_solver::analysis::reduction_for_step(&s.model, &resolved, &mesh, step_ref, &limits, &mut warns).expect("reduction_for_step");
+    let mut tie_warns = Vec::new();
+    let tie_rows = fieldcraft_solver::tie::rows(&s.model, &resolved, &mesh, &mut tie_warns).expect("tie::rows");
+    let red_secs = t_red.elapsed().as_secs_f64();
+
+    eprintln!(
+        "[A0m_4x8 meta] host_tet10={host_tet10} cb_hex20={cb_hex20} r_box={:.4}mm eps_slit={:.4}mm tet_str={tet_straightened} ndof={} neq={} tie_rows={} pos_tol={tol:.3e}",
+        r_box_m * 1.0e3,
+        eps_slit_m * 1.0e3,
+        mesh.dofs(),
+        red.neq(),
+        tie_rows.len(),
+    );
+    eprintln!(
+        "[A0m_4x8 tie] untied={} neg={} cov=[{:.6}, {:.6}] max_gap={:.3e} m max_stencil={} diag_s={diag_secs:.2} red_s={red_secs:.2} build_s={build_secs:.2}",
+        st.untied_nodes, st.negative_total_nodes, st.min_coverage_ratio, st.max_coverage_ratio, st.max_normal_gap, st.max_stencil_width
+    );
+
+    // --- Issue #43 per-face curved-edge cap audit ---
+    let t_cap = Instant::now();
+    let sec_set = s.model.set(&tie.secondary).expect("sec set");
+    let main_set = s.model.set(&tie.main).expect("main set");
+    let face_coords = |ef: ElementFace| -> (Vec<u32>, Vec<[f64; 3]>) {
+        let el = s.model.element(ef.element).unwrap();
+        let fc = el.kind.faces()[(ef.face - 1) as usize];
+        let nids: Vec<u32> = fc.iter().map(|&li| el.nodes[li]).collect();
+        let xyz: Vec<[f64; 3]> = nids.iter().map(|&nid| s.model.node(nid).unwrap().xyz).collect();
+        (nids, xyz)
+    };
+    let main_faces: Vec<(Vec<u32>, Vec<[f64; 3]>, Option<[f64; 3]>, [f64; 3], [f64; 3])> = main_set
+        .faces
+        .iter()
+        .map(|&ef| {
+            let (nids, xyz) = face_coords(ef);
+            let n = face_unit_normal(&xyz);
+            let mut mn = [f64::INFINITY; 3];
+            let mut mx = [f64::NEG_INFINITY; 3];
+            for p in &xyz {
+                for k in 0..3 {
+                    mn[k] = mn[k].min(p[k]);
+                    mx[k] = mx[k].max(p[k]);
+                }
+            }
+            (nids, xyz, n, mn, mx)
+        })
+        .collect();
+
+    let g5 = fieldcraft_fem::quadrature::gauss_legendre(5);
+    #[derive(Clone, Debug)]
+    struct CapAudit {
+        ef: ElementFace,
+        area_ratio: f64,
+        d_pf_rel: f64,
+        max_cov_err: f64,
+        max_cov: f64,
+        bio_err: f64,
+        sum_psi_err: f64,
+        vw_d: f64,
+        vw_tot: f64,
+        max_dm_n: f64,
+    }
+    let audit_cap_face = |ef: ElementFace, xs: &[[f64; 3]], ns_hat: [f64; 3]| -> Option<CapAudit> {
+        if xs.len() != 8 {
+            return None;
+        }
+        let mut d_pf = [0.0_f64; 8];
+        for &(eta, we) in g5 {
+            for &(xi, wx) in g5 {
+                let (jac, _) = q8_exact_jac(xs, [xi, eta]);
+                let (nv, _, _) = q8_shape_and_dshape([xi, eta]);
+                let phi = q8_multiplier(&nv);
+                for a in 0..8 {
+                    d_pf[a] += wx * we * jac * phi[a];
+                }
+            }
+        }
+        let mut mass = [[0.0_f64; 8]; 8];
+        let mut d_m_self = [0.0_f64; 8];
+        let mut area_self = 0.0_f64;
+        fieldcraft_fem::mortar::integrate_self(xs, |weight, _shape, mult| {
+            area_self += weight;
+            for a in 0..8 {
+                d_m_self[a] += weight * mult[a];
+                for b in 0..8 {
+                    mass[a][b] += weight * mult[a] * mult[b];
+                }
+            }
+        })?;
+        let mut a_mat = [[0.0_f64; 8]; 8];
+        for a in 0..8 {
+            let mut rhs = [0.0_f64; 8];
+            rhs[a] = d_m_self[a];
+            a_mat[a] = solve_8x8(&mass, rhs);
+        }
+        let mut bio_err = 0.0_f64;
+        let mut sum_psi_err = 0.0_f64;
+        for (a, a_row) in a_mat.iter().enumerate() {
+            for b in 0..8 {
+                let entry: f64 = a_row.iter().zip(&mass).map(|(&av, m_row)| av * m_row[b]).sum();
+                let target = if a == b { d_m_self[a] } else { 0.0 };
+                bio_err = bio_err.max((entry - target).abs() / d_m_self[a]);
+            }
+        }
+        for &(eta, _) in g5 {
+            for &(xi, _) in g5 {
+                let (nv, _, _) = q8_shape_and_dshape([xi, eta]);
+                let phi = q8_multiplier(&nv);
+                let mut sum_psi = 0.0_f64;
+                for a_row in &a_mat {
+                    sum_psi += a_row.iter().zip(&phi).map(|(&av, &pv)| av * pv).sum::<f64>();
+                }
+                sum_psi_err = sum_psi_err.max((sum_psi - 1.0).abs());
+            }
+        }
+        let d_pf_rel = (0..8).map(|a| (d_m_self[a] - d_pf[a]).abs() / d_pf[a]).fold(0.0_f64, f64::max);
+
+        let mut s_mn = [f64::INFINITY; 3];
+        let mut s_mx = [f64::NEG_INFINITY; 3];
+        for p in xs {
+            for k in 0..3 {
+                s_mn[k] = s_mn[k].min(p[k]);
+                s_mx[k] = s_mx[k].max(p[k]);
+            }
+        }
+        let mut tot = [0.0_f64; 8];
+        let mut area_ov = 0.0_f64;
+        let mut m_map: BTreeMap<u32, [f64; 8]> = BTreeMap::new();
+        let mut d_m: BTreeMap<u32, f64> = BTreeMap::new();
+        let min_ov = 1.0e-12 * d_m_self.iter().sum::<f64>().abs();
+        for (mnids, xm, nm_opt, m_mn, m_mx) in &main_faces {
+            if (0..3).any(|k| m_mx[k] + tol < s_mn[k] || m_mn[k] - tol > s_mx[k]) {
+                continue;
+            }
+            if let Some(nm_hat) = *nm_opt {
+                let dot_n = ns_hat[0] * nm_hat[0] + ns_hat[1] * nm_hat[1] + ns_hat[2] * nm_hat[2];
+                if dot_n.abs() < 0.5 {
+                    continue;
+                }
+            }
+            let mut local_area = 0.0_f64;
+            let mut local_gap = 0.0_f64;
+            let mut local_m = [[0.0_f64; 8]; 8];
+            let mut local_dm = [0.0_f64; 8];
+            fieldcraft_fem::mortar::integrate_faces_curved(xs, xm, |p| {
+                local_area += p.weight;
+                local_gap += p.weight * p.gap().abs();
+                let n_m = mnids.len().min(8);
+                for (dm_slot, &pm) in local_dm.iter_mut().zip(&p.main).take(n_m) {
+                    *dm_slot += p.weight * pm;
+                }
+                for (a_row, m_row) in a_mat.iter().zip(&mut local_m) {
+                    let psi: f64 = a_row.iter().zip(&p.multiplier).map(|(&av, &mv)| av * mv).sum();
+                    for (m_slot, &pm) in m_row.iter_mut().zip(&p.main).take(n_m) {
+                        *m_slot += p.weight * psi * pm;
+                    }
+                }
+            });
+            if !(local_area > min_ov) || local_gap / local_area > tol {
+                continue;
+            }
+            area_ov += local_area;
+            for (j, &mid) in mnids.iter().enumerate().take(8) {
+                *d_m.entry(mid).or_insert(0.0) += local_dm[j];
+                let entry = m_map.entry(mid).or_insert([0.0; 8]);
+                for a in 0..8 {
+                    entry[a] += local_m[a][j];
+                    tot[a] += local_m[a][j];
+                }
+            }
+        }
+        let max_cov_err = (0..8).map(|a| (tot[a] / d_m_self[a] - 1.0).abs()).fold(0.0_f64, f64::max);
+        let max_cov = (0..8).map(|a| tot[a] / d_m_self[a]).fold(0.0_f64, f64::max);
+        let max_dm_n = d_m.values().map(|&v| (B0_LOAD_PA * v).abs()).fold(0.0_f64, f64::max);
+        let mut vw_d = 0.0_f64;
+        let mut vw_tot = 0.0_f64;
+        for (&mid, row) in &m_map {
+            let dm = d_m.get(&mid).copied().unwrap_or(0.0);
+            let mut f_d = 0.0_f64;
+            let mut f_tot = 0.0_f64;
+            for a in 0..8 {
+                f_d += (row[a] / d_m_self[a]) * d_m_self[a];
+                f_tot += (row[a] / tot[a]) * d_m_self[a];
+            }
+            vw_d = vw_d.max((B0_LOAD_PA * (f_d - dm)).abs());
+            vw_tot = vw_tot.max((B0_LOAD_PA * (f_tot - dm)).abs());
+        }
+        Some(CapAudit { ef, area_ratio: area_ov / area_self, d_pf_rel, max_cov_err, max_cov, bio_err, sum_psi_err, vw_d, vw_tot, max_dm_n })
+    };
+
+    let mut target_10458: Option<CapAudit> = None;
+    let mut worst_cap: Option<CapAudit> = None;
+    let mut cap_count = 0usize;
+    for &ef in &sec_set.faces {
+        let (_, xs) = face_coords(ef);
+        let on_top_cap = xs.iter().all(|p| (p[1] - B0_R_BOX_MM * 1.0e-3).abs() < 1.0e-5);
+        if !on_top_cap {
+            continue;
+        }
+        let Some(ns_hat) = face_unit_normal(&xs) else { continue };
+        let Some(aud) = audit_cap_face(ef, &xs, ns_hat) else { continue };
+        cap_count += 1;
+        if ef.element == 10458 && ef.face == 4 {
+            target_10458 = Some(aud.clone());
+        }
+        if worst_cap.as_ref().is_none_or(|w| aud.max_cov_err > w.max_cov_err) {
+            worst_cap = Some(aud);
+        }
+    }
+    let cap_secs = t_cap.elapsed().as_secs_f64();
+    eprintln!("[A0m_4x8 cap_audit] flat_y=+4mm_faces={cap_count} audit_s={cap_secs:.2}");
+    for (tag, opt) in [("elem=10458 f=4", &target_10458), ("worst_top_cap", &worst_cap)] {
+        if let Some(a) = opt {
+            eprintln!(
+                "  [{tag}] elem={} f={} area_ov/self={:.6} max|D_m-D_pf|={:.3e} max|cov-1|={:.3e} (max_cov={:.6}) bio={:.3e} sum_psi={:.3e} max_dm={:.2} N vw(D_a)={:.3e} N vw(tot_a)={:.3e} N",
+                a.ef.element, a.ef.face, a.area_ratio, a.d_pf_rel, a.max_cov_err, a.max_cov, a.bio_err, a.sum_psi_err, a.max_dm_n, a.vw_d, a.vw_tot
+            );
+        }
+    }
+
+    // --- Issue #43 tie constraint residuals r_tie ---
+    let eval_r_tie = |u_fn: &dyn Fn([f64; 3]) -> [f64; 3]| -> f64 {
+        let mut u = vec![0.0_f64; mesh.dofs()];
+        for (slot, &nid) in mesh.labels.iter().enumerate() {
+            let uv = u_fn(s.model.node(nid).unwrap().xyz);
+            for (k, kind) in [fieldcraft_fem::DofKind::Ux, fieldcraft_fem::DofKind::Uy, fieldcraft_fem::DofKind::Uz].into_iter().enumerate() {
+                if let Ok(d) = mesh.dof(slot, kind) {
+                    u[d] = uv[k];
+                }
+            }
+        }
+        let mut mx = 0.0_f64;
+        for row in &tie_rows {
+            let pivot_c = row.terms.iter().find(|&&(d, _)| d == row.pivot).map_or(1.0, |&(_, c)| c);
+            let res: f64 = row.terms.iter().map(|&(d, c)| c * u[d]).sum::<f64>() - row.value;
+            mx = mx.max((res / pivot_c).abs());
+        }
+        mx
+    };
+    let e_s = B0_LOAD_PA / B0_E_MOD_PA;
+    let nu_s = -B0_NU * B0_LOAD_PA / B0_E_MOD_PA;
+    let r_tie_lin_x = eval_r_tie(&|p| [p[0], 0.0, 0.0]);
+    let r_tie_lin_z = eval_r_tie(&|p| [0.0, 0.0, p[2]]);
+    let r_tie_u0_yy = eval_r_tie(&|p| [nu_s * p[0], e_s * p[1], nu_s * p[2]]);
+    let r_tie_u0_xx = eval_r_tie(&|p| [e_s * p[0], nu_s * p[1], nu_s * p[2]]);
+    eprintln!("[A0m_4x8 r_tie] lin_x={r_tie_lin_x:.3e} lin_z={r_tie_lin_z:.3e} u0_yy={r_tie_u0_yy:.3e} m u0_xx={r_tie_u0_xx:.3e} m");
+
+    // --- Issue #49 equilibrium residuals T^T(-K u0) ---
+    let r_box = B0_R_BOX_MM * 1.0e-3;
+    let r_in_wall = B0_A_M - r_box;
+    let r_out_wall = B0_A_M + r_box;
+    let trans_kinds = fieldcraft_solver::system::translation_kinds(false, false);
+    let eval_tt_req = |label: &str, u_fn: &dyn Fn([f64; 3]) -> [f64; 3]| {
+        let mut u0 = vec![0.0_f64; mesh.dofs()];
+        for (slot, &nid) in mesh.labels.iter().enumerate() {
+            let uv = u_fn(s.model.node(nid).unwrap().xyz);
+            for (k, kind) in [fieldcraft_fem::DofKind::Ux, fieldcraft_fem::DofKind::Uy, fieldcraft_fem::DofKind::Uz].into_iter().enumerate() {
+                if let Ok(d) = mesh.dof(slot, kind) {
+                    u0[d] = uv[k];
+                }
+            }
+        }
+        let mut r_eq = vec![0.0_f64; mesh.dofs()];
+        for el in &mesh.elements {
+            let d_list = el.dofs(&mesh.layout, trans_kinds).unwrap();
+            let k_el = el.kernel().unwrap().stiffness(&el.d).unwrap();
+            let n = d_list.len();
+            for i in 0..n {
+                let mut sum = 0.0_f64;
+                for j in 0..n {
+                    sum += k_el.get(i, j) * u0[d_list[j]];
+                }
+                r_eq[d_list[i]] -= sum;
+            }
+        }
+        let mut tt_r = vec![0.0_f64; red.neq()];
+        for (d, &rd) in r_eq.iter().enumerate() {
+            for (eq, w) in red.free_row(d) {
+                tt_r[eq] += w * rd;
+            }
+        }
+        let is_cap = |p: [f64; 3]| {
+            let r = p[0].hypot(p[2]);
+            (p[1].abs() - r_box).abs() < 1.0e-4 && r > r_in_wall + 1.0e-4 && r < r_out_wall - 1.0e-4
+        };
+        let is_outer_wall = |p: [f64; 3]| {
+            let r = p[0].hypot(p[2]);
+            (r - r_out_wall).abs() < 1.0e-4 && p[1].abs() < r_box - 1.0e-4 && p[0] > 1.0e-4 && p[2] > 1.0e-4
+        };
+        let is_any_wall = |p: [f64; 3]| {
+            let r = p[0].hypot(p[2]);
+            ((r - r_out_wall).abs() < 1.0e-4 || (r - r_in_wall).abs() < 1.0e-4) && p[1].abs() < r_box - 1.0e-4 && p[0] > 1.0e-4 && p[2] > 1.0e-4
+        };
+        let rim_dist = |p: [f64; 3]| {
+            let r = p[0].hypot(p[2]);
+            let dr = (r - r_in_wall).abs().min((r - r_out_wall).abs());
+            let dy = (p[1].abs() - r_box).abs();
+            dr.hypot(dy)
+        };
+        let mut cap_raw_max = 0.0_f64;
+        let mut outer_wall_raw_max = 0.0_f64;
+        for (d, &rd) in r_eq.iter().enumerate() {
+            let p = mesh.xyz[d / 3];
+            if is_cap(p) {
+                cap_raw_max = cap_raw_max.max(rd.abs());
+            }
+            if is_outer_wall(p) {
+                outer_wall_raw_max = outer_wall_raw_max.max(rd.abs());
+            }
+        }
+        let mut cap_max = (0.0_f64, 0u32, [0.0; 3], 0.0_f64, 0.0_f64);
+        let mut cap_int_max = 0.0_f64;
+        let mut outer_wall_max = (0.0_f64, 0u32, [0.0; 3], 0.0_f64, 0.0_f64);
+        let mut any_wall_max = 0.0_f64;
+        for (eq, &d) in red.eq_dof.iter().enumerate() {
+            let slot = d / 3;
+            let p = mesh.xyz[slot];
+            let val = tt_r[eq].abs();
+            if is_cap(p) {
+                let rd = rim_dist(p);
+                if val > cap_max.0 {
+                    cap_max = (val, mesh.labels[slot], p, rd, r_eq[d]);
+                }
+                if rd > 2.5e-3 {
+                    cap_int_max = cap_int_max.max(val);
+                }
+            }
+            if is_outer_wall(p) && val > outer_wall_max.0 {
+                outer_wall_max = (val, mesh.labels[slot], p, rim_dist(p), r_eq[d]);
+            }
+            if is_any_wall(p) {
+                any_wall_max = any_wall_max.max(val);
+            }
+        }
+        eprintln!(
+            "[A0m_4x8 {label}] cap_raw={cap_raw_max:.2} N cap_Ttr={:.4} N (node={} rim_d={:.2}mm raw={:.2} N) cap_int(>2.5mm)={cap_int_max:.4} N | outer_wall_raw={outer_wall_raw_max:.2} N outer_wall_Ttr={:.4} N (node={} rim_d={:.2}mm raw={:.2} N) any_wall_Ttr={any_wall_max:.4} N",
+            cap_max.0,
+            cap_max.1,
+            cap_max.3 * 1.0e3,
+            cap_max.4,
+            outer_wall_max.0,
+            outer_wall_max.1,
+            outer_wall_max.3 * 1.0e3,
+            outer_wall_max.4
+        );
+        (cap_raw_max, cap_max.0, outer_wall_raw_max, outer_wall_max.0)
+    };
+    let (cap_raw_y, cap_ttr_y, _wall_raw_y, wall_bleed_y) = eval_tt_req("sigma_yy", &|p| [nu_s * p[0], e_s * p[1], nu_s * p[2]]);
+    let (_cap_raw_x, cap_bleed_x, wall_raw_x, wall_ttr_x) = eval_tt_req("sigma_xx", &|p| [e_s * p[0], nu_s * p[1], nu_s * p[2]]);
+    let total_secs = t_total.elapsed().as_secs_f64();
+    eprintln!("[A0m_4x8 runtime] total={total_secs:.2}s (build={build_secs:.2}s diag={diag_secs:.2}s red={red_secs:.2}s cap_audit={cap_secs:.2}s)");
+
+    // Non-vacuity, tie health, and Issue #43 post-patch regression assertions.
+    assert_eq!(st.untied_nodes, 0, "untied={}", st.untied_nodes);
+    assert_eq!(st.negative_total_nodes, 0, "neg={}", st.negative_total_nodes);
+    assert!(
+        st.min_coverage_ratio >= 0.9999 && st.max_coverage_ratio <= 1.0001,
+        "global cov out of bounds: [{}, {}]",
+        st.min_coverage_ratio,
+        st.max_coverage_ratio
+    );
+    let wc = worst_cap.expect("expected at least one flat y=+4mm curved-edge cap face");
+    assert!(wc.max_dm_n > 10.0, "vacuous cap nodal force max|p*d_m|={:.3e} N", wc.max_dm_n);
+    assert!(wc.d_pf_rel < 1.0e-13, "max|D_m-D_pf|={:.3e} >= 1e-13", wc.d_pf_rel);
+    assert!(wc.max_cov_err < 2.0e-4, "worst cap max|cov-1|={:.3e} >= 2e-4", wc.max_cov_err);
+    assert!(wc.vw_d < 1.0e-10, "worst cap vw(D_a)={:.3e} N >= 1e-10 N", wc.vw_d);
+    assert!(wc.vw_tot < 0.05, "worst cap vw(tot_a)={:.3e} N >= 0.05 N", wc.vw_tot);
+    assert!(
+        r_tie_lin_x < 2.0e-7 && r_tie_lin_z < 2.0e-7 && r_tie_u0_yy < 5.0e-11 && r_tie_u0_xx < 1.0e-10,
+        "r_tie regression: lin_x={r_tie_lin_x:.3e} lin_z={r_tie_lin_z:.3e} u0_yy={r_tie_u0_yy:.3e} u0_xx={r_tie_u0_xx:.3e}"
+    );
+    assert!(cap_raw_y > 10.0, "vacuous cap traction under sigma_yy: {cap_raw_y:.4} N");
+    assert!(wall_raw_x > 10.0, "vacuous curved-wall traction under sigma_xx: {wall_raw_x:.4} N");
+    assert!(cap_ttr_y.is_finite() && cap_ttr_y < 0.05, "cap sigma_yy T^T r_eq too high: {cap_ttr_y:.4} N");
+    // NOTE: ~1.69 N on the r = 14 mm curved wall under sigma_xx is the remaining Issue #49 Item 2
+    // geometric chord residual (unchanged by flat-cap mortar quadrature).
+    assert!(wall_ttr_x.is_finite() && wall_ttr_x < 3.0, "curved-wall sigma_xx T^T r_eq too high: {wall_ttr_x:.4} N");
+    assert!(wall_bleed_y.is_finite() && cap_bleed_x.is_finite());
+}

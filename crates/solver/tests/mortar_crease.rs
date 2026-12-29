@@ -537,7 +537,7 @@ fn curved_90deg_cyl_rim_hex20_sigma_yy_and_sigma_xx() {
         assert_eq!(st.untied_nodes, 0, "curved_rim {case}: untied={}", st.untied_nodes);
         assert_eq!(st.negative_total_nodes, 0, "curved_rim {case}: neg={}", st.negative_total_nodes);
         assert!(
-            st.min_coverage_ratio >= 0.99 && st.max_coverage_ratio <= 1.05,
+            st.min_coverage_ratio >= 0.998 && st.max_coverage_ratio <= 1.002,
             "curved_rim {case}: cov=[{}, {}]",
             st.min_coverage_ratio,
             st.max_coverage_ratio
@@ -606,7 +606,8 @@ fn curved_90deg_cyl_rim_hex20_sigma_yy_and_sigma_xx() {
             worst.2[1] - worst.3[1],
             worst.2[2] - worst.3[2]
         );
-        assert!(rel_err < 5.0e-3, "curved_rim {case}: rel_err={rel_err:.3e}");
+        let max_rel = if case == "sigma_yy" { 2.0e-4 } else { 5.0e-3 };
+        assert!(rel_err < max_rel, "curved_rim {case}: rel_err={rel_err:.3e} >= {max_rel:.3e}");
     }
 }
 
@@ -1124,11 +1125,11 @@ fn skewed_high_aspect_ratio_quad8_crease_conditioning_test() {
         let rel_u = max_u_err / max_u_ref.max(1.0e-30);
         let rel_sig = max_sig_err / STRESS;
         eprintln!("[skewed_8to1_nonaffine {case}] rel_u={rel_u:.3e} rel_sig={rel_sig:.3e}");
-        // On non-affine tapered/skewed quad8 faces, pre-existing `mortar.rs` quadrature uses the
-        // flat sub-facet Jacobian `p.weight` instead of the exact quadratic `|dx/dxi x dx/deta|`
-        // Jacobian, introducing ~1e-4 displacement error (not tie-weight conditioning).
-        assert!(rel_u < 5.0e-4, "skewed_8to1_nonaffine {case}: rel_u={rel_u:.3e}");
-        assert!(rel_sig < 5.0e-3, "skewed_8to1_nonaffine {case}: rel_sig={rel_sig:.3e}");
+        // Exact self-integration (`integrate_self`) and high-order non-affine sub-facet quadrature
+        // (`tri_rule_deg14` + exact surface-to-projected Jacobian ratio) recover straight-edged
+        // tapered quad8 constant-stress patch tests to `< 1e-11` (Issue #49).
+        assert!(rel_u < 1.0e-11, "skewed_8to1_nonaffine {case}: rel_u={rel_u:.3e}");
+        assert!(rel_sig < 1.0e-11, "skewed_8to1_nonaffine {case}: rel_sig={rel_sig:.3e}");
     }
 
     // Subcase A: Affine ~8:1 skewed parallelogram Hex20 90-degree crease (`z' = z + 0.6*(x + y)`).
@@ -1295,4 +1296,326 @@ fn skewed_high_aspect_ratio_quad8_crease_conditioning_test() {
         assert!(rel_u < 1.0e-11, "skewed_8to1_affine {case}: rel_u={rel_u:.3e}");
         assert!(rel_sig < 1.0e-11, "skewed_8to1_affine {case}: rel_sig={rel_sig:.3e}");
     }
+}
+
+/// Issue #49: non-affine tapered 8:1 `quad8` crease with mid-side nodes ALSO shifted in-plane
+/// off edge midpoints (`is_curved_quadratic == true`). Reference-space clipping and exact
+/// quadratic Jacobian drop errors dramatically below the old `3.894e-4` / `2.328e-3` baseline.
+#[test]
+fn skewed_nonaffine_shifted_midside_quad8_patch_test() {
+    let mut b = BlockBuilder::new();
+    let lz = 16.0 / 3.0;
+    let tol = 1.0e-9;
+
+    let corner_pos = |ic: usize, jc: usize, kc: usize| -> [f64; 3] {
+        let uc = (ic as f64) / 3.0;
+        let vc = (jc as f64) / 3.0;
+        let wc = (kc as f64) / 2.0;
+        let xc = uc + 0.18 * uc * (1.0 - uc) * (2.0 * wc - 1.0);
+        let yc = vc + 0.18 * vc * (1.0 - vc) * (1.0 - 2.0 * wc);
+        let zc = if kc == 1 { lz * (0.5 + 0.18 * (uc + vc - 1.0)) } else { lz * wc };
+        [xc, yc, zc]
+    };
+    // Deterministically shift in-plane mid-side nodes by ±6% along each edge while keeping all
+    // 6 outer planes and both interface planes exact flat planes (`x = 0, 1`, `y = 0, 1`, `z = 0, lz`).
+    let mut sec_map = BTreeMap::new();
+    let sec_elems = b.add_hex_block_q(&mut sec_map, 3, 3, 2, true, |ix, iy, iz| {
+        let p0 = corner_pos(ix / 2, iy / 2, iz / 2);
+        let p1 = corner_pos(ix.div_ceil(2), iy.div_ceil(2), iz.div_ceil(2));
+        let odd_count = (ix % 2) + (iy % 2) + (iz % 2);
+        let t = if odd_count == 1 { 0.56 } else { 0.5 };
+        [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]), p0[2] + t * (p1[2] - p0[2])]
+    });
+    let sec_nodes: Vec<u32> = sec_map.into_values().collect();
+
+    let mut host_map = BTreeMap::new();
+    let h_right = b.add_hex_block_q(&mut host_map, 2, 2, 1, true, |ix, iy, iz| [1.0 + (ix as f64) / 4.0, (iy as f64) / 4.0, lz * (iz as f64) / 2.0]);
+    let h_top_l = b.add_hex_block_q(&mut host_map, 2, 2, 1, true, |ix, iy, iz| [(ix as f64) / 4.0, 1.0 + (iy as f64) / 4.0, lz * (iz as f64) / 2.0]);
+    let h_top_r =
+        b.add_hex_block_q(&mut host_map, 2, 2, 1, true, |ix, iy, iz| [1.0 + (ix as f64) / 4.0, 1.0 + (iy as f64) / 4.0, lz * (iz as f64) / 2.0]);
+    let host_elems: Vec<u32> = [h_right, h_top_l, h_top_r].concat();
+    let host_nodes: Vec<u32> = host_map.into_values().collect();
+
+    let on_interface = |pts: &[[f64; 3]]| {
+        let on_cap = pts.iter().all(|p| (p[1] - 1.0).abs() < tol && p[0] <= 1.0 + tol);
+        let on_wall = pts.iter().all(|p| (p[0] - 1.0).abs() < tol && p[1] <= 1.0 + tol);
+        on_cap || on_wall
+    };
+    let sec_faces = b.collect_faces(&sec_elems, on_interface);
+    let main_faces = b.collect_faces(&host_elems, on_interface);
+    let mut all_elems = sec_elems;
+    all_elems.extend(host_elems);
+    b.model.add_set("all", Set { elements: all_elems.clone(), ..Set::default() }).unwrap();
+    b.model.add_set("sec_crease", Set { faces: sec_faces, ..Set::default() }).unwrap();
+    b.model.add_set("main_crease", Set { faces: main_faces, ..Set::default() }).unwrap();
+    b.model
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation::default(),
+                reference_point: None,
+            },
+        )
+        .unwrap();
+    b.model.add_tie("l_crease", Tie { main: "main_crease".into(), secondary: "sec_crease".into(), position_tolerance: Some(1.0e-3) }).unwrap();
+
+    let limits = Limits::default();
+    let all_nodes: Vec<u32> = sec_nodes.iter().chain(&host_nodes).copied().collect();
+    let e_s = STRESS / YOUNG;
+    let nu_s = -POISSON * STRESS / YOUNG;
+    for case in ["sigma_yy", "sigma_xx", "sigma_zz"] {
+        let mut m = b.model.clone();
+        let mut x0 = Vec::new();
+        let mut y0 = Vec::new();
+        let mut z0 = Vec::new();
+        for &nid in &all_nodes {
+            let p = m.node(nid).unwrap().xyz;
+            if p[0].abs() < tol {
+                x0.push(nid);
+            }
+            if p[1].abs() < tol {
+                y0.push(nid);
+            }
+            if p[2].abs() < tol {
+                z0.push(nid);
+            }
+        }
+        m.add_set("x0", Set { nodes: x0, ..Set::default() }).unwrap();
+        m.add_set("y0", Set { nodes: y0, ..Set::default() }).unwrap();
+        m.add_set("z0", Set { nodes: z0, ..Set::default() }).unwrap();
+        m.add_boundary_condition(
+            "sym_x",
+            BoundaryCondition::Displacement { target: Target::Set("x0".into()), values: [Some(0.0), None, None, None, None, None] },
+        )
+        .unwrap();
+        m.add_boundary_condition(
+            "sym_y",
+            BoundaryCondition::Displacement { target: Target::Set("y0".into()), values: [None, Some(0.0), None, None, None, None] },
+        )
+        .unwrap();
+        m.add_boundary_condition(
+            "sym_z",
+            BoundaryCondition::Displacement { target: Target::Set("z0".into()), values: [None, None, Some(0.0), None, None, None] },
+        )
+        .unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.extend(["sym_x".into(), "sym_y".into(), "sym_z".into()]);
+        let (axis, target_val, exact_sig) = match case {
+            "sigma_xx" => (0usize, 2.0, [STRESS, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            "sigma_yy" => (1usize, 2.0, [0.0, STRESS, 0.0, 0.0, 0.0, 0.0]),
+            _ => (2usize, lz, [0.0, 0.0, STRESS, 0.0, 0.0, 0.0]),
+        };
+        let load_faces = faces_on_plane(&m, &all_elems, axis, target_val, tol);
+        m.add_set("loaded", Set { faces: load_faces, ..Set::default() }).unwrap();
+        m.add_load("tension", Load::Pressure { set: "loaded".into(), magnitude: -STRESS }).unwrap();
+        step.loads.insert("tension".into());
+        m.add_step(step, None).unwrap();
+
+        let sol = solve_static(&m, Some("Load"), &limits).expect("solve_static shifted mids");
+        let mut max_u_err = 0.0_f64;
+        let mut max_u_ref = 0.0_f64;
+        let mut max_sig_err = 0.0_f64;
+        for (i, &nid) in sol.nodes.iter().enumerate() {
+            let p = m.node(nid).unwrap().xyz;
+            let ue = match case {
+                "sigma_xx" => [e_s * p[0], nu_s * p[1], nu_s * p[2]],
+                "sigma_yy" => [nu_s * p[0], e_s * p[1], nu_s * p[2]],
+                _ => [nu_s * p[0], nu_s * p[1], e_s * p[2]],
+            };
+            for (k, &u_val) in ue.iter().enumerate() {
+                max_u_err = max_u_err.max((sol.displacement[i][k] - u_val).abs());
+                max_u_ref = max_u_ref.max(u_val.abs());
+            }
+            for (k, &s_val) in exact_sig.iter().enumerate() {
+                max_sig_err = max_sig_err.max((sol.stress[i][k] - s_val).abs());
+            }
+        }
+        let rel_u = max_u_err / max_u_ref.max(1.0e-30);
+        let rel_sig = max_sig_err / STRESS;
+        eprintln!("[skewed_8to1_shifted_mids {case}] rel_u={rel_u:.3e} rel_sig={rel_sig:.3e}");
+        // Must beat old curved-edge sub=4 baseline (3.894e-4 / 2.328e-3) by orders of magnitude.
+        assert!(rel_u < 1.0e-6, "skewed_8to1_shifted_mids {case}: rel_u={rel_u:.3e}");
+        assert!(rel_sig < 1.0e-5, "skewed_8to1_shifted_mids {case}: rel_sig={rel_sig:.3e}");
+    }
+}
+
+/// Issue #49 Item 2 & Issue #43: quantify lateral `sigma_xx` `T^T(-K u0_x)` residual and coverage
+/// on an `n_phi = 16` curved cylinder wall (`r = 14 mm`, `20` vs `16` sectors).
+#[test]
+fn curved_cylinder_wall_nphi16_sigma_xx_residual_test() {
+    let mut b = BlockBuilder::new();
+    let r_tie = 14.0e-3_f64;
+    let r_out = 22.0e-3_f64;
+    let h_mid = 4.0e-3_f64;
+    let h_top = 8.0e-3_f64;
+    let tol = 1.0e-7;
+
+    let mut sec_map = BTreeMap::new();
+    let sec_elems = add_solid_cyl_ogrid(&mut b, &mut sec_map, r_tie, 0.0, h_mid, 5, 2, 2);
+    let mut host_map = BTreeMap::new();
+    let mut host_elems = add_hollow_cyl_sleeve(&mut b, &mut host_map, r_tie, r_out, 0.0, h_mid, 4, 2, 2);
+    host_elems.extend(add_solid_cyl_ogrid(&mut b, &mut host_map, r_tie, h_mid, h_top, 4, 2, 2));
+    host_elems.extend(add_hollow_cyl_sleeve(&mut b, &mut host_map, r_tie, r_out, h_mid, h_top, 4, 2, 2));
+
+    let on_rim_interface = |pts: &[[f64; 3]]| {
+        let on_cap = pts.iter().all(|p| (p[1] - h_mid).abs() < tol && p[0].hypot(p[2]) <= r_tie + tol);
+        let on_wall = pts.iter().all(|p| (p[0].hypot(p[2]) - r_tie).abs() < tol && p[1] <= h_mid + tol);
+        on_cap || on_wall
+    };
+    let sec_faces = b.collect_faces(&sec_elems, on_rim_interface);
+    let main_faces = b.collect_faces(&host_elems, on_rim_interface);
+    let mut all_elems = sec_elems;
+    all_elems.extend(host_elems);
+    let end_elems = all_elems.clone();
+    b.model.add_set("all", Set { elements: all_elems, ..Set::default() }).unwrap();
+    b.model.add_set("sec_rim", Set { faces: sec_faces, ..Set::default() }).unwrap();
+    b.model.add_set("main_rim", Set { faces: main_faces, ..Set::default() }).unwrap();
+    b.model
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "steel".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation::default(),
+                reference_point: None,
+            },
+        )
+        .unwrap();
+    b.model.add_tie("cyl_rim_tie", Tie { main: "main_rim".into(), secondary: "sec_rim".into(), position_tolerance: Some(0.5e-3) }).unwrap();
+    b.model.add_step(Step::new("Diag", Procedure::Static {}), None).unwrap();
+
+    let limits = Limits::default();
+    let diag = diagnose_structural(&b.model, &limits).expect("diagnose_structural");
+    let st = &diag.ties[0];
+    assert_eq!(st.untied_nodes, 0);
+    assert_eq!(st.negative_total_nodes, 0);
+
+    // Compute exact equilibrium residual r_eq = -K u0_x and reduced residual T^T r_eq.
+    // Convert MPa to Pa for SI check, or keep consistent MPa/m units: K * u0_x gives MN.
+    let resolved = b.model.resolve().expect("resolve");
+    let mesh = Mesh::new(&b.model, &resolved, limits.max_dofs).expect("Mesh::new");
+    let step_ref = b.model.step("Diag").unwrap();
+    let mut warns = Vec::new();
+    let red = reduction_for_step(&b.model, &resolved, &mesh, step_ref, &limits, &mut warns).expect("reduction_for_step");
+
+    let e_s = STRESS / YOUNG;
+    let nu_s = -POISSON * STRESS / YOUNG;
+    let label_to_slot: BTreeMap<u32, usize> = mesh.labels.iter().enumerate().map(|(slot, &nid)| (nid, slot)).collect();
+    let eval_residuals = |u0_fn: &dyn Fn([f64; 3]) -> [f64; 3], end_pressure: Option<f64>| -> (Vec<f64>, Vec<f64>) {
+        let mut u0 = vec![0.0_f64; mesh.dofs()];
+        for (slot, &nid) in mesh.labels.iter().enumerate() {
+            let p = b.model.node(nid).unwrap().xyz;
+            let u = u0_fn(p);
+            for (k, &kind) in [fieldcraft_fem::DofKind::Ux, fieldcraft_fem::DofKind::Uy, fieldcraft_fem::DofKind::Uz].iter().enumerate() {
+                let d = mesh.dof(slot, kind).unwrap();
+                u0[d] = u[k];
+            }
+        }
+        let mut r_eq = vec![0.0_f64; mesh.dofs()];
+        if let Some(p_mag) = end_pressure {
+            for y_plane in [0.0, h_top] {
+                for ef in faces_on_plane(&b.model, &end_elems, 1, y_plane, tol) {
+                    let el = b.model.element(ef.element).unwrap();
+                    let fc = el.kind.faces()[(ef.face - 1) as usize];
+                    let face_nids: Vec<u32> = fc.iter().map(|&li| el.nodes[li]).collect();
+                    let face_xyz: Vec<[f64; 3]> = face_nids.iter().map(|&nid| b.model.node(nid).unwrap().xyz).collect();
+                    let f_nodes = fieldcraft_fem::face::pressure(&face_xyz, p_mag).unwrap();
+                    for (&nid, f_vec) in face_nids.iter().zip(&f_nodes) {
+                        let slot = label_to_slot[&nid];
+                        for (k, &kind) in [fieldcraft_fem::DofKind::Ux, fieldcraft_fem::DofKind::Uy, fieldcraft_fem::DofKind::Uz].iter().enumerate() {
+                            r_eq[mesh.dof(slot, kind).unwrap()] += f_vec[k];
+                        }
+                    }
+                }
+            }
+        }
+        let trans_kinds = fieldcraft_solver::system::translation_kinds(false, false);
+        for el in &mesh.elements {
+            let d_list = el.dofs(&mesh.layout, trans_kinds).unwrap();
+            let k_el = el.kernel().unwrap().stiffness(&el.d).unwrap();
+            let n = d_list.len();
+            for i in 0..n {
+                let mut sum = 0.0_f64;
+                for j in 0..n {
+                    sum += k_el.get(i, j) * u0[d_list[j]];
+                }
+                r_eq[d_list[i]] -= sum;
+            }
+        }
+        let mut tt_r = vec![0.0_f64; red.neq()];
+        for (d, &rd) in r_eq.iter().enumerate() {
+            for (eq, w) in red.free_row(d) {
+                tt_r[eq] += w * rd;
+            }
+        }
+        (r_eq, tt_r)
+    };
+
+    // Convert internal force units (MPa * m^2 = MN) to Newtons (× 1e6).
+    let scale_n = 1.0e6_f64;
+    let is_wall_int = |p: [f64; 3]| (p[0].hypot(p[2]) - r_tie).abs() < 1e-4 && p[1] > 1e-4 && p[1] < h_mid - 1e-4;
+    let is_cap_int = |p: [f64; 3]| (p[1] - h_mid).abs() < 1e-4 && p[0].hypot(p[2]) < r_tie - 1e-4;
+
+    // 1. Lateral `sigma_xx` (non-zero traction on curved wall `r = r_tie`).
+    let (r_eq_x, tt_r_x) = eval_residuals(&|p| [e_s * p[0], nu_s * p[1], nu_s * p[2]], None);
+    let mut wall_raw_max_n = 0.0_f64;
+    for (d, &rd) in r_eq_x.iter().enumerate() {
+        if is_wall_int(mesh.xyz[d / 3]) {
+            wall_raw_max_n = wall_raw_max_n.max(rd.abs() * scale_n);
+        }
+    }
+    let (mut wall_x_max, mut wall_x_l2, mut cap_bleed_x_max) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (eq, &d) in red.eq_dof.iter().enumerate() {
+        let p = mesh.xyz[d / 3];
+        let val = tt_r_x[eq].abs() * scale_n;
+        if is_wall_int(p) {
+            wall_x_max = wall_x_max.max(val);
+            wall_x_l2 += val * val;
+        }
+        if is_cap_int(p) {
+            cap_bleed_x_max = cap_bleed_x_max.max(val);
+        }
+    }
+    let wall_x_l2 = wall_x_l2.sqrt();
+    eprintln!(
+        "[curved_wall_n16 r=14mm sigma_xx] cov=[{:.6}, {:.6}] max_gap={:.3e} wall_raw_max={wall_raw_max_n:.4} N wall_Ttr_max={wall_x_max:.4} N wall_Ttr_l2={wall_x_l2:.4} N cap_bleed_max={cap_bleed_x_max:.4} N",
+        st.min_coverage_ratio, st.max_coverage_ratio, st.max_normal_gap
+    );
+    assert!(wall_raw_max_n > 1.0, "vacuous curved-wall traction under sigma_xx: {wall_raw_max_n:.4} N");
+    assert!(wall_x_max.is_finite() && wall_x_max < 10.0, "curved-wall sigma_xx residual unexpectedly high: {wall_x_max:.4} N");
+
+    // 2. Axial `sigma_yy` (non-zero traction on flat curved-edge cap `y = h_mid`), including the
+    //    consistent external end pressure `f_ext` on `y = 0, h_top` so unbalanced end forces do not
+    //    alias into adjacent wall mid-side nodes through `T^T` back-transformation.
+    let (r_eq_y, tt_r_y) = eval_residuals(&|p| [nu_s * p[0], e_s * p[1], nu_s * p[2]], Some(-STRESS));
+    let mut cap_raw_max_n = 0.0_f64;
+    for (d, &rd) in r_eq_y.iter().enumerate() {
+        if is_cap_int(mesh.xyz[d / 3]) {
+            cap_raw_max_n = cap_raw_max_n.max(rd.abs() * scale_n);
+        }
+    }
+    let (mut cap_y_max, mut cap_y_l2, mut wall_bleed_y_max) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (eq, &d) in red.eq_dof.iter().enumerate() {
+        let p = mesh.xyz[d / 3];
+        let val = tt_r_y[eq].abs() * scale_n;
+        if is_cap_int(p) {
+            cap_y_max = cap_y_max.max(val);
+            cap_y_l2 += val * val;
+        }
+        if is_wall_int(p) {
+            wall_bleed_y_max = wall_bleed_y_max.max(val);
+        }
+    }
+    let cap_y_l2 = cap_y_l2.sqrt();
+    eprintln!(
+        "[curved_wall_n16 r=14mm sigma_yy] cap_raw_max={cap_raw_max_n:.4} N cap_Ttr_max={cap_y_max:.4} N cap_Ttr_l2={cap_y_l2:.4} N wall_bleed_max={wall_bleed_y_max:.4} N"
+    );
+    assert!(st.min_coverage_ratio >= 0.998 && st.max_coverage_ratio <= 1.002, "cov=[{}, {}]", st.min_coverage_ratio, st.max_coverage_ratio);
+    assert!(cap_raw_max_n > 1.0, "vacuous flat-cap traction under sigma_yy: {cap_raw_max_n:.4} N");
+    assert!(cap_y_max.is_finite() && cap_y_max < 1.0, "flat curved-edge cap sigma_yy residual unexpectedly high: {cap_y_max:.4} N");
+    assert!(wall_bleed_y_max.is_finite() && wall_bleed_y_max < 1.0, "curved-wall bleed under sigma_yy unexpectedly high: {wall_bleed_y_max:.4} N");
 }

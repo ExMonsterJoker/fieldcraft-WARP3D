@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_fem::DofKind;
 use fieldcraft_fem::contact::{Aabb, Grid, bounds};
-use fieldcraft_fem::mortar::{FACE_NODES, alpha, area_vector, integrate_faces_curved as integrate_faces, reversed};
+use fieldcraft_fem::mortar::{FACE_NODES, alpha, area_vector, integrate_faces_curved as integrate_faces, integrate_self};
 use fieldcraft_model::{Model, Resolved};
 
 use crate::constraints::{Row, Source};
@@ -152,14 +152,13 @@ fn dual(x: &[Vec3]) -> Option<([[f64; FACE_NODES]; FACE_NODES], [f64; FACE_NODES
     if !matches!(n, 3 | 4 | 6 | 8) {
         return None;
     }
-    let mirror = reversed(x);
     let mut mass = [[0.0; FACE_NODES]; FACE_NODES];
     let mut diag = [0.0; FACE_NODES];
-    integrate_faces(x, &mirror, |p| {
+    integrate_self(x, |weight, _shape, mult| {
         for a in 0..n {
-            diag[a] += p.weight * p.multiplier[a];
+            diag[a] += weight * mult[a];
             for b in 0..n {
-                mass[a][b] += p.weight * p.multiplier[a] * p.multiplier[b];
+                mass[a][b] += weight * mult[a] * mult[b];
             }
         }
     })?;
@@ -905,7 +904,7 @@ mod tests {
             // faces), losing ~1-2 digits in Gauss-Jordan elimination.
             let tol = if n <= 4 { 1e-12 } else { 1e-11 };
             let (a, _diag) = dual(face).unwrap();
-            let mirror = reversed(face);
+            let mirror = fieldcraft_fem::mortar::reversed(face);
             let mut check = [[0.0; FACE_NODES]; FACE_NODES];
             let mut own = [0.0; FACE_NODES];
             let mut ones = [0.0; FACE_NODES];
