@@ -50,7 +50,7 @@ mod winding;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_model::{ElementKind, SeedConstraint};
 
@@ -562,6 +562,13 @@ const SNAP_STEPS: [f64; 3] = [0.5, 0.25, 0.125];
 /// gap: allows at most a 5% drop in the star's worst dihedral sine (still keeping elements valid
 /// and admissible via [`TetComplex::try_move`]).
 const SNAP_SOFT_FLOOR_SCALE: f64 = 0.95;
+/// Most outer rounds of [`snap_recover`] after strict and soft snapping leave vertices stranded.
+const SNAP_RECOVERY_ROUNDS: usize = 8;
+/// Fractional steps tried during [`snap_recover`] when moving a stranded vertex incrementally.
+const SNAP_RECOVERY_STEPS: [f64; 4] = [0.5, 0.25, 0.125, 0.0625];
+/// Progressive relative star-quality floors used by [`snap_recover`] (bounded below by
+/// `SLIVER.min(worst)` and gated by admissibility, face-turn, and skin checks).
+const SNAP_RECOVERY_FLOORS: [f64; 3] = [0.95, 0.85, 0.70];
 /// A vertex this close to its projection, relative to its coordinates, is on its geometry
 /// (projecting again only moves it by rounding). Scaled by `1 + |x|`, as the projections' own
 /// round-off test in `geometry.rs` is: relative away from the origin, with a floor of this much
@@ -630,8 +637,23 @@ fn off_by(cx: &TetComplex, ctx: &Context, v: u32) -> Result<Option<(Point3, f64,
 /// (the `first` sweep also by rounding) all the way or part of it, and keeps in `off` those it
 /// did not put on it. Returns how many moved.
 fn snap_sweep(cx: &mut TetComplex, ctx: &Context, floor_scale: Option<f64>, off: &mut Vec<u32>, first: bool) -> Result<usize> {
+    snap_sweep_with_steps(cx, ctx, floor_scale, off, first, &SNAP_STEPS, None)
+}
+
+fn snap_sweep_with_steps(
+    cx: &mut TetComplex,
+    ctx: &Context,
+    floor_scale: Option<f64>,
+    off: &mut Vec<u32>,
+    first: bool,
+    steps: &[f64],
+    mut moved_out: Option<&mut BTreeSet<u32>>,
+) -> Result<usize> {
     let (mut moved, mut still) = (0, Vec::new());
     for &v in off.iter() {
+        if !cx.is_used(v) {
+            continue;
+        }
         let Some((p, gap, on)) = off_by(cx, ctx, v)? else { continue };
         if gap <= if first { 0.0 } else { on } {
             continue;
@@ -639,14 +661,20 @@ fn snap_sweep(cx: &mut TetComplex, ctx: &Context, floor_scale: Option<f64>, off:
         let x = cx.xyz(v)?;
         let star = cx.star(v)?;
         let floor = match floor_scale {
-            Some(scale) => scale * ops::worst(cx, &star)?.min(smooth::ODT_FLOOR),
+            Some(scale) => {
+                let worst = ops::worst(cx, &star)?;
+                (scale * worst.min(smooth::ODT_FLOOR)).max(SLIVER.min(worst))
+            }
             None => f64::NEG_INFINITY,
         };
-        let partial = SNAP_STEPS.iter().filter_map(|&s| Point3::try_from(measure::lerp(x, p.coords(), s).map(snap_to_domain)).ok());
+        let partial = steps.iter().filter_map(|&s| Point3::try_from(measure::lerp(x, p.coords(), s).map(snap_to_domain)).ok());
         let mut whole = false;
         for (i, q) in std::iter::once(p).chain(partial).enumerate() {
             if smooth::star_quality(cx, v, q.coords(), &star)? >= floor && cx.try_move(v, q)? {
                 (moved, whole) = (moved + 1, i == 0);
+                if let Some(set) = moved_out.as_deref_mut() {
+                    set.insert(v);
+                }
                 break;
             }
         }
@@ -656,6 +684,156 @@ fn snap_sweep(cx: &mut TetComplex, ctx: &Context, floor_scale: Option<f64>, off:
     }
     *off = still;
     Ok(moved)
+}
+
+/// Collect live `VertexKind::Interior` neighbours within `rings` hops of `seeds`, sorted.
+fn interior_neighbors(cx: &mut TetComplex, seeds: &[u32], rings: usize) -> Result<Vec<u32>> {
+    let mut frontier: Vec<u32> = seeds.iter().copied().filter(|&v| cx.is_used(v)).collect();
+    let mut seen: BTreeSet<u32> = frontier.iter().copied().collect();
+    let mut out = BTreeSet::new();
+    for _ in 0..rings {
+        let mut next = Vec::new();
+        for v in frontier {
+            if !cx.is_used(v) {
+                continue;
+            }
+            for u in cx.neighbours(v)? {
+                if seen.insert(u) && cx.is_used(u) && cx.kind(u) == VertexKind::Interior {
+                    out.insert(u);
+                    next.push(u);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Smooth each listed `VertexKind::Interior` vertex (never moving boundary vertices), returning
+/// the total number of moves.
+fn smooth_interior_list(cx: &mut TetComplex, ctx: &Context, interior: &[u32], passes: usize) -> Result<usize> {
+    let mut total = 0;
+    for _ in 0..passes {
+        let mut moved = 0;
+        for &u in interior {
+            if cx.is_used(u) && cx.kind(u) == VertexKind::Interior && smooth::smooth_vertex(cx, ctx, u)? {
+                moved += 1;
+            }
+        }
+        total += moved;
+        if moved == 0 {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Recompute the sorted list of live face/curve vertices currently off their exact geometry.
+fn remaining_unsnapped(cx: &TetComplex, ctx: &Context) -> Result<(Vec<u32>, f64)> {
+    let mut off = Vec::new();
+    let mut gap = 0.0_f64;
+    for v in 0..cx.point_count() as u32 {
+        if !cx.is_used(v) || !matches!(cx.kind(v), VertexKind::Face(_) | VertexKind::Curve(_)) {
+            continue;
+        }
+        if let Some((_, d, on)) = off_by(cx, ctx, v)?
+            && d > on
+        {
+            off.push(v);
+            gap = gap.max(d);
+        }
+    }
+    Ok((off, gap))
+}
+
+/// Defense-in-depth recovery run only when strict and soft snapping still leave boundary vertices
+/// off their exact surface (e.g. a coarse explicit tessellation tolerance on a concave cylinder):
+/// 1. Removes 3-boundary-face ear tetrahedra ([`TetComplex::delete_ear_tet`]) and all-boundary
+///    2-face cap tetrahedra whose orientation inverts when snapping their face apex.
+/// 2. Relaxes `VertexKind::Interior` neighbours (never touching boundary vertices) and interleaves
+///    staged incremental snap steps under a progressive quality floor (`>= SLIVER.min(worst)`).
+/// 3. Polishes 1-ring interior neighbours of any moved boundary vertices before `Tet10` lifting.
+fn snap_recover(cx: &mut TetComplex, exact: &Context) -> Result<Snapped> {
+    let (mut off, _) = remaining_unsnapped(cx, exact)?;
+    let mut moved_boundary = BTreeSet::new();
+    for round in 0..SNAP_RECOVERY_ROUNDS {
+        if off.is_empty() {
+            break;
+        }
+        let mut progress = false;
+        // Pass A: topological ear / all-boundary cap removal for stranded face vertices.
+        for &v in &off {
+            if !cx.is_used(v) || !matches!(cx.kind(v), VertexKind::Face(_)) {
+                continue;
+            }
+            let star = cx.star(v)?;
+            if star.len() == 1 && cx.delete_ear_tet(star[0])? {
+                progress = true;
+                continue;
+            }
+            let Some((p, gap, on)) = off_by(cx, exact, v)? else { continue };
+            if gap <= on {
+                continue;
+            }
+            for t in star {
+                if !cx.is_live(t) {
+                    continue;
+                }
+                let vs = cx.tet(t)?;
+                if vs.iter().any(|&u| cx.kind(u) == VertexKind::Interior) {
+                    continue;
+                }
+                let Some(k) = vs.iter().position(|&u| u == v) else { continue };
+                if cx.orient_with(face_toward(vs, k), &p)? != crate::predicates::Sign::Positive && cx.delete_boundary_tet(t)? {
+                    progress = true;
+                    break;
+                }
+            }
+        }
+        let (next_off, _) = remaining_unsnapped(cx, exact)?;
+        off = next_off;
+        if off.is_empty() {
+            break;
+        }
+        // Pass B: relax interior neighbours only (never boundary vertices).
+        let rings = if round >= 2 { 2 } else { 1 };
+        let interior = interior_neighbors(cx, &off, rings)?;
+        if smooth_interior_list(cx, exact, &interior, 2)? > 0 {
+            progress = true;
+        }
+        // Pass C: staged incremental snap sweeps interleaved with interior relaxation.
+        let floor_scale = SNAP_RECOVERY_FLOORS.get(round.min(SNAP_RECOVERY_FLOORS.len() - 1)).copied();
+        for _ in 0..SNAP_SWEEPS {
+            let moved = snap_sweep_with_steps(cx, exact, floor_scale, &mut off, false, &SNAP_RECOVERY_STEPS, Some(&mut moved_boundary))?;
+            if moved == 0 {
+                break;
+            }
+            progress = true;
+            if off.is_empty() {
+                break;
+            }
+            let ring1 = interior_neighbors(cx, &off, 1)?;
+            smooth_interior_list(cx, exact, &ring1, 1)?;
+        }
+        let (next_off, _) = remaining_unsnapped(cx, exact)?;
+        off = next_off;
+        if !progress {
+            break;
+        }
+    }
+    // Pass D: polish interior neighbours of boundary vertices moved during recovery before Tet10.
+    if !moved_boundary.is_empty() {
+        let seeds: Vec<u32> = moved_boundary.into_iter().collect();
+        let polish = interior_neighbors(cx, &seeds, 1)?;
+        smooth_interior_list(cx, exact, &polish, 2)?;
+    }
+    let (left_off, gap) = remaining_unsnapped(cx, exact)?;
+    let stopped = (!left_off.is_empty())
+        .then(|| format!("snapping recovery stopped after {SNAP_RECOVERY_ROUNDS} rounds with {} vertices still off the geometry", left_off.len()));
+    Ok(Snapped { off: left_off.len(), gap, stopped })
 }
 
 /// What refinement, smoothing and improvement place boundary vertices on (`plain`: the
@@ -792,6 +970,9 @@ fn quality_mesh_with_sources(
     let mut snapped = snap_to_geometry(&mut cx, &exact, true)?;
     if snapped.off > 0 {
         snapped = snap_to_geometry_with_floor(&mut cx, &exact, Some(SNAP_SOFT_FLOOR_SCALE))?;
+    }
+    if snapped.off > 0 {
+        snapped = snap_recover(&mut cx, &exact)?;
     }
     (report.unsnapped, report.snap_gap) = (snapped.off, snapped.gap);
     report.stopped.extend(snapped.stopped);

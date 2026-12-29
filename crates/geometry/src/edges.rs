@@ -220,7 +220,7 @@ impl Shape {
     /// The tessellation [`Shape::edges`] places the edges on, and the edges measured along their
     /// exact curves ([`crate::edge_length`]; along their polylines for a mesh body).
     fn measured_edges(&self) -> Result<(SurfaceMesh, Vec<Edge>)> {
-        let brep = self.tessellate_brep((self.size()? * EDGE_TOLERANCE).max(1e-4))?;
+        let brep = self.tessellate_brep((self.size()? * EDGE_TOLERANCE).max(1e-4), None)?;
         let brep_edges = brep.edges.clone();
         let mesh = self.virtual_mesh(brep);
         let mut edges = self.edges_of(&mesh);

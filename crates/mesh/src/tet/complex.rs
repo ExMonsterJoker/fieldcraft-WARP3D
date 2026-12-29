@@ -1269,6 +1269,66 @@ impl TetComplex {
         Ok(true)
     }
 
+    /// Delete a tetrahedron that has exactly three boundary faces with the same non-frozen B-rep
+    /// face tag meeting at a non-corner, non-curve apex vertex whose star is `{t}` alone (a
+    /// boundary "ear" / pimple tetrahedron on a curved surface), provided its single interior
+    /// neighbour stays attached to the rest of the mesh. Its interior face becomes a boundary face
+    /// with that tag. Returns whether it was deleted.
+    pub fn delete_ear_tet(&mut self, t: u32) -> Result<bool> {
+        if !self.is_live(t) {
+            return Ok(false);
+        }
+        let vs = self.tet(t)?;
+        let ns = self.adj(t)?;
+        let tags = self.tags(t)?;
+        let bnd: Vec<usize> = (0..4).filter(|&k| ns[k] == NONE).collect();
+        if bnd.len() != 3 {
+            return Ok(false);
+        }
+        let Some(m) = (0..4).find(|&k| ns[k] != NONE) else { return Ok(false) };
+        let n = ns[m];
+        let tag = tags[bnd[0]];
+        if tag == NONE || self.is_frozen(tag) || !bnd.iter().all(|&k| tags[k] == tag) {
+            return Ok(false);
+        }
+        let v = vs[m];
+        if self.kind(v) != VertexKind::Face(tag) {
+            return Ok(false);
+        }
+        if !self.vtets.get(v as usize).is_some_and(|l| l.len() == 1 && l[0] == t) {
+            return Ok(false);
+        }
+        if (0..4).filter(|&k| k != m).any(|k| self.curve(v, vs[k]).is_some()) {
+            return Ok(false);
+        }
+        let nn = self.adj(n)?;
+        if !nn.iter().any(|&a| a != NONE && a != t) {
+            return Ok(false);
+        }
+        let back = (0..4).find(|&x| nn[x] == t).ok_or_else(|| corrupt("neighbour does not point back"))?;
+        let mut removed_faces: Vec<[u32; 3]> = bnd.iter().map(|&k| sorted3(face_toward(vs, k))).collect();
+        removed_faces.sort_unstable();
+        if self.skin_crossed(&[face_toward(vs, m)], None, &removed_faces)? {
+            return Ok(false);
+        }
+        let raw = self.journal.recording.then(|| Box::new(self.snapshot(&[t, n], &vs)));
+        self.set_adj(n, back, NONE)?;
+        if let Some(s) = self.tags.get_mut(n as usize).and_then(|f| f.get_mut(back)) {
+            *s = tag;
+        }
+        self.unlink(t, vs);
+        if let Some(s) = self.tets.get_mut(t as usize) {
+            *s = [DEAD; 4];
+        }
+        self.free.push(t);
+        self.live -= 1;
+        if self.journal.recording {
+            self.journal.steps.push(Step::Deleted { removed: Removed { vs, tags }, raw: raw.unwrap_or_default() });
+        }
+        self.skin_add(n)?;
+        Ok(true)
+    }
+
     // ---- the skin index ----
 
     /// Index the boundary faces by place, in cells of at most `cell` (the mesh size), so that every
