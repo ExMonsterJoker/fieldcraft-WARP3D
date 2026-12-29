@@ -564,7 +564,8 @@ fn solve_b0_on_base(base: &Session, mesh: &B0MeshMeta, mode: B0LoadMode) -> B0Ru
             "{case_label} phi={phi_deg:.2}deg: expected >= 2 summary rings in 2..={max_ring}, got {}",
             summary_rings.len()
         );
-        stations.push(B0StationSample { phi_deg, k_i, k_j_ps, k_ii, k_iii, ring_spread: st.ring_spread, summary_rings });
+        let ring_spread = st.ring_spread.expect("B0 ring_spread");
+        stations.push(B0StationSample { phi_deg, k_i, k_j_ps, k_ii, k_iii, ring_spread, summary_rings });
     }
 
     let stats = |vals: &[f64]| -> (f64, f64, f64) {

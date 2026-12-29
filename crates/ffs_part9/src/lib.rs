@@ -207,7 +207,7 @@ pub fn evaluate_with_profiles(input: &FfsAssessmentInput) -> Result<(FfsReport, 
         Vec::new()
     };
 
-    let max_ring_spread = active_profiles.iter().map(|p| p.ring_spread).filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
+    let max_ring_spread = active_profiles.iter().filter_map(|p| p.ring_spread).filter(|v| v.is_finite()).reduce(f64::max);
     let worst_spread_status = active_profiles.iter().map(|p| p.spread_status).max_by_key(|&s| spread_rank(s)).unwrap_or(SpreadStatus::Unverified);
 
     let fad_summary = if let Some(fad) = &input.fad {

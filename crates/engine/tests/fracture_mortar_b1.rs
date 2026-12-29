@@ -1368,7 +1368,7 @@ fn solve_b1_2_penny(beta_deg: f64, n_phi: usize, n_rings: usize, cube_half: f64,
         max_e1 = max_e1.max((k1 - r1).abs() / k1_ref);
         max_e2 = max_e2.max((k2 - r2).abs() / k2_amp);
         max_e3 = max_e3.max((k3 - r3).abs() / k3_amp);
-        max_spread = max_spread.max(d.ring_spread);
+        max_spread = max_spread.max(d.ring_spread.expect("B1.2 ring_spread"));
     }
     eprintln!(
         "[B1.2 beta={beta_deg}] max_err K_I={:.3}% K_II={:.3}% K_III={:.3}% max_spread={:.3}%",

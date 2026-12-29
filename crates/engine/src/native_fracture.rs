@@ -33,7 +33,6 @@ use fracture_engine::{
 use crate::{EngineError, Result, Session};
 
 const STEP1_ELASTIC_PEEQ_TOL: f64 = 1.0e-12; // unit-factors: dimensionless plastic strain zero threshold
-const MIN_J_DENOM: f64 = 1.0e-12; // unit-factors: denominator floor for path-independence ring spread
 
 /// Thermal/transient options for [`run_native_fracture_with_thermal`].
 #[derive(Debug, Clone, Default)]
@@ -1148,6 +1147,7 @@ fn run_static_fracture(
     let prepared = if let Some(spec) = crack { Some(prepare_domain(model, resolved, step, spec, KinematicsMode::SmallStrain)?) } else { None };
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
+    let mut warned_single_ring = false;
 
     if let (Some(prep), Some((heat_res, hash_current))) = (prepared.as_ref(), heat) {
         if !hash_current {
@@ -1259,6 +1259,7 @@ fn run_static_fracture(
                     &mut frame_domains,
                     &mut warnings,
                     &mut warned_inapplicable,
+                    &mut warned_single_ring,
                 );
                 match frame_max_j(&frame_domains, &step.name) {
                     Ok(Some(j_val)) => {
@@ -1338,7 +1339,16 @@ fn run_static_fracture(
         let step_res = if interaction_requested { prep.domain.evaluate_all(&snap1, meta) } else { prep.domain.evaluate_j(&snap1, meta) }
             .map_err(fracture_to_engine)?;
 
-        map_step_result(&step_res, prep, spec.function_type, interaction_stress_state, &mut fracture, &mut warnings, &mut warned_inapplicable);
+        map_step_result(
+            &step_res,
+            prep,
+            spec.function_type,
+            interaction_stress_state,
+            &mut fracture,
+            &mut warnings,
+            &mut warned_inapplicable,
+            &mut warned_single_ring,
+        );
     }
 
     let temp_lookup: Option<BTreeMap<u32, f64>> =
@@ -1390,6 +1400,7 @@ fn run_static_split_fracture(
     }
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
+    let mut warned_single_ring = false;
     let mut spec_owned = orig_spec.clone();
     if spec_owned.interaction_integral.is_none() {
         spec_owned.interaction_integral = Some(true);
@@ -1613,6 +1624,7 @@ fn run_static_split_fracture(
             &mut frame_domains,
             &mut warnings,
             &mut warned_inapplicable,
+            &mut warned_single_ring,
         );
         let split_rings_by_station = extract_split_rings_for_stations(&step_res_total, step_res_p, step_res_sr);
 
@@ -1730,6 +1742,7 @@ fn run_nonlinear_fracture(
     let mut step0_max_peeq: Option<f64> = None;
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_inapplicable: BTreeSet<MechanicalOnlyReason> = BTreeSet::new();
+    let mut warned_single_ring = false;
 
     if let (Some(prep), Some((heat_res, hash_current))) = (prepared.as_ref(), heat) {
         if !hash_current {
@@ -1810,6 +1823,7 @@ fn run_nonlinear_fracture(
                     &mut frame_domains,
                     &mut warnings,
                     &mut warned_inapplicable,
+                    &mut warned_single_ring,
                 );
                 fracture.extend(frame_domains.iter().cloned());
             }
@@ -1918,7 +1932,16 @@ fn run_nonlinear_fracture(
         };
 
         let mut frame_domains = Vec::new();
-        map_step_result(&step_res, prep, function_type, interaction_stress_state, &mut frame_domains, &mut warnings, &mut warned_inapplicable);
+        map_step_result(
+            &step_res,
+            prep,
+            function_type,
+            interaction_stress_state,
+            &mut frame_domains,
+            &mut warnings,
+            &mut warned_inapplicable,
+            &mut warned_single_ring,
+        );
         fracture.extend(frame_domains.iter().cloned());
         let stations = match build_station_records(&frame_domains, None, None, &step.name) {
             Ok(s) => s,
@@ -2517,6 +2540,7 @@ fn detect_crack_face_loads(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn map_step_result(
     step_res: &FractureStepResult,
     prep: &PreparedNativeDomain,
@@ -2525,6 +2549,7 @@ fn map_step_result(
     out: &mut Vec<DomainIntegralResult>,
     warnings: &mut Vec<String>,
     warned_inapplicable: &mut BTreeSet<MechanicalOnlyReason>,
+    warned_single_ring: &mut bool,
 ) {
     let total_len = prep.domain.front().total_length;
     let e_pstrain = prep.young / (1.0 - prep.poisson * prep.poisson);
@@ -2554,13 +2579,31 @@ fn map_step_result(
             .collect();
 
         let (r_lo, r_hi) = step_res.summary_ring_range;
-        let summary_vals: Vec<f64> = st.rings.iter().filter(|r| r.ring >= r_lo && r.ring <= r_hi).map(|r| r.j_total).collect();
-        let vals = if summary_vals.is_empty() { st.rings.iter().map(|r| r.j_total).collect::<Vec<_>>() } else { summary_vals };
-        let j_min = vals.iter().copied().fold(f64::INFINITY, f64::min);
-        let j_max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut summary_count = 0usize;
+        let mut j_min = f64::INFINITY;
+        let mut j_max = f64::NEG_INFINITY;
+        for r in &st.rings {
+            if r.ring >= r_lo && r.ring <= r_hi {
+                summary_count += 1;
+                j_min = j_min.min(r.j_total);
+                j_max = j_max.max(r.j_total);
+            }
+        }
+        if summary_count == 0 {
+            for r in &st.rings {
+                j_min = j_min.min(r.j_total);
+                j_max = j_max.max(r.j_total);
+            }
+        }
         let (j_min, j_max) = if j_min.is_finite() && j_max.is_finite() { (j_min, j_max) } else { (st.j_mean, st.j_mean) };
 
-        let ring_spread = st.ring_spread_pct.map(|pct| pct / 100.0).unwrap_or_else(|| (j_max - j_min).abs() / st.j_mean.abs().max(MIN_J_DENOM));
+        if summary_count < 2 && !*warned_single_ring {
+            *warned_single_ring = true;
+            warnings.push(format!(
+                "fracture summary ring range ({r_lo}..={r_hi}) contains only {summary_count} ring(s); ring_spread is unavailable (pass rings >= 3 with ring_start = 1 for >= 2 summary rings)"
+            ));
+        }
+        let ring_spread = st.ring_spread_pct.map(|pct| pct / 100.0);
 
         let (k_i_mean, k_ii_mean, k_iii_mean, t_11_mean, t_33_mean, int_state) = match &st.interaction {
             InteractionOutcome::Computed(ir) => {
@@ -4706,7 +4749,7 @@ mod tests {
             j_mean: 100.0,
             j_min: 100.0,
             j_max: 100.0,
-            ring_spread: 0.0,
+            ring_spread: None,
             j_total: None,
             k_j_plane_strain: None,
             k_j_plane_stress: None,
@@ -4878,5 +4921,168 @@ mod tests {
         tied_13.add_set("s", fieldcraft_model::Set { nodes: vec![2], ..fieldcraft_model::Set::default() }).unwrap();
         tied_13.add_tie("t1", Tie::new("m", "s")).unwrap();
         assert_eq!(resolve_max_ring(&tied_13, &step, &front, None, None), DEFAULT_EPFM_DOMAIN_RINGS.1);
+    }
+
+    #[test]
+    fn single_ring_summary_returns_none_and_warns_only_for_lt_two_rings() {
+        use fracture_engine::{LocalTriad, RESULT_SCHEMA_VERSION, RingJTerms, StationResult};
+
+        let mut session = build_six_hex20_cracked_block(200.0e9);
+        let mut y_clamped = Vec::new();
+        let mut x_clamped = Vec::new();
+        for (&nid, node) in session.model.nodes() {
+            if (node.xyz[1].abs() - 0.5).abs() < 1.0e-12 {
+                y_clamped.push(nid);
+            }
+            if (node.xyz[0] - 1.5).abs() < 1.0e-12 {
+                x_clamped.push(nid);
+            }
+        }
+        session.model.add_set("y_clamped", Set { nodes: y_clamped, ..Set::default() }).unwrap();
+        session.model.add_set("x_clamped", Set { nodes: x_clamped, ..Set::default() }).unwrap();
+        session
+            .model
+            .add_set(
+                "crack_face",
+                Set {
+                    faces: vec![fieldcraft_model::ElementFace { element: 1, face: 5 }, fieldcraft_model::ElementFace { element: 3, face: 3 }],
+                    ..Set::default()
+                },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_y",
+                BoundaryCondition::Displacement { target: Target::Set("y_clamped".into()), values: [None, Some(0.0), None, None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_z",
+                BoundaryCondition::Displacement { target: Target::Set("all_nodes".into()), values: [None, None, Some(0.0), None, None, None] },
+            )
+            .unwrap();
+        session
+            .model
+            .add_boundary_condition(
+                "bc_x",
+                BoundaryCondition::Displacement { target: Target::Set("x_clamped".into()), values: [Some(0.0), None, None, None, None, None] },
+            )
+            .unwrap();
+        session.model.add_load("face_p", Load::Pressure { set: "crack_face".into(), magnitude: 10.0e6 }).unwrap();
+        let mut load_step = Step::new("Load", Procedure::Static {});
+        for bc in ["bc_y", "bc_z", "bc_x"] {
+            load_step.boundary_conditions.insert(bc.into());
+        }
+        load_step.loads.insert("face_p".into());
+        session.model.add_step(load_step, None).unwrap();
+
+        let resolved = session.model.resolve().unwrap();
+        let step = session.model.step("Load").unwrap();
+        let crack_single = CrackFrontSpec {
+            set: "front".into(),
+            normal: Some([0.0, 1.0, 0.0]),
+            symmetric: None,
+            rings: Some(2),
+            ring_start: Some(1),
+            interaction_integral: Some(false),
+            interaction_stress_state: None,
+            function_type: CrackFunctionType::Pointwise,
+            every_step: None,
+            increment_interval: None,
+        };
+        let sol_single = run_native_fracture(&session.model, "Load", Some(&crack_single), None, &Limits::default()).unwrap();
+        assert!(!sol_single.fracture.is_empty());
+        assert!(
+            sol_single.fracture.iter().all(|d| d.j_mean.abs() > fracture_engine::MIN_J_DENOM),
+            "expected nonzero J so None spread comes strictly from single-ring summary"
+        );
+        assert!(sol_single.fracture.iter().all(|d| d.ring_spread.is_none()), "single-ring summary must not emit numeric ring_spread");
+        let single_warnings: Vec<_> = sol_single.warnings.iter().filter(|w| w.contains("ring_spread is unavailable")).collect();
+        assert_eq!(single_warnings.len(), 1, "expected exactly 1 deduplicated single-ring warning, got {:?}", sol_single.warnings);
+        let json_val = serde_json::to_value(&sol_single.fracture[0]).unwrap();
+        assert!(json_val.get("ring_spread").is_some_and(serde_json::Value::is_null), "expected explicit JSON null: {json_val}");
+
+        // Direct map_step_result checks for multi-ring normal spread vs multi-ring zero-J spread.
+        let prep = prepare_domain(&session.model, &resolved, step, &crack_single, KinematicsMode::SmallStrain).unwrap();
+        let triad = LocalTriad::from_normal_and_tangent([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]).unwrap();
+        let ring = |r: usize, j: f64| RingJTerms {
+            ring: r,
+            j_mech: j,
+            j_therm: 0.0,
+            j_init_or_j7_j8: 0.0,
+            j_face: 0.0,
+            j_total: j,
+            a_q: 1.0,
+            symmetry_factor: 1.0,
+        };
+
+        // Multi-ring normal: ring_spread == Some(pct / 100.0) and NO warning.
+        let step_ok = FractureStepResult {
+            schema_version: RESULT_SCHEMA_VERSION,
+            step_index: 0,
+            increment: 1,
+            load_factor: 1.0,
+            kinematics_mode: KinematicsMode::SmallStrain,
+            plane_constraint: PlaneConstraint::PlaneStrain,
+            summary_ring_range: (2, 3),
+            stations: vec![StationResult {
+                station_index: 0,
+                front_node: prep.front_nodes[0],
+                coords: [0.0; 3],
+                arc_length: 0.0,
+                triad,
+                kappa: 0.0,
+                e33: 0.0,
+                rings: vec![ring(1, 50.0), ring(2, 100.0), ring(3, 104.0)],
+                j_mean: 102.0,
+                k_j: 0.0,
+                ring_spread_pct: Some(100.0 * 4.0 / 102.0),
+                interaction: InteractionOutcome::NotRequested,
+            }],
+        };
+        let mut out_ok = Vec::new();
+        let mut warn_ok = Vec::new();
+        let mut warned_inapp = BTreeSet::new();
+        let mut warned_sr = false;
+        map_step_result(&step_ok, &prep, CrackFunctionType::Pointwise, None, &mut out_ok, &mut warn_ok, &mut warned_inapp, &mut warned_sr);
+        assert!(warn_ok.is_empty(), "unexpected warning for multi-ring summary: {warn_ok:?}");
+        assert!(!warned_sr);
+        assert!((out_ok[0].ring_spread.expect("multi-ring spread") - (4.0 / 102.0)).abs() < 1e-12);
+
+        // Multi-ring zero-J: ring_spread == None AND NO single-ring warning.
+        let step_zero = FractureStepResult {
+            schema_version: RESULT_SCHEMA_VERSION,
+            step_index: 0,
+            increment: 1,
+            load_factor: 1.0,
+            kinematics_mode: KinematicsMode::SmallStrain,
+            plane_constraint: PlaneConstraint::PlaneStrain,
+            summary_ring_range: (2, 3),
+            stations: vec![StationResult {
+                station_index: 0,
+                front_node: prep.front_nodes[0],
+                coords: [0.0; 3],
+                arc_length: 0.0,
+                triad,
+                kappa: 0.0,
+                e33: 0.0,
+                rings: vec![ring(1, 0.0), ring(2, 0.0), ring(3, 0.0)],
+                j_mean: 0.0,
+                k_j: 0.0,
+                ring_spread_pct: None,
+                interaction: InteractionOutcome::NotRequested,
+            }],
+        };
+        let mut out_zero = Vec::new();
+        let mut warn_zero = Vec::new();
+        let mut warned_inapp_z = BTreeSet::new();
+        let mut warned_sr_z = false;
+        map_step_result(&step_zero, &prep, CrackFunctionType::Pointwise, None, &mut out_zero, &mut warn_zero, &mut warned_inapp_z, &mut warned_sr_z);
+        assert_eq!(out_zero[0].ring_spread, None);
+        assert!(warn_zero.is_empty(), "zero-J multi-ring summary must not emit single-ring warning: {warn_zero:?}");
+        assert!(!warned_sr_z);
     }
 }

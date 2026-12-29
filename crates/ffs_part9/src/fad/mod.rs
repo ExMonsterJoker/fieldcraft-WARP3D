@@ -2679,7 +2679,7 @@ mod tests {
             j_mean: j_val,
             j_min: j_val,
             j_max: j_val,
-            ring_spread: 0.0,
+            ring_spread: Some(0.0),
             spread_status: SpreadStatus::Good,
             k_i_mean: k_i,
             k_ii_mean: None,

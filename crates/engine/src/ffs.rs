@@ -68,7 +68,7 @@ pub fn summarize_fracture_spread(
     model: &Model,
     domains: &[DomainIntegralResult],
     ring_exclusion: RingExclusion,
-) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
+) -> (Vec<StationProfile>, Option<f64>, SpreadStatus, Vec<FfsDiagnostic>) {
     build_station_profiles_with_override(model, domains, ring_exclusion, None)
 }
 
@@ -78,7 +78,7 @@ pub fn summarize_fracture_spread_stations(
     model: &Model,
     stations: &[fieldcraft_io::results::StationFractureRecord],
     ring_exclusion: RingExclusion,
-) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
+) -> (Vec<StationProfile>, Option<f64>, SpreadStatus, Vec<FfsDiagnostic>) {
     build_station_profiles_iter(model, stations.iter().map(|s| &s.domain), ring_exclusion, None)
 }
 
@@ -87,7 +87,7 @@ pub(crate) fn build_station_profiles_with_override(
     domains: &[DomainIntegralResult],
     ring_exclusion: RingExclusion,
     elastic_override: Option<(f64, f64)>,
-) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
+) -> (Vec<StationProfile>, Option<f64>, SpreadStatus, Vec<FfsDiagnostic>) {
     build_station_profiles_iter(model, domains.iter(), ring_exclusion, elastic_override)
 }
 
@@ -96,7 +96,7 @@ fn build_station_profiles_iter<'a>(
     domains: impl Iterator<Item = &'a DomainIntegralResult> + Clone,
     ring_exclusion: RingExclusion,
     elastic_override: Option<(f64, f64)>,
-) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<FfsDiagnostic>) {
+) -> (Vec<StationProfile>, Option<f64>, SpreadStatus, Vec<FfsDiagnostic>) {
     let (chosen, _, _) = select_crack_zone_material(model, domains.clone());
     let (young, poisson) = chosen
         .and_then(|(_, mat)| match mat.elastic {
@@ -1119,7 +1119,7 @@ mod tests {
             j_mean: 100.0,
             j_min: 100.0,
             j_max: 100.0,
-            ring_spread: 0.0,
+            ring_spread: None,
             j_total: Some(100.0),
             k_j_plane_strain: None,
             k_j_plane_stress: None,
@@ -1295,7 +1295,7 @@ mod tests {
             j_mean: 10_000.0,
             j_min: 10_000.0,
             j_max: 10_000.0,
-            ring_spread: 0.0,
+            ring_spread: None,
             j_total: None,
             k_j_plane_strain: Some(40.0e6),
             k_j_plane_stress: Some(38.0e6),
@@ -1489,7 +1489,7 @@ mod tests {
             j_mean: 10_000.0,
             j_min: 10_000.0,
             j_max: 10_000.0,
-            ring_spread: 0.0,
+            ring_spread: None,
             j_total: None,
             k_j_plane_strain: Some(40.0e6),
             k_j_plane_stress: Some(38.0e6),

@@ -1775,7 +1775,7 @@ fn fracture_section(
     let express_j = |j: f64| shown_in(Quantity::ForcePerLength, j, units);
     let j_min = profiles.iter().map(|p| express_j(p.j_mean)).filter(|v| v.is_finite()).fold(f64::INFINITY, f64::min);
     let j_max = profiles.iter().map(|p| express_j(p.j_mean)).filter(|v| v.is_finite()).fold(f64::NEG_INFINITY, f64::max);
-    let max_spread = profiles.iter().map(|p| p.ring_spread).filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
+    let max_spread = profiles.iter().filter_map(|p| p.ring_spread).filter(|v| v.is_finite()).reduce(f64::max);
     let has_ki = profiles.iter().any(|p| p.k_i_mean.is_some_and(f64::is_finite));
     let has_kj = !has_ki && profiles.iter().any(|p| p.k_j_plane_strain.is_some_and(f64::is_finite));
     let k_label = if has_ki {
@@ -1827,8 +1827,12 @@ fn fracture_section(
                 fieldcraft_engine::ffs::SpreadStatus::Poor => ("Poor", t.error),
                 fieldcraft_engine::ffs::SpreadStatus::Unverified => ("Unverified", t.text_dim),
             };
+            let max_spread_text = match max_spread {
+                Some(s) => format!("{:.1}% ({status_label})", s * 100.0),
+                None => format!("— ({status_label})"),
+            };
             kit::row(ui, "Max spread", |ui| {
-                ui.label(RichText::new(format!("{:.1}% ({status_label})", max_spread * 100.0)).color(status_col));
+                ui.label(RichText::new(max_spread_text).color(status_col));
             });
             let mut headings = vec!["Domain".to_string(), "s".to_string(), titled("J", j_unit.as_deref())];
             if let Some(label) = k_label {
@@ -1845,7 +1849,7 @@ fn fracture_section(
                     if k_label.is_some() {
                         row.push(k_of(p).map(|v| v * k_scale).filter(|v| v.is_finite()).map_or_else(|| "—".into(), number));
                     }
-                    row.push(if p.ring_spread.is_finite() { format!("{:.1}%", p.ring_spread * 100.0) } else { "—".into() });
+                    row.push(p.ring_spread.filter(|v| v.is_finite()).map_or_else(|| "—".into(), |s| format!("{:.1}%", s * 100.0)));
                     row
                 })
                 .collect();

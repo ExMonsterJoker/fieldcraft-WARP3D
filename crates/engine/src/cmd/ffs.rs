@@ -1070,7 +1070,7 @@ fn ffs_csv_table(report: &FfsReport, all_profiles: &[StationProfile], display: &
         let j_mean = prof.map_or(Ok(Cell::Empty), |pr| express(Quantity::ForcePerLength, pr.j_mean))?;
         let j_min = prof.map_or(Ok(Cell::Empty), |pr| express(Quantity::ForcePerLength, pr.j_min))?;
         let j_max = prof.map_or(Ok(Cell::Empty), |pr| express(Quantity::ForcePerLength, pr.j_max))?;
-        let ring_spread = prof.map_or(Cell::Empty, |pr| req_num(pr.ring_spread));
+        let ring_spread = prof.map_or(Cell::Empty, |pr| opt_num(pr.ring_spread));
         let spread_status = prof.map_or(Cell::Empty, |pr| Cell::Text(spread_status_str(pr.spread_status).to_string()));
         let k_i_mean = prof.map_or(Cell::Empty, |pr| opt_k(pr.k_i_mean));
         let k_j_strain = prof.map_or(Cell::Empty, |pr| opt_k(pr.k_j_plane_strain));
@@ -1346,7 +1346,7 @@ pub(super) mod tests {
             j_mean: j_base,
             j_min: j_base * 0.85,
             j_max: j_base * 1.02,
-            ring_spread: 0.17,
+            ring_spread: Some(0.17),
             j_total: None,
             k_j_plane_strain: Some(k_base * 1.02),
             k_j_plane_stress: Some(k_base),
@@ -1702,6 +1702,7 @@ pub(super) mod tests {
         let (profiles, spread, _, _) = summarize_fracture_spread(&s.model, &domains, RingExclusion::Auto);
         assert_eq!(profiles.len(), 2);
         // Auto exclusion on 3 rings drops ring 1 (0.85), leaving rings 2..=3 (1.00..1.02) -> ~2% spread.
+        let spread = spread.expect("multi-ring spread");
         assert!(spread < 0.05, "spread={spread}");
 
         let bc_sets = reaction_bc_sets(&s, "Load");
@@ -1774,7 +1775,7 @@ pub(super) mod tests {
             j_mean: j_val,
             j_min: j_val * 0.85,
             j_max: j_val * 1.02,
-            ring_spread: 0.17,
+            ring_spread: Some(0.17),
             j_total: None,
             k_j_plane_strain: None,
             k_j_plane_stress: None,

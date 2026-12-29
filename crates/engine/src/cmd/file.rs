@@ -2547,7 +2547,7 @@ mod tests {
             j_mean: 100.0,
             j_min: 100.0,
             j_max: 100.0,
-            ring_spread: 0.0,
+            ring_spread: None,
             j_total: None,
             k_j_plane_strain: None,
             k_j_plane_stress: None,

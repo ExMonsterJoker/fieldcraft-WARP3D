@@ -166,7 +166,8 @@ fn native_fracture_plate_surface_static_interaction() {
     let mut interior_count = 0usize;
     for dom in &sol.fracture {
         assert!(dom.j_mean.is_finite() && dom.j_mean > 0.0);
-        assert!(dom.ring_spread.is_finite() && dom.ring_spread < 0.15, "excessive ring spread: {}", dom.ring_spread);
+        let spread = dom.ring_spread.expect("ring_spread across rings 2..=3");
+        assert!(spread.is_finite() && spread < 0.15, "excessive ring spread: {spread}");
         let kj = dom.k_j_plane_strain.expect("k_j_plane_strain");
         let ki = dom.k_i_mean.expect("k_i_mean");
         assert!(kj > 0.0 && ki > 0.0);

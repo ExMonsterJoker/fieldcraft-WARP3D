@@ -20,7 +20,7 @@ pub mod snapshot;
 
 pub use contract::{
     CrackFrontSpec, CrackFunctionType, DEFAULT_ELASTIC_DOMAIN_RINGS, DEFAULT_EPFM_DOMAIN_RINGS, DomainIntegralResult, InteractionStressState,
-    MAX_RINGS_PER_DOMAIN, RingIntegral,
+    MAX_RINGS_PER_DOMAIN, MIN_J_DENOM, RingIntegral,
 };
 pub use domain::{FrontQOrder, PointwiseStyle, QProfile};
 pub use driver::{DomainConfig, PreparedDomain, ResidualFormulation};

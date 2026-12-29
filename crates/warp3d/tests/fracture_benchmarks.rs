@@ -98,6 +98,7 @@ fn to_series(
                 InteractionStressState::PlaneStrain => StressState::PlaneStrain,
                 InteractionStressState::PlaneStress => StressState::PlaneStress,
             }),
+            temperature_k: None,
         });
     }
     let history = static_res.and_then(|sr| sr.nonlinear.as_ref());
@@ -108,6 +109,7 @@ fn to_series(
                 increments.push(IncrementSample {
                     increment: ws,
                     frame_index: Some(frame_idx),
+                    time_s: None,
                     converged_increment: frame_idx + 1,
                     load_factor: inc.load_factor,
                     stations,
@@ -120,6 +122,7 @@ fn to_series(
             increments.push(IncrementSample {
                 increment: ws,
                 frame_index: None,
+                time_s: None,
                 converged_increment: ws,
                 load_factor: 1.0,
                 stations,
@@ -173,6 +176,7 @@ fn to_material_input(model: &Model) -> MaterialInput {
         young,
         poisson,
         sigma_ys,
+        sigma_ys_curve: None,
         sigma_uts: None,
         has_plasticity: mat.is_some_and(|m| m.plastic.is_some()),
         model_curve,
@@ -185,7 +189,7 @@ fn build_station_profiles(
     domains: &[DomainIntegralResult],
     ring_exclusion: RingExclusion,
     elastic_override: Option<(f64, f64)>,
-) -> (Vec<StationProfile>, f64, SpreadStatus, Vec<ffs_part9::FfsDiagnostic>) {
+) -> (Vec<StationProfile>, Option<f64>, SpreadStatus, Vec<ffs_part9::FfsDiagnostic>) {
     let series = to_series(model, "", domains, None, &[], false, None);
     let mat = to_material_input(model);
     ffs_part9::build_station_profiles(&series, &mat, ring_exclusion, elastic_override)
@@ -1309,7 +1313,11 @@ fn live_sneddon_pressurized_penny_crack() {
     assert_eq!(prof_p.len(), 17);
     assert_eq!(prof_t.len(), 17);
     println!("Sneddon ref: K_J = {:.4} MPa*sqrt(m), Wang T11 = {:.4} MPa", kj_ref / 1e6, t11_wang / 1e6);
-    println!("Sneddon max outer-ring spread: pressure = {:.4}%, traction = {:.4}%", spread_p * 100.0, spread_t * 100.0);
+    println!(
+        "Sneddon max outer-ring spread: pressure = {:.4}%, traction = {:.4}%",
+        spread_p.expect("pressure spread") * 100.0,
+        spread_t.expect("traction spread") * 100.0
+    );
     if let Some(p0) = prof_p.first() {
         let rings_p: Vec<(usize, f64)> = p0.rings.iter().map(|r| (r.ring, r.j)).collect();
         println!("Sneddon cf_0001 pressure rings (ring, J): {rings_p:?}");
@@ -1328,10 +1336,10 @@ fn live_sneddon_pressurized_penny_crack() {
             pp.s_norm,
             kj_p / 1e6,
             err_p * 100.0,
-            pp.ring_spread * 100.0,
+            pp.ring_spread.expect("pressure ring_spread") * 100.0,
             kj_t / 1e6,
             err_t * 100.0,
-            pt.ring_spread * 100.0,
+            pt.ring_spread.expect("traction ring_spread") * 100.0,
             ki_p / 1e6,
             ki_t / 1e6,
             pp.t_11_mean.map(|v| v / 1e6),
@@ -1341,8 +1349,10 @@ fn live_sneddon_pressurized_penny_crack() {
     for (pp, pt) in prof_p.iter().zip(prof_t.iter()) {
         assert_eq!(pp.excluded_rings, vec![1]);
         assert_eq!(pp.kept_rings, 5);
-        assert!(pp.ring_spread <= 0.02, "pressure ring spread {} > 2% on {}", pp.ring_spread, pp.domain_id);
-        assert!(pt.ring_spread <= 0.02, "traction ring spread {} > 2% on {}", pt.ring_spread, pt.domain_id);
+        let pp_spread = pp.ring_spread.expect("pressure ring_spread");
+        let pt_spread = pt.ring_spread.expect("traction ring_spread");
+        assert!(pp_spread <= 0.02, "pressure ring spread {} > 2% on {}", pp_spread, pp.domain_id);
+        assert!(pt_spread <= 0.02, "traction ring spread {} > 2% on {}", pt_spread, pt.domain_id);
 
         let kj_p = pp.k_j_plane_strain.unwrap();
         let kj_t = pt.k_j_plane_strain.unwrap();
@@ -1484,7 +1494,7 @@ fn live_semi_elliptical_surface_crack_newman_raju_and_wang() {
 
     let (profiles, spread, _, _) = build_station_profiles(&model, &sol.fracture, RingExclusion::Auto, None);
     assert_eq!(profiles.len(), phis.len());
-    println!("Semi-elliptical surface crack (a/c=0.6, a/t=0.2): max outer-ring spread = {:.2}%", spread * 100.0);
+    println!("Semi-elliptical surface crack (a/c=0.6, a/t=0.2): max outer-ring spread = {:.2}%", spread.expect("spread") * 100.0);
 
     let sigma = 1.0e8_f64;
     for (prof, &phi) in profiles.iter().zip(phis.iter()) {
@@ -1504,7 +1514,7 @@ fn live_semi_elliptical_surface_crack_newman_raju_and_wang() {
             err_ki * 100.0,
             err_kj * 100.0,
             t11 / sigma,
-            prof.ring_spread * 100.0
+            prof.ring_spread.expect("ring_spread") * 100.0
         );
     }
     for (idx, (prof, &phi)) in profiles.iter().zip(phis.iter()).enumerate() {
@@ -1950,7 +1960,7 @@ fn log_station_rings(tag: &str, model: &Model, p: &StationProfile) {
         p.j_mean,
         p.k_j_plane_strain.unwrap_or(f64::NAN) / 1e6,
         p.k_i_mean.map(|v| (v / 1e6 * 1000.0).round() / 1000.0),
-        p.ring_spread * 100.0,
+        p.ring_spread.map_or(f64::NAN, |s| s * 100.0),
         p.excluded_rings,
         rings.join(", "),
     );
@@ -2048,7 +2058,9 @@ fn live_api579a_flat_plate_surface_crack_option3_fad() {
     let deep_el = el_profs.last().unwrap();
     log_station_rings("Plate Elastic 0deg", &model, el_profs.first().unwrap());
     log_station_rings("Plate Elastic 90deg", &model, deep_el);
-    if let Some(worst) = el_profs.iter().max_by(|a, b| a.ring_spread.total_cmp(&b.ring_spread)) {
+    if let Some(worst) =
+        el_profs.iter().max_by(|a, b| a.ring_spread.unwrap_or(f64::NEG_INFINITY).total_cmp(&b.ring_spread.unwrap_or(f64::NEG_INFINITY)))
+    {
         log_station_rings("Plate Elastic worst_spread", &model, worst);
     }
     log_epfm_steps("Plate EPFM 90deg", &model, &sol_ep, &deep_el.domain_id, &[1, 12, 25, 38, 50]);
@@ -2061,10 +2073,11 @@ fn live_api579a_flat_plate_surface_crack_option3_fad() {
         kj_el_90 / 1e6,
         ki_nr_90 / 1e6,
         (kj_el_90 - ki_nr_90) / ki_nr_90 * 100.0,
-        el_spread * 100.0
+        el_spread.expect("el_spread") * 100.0
     );
     assert!(err_nr_90 <= 0.02, "Flat plate NR81 err {err_nr_90} > 2%");
-    assert!(deep_el.ring_spread <= 0.01, "Flat plate elastic ring spread {} > 1%", deep_el.ring_spread);
+    let deep_spread = deep_el.ring_spread.expect("deep_el ring_spread");
+    assert!(deep_spread <= 0.01, "Flat plate elastic ring spread {} > 1%", deep_spread);
 
     let k_mat = 120.0e6_f64;
     let e_prime = E_API579A / (1.0 - NU_API579A * NU_API579A);
@@ -2179,13 +2192,17 @@ fn live_api579a_pipe_axial_external_pressurized_option3_fad() {
     let deep_el = el_profs.last().unwrap();
     log_station_rings("ExtPipe Elastic 0deg", &model, el_profs.first().unwrap());
     log_station_rings("ExtPipe Elastic 90deg", &model, deep_el);
-    if let Some(worst) = el_profs.iter().max_by(|a, b| a.ring_spread.total_cmp(&b.ring_spread)) {
+    if let Some(worst) =
+        el_profs.iter().max_by(|a, b| a.ring_spread.unwrap_or(f64::NEG_INFINITY).total_cmp(&b.ring_spread.unwrap_or(f64::NEG_INFINITY)))
+    {
         log_station_rings("ExtPipe Elastic worst_spread", &model, worst);
     }
     log_station_rings("Plate Elastic 0deg", &model, el_profs.first().unwrap());
     log_station_rings("Plate Elastic 90deg", &model, deep_el);
 
-    if let Some(worst) = el_profs.iter().max_by(|a, b| a.ring_spread.total_cmp(&b.ring_spread)) {
+    if let Some(worst) =
+        el_profs.iter().max_by(|a, b| a.ring_spread.unwrap_or(f64::NEG_INFINITY).total_cmp(&b.ring_spread.unwrap_or(f64::NEG_INFINITY)))
+    {
         log_station_rings("Plate Elastic worst_spread", &model, worst);
     }
     log_epfm_steps("Plate EPFM 90deg", &model, &sol_ep, &deep_el.domain_id, &[1, 12, 25, 38, 50]);
@@ -2194,7 +2211,7 @@ fn live_api579a_pipe_axial_external_pressurized_option3_fad() {
     println!(
         "External Pipe Elastic (Annex 9B.5.10): G_eff(90deg)={g_90:.5} (ref 2.74746, err={:+.2}%), G_eff(0deg)={g_0:.5} (ref 0.36558), max_spread={:.3}%",
         (g_90 - 2.74746) / 2.74746 * 100.0,
-        el_spread * 100.0
+        el_spread.expect("el_spread") * 100.0
     );
     log_warp_run("ExtPipe Elastic", &sol_el);
     log_warp_run("ExtPipe EPFM", &sol_ep);
@@ -2258,8 +2275,9 @@ fn live_api579a_pipe_axial_external_pressurized_option3_fad() {
     let op_domains: Vec<_> = sol_ep.fracture.iter().filter(|d| d.step == op_pt.increment).cloned().collect();
     let (op_profs, _, _, _) = build_station_profiles(&model, &op_domains, RingExclusion::Auto, None);
     let op_deep = op_profs.last().unwrap();
-    println!("External Pipe Operating (~0.53 sigma_YS): step={}, spread={:.3}%", op_pt.increment, op_deep.ring_spread * 100.0);
-    assert!(op_deep.ring_spread <= 0.02, "Operating ring spread {} > 2%", op_deep.ring_spread);
+    let op_spread = op_deep.ring_spread.expect("op_deep ring_spread");
+    println!("External Pipe Operating (~0.53 sigma_YS): step={}, spread={:.3}%", op_pt.increment, op_spread * 100.0);
+    assert!(op_spread <= 0.02, "Operating ring spread {} > 2%", op_spread);
 
     let sig_ratios: Vec<f64> = fad.trajectory.iter().map(|pt| 1.05 * pt.load_factor).collect();
     let krs: Vec<f64> = fad.trajectory.iter().map(|pt| pt.k_r_allow).collect();

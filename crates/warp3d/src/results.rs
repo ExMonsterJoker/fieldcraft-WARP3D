@@ -14,6 +14,7 @@ use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
 use fieldcraft_model::{BoundaryCondition, OutputVariable, Procedure, Resolved, Step, Target};
 use fieldcraft_solver::nonlinear::{Frame, History, Increment, MAX_FIELD_VALUES, MAX_FRAME_VALUES};
 use fieldcraft_solver::{ElementStress, StaticResult, Stats};
+use fracture_engine::MIN_J_DENOM;
 
 use crate::deck::{piecewise_load_factor, select_step};
 use crate::syntax::clamp_str_utf8;
@@ -30,7 +31,6 @@ const MAX_DOMAIN_LINES: usize = 2_000_000;
 pub(crate) const MAX_DOMAINS: usize = 4_096;
 const MAX_DOMAIN_WARNINGS: usize = 32;
 const STEP1_ELASTIC_PEEQ_TOL: f64 = 1e-12; // unit-factors: dimensionless plastic strain zero threshold
-pub(crate) const MIN_J_DENOM: f64 = 1e-12; // unit-factors: denominator floor for path-independence ring spread
 pub(crate) const MIN_VEC_NORM: f64 = 1e-15;
 
 /// Reads a single `\n`-delimited line bounded to `max_bytes`, draining any remainder to `\n`/EOF.
@@ -89,11 +89,12 @@ struct StepFiles {
     wnr: Option<PathBuf>,
 }
 
-fn compute_ring_spread(j_min: f64, j_max: f64, j_mean: f64) -> f64 {
-    if !j_min.is_finite() || !j_max.is_finite() || !j_mean.is_finite() {
-        return 0.0;
+fn compute_ring_spread(ring_count: usize, j_min: f64, j_max: f64, j_mean: f64) -> Option<f64> {
+    if ring_count < 2 || !j_min.is_finite() || !j_max.is_finite() || !j_mean.is_finite() || j_mean.abs() <= MIN_J_DENOM {
+        return None;
     }
-    (j_max - j_min).abs() / j_mean.abs().max(MIN_J_DENOM)
+    let spread = (j_max - j_min).abs() / j_mean.abs();
+    spread.is_finite().then_some(spread)
 }
 
 fn trim_warp_token(tok: &str) -> &str {
@@ -429,7 +430,7 @@ impl DomainAccum {
             [0.0; 3]
         };
 
-        let ring_spread = compute_ring_spread(j_min, j_max, j_mean);
+        let ring_spread = compute_ring_spread(rings.len(), j_min, j_max, j_mean);
         let res = DomainIntegralResult {
             domain_id: self.domain_id,
             step: self.step,
@@ -1324,7 +1325,7 @@ pub(crate) fn convert_domain_integrals_to_si(domains: &mut [DomainIntegralResult
                 *t33 = conv(Quantity::Pressure, *t33)?;
             }
         }
-        d.ring_spread = compute_ring_spread(d.j_min, d.j_max, d.j_mean);
+        d.ring_spread = compute_ring_spread(d.rings.len(), d.j_min, d.j_max, d.j_mean);
     }
     Ok(())
 }
@@ -2721,7 +2722,7 @@ mod tests {
         assert!((d.j_mean - 11.0).abs() < 1e-12);
         assert!((d.j_min - 10.0).abs() < 1e-12);
         assert!((d.j_max - 12.0).abs() < 1e-12);
-        assert!((d.ring_spread - (2.0 / 11.0)).abs() < 1e-12);
+        assert!((d.ring_spread.expect("ring_spread") - (2.0 / 11.0)).abs() < 1e-12);
         assert!((d.k_j_plane_stress.unwrap() - 1500.0).abs() < 1e-9);
         assert!((d.k_j_plane_strain.unwrap() - 1570.0).abs() < 1e-9);
         assert!((d.k_i_mean.unwrap() - 1550.0).abs() < 1e-9);
@@ -2779,7 +2780,7 @@ Domain: cf_0002
         assert!((f0.area_aq - 1.0e-5).abs() < 1e-16); // 10 mm^2 -> 1e-5 m^2
         assert!((f0.j_mean - 11.0e3).abs() < 1e-6); // 11 N/mm -> 11e3 N/m
         assert!((f0.rings[0].j - 10.0e3).abs() < 1e-6);
-        assert!((f0.ring_spread - (2.0 / 11.0)).abs() < 1e-12);
+        assert!((f0.ring_spread.expect("ring_spread") - (2.0 / 11.0)).abs() < 1e-12);
         let expected_k_scale = 1.0e6 * 1.0e-3_f64.sqrt(); // MPa*sqrt(mm) -> Pa*sqrt(m)
         assert!((f0.k_i_mean.unwrap() - 1550.0 * expected_k_scale).abs() < 1e-3);
         assert!((f0.k_j_plane_strain.unwrap() - 1550.0 * expected_k_scale).abs() < 1e-3);
@@ -2801,6 +2802,18 @@ Domain: cf_0002
         assert_eq!(parsed_hostile.len(), 1);
         assert_eq!(parsed_hostile[0].domain_id, "capped");
         assert_eq!(parsed_hostile[0].rings.len(), MAX_RINGS_PER_DOMAIN);
+
+        // Single-ring domain and multi-ring near-zero J must report `ring_spread == None`.
+        let single_ring = "Domain: one_ring\n  Step: 1\n  Front nodes: 1\n  Area A_q: 1.0\n  Ring J\n    1 10.0\n";
+        let parsed_single = parse_domain_integrals(single_ring, &label_map);
+        assert_eq!(parsed_single.len(), 1);
+        assert_eq!(parsed_single[0].ring_spread, None);
+
+        let tiny = 0.5 * MIN_J_DENOM;
+        let zero_j = format!("Domain: zero_j\n  Step: 1\n  Front nodes: 1\n  Area A_q: 1.0\n  Ring J\n    1 {tiny:.3e}\n    2 -{tiny:.3e}\n");
+        let parsed_zero = parse_domain_integrals(&zero_j, &label_map);
+        assert_eq!(parsed_zero.len(), 1);
+        assert_eq!(parsed_zero[0].ring_spread, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

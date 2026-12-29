@@ -74,7 +74,8 @@ pub struct FfsReport {
     pub is_nonlinear: bool,
     pub defaults: FfsMaterialDefaults,
     pub active_profiles: Vec<StationProfile>,
-    pub max_ring_spread: f64,
+    #[serde(default)]
+    pub max_ring_spread: Option<f64>,
     pub worst_spread_status: SpreadStatus,
     pub fad: Option<FadSummary>,
     pub diagnostics: Vec<FfsDiagnostic>,
