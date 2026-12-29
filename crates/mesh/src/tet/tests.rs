@@ -1273,3 +1273,149 @@ fn a_facet_facing_into_its_face_is_reported() {
     // Without the exact surface there is nothing to compare with.
     assert!(reversed_facets(&points, &triangles, &[0, 0], &[None]).is_empty());
 }
+
+#[test]
+fn delete_ear_tet_removes_three_boundary_face_ear_and_enforces_guards() {
+    let pts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0], [-2.0, 0.0, 0.0], [0.5, 0.5, -0.5]];
+    let tets = [[0, 1, 2, 3], [0, 3, 2, 4], [0, 2, 1, 5]];
+    let base_kinds = vec![VertexKind::Corner, VertexKind::Corner, VertexKind::Corner, VertexKind::Corner, VertexKind::Corner, VertexKind::Face(0)];
+
+    // Happy path: removes ear tet 2, exposes face (0,1,2) on tet 0 with tag 0, passes gate.
+    let mut cx = complex_of(&pts, &tets, base_kinds.clone(), |_| 0);
+    cx.index_skin(1.0).unwrap();
+    cx.journal.recording = true;
+    assert!(cx.delete_ear_tet(2).unwrap());
+    assert!(!cx.is_used(5));
+    assert_eq!(cx.live_count(), 2);
+    cx.validate().unwrap();
+    let c = cx.compact().unwrap();
+    let boundary: Vec<super::TaggedFace> = c.boundary.iter().map(|&(tet, k, face)| super::TaggedFace { tet, opposite: k as u8, face }).collect();
+    let vol = super::boundary_volume(&c.points, &c.tets, &boundary).unwrap();
+    super::linear_gate(&c.points, &c.tets, &boundary, vol).unwrap().into_result().unwrap();
+
+    // Rollback restores the deleted ear tet cleanly.
+    cx.rollback(0).unwrap();
+    assert!(cx.is_used(5));
+    assert_eq!(cx.live_count(), 3);
+    cx.validate().unwrap();
+
+    // Guard: Corner apex refused.
+    let mut cx_corner = complex_of(&pts, &tets, vec![VertexKind::Corner; pts.len()], |_| 0);
+    assert!(!cx_corner.delete_ear_tet(2).unwrap());
+
+    // Guard: Curve apex refused.
+    let mut curve_kinds = base_kinds.clone();
+    curve_kinds[5] = VertexKind::Curve(0);
+    let mut cx_curve = complex_of(&pts, &tets, curve_kinds, |_| 0);
+    assert!(!cx_curve.delete_ear_tet(2).unwrap());
+
+    // Guard: Frozen face refused.
+    let mut cx_frozen = complex_of(&pts, &tets, base_kinds.clone(), |_| 0);
+    cx_frozen.freeze_faces(&[0]);
+    assert!(!cx_frozen.delete_ear_tet(2).unwrap());
+
+    // Guard: Mismatched boundary face tags refused.
+    let mut tags_mixed = Vec::new();
+    for (ti, vs) in tets.iter().enumerate() {
+        for k in 0..4 {
+            let f = sorted3(face_toward(*vs, k));
+            let shared = tets.iter().enumerate().any(|(tj, ws)| tj != ti && (0..4).any(|m| sorted3(face_toward(*ws, m)) == f));
+            if !shared {
+                tags_mixed.push((ti as u32, k, if ti == 2 && k == 0 { 1 } else { 0 }));
+            }
+        }
+    }
+    let mut cx_mixed = TetComplex::new(&pts, base_kinds.clone(), &tets, &tags_mixed, &[], 16, 16).unwrap();
+    assert!(!cx_mixed.delete_ear_tet(2).unwrap());
+
+    // Guard: Refused when deleting the ear would leave its sole neighbour detached.
+    let two_pts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0], [0.5, 0.5, -0.5]];
+    let two_tets = [[0, 1, 2, 3], [0, 2, 1, 4]];
+    let two_kinds = vec![VertexKind::Corner, VertexKind::Corner, VertexKind::Corner, VertexKind::Corner, VertexKind::Face(0)];
+    let mut cx_two = complex_of(&two_pts, &two_tets, two_kinds, |_| 0);
+    assert!(!cx_two.delete_ear_tet(1).unwrap());
+}
+
+#[test]
+fn snap_recover_removes_inverting_ear_tet_and_leaves_zero_unsnapped() {
+    use super::geometry::BoundaryGeometry;
+    use super::refine::Context;
+    use crate::size::UniformSize;
+
+    // Target plane sits at z = 0.2, so snapping ear apex 5 (z = -0.5) across face (0,1,2) inverts
+    // ear tet 2; snap_recover must delete the ear tet and leave zero unsnapped vertices.
+    struct TargetPlaneZ;
+    impl BoundaryGeometry for TargetPlaneZ {
+        fn project_face(&self, _: u32, p: [f64; 3]) -> Option<[f64; 3]> {
+            Some([p[0], p[1], 0.2])
+        }
+        fn project_curve(&self, _: [u32; 2], _: [f64; 3]) -> Option<[f64; 3]> {
+            None
+        }
+    }
+
+    let pts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0], [-2.0, 0.0, 0.0], [0.5, 0.5, -0.5]];
+    let tets = [[0, 1, 2, 3], [0, 3, 2, 4], [0, 2, 1, 5]];
+    let kinds = vec![VertexKind::Corner, VertexKind::Corner, VertexKind::Corner, VertexKind::Corner, VertexKind::Corner, VertexKind::Face(0)];
+    let mut cx = complex_of(&pts, &tets, kinds, |_| 0);
+    cx.index_skin(1.0).unwrap();
+    let ctx = Context { size: &UniformSize(1.0), controls: None, geometry: &TargetPlaneZ, curve_faces: &[] };
+    let snapped = super::snap_recover(&mut cx, &ctx).unwrap();
+    assert_eq!(snapped.off, 0, "{snapped:?}");
+    assert_eq!(snapped.gap, 0.0, "{snapped:?}");
+    assert!(snapped.stopped.is_none(), "{snapped:?}");
+    assert!(!cx.is_used(5));
+    cx.validate().unwrap();
+}
+
+#[test]
+fn delete_boundary_tet_refuses_distinct_tags_curve_ridge_and_frozen_face() {
+    // Three tetrahedra close a ring around edge 0-1; tet 0 has boundary faces opposite 0 and 1
+    // sharing the ridge edge (2, 3).
+    let points = [[0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-0.5, 0.8, 0.0], [-0.5, -0.8, 0.0]];
+    let ring = [[0, 1, 2, 3], [0, 1, 3, 4], [0, 1, 4, 2]];
+    let boundary_of = |tag_fn: &dyn Fn(usize, usize) -> u32| -> Vec<(u32, usize, u32)> {
+        let mut out = Vec::new();
+        for (ti, vs) in ring.iter().enumerate() {
+            for k in 0..4 {
+                let f = sorted3(face_toward(*vs, k));
+                let shared = ring.iter().enumerate().any(|(tj, ws)| tj != ti && (0..4).any(|m| sorted3(face_toward(*ws, m)) == f));
+                if !shared {
+                    out.push((ti as u32, k, tag_fn(ti, k)));
+                }
+            }
+        }
+        out
+    };
+
+    // Positive control: same face tag, no curve ridge, unfrozen face -> cap is deleted cleanly.
+    let same_tags = boundary_of(&|_, _| 7);
+    let mut cx_ok = TetComplex::new(&points, vec![VertexKind::Corner; 5], &ring, &same_tags, &[], 16, 16).unwrap();
+    cx_ok.index_skin(1.0).unwrap();
+    assert!(cx_ok.delete_boundary_tet(0).unwrap(), "expected valid 2-face cap to be deleted");
+    assert_eq!(cx_ok.live_count(), 2);
+    cx_ok.validate().unwrap();
+
+    // Guard 1: Distinct B-rep face tags on the two boundary faces of the cap.
+    let mixed_tags = boundary_of(&|ti, k| if ti == 0 && k == 0 { 0 } else { 1 });
+    let mut cx_mixed = TetComplex::new(&points, vec![VertexKind::Corner; 5], &ring, &mixed_tags, &[], 16, 16).unwrap();
+    cx_mixed.index_skin(1.0).unwrap();
+    assert!(!cx_mixed.delete_boundary_tet(0).unwrap(), "deleted cap across distinct B-rep face tags");
+    assert_eq!(cx_mixed.live_count(), 3);
+    cx_mixed.validate().unwrap();
+
+    // Guard 2: Shared ridge edge (2, 3) marked as a curve edge.
+    let mut cx_curve = TetComplex::new(&points, vec![VertexKind::Corner; 5], &ring, &same_tags, &[((2, 3), 0)], 16, 16).unwrap();
+    cx_curve.index_skin(1.0).unwrap();
+    assert!(!cx_curve.delete_boundary_tet(0).unwrap(), "deleted cap across a curve ridge edge");
+    assert_eq!(cx_curve.live_count(), 3);
+    cx_curve.validate().unwrap();
+
+    // Guard 3: Frozen face tag.
+    let mut cx_frozen = TetComplex::new(&points, vec![VertexKind::Corner; 5], &ring, &same_tags, &[], 16, 16).unwrap();
+    cx_frozen.index_skin(1.0).unwrap();
+    cx_frozen.freeze_faces(&[7]);
+    assert!(!cx_frozen.delete_boundary_tet(0).unwrap(), "deleted cap on a frozen face");
+    assert_eq!(cx_frozen.live_count(), 3);
+    cx_frozen.validate().unwrap();
+}
