@@ -7,7 +7,9 @@
 //! - Protected governance paths and `no_modify_existing_paths`.
 //! - `syn` AST attribute inspection on changed and untracked `.rs` files (catching multiline
 //!   and obfuscated `#[ignore]`, `#[cfg_attr(all(), ignore)]`, `#[cfg(any())]`, `#[cfg(false)]`,
-//!   `#[cfg(not(all()))]`, and diff-scoped numeric-lint `#[allow]`/`#[expect]`).
+//!   `#[cfg(not(all()))]`, and diff-scoped numeric-lint `#[allow]`/`#[expect]`). Newly added
+//!   `#[test]` functions may carry `#[ignore = "heavy: ..."]` (never bare, non-`heavy:`, or
+//!   added to existing tests).
 //! - Diff-scoped `shortcut:` / `ponytail:` comment detection (outside string literals).
 //! - Hardened human-override check (`--accept-ratchet-update`) requiring either an interactive TTY
 //!   confirmation or `GITHUB_ACTIONS == "true"` with `FEA_CI_RATCHET_APPROVED == "1"`.
@@ -304,7 +306,8 @@ pub fn parse_added_lines(diff_u0: &str) -> BTreeSet<usize> {
     for line in diff_u0.lines() {
         if let Some(rest) = line.strip_prefix("@@ ") {
             // Format: @@ -a,b +c,d @@
-            cur_line = rest.split_whitespace().find_map(|tok| tok.strip_prefix('+')).and_then(|plus| plus.split(',').next()).and_then(|n| n.parse().ok());
+            cur_line =
+                rest.split_whitespace().find_map(|tok| tok.strip_prefix('+')).and_then(|plus| plus.split(',').next()).and_then(|n| n.parse().ok());
             continue;
         }
         if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git ") {
@@ -341,7 +344,7 @@ pub fn scan_rust_source(path: &str, src: &str, added_lines: Option<&BTreeSet<usi
         }
     };
 
-    let mut visitor = AttrScanner { path, added_lines, violations: &mut violations };
+    let mut visitor = AttrScanner { path, added_lines, fn_ctx: None, violations: &mut violations };
     visitor.visit_file(&ast);
 
     for (line, comment) in extract_comments(src) {
@@ -388,27 +391,89 @@ fn line_in_scope(start: usize, end: usize, added_lines: Option<&BTreeSet<usize>>
     }
 }
 
+#[derive(Clone, Copy)]
+struct TestFnContext {
+    test_line: usize,
+    fn_line: usize,
+    ident_line: usize,
+}
+
 struct AttrScanner<'a> {
     path: &'a str,
     added_lines: Option<&'a BTreeSet<usize>>,
+    fn_ctx: Option<TestFnContext>,
     violations: &'a mut Vec<GuardViolation>,
 }
 
 impl<'ast> Visit<'ast> for AttrScanner<'_> {
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        let prev_ctx = self.fn_ctx.take();
+        if let Some(test_attr) = item.attrs.iter().find(|a| a.path().segments.last().is_some_and(|s| s.ident == "test")) {
+            self.fn_ctx = Some(TestFnContext {
+                test_line: test_attr.pound_token.span.start().line,
+                fn_line: item.sig.fn_token.span.start().line,
+                ident_line: item.sig.ident.span().start().line,
+            });
+        }
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        self.fn_ctx = None;
+        visit::visit_signature(self, &item.sig);
+        visit::visit_block(self, &item.block);
+        self.fn_ctx = prev_ctx;
+    }
+
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
         let start = attr.pound_token.span.start().line;
         let end = attr.bracket_token.span.close().end().line.max(start);
         if line_in_scope(start, end, self.added_lines) {
-            self.inspect_meta(&attr.meta, start, false);
+            self.inspect_meta(&attr.meta, start, end, false);
         }
         visit::visit_attribute(self, attr);
     }
 }
 
+fn is_allowed_heavy_ignore(
+    meta: &Meta,
+    attr_start: usize,
+    attr_end: usize,
+    via_cfg_attr: bool,
+    fn_ctx: Option<TestFnContext>,
+    added_lines: Option<&BTreeSet<usize>>,
+) -> bool {
+    if via_cfg_attr {
+        return false;
+    }
+    let Meta::NameValue(nv) = meta else {
+        return false;
+    };
+    let Expr::Lit(ExprLit { lit: Lit::Str(lit), .. }) = &nv.value else {
+        return false;
+    };
+    if !lit.value().strip_prefix("heavy:").is_some_and(|rest| !rest.trim().is_empty()) {
+        return false;
+    }
+    let Some(ctx) = fn_ctx else {
+        return false;
+    };
+    match added_lines {
+        None => true,
+        Some(added) => {
+            let lo = attr_start.min(ctx.test_line).min(ctx.fn_line);
+            let hi = attr_end.max(ctx.test_line).max(ctx.fn_line).max(ctx.ident_line);
+            (lo..=hi).all(|l| added.contains(&l))
+        }
+    }
+}
+
 impl AttrScanner<'_> {
-    fn inspect_meta(&mut self, meta: &Meta, line: usize, via_cfg_attr: bool) {
+    fn inspect_meta(&mut self, meta: &Meta, line: usize, end_line: usize, via_cfg_attr: bool) {
         let ident = meta.path().segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
         if ident == "ignore" {
+            if is_allowed_heavy_ignore(meta, line, end_line, via_cfg_attr, self.fn_ctx, self.added_lines) {
+                return;
+            }
             let detail = if via_cfg_attr {
                 "disallowed obfuscated `#[cfg_attr(..., ignore)]` attribute".to_string()
             } else {
@@ -443,17 +508,17 @@ impl AttrScanner<'_> {
                 if let Ok(items) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
                     // First item is the predicate; subsequent items are applied attributes.
                     for applied in items.iter().skip(1) {
-                        self.inspect_meta(applied, line, true);
+                        self.inspect_meta(applied, line, end_line, true);
                     }
                 } else {
                     // Handle predicate expressions like `cfg_attr(all(), ignore)` or `cfg_attr(true, ...)`.
                     let raw = list.tokens.to_string();
                     if let Some((_, tail)) = raw.split_once(',') {
                         if let Ok(items) = syn::parse_str::<Meta>(tail.trim()) {
-                            self.inspect_meta(&items, line, true);
+                            self.inspect_meta(&items, line, end_line, true);
                         } else if let Ok(items) = syn::parse::Parser::parse_str(Punctuated::<Meta, Token![,]>::parse_terminated, tail.trim()) {
                             for applied in &items {
-                                self.inspect_meta(applied, line, true);
+                                self.inspect_meta(applied, line, end_line, true);
                             }
                         }
                     }
@@ -703,11 +768,8 @@ fn git() -> Command {
 }
 
 fn collect_diff_entries(root: &Path, base: &str) -> Result<Vec<ChangedEntry>, String> {
-    let out = git()
-        .current_dir(root)
-        .args(["diff", "--name-status", "-M", "-z", base])
-        .output()
-        .map_err(|e| format!("guard: spawn git diff: {e}"))?;
+    let out =
+        git().current_dir(root).args(["diff", "--name-status", "-M", "-z", base]).output().map_err(|e| format!("guard: spawn git diff: {e}"))?;
     if !out.status.success() {
         return Err(format!("guard: git diff failed: {}", String::from_utf8_lossy(&out.stderr)));
     }
@@ -841,5 +903,65 @@ fn deferred() {}
         let diff = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -10,0 +11,2 @@\n+line11\n+line12\n@@ -20 +22,0 @@\n-del\n";
         let lines = parse_added_lines(diff);
         assert_eq!(lines, BTreeSet::from([11, 12]));
+    }
+
+    #[test]
+    fn allows_heavy_ignore_on_newly_added_file_both_orders() {
+        let src = r#"
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (monthly heavy run)"]
+fn test_first() {}
+
+#[ignore = "heavy: slow convergence sweep"]
+#[test]
+fn ignore_first() {}
+"#;
+        let v = scan_rust_source("tests/new_heavy.rs", src, None);
+        assert!(v.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn allows_heavy_ignore_on_newly_added_test_in_modified_file() {
+        let src = "#[test]\nfn existing() {}\n\n#[test]\n#[ignore = \"heavy: convergence study\"]\nfn new_heavy() {}\n";
+        let added = BTreeSet::from([4, 5, 6]);
+        let v = scan_rust_source("tests/existing.rs", src, Some(&added));
+        assert!(v.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn blocks_bare_non_heavy_empty_non_test_and_cfg_attr_ignore() {
+        let src = r#"
+#[test]
+#[ignore]
+fn bare_ignore() {}
+
+#[test]
+#[ignore = "flaky"]
+fn flaky_ignore() {}
+
+#[test]
+#[ignore = "heavy:   "]
+fn empty_heavy_reason() {}
+
+#[ignore = "heavy: not a test fn"]
+fn not_a_test() {}
+
+#[test]
+#[cfg_attr(all(), ignore = "heavy: obfuscated")]
+fn obfuscated_heavy() {}
+"#;
+        let v = scan_rust_source("tests/bad.rs", src, None);
+        let lines: Vec<Option<usize>> = v.iter().filter(|x| x.rule == "banned_ignore_attr").map(|x| x.line).collect();
+        assert_eq!(lines, vec![Some(3), Some(7), Some(11), Some(14), Some(18)], "{v:?}");
+    }
+
+    #[test]
+    fn blocks_adding_heavy_ignore_to_existing_test() {
+        let src = "#[test]\n#[ignore = \"heavy: retrofitted\"]\nfn existing() {}\n";
+        let added = BTreeSet::from([2]);
+        let v = scan_rust_source("tests/existing.rs", src, Some(&added));
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].rule, "banned_ignore_attr");
+        assert_eq!(v[0].line, Some(2));
     }
 }
