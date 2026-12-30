@@ -1261,8 +1261,20 @@ const REF_ON_EDGE: f64 = 1e-11;
 /// `>= 6%` shifted mid-sides.
 const HIGH_CURVATURE_SAGITTA: f64 = 0.055;
 
-/// Dimensionless convexity tolerance relative to polygon bounding-box area.
-const CONVEX_TOL: f64 = 1e-10;
+/// Fractional outward margin added to each side of the secondary Bézier control-point convex
+/// hull when pre-clipping main sub-facets in tangent space.
+const HULL_PAD_FRAC: f64 = 0.05;
+
+/// Maximum allowed perpendicular bow of a projected exterior edge midpoint in secondary reference
+/// coordinates before recursive 1D boundary refinement triggers.
+const REF_EDGE_BOW_TOL: f64 = 1e-3;
+
+/// Maximum recursion depth for 1D boundary edge refinement in secondary reference coordinates
+/// (`2^6 = 64` max segments per pre-clipped edge).
+const MAX_REF_EDGE_DEPTH: usize = 6;
+
+/// Hard cap on the number of vertices in a refined reference-space polygon per main sub-facet.
+const MAX_REF_POLY_VERTS: usize = 256;
 
 /// Maximum safe extrapolation bound outside the secondary reference domain during projection.
 const REF_QUAD_LIMIT: f64 = 3.0;
@@ -1593,27 +1605,404 @@ fn integrate_tie_subfacet<T: Real>(
     Some(())
 }
 
+/// Project a face's quadratic Bézier control points (corners, edge controls, and the exact
+/// serendipity centre control for `Quad8`) into the secondary tangent plane as `f64` 2D points.
+fn bezier_control_points_2d<T: Real>(face: &[Point<T>], flat_sec: &impl Fn(&Point<T>) -> Flat<T>) -> Vec<[f64; 2]> {
+    let n = face.len();
+    let proj: Vec<[f64; 2]> = face
+        .iter()
+        .map(|p| {
+            let f = flat_sec(p);
+            [f[0].val(), f[1].val()]
+        })
+        .collect();
+    let mut out = Vec::with_capacity(if n == 8 { 9 } else { n });
+    let corners = match n {
+        3 | 6 => 3,
+        4 | 8 => 4,
+        _ => return proj,
+    };
+    out.extend(proj.iter().take(corners).copied());
+    if n == 6 {
+        for &(a, b, m) in &[(0usize, 1usize, 3usize), (1, 2, 4), (2, 0, 5)] {
+            if let (Some(&pa), Some(&pb), Some(&pm)) = (proj.get(a), proj.get(b), proj.get(m)) {
+                out.push([2.0 * pm[0] - 0.5 * (pa[0] + pb[0]), 2.0 * pm[1] - 0.5 * (pa[1] + pb[1])]);
+            }
+        }
+    } else if n == 8 {
+        for &(a, b, m) in &[(0usize, 1usize, 4usize), (1, 2, 5), (2, 3, 6), (3, 0, 7)] {
+            if let (Some(&pa), Some(&pb), Some(&pm)) = (proj.get(a), proj.get(b), proj.get(m)) {
+                out.push([2.0 * pm[0] - 0.5 * (pa[0] + pb[0]), 2.0 * pm[1] - 0.5 * (pa[1] + pb[1])]);
+            }
+        }
+        // Exact serendipity centre control point: Σ x_mid − 0.75 Σ x_corner.
+        let (mut cx, mut cy) = (0.0_f64, 0.0_f64);
+        let mut ok = true;
+        for k in 0..4 {
+            if let (Some(&pc), Some(&pm)) = (proj.get(k), proj.get(4 + k)) {
+                cx += pm[0] - 0.75 * pc[0];
+                cy += pm[1] - 0.75 * pc[1];
+            } else {
+                ok = false;
+            }
+        }
+        if ok && cx.is_finite() && cy.is_finite() {
+            out.push([cx, cy]);
+        }
+    }
+    out
+}
+
+/// Counter-clockwise 2D convex hull via Andrew's monotone chain.
+fn convex_hull_2d(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut sorted: Vec<[f64; 2]> = pts.iter().copied().filter(|p| p[0].is_finite() && p[1].is_finite()).collect();
+    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    sorted.dedup();
+    if sorted.len() <= 2 {
+        return sorted;
+    }
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let mut lower: Vec<[f64; 2]> = Vec::with_capacity(sorted.len());
+    for &p in &sorted {
+        while lower.len() >= 2
+            && let (Some(&o), Some(&a)) = (lower.get(lower.len() - 2), lower.last())
+            && cross(o, a, p) <= 0.0
+        {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<[f64; 2]> = Vec::with_capacity(sorted.len());
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2
+            && let (Some(&o), Some(&a)) = (upper.get(upper.len() - 2), upper.last())
+            && cross(o, a, p) <= 0.0
+        {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Clip a 2D polygon against the closed half-plane on the left of directed line `a -> b`.
+fn clip_poly_halfplane_f64(poly: &[[f64; 2]], a: [f64; 2], b: [f64; 2]) -> Vec<[f64; 2]> {
+    let n = poly.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+    let eps = ON_EDGE * (ex * ex + ey * ey);
+    let side = |p: [f64; 2]| ex * (p[1] - a[1]) - ey * (p[0] - a[0]);
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let (Some(&p), Some(&q)) = (poly.get(i), poly.get((i + 1) % n)) else { break };
+        let (sp, sq) = (side(p), side(q));
+        if sp >= -eps {
+            out.push(p);
+        }
+        if (sp > eps && sq < -eps) || (sp < -eps && sq > eps) {
+            let t = sp / (sp - sq);
+            out.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+        }
+    }
+    out
+}
+
+/// Build the AABB and tight CCW pre-clipping polygon obtained by offsetting each edge of the
+/// secondary Bézier control-point convex hull outward by [`HULL_PAD_FRAC`] of the hull's width
+/// perpendicular to that edge.
+fn padded_bezier_cull_poly<T: Real>(ctrl_pts: &[[f64; 2]], h_scale: f64) -> ([f64; 4], Vec<Flat<T>>) {
+    let (mut umin, mut umax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut vmin, mut vmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in ctrl_pts {
+        umin = umin.min(p[0]);
+        umax = umax.max(p[0]);
+        vmin = vmin.min(p[1]);
+        vmax = vmax.max(p[1]);
+    }
+    let du = (umax - umin).max(NEGLIGIBLE);
+    let dv = (vmax - vmin).max(NEGLIGIBLE);
+    let min_pad = 1e-6 * h_scale;
+    let pad_u = (HULL_PAD_FRAC * du).max(min_pad);
+    let pad_v = (HULL_PAD_FRAC * dv).max(min_pad);
+    let bounds = [umin - pad_u, umax + pad_u, vmin - pad_v, vmax + pad_v];
+    let rect = [[bounds[0], bounds[2]], [bounds[1], bounds[2]], [bounds[1], bounds[3]], [bounds[0], bounds[3]]];
+    let mut poly = rect.to_vec();
+    let hull = convex_hull_2d(ctrl_pts);
+    if hull.len() >= 3 {
+        let hlen = hull.len();
+        for i in 0..hlen {
+            let (Some(&a), Some(&b)) = (hull.get(i), hull.get((i + 1) % hlen)) else { break };
+            let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+            let elen = ex.hypot(ey);
+            if !(elen > NEGLIGIBLE && elen.is_finite()) {
+                continue;
+            }
+            let (nx, ny) = (ey / elen, -ex / elen);
+            let (mut pmin, mut pmax) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in ctrl_pts {
+                let d = p[0] * nx + p[1] * ny;
+                pmin = pmin.min(d);
+                pmax = pmax.max(d);
+            }
+            let width = (pmax - pmin).max(0.0);
+            let off = (HULL_PAD_FRAC * width).max(min_pad);
+            let shift = (pmax - (a[0] * nx + a[1] * ny)).max(0.0) + off;
+            poly = clip_poly_halfplane_f64(&poly, [a[0] + shift * nx, a[1] + shift * ny], [b[0] + shift * nx, b[1] + shift * ny]);
+            if poly.len() < 3 {
+                break;
+            }
+        }
+    }
+    let cull_poly = if poly.len() >= 3 {
+        poly.into_iter().map(|p| [T::cst(p[0]), T::cst(p[1])]).collect()
+    } else {
+        rect.into_iter().map(|p| [T::cst(p[0]), T::cst(p[1])]).collect()
+    };
+    (bounds, cull_poly)
+}
+
+/// Perpendicular deviation of projected edge midpoint `cm` from chord `ca -> cb` in reference
+/// coordinates; also penalizes tangential folding past the chord endpoints.
+fn edge_perp_bow<T: Real>(ca: Flat<T>, cb: Flat<T>, cm: Flat<T>) -> f64 {
+    let (ax, ay) = (ca[0].val(), ca[1].val());
+    let (bx, by) = (cb[0].val(), cb[1].val());
+    let (mx, my) = (cm[0].val(), cm[1].val());
+    let (dx, dy) = (bx - ax, by - ay);
+    let len_sq = dx * dx + dy * dy;
+    let len = len_sq.sqrt();
+    if !(len > 1e-15 && len.is_finite()) {
+        return (mx - ax).hypot(my - ay);
+    }
+    let perp = (dx * (my - ay) - dy * (mx - ax)).abs() / len;
+    let t = ((mx - ax) * dx + (my - ay) * dy) / len_sq;
+    if !(0.0..=1.0).contains(&t) { perp.max((mx - 0.5 * (ax + bx)).hypot(my - 0.5 * (ay + by))) } else { perp }
+}
+
+/// Returns `true` when every point in `pts` lies strictly outside at least one edge of CCW
+/// convex reference polygon `ref_poly`.
+fn strictly_outside_ref_poly(pts: &[[f64; 2]], ref_poly: &[[f64; 2]]) -> bool {
+    let n = ref_poly.len();
+    for i in 0..n {
+        let (Some(&a), Some(&b)) = (ref_poly.get(i), ref_poly.get((i + 1) % n)) else { continue };
+        let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+        if pts.iter().all(|p| ex * (p[1] - a[1]) - ey * (p[0] - a[0]) < -1e-9) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Shared read-only context for 1D reference-space boundary edge refinement in Branch C.
+struct RefClipCtx<'a, T: Real> {
+    secondary: &'a [Point<T>],
+    main: &'a [Point<T>],
+    seeds: &'a [([f64; 2], Point<T>)],
+    h_scale: f64,
+    j_center: f64,
+    n_ref: Point<T>,
+    nm: usize,
+}
+
+type RefClipTri<T> = ([Flat<T>; 3], [[T; 2]; 3]);
+
+/// Recursively bisect a single pre-clipped boundary edge in 1D until its projected midpoint bows
+/// from the chord by at most [`REF_EDGE_BOW_TOL`] in secondary reference coordinates, appending
+/// the start vertex `(c_a, cm_a)` to `out_poly`. Because refinement depends only on the order-
+/// symmetric endpoints `(cm_a, cm_b)`, adjacent sub-facets of the same main face (and neighboring
+/// main faces whose shared pre-clipped endpoints coincide with identical `div_m` and clipped
+/// vertices) generate bit-identical shared boundary polylines with zero T-junctions.
+fn refine_ref_edge<T: Real>(
+    ctx: &RefClipCtx<'_, T>,
+    cm_a: [T; 2],
+    c_a: Flat<T>,
+    cm_b: [T; 2],
+    c_b: Flat<T>,
+    depth: usize,
+    out_poly: &mut Vec<(Flat<T>, [T; 2])>,
+) -> bool {
+    if out_poly.len() >= MAX_REF_POLY_VERTS {
+        return false;
+    }
+    let cm_m = [(cm_a[0] + cm_b[0]) * 0.5, (cm_a[1] + cm_b[1]) * 0.5];
+    let xm = interpolate(ctx.main, &shape(ctx.nm, cm_m));
+    let Some(c_m) = project_onto_surface(ctx.secondary, ctx.seeds, xm, ctx.h_scale, ctx.j_center, ctx.n_ref) else {
+        return false;
+    };
+    if edge_perp_bow(c_a, c_b, c_m) <= REF_EDGE_BOW_TOL {
+        out_poly.push((c_a, cm_a));
+        return true;
+    }
+    if depth >= MAX_REF_EDGE_DEPTH {
+        return false;
+    }
+    refine_ref_edge(ctx, cm_a, c_a, cm_m, c_m, depth + 1, out_poly) && refine_ref_edge(ctx, cm_m, c_m, cm_b, c_b, depth + 1, out_poly)
+}
+
+/// Triangulate a simple (convex or non-convex) reference-space polygon into strictly disjoint,
+/// strictly positive CCW triangles via ear-clipping, preferring maximum `area2 / perimeter²` ear
+/// quality. Returns `None` if a non-degenerate polygon cannot be ear-clipped (e.g. self-
+/// intersection), triggering atomic physical-space fallback for the face pair.
+fn ear_clip_ref_poly<T: Real>(poly: &[(Flat<T>, [T; 2])]) -> Option<Vec<RefClipTri<T>>> {
+    let near = |a: Flat<T>, b: Flat<T>| (a[0].val() - b[0].val()).hypot(a[1].val() - b[1].val()) <= 1e-13;
+    let mut verts: Vec<(Flat<T>, [T; 2])> = Vec::with_capacity(poly.len());
+    for &v in poly {
+        if let Some(last) = verts.last()
+            && near(last.0, v.0)
+        {
+            continue;
+        }
+        verts.push(v);
+    }
+    while verts.len() >= 2 {
+        let (Some(first), Some(last)) = (verts.first(), verts.last()) else { break };
+        if near(first.0, last.0) {
+            verts.pop();
+        } else {
+            break;
+        }
+    }
+    if verts.len() < 3 {
+        return Some(Vec::new());
+    }
+
+    let poly_signed_area2 = |vs: &[(Flat<T>, [T; 2])]| -> f64 {
+        let Some(v0) = vs.first() else { return 0.0 };
+        let mut sa = 0.0_f64;
+        for w in vs.windows(2).skip(1) {
+            sa += cross2(sub2(w[0].0, v0.0), sub2(w[1].0, v0.0)).val();
+        }
+        sa
+    };
+
+    let sa = poly_signed_area2(&verts);
+    if !sa.is_finite() {
+        return None;
+    }
+    if sa.abs() <= 1e-15 {
+        return Some(Vec::new());
+    }
+    if sa < 0.0 {
+        verts.reverse();
+    }
+
+    let dist2_sq = |p: Flat<T>, q: Flat<T>| -> f64 {
+        let dx = p[0].val() - q[0].val();
+        let dy = p[1].val() - q[1].val();
+        dx * dx + dy * dy
+    };
+
+    let mut tris: Vec<RefClipTri<T>> = Vec::with_capacity(verts.len().saturating_sub(2));
+    let mut emitted_area2 = 0.0_f64;
+    while verts.len() > 3 {
+        let m = verts.len();
+        let mut best: Option<(usize, f64, f64, RefClipTri<T>)> = None;
+        for i in 0..m {
+            let prev = (i + m - 1) % m;
+            let next = (i + 1) % m;
+            let (Some(&a), Some(&b), Some(&c)) = (verts.get(prev), verts.get(i), verts.get(next)) else {
+                return None;
+            };
+            let area2 = cross2(sub2(b.0, a.0), sub2(c.0, a.0)).val();
+            if !(area2 > 1e-15 && area2.is_finite()) {
+                continue;
+            }
+            let block_tol = -1e-12 * area2;
+            let mut blocked = false;
+            for (j, p) in verts.iter().enumerate() {
+                if j == prev || j == i || j == next {
+                    continue;
+                }
+                let c0 = cross2(sub2(b.0, a.0), sub2(p.0, a.0)).val();
+                let c1 = cross2(sub2(c.0, b.0), sub2(p.0, b.0)).val();
+                let c2 = cross2(sub2(a.0, c.0), sub2(p.0, c.0)).val();
+                if c0 >= block_tol && c1 >= block_tol && c2 >= block_tol {
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked {
+                continue;
+            }
+            let perim_sq = dist2_sq(a.0, b.0) + dist2_sq(b.0, c.0) + dist2_sq(c.0, a.0);
+            if !(perim_sq > 0.0 && perim_sq.is_finite()) {
+                continue;
+            }
+            let quality = area2 / perim_sq;
+            let replace = match best {
+                None => true,
+                Some((_, best_q, _, _)) => quality > best_q,
+            };
+            if replace {
+                best = Some((i, quality, area2, ([a.0, b.0, c.0], [a.1, b.1, c.1])));
+            }
+        }
+        if let Some((best_i, _, best_area2, tri)) = best {
+            emitted_area2 += best_area2;
+            tris.push(tri);
+            verts.remove(best_i);
+        } else {
+            let rem_sa = poly_signed_area2(&verts);
+            if rem_sa.is_finite() && rem_sa.abs() <= 1e-13 {
+                break;
+            }
+            return None;
+        }
+    }
+    if verts.len() == 3 {
+        let (Some(&a), Some(&b), Some(&c)) = (verts.first(), verts.get(1), verts.get(2)) else {
+            return None;
+        };
+        let last_a2 = cross2(sub2(b.0, a.0), sub2(c.0, a.0)).val();
+        if !last_a2.is_finite() || last_a2 < -1e-15 {
+            return None;
+        }
+        if last_a2 > 1e-15 {
+            emitted_area2 += last_a2;
+            tris.push(([a.0, b.0, c.0], [a.1, b.1, c.1]));
+        }
+    }
+    if !emitted_area2.is_finite() || (emitted_area2 - sa.abs()).abs() > 1e-9 * sa.abs().max(1.0) {
+        return None;
+    }
+    Some(tris)
+}
+
 /// Integrate over the overlap of two faces for mortar ties:
 /// - Linear affine pairs (`quad_distortion_ratio < 1e-12`) delegate directly to [`integrate`].
 /// - Straight-edged quadratic/mixed and non-affine linear pairs clip on exact straight facets and
 ///   integrate with distortion-tiered triangle quadrature (`< 1e-12` → degree 6, `< 1e-2` →
 ///   degree 8 linear / degree 10 quadratic, `>= 1e-2` → degree 14) and the exact
 ///   surface-to-projected Jacobian ratio.
-/// - Curved quadratic pairs clip each main sub-facet directly inside the secondary face's exact
-///   parametric reference space (with edge-aligned per-axis padded tangent-plane pre-clipping,
-///   adaptive subdivision, exact secondary surface Jacobian, and normal refinement onto `main`),
-///   falling back cleanly to [`integrate_tie_subfacet`] if any individual sub-facet fails
-///   projection or convexity.
-pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f: impl FnMut(&FaceSample<T>)) -> Option<()> {
+/// - Curved quadratic pairs pre-clip each main sub-facet against the padded Bézier control-point
+///   convex hull of `secondary`, refine every pre-clipped boundary edge in 1D until its projected
+///   midpoint bows within [`REF_EDGE_BOW_TOL`], ear-clip the resulting simple polygon into
+///   disjoint positive triangles, and clip each ear against the reference domain before emitting
+///   samples; if any edge or polygon fails (projection failure, depth/vertex cap, or non-ear-
+///   clippable polygon), the entire `(secondary, main)` pair falls back atomically to
+///   [`integrate_tie_subfacet`].
+pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>], f: impl FnMut(&FaceSample<T>)) -> Option<()> {
+    integrate_faces_curved_with_mode(secondary, main, f).map(|_| ())
+}
+
+/// Like [`integrate_faces_curved`], returning `Some(true)` when Branch C completed in secondary
+/// reference space without falling back to physical-space sub-facet clipping.
+fn integrate_faces_curved_with_mode<T: Real>(secondary: &[Point<T>], main: &[Point<T>], mut f: impl FnMut(&FaceSample<T>)) -> Option<bool> {
     let (ns, nm) = (secondary.len(), main.len());
     // Branch A: both linear.
     if ns <= 4 && nm <= 4 {
         if quad_distortion_ratio(secondary) < NON_AFFINE_TOL && quad_distortion_ratio(main) < NON_AFFINE_TOL {
-            return integrate(secondary, main, |p| f(&FaceSample::linear(p)));
+            integrate(secondary, main, |p| f(&FaceSample::linear(p)))?;
+            return Some(false);
         }
         let sf_s = SubFacet { verts: secondary.to_vec(), parents: (0..ns).map(|v| parent(ns, v)).collect() };
         let sf_m = SubFacet { verts: main.to_vec(), parents: (0..nm).map(|v| parent(nm, v)).collect() };
-        return integrate_tie_subfacet(secondary, &sf_s, nm, &sf_m, None, |p, _, _| f(p));
+        integrate_tie_subfacet(secondary, &sf_s, nm, &sf_m, None, |p, _, _| f(p))?;
+        return Some(false);
     }
 
     // Branch B: straight-edged quadratic / mixed pairs (zero curved-boundary error).
@@ -1641,7 +2030,7 @@ pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>]
                 })?;
             }
         }
-        return Some(());
+        return Some(false);
     }
 
     // Branch C: curved quadratic pairs — secondary reference-space clipping & exact Jacobian.
@@ -1717,26 +2106,15 @@ pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>]
         [dot(d, e1), dot(d, e2)]
     };
 
-    let (mut umin, mut umax) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut vmin, mut vmax) = (f64::INFINITY, f64::NEG_INFINITY);
-    for x in secondary {
-        let p2 = flat_sec(x);
-        umin = umin.min(p2[0].val());
-        umax = umax.max(p2[0].val());
-        vmin = vmin.min(p2[1].val());
-        vmax = vmax.max(p2[1].val());
-    }
-    let du = (umax - umin).max(NEGLIGIBLE);
-    let dv = (vmax - vmin).max(NEGLIGIBLE);
-    let pad_u = 0.25 * du;
-    let pad_v = 0.25 * dv;
-    let (p_umin, p_umax, p_vmin, p_vmax) = (umin - pad_u, umax + pad_u, vmin - pad_v, vmax + pad_v);
-    let padded_box: [Flat<T>; 4] =
-        [[T::cst(p_umin), T::cst(p_vmin)], [T::cst(p_umax), T::cst(p_vmin)], [T::cst(p_umax), T::cst(p_vmax)], [T::cst(p_umin), T::cst(p_vmax)]];
+    let ctrl_pts = bezier_control_points_2d(secondary, &flat_sec);
+    let ([p_umin, p_umax, p_vmin, p_vmax], cull_poly) = padded_bezier_cull_poly(&ctrl_pts, h_scale);
 
     let ref_quad: [Flat<T>; 4] = [[T::cst(-1.0), T::cst(-1.0)], [one, T::cst(-1.0)], [one, one], [T::cst(-1.0), one]];
     let ref_tri: [Flat<T>; 3] = [[zero, zero], [one, zero], [zero, one]];
     let ref_poly: &[Flat<T>] = if matches!(ns, 3 | 6) { &ref_tri } else { &ref_quad };
+    let ref_quad_f64: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let ref_tri_f64: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let ref_poly_f64: &[[f64; 2]] = if matches!(ns, 3 | 6) { &ref_tri_f64 } else { &ref_quad_f64 };
     let ref_centroid: [T; 2] = if matches!(ns, 3 | 6) { [T::cst(1.0 / 3.0), T::cst(1.0 / 3.0)] } else { [zero, zero] };
     let (j_center_t, _) = surface_jacobian_and_normal(secondary, ref_centroid)?;
     let j_center = j_center_t.val();
@@ -1761,14 +2139,16 @@ pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>]
         _ => &TRI_RULE_DEG6,
     };
 
-    // Lazy physical-space fallback sub-facets of `secondary` (only built if projection fails).
-    let mut fallback_sec_facets: Option<Vec<SubFacet<T>>> = None;
+    let ctx = RefClipCtx { secondary, main, seeds: &seeds, h_scale, j_center, n_ref, nm };
 
-    let try_integrate_poly = |verts: &[Point<T>], parents: &[[f64; 2]], visit: &mut dyn FnMut(&FaceSample<T>)| -> bool {
-        let mut m_2d: Vec<(Flat<T>, [T; 2])> = Vec::with_capacity(verts.len());
+    // Phase 1: collect all clipped reference-space triangles across all main sub-facets.
+    let mut collected_tris: Vec<RefClipTri<T>> = Vec::new();
+    let mut all_ok = true;
+    'collect: for sf_m in &main_facets {
+        let mut m_2d: Vec<(Flat<T>, [T; 2])> = Vec::with_capacity(sf_m.verts.len());
         let (mut m_umin, mut m_umax) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut m_vmin, mut m_vmax) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (v, par) in verts.iter().zip(parents) {
+        for (v, par) in sf_m.verts.iter().zip(&sf_m.parents) {
             let p2 = flat_sec(v);
             m_umin = m_umin.min(p2[0].val());
             m_umax = m_umax.max(p2[0].val());
@@ -1777,59 +2157,69 @@ pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>]
             m_2d.push((p2, par.map(T::cst)));
         }
         if m_umax < p_umin || m_umin > p_umax || m_vmax < p_vmin || m_vmin > p_vmax {
-            return true;
+            continue;
         }
         let pos_only: Vec<Flat<T>> = m_2d.iter().map(|&(p, _)| p).collect();
         if signed_area(&pos_only).val() < 0.0 {
             m_2d.reverse();
         }
-        let pre_clipped = clip_with_aux(&m_2d, &padded_box, ON_EDGE);
-        if pre_clipped.len() < 3 {
-            return true;
+        let pre_clipped = clip_with_aux(&m_2d, &cull_poly, ON_EDGE);
+        let pc_len = pre_clipped.len();
+        if pc_len < 3 {
+            continue;
         }
-        let mut mapped: Vec<(Flat<T>, [T; 2])> = Vec::with_capacity(pre_clipped.len());
+        let mut pc_cs: Vec<Flat<T>> = Vec::with_capacity(pc_len);
         for &(_, cm) in &pre_clipped {
             let xm = interpolate(main, &shape(nm, cm));
-            let Some(cs) = project_onto_surface(secondary, &seeds, xm, h_scale, j_center, n_ref) else {
-                return false;
+            let Some(c) = project_onto_surface(secondary, &seeds, xm, h_scale, j_center, n_ref) else {
+                all_ok = false;
+                break 'collect;
             };
-            mapped.push((cs, cm));
+            pc_cs.push(c);
         }
-        let map_pos: Vec<Flat<T>> = mapped.iter().map(|&(p, _)| p).collect();
-        if signed_area(&map_pos).val() < 0.0 {
-            mapped.reverse();
-        }
-        // Check convexity of mapped polygon in secondary reference space.
-        let (mut r_umin, mut r_umax) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut r_vmin, mut r_vmax) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &(p, _) in &mapped {
-            r_umin = r_umin.min(p[0].val());
-            r_umax = r_umax.max(p[0].val());
-            r_vmin = r_vmin.min(p[1].val());
-            r_vmax = r_vmax.max(p[1].val());
-        }
-        let scale_sq = (r_umax - r_umin).powi(2) + (r_vmax - r_vmin).powi(2);
-        if !(scale_sq > 0.0) {
-            return true;
-        }
-        let m_len = mapped.len();
-        for i in 0..m_len {
-            let (Some(&(a, _)), Some(&(b, _)), Some(&(c, _))) = (mapped.get(i), mapped.get((i + 1) % m_len), mapped.get((i + 2) % m_len)) else {
-                return false;
+        let mut mapped_poly: Vec<(Flat<T>, [T; 2])> = Vec::with_capacity(pc_len * 2);
+        for k in 0..pc_len {
+            let kn = (k + 1) % pc_len;
+            let (Some(&(_, cm_a)), Some(&c_a), Some(&(_, cm_b)), Some(&c_b)) = (pre_clipped.get(k), pc_cs.get(k), pre_clipped.get(kn), pc_cs.get(kn))
+            else {
+                all_ok = false;
+                break 'collect;
             };
-            if cross2(sub2(b, a), sub2(c, b)).val() < -CONVEX_TOL * scale_sq {
-                return false;
+            if !refine_ref_edge(&ctx, cm_a, c_a, cm_b, c_b, 0, &mut mapped_poly) {
+                all_ok = false;
+                break 'collect;
             }
         }
-        let ov = clip_with_aux(&mapped, ref_poly, REF_ON_EDGE);
-        let Some(&(o_cs, o_cm)) = ov.first() else {
-            return true;
-        };
-        if ov.len() < 3 {
-            return true;
+        let mapped_pts: Vec<[f64; 2]> = mapped_poly.iter().map(|&(c, _)| [c[0].val(), c[1].val()]).collect();
+        if strictly_outside_ref_poly(&mapped_pts, ref_poly_f64) {
+            continue;
         }
-        for w in ov.windows(2).skip(1) {
-            let (&(p_cs, p_cm), &(q_cs, q_cm)) = (&w[0], &w[1]);
+        let Some(ear_tris) = ear_clip_ref_poly(&mapped_poly) else {
+            all_ok = false;
+            break 'collect;
+        };
+        for ([c0, c1, c2], [cm0, cm1, cm2]) in ear_tris {
+            let ov = clip_with_aux(&[(c0, cm0), (c1, cm1), (c2, cm2)], ref_poly, REF_ON_EDGE);
+            let Some(&(o_cs, o_cm)) = ov.first() else {
+                continue;
+            };
+            if ov.len() < 3 {
+                continue;
+            }
+            for w in ov.windows(2).skip(1) {
+                let (&(p_cs, p_cm), &(q_cs, q_cm)) = (&w[0], &w[1]);
+                if cross2(sub2(p_cs, o_cs), sub2(q_cs, o_cs)).val() > 1e-15 {
+                    collected_tris.push(([o_cs, p_cs, q_cs], [o_cm, p_cm, q_cm]));
+                }
+            }
+        }
+    }
+
+    // Phase 2: emit all reference-space samples, OR fall back atomically for the entire face pair.
+    if all_ok {
+        for (tri_cs, tri_cm) in &collected_tris {
+            let [o_cs, p_cs, q_cs] = *tri_cs;
+            let [o_cm, p_cm, q_cm] = *tri_cm;
             let td = cross2(sub2(p_cs, o_cs), sub2(q_cs, o_cs));
             if !(td.val() > 1e-15) {
                 continue;
@@ -1853,63 +2243,32 @@ pub fn integrate_faces_curved<T: Real>(secondary: &[Point<T>], main: &[Point<T>]
                 let n_m_shape = shape(nm, cm);
                 let xm = interpolate(main, &n_m_shape);
                 let sample_w = td * (0.5 * weight) * jac;
-                visit(&FaceSample { weight: sample_w, secondary: n_s_shape, multiplier: phi, main: n_m_shape, xs, xm, normal });
+                f(&FaceSample { weight: sample_w, secondary: n_s_shape, multiplier: phi, main: n_m_shape, xs, xm, normal });
             }
         }
-        true
-    };
+        return Some(true);
+    }
 
+    let sec_facets = curved_subfacets(secondary)?;
     for sf_m in &main_facets {
-        if try_integrate_poly(&sf_m.verts, &sf_m.parents, &mut f) {
-            continue;
-        }
-        // If a quad sub-facet failed projection or convexity, retry as two triangles.
-        let mut remaining_fallback: Vec<SubFacet<T>> = Vec::new();
-        if sf_m.verts.len() == 4 {
-            for tri in [[0usize, 1, 2], [0, 2, 3]] {
-                let (Some(&v0), Some(&v1), Some(&v2)) = (sf_m.verts.get(tri[0]), sf_m.verts.get(tri[1]), sf_m.verts.get(tri[2])) else { continue };
-                let (Some(&p0), Some(&p1), Some(&p2)) = (sf_m.parents.get(tri[0]), sf_m.parents.get(tri[1]), sf_m.parents.get(tri[2])) else {
-                    continue;
-                };
-                let tv = [v0, v1, v2];
-                let tp = [p0, p1, p2];
-                if !try_integrate_poly(&tv, &tp, &mut f) {
-                    remaining_fallback.push(SubFacet { verts: tv.to_vec(), parents: tp.to_vec() });
+        for sf_s in &sec_facets {
+            let smooth_n = subfacet_smooth_normal(secondary, sf_s);
+            integrate_tie_subfacet(secondary, sf_s, nm, sf_m, smooth_n, |p, cs, cm| {
+                let mut q = *p;
+                if ns > 4 {
+                    q.xs = interpolate(secondary, &p.secondary);
                 }
-            }
-        } else {
-            remaining_fallback.push(SubFacet { verts: sf_m.verts.clone(), parents: sf_m.parents.clone() });
-        }
-        if remaining_fallback.is_empty() {
-            continue;
-        }
-        let sec_facets = match &fallback_sec_facets {
-            Some(v) => v,
-            None => {
-                let built = curved_subfacets(secondary)?;
-                fallback_sec_facets.insert(built)
-            }
-        };
-        for fb_m in &remaining_fallback {
-            for sf_s in sec_facets {
-                let smooth_n = subfacet_smooth_normal(secondary, sf_s);
-                integrate_tie_subfacet(secondary, sf_s, nm, fb_m, smooth_n, |p, cs, cm| {
-                    let mut q = *p;
-                    if ns > 4 {
-                        q.xs = interpolate(secondary, &p.secondary);
-                    }
-                    if nm > 4 {
-                        q.xm = interpolate(main, &p.main);
-                    }
-                    if ns > 4 && nm > 4 {
-                        refine_curved_sample(secondary, cs, main, cm, &mut q);
-                    }
-                    f(&q)
-                })?;
-            }
+                if nm > 4 {
+                    q.xm = interpolate(main, &p.main);
+                }
+                if ns > 4 && nm > 4 {
+                    refine_curved_sample(secondary, cs, main, cm, &mut q);
+                }
+                f(&q)
+            })?;
         }
     }
-    Some(())
+    Some(false)
 }
 
 /// The out-of-plane measure of a 2D model at a point: the thickness, or 2π x.
@@ -2634,7 +2993,7 @@ mod tests {
                         }
                     })
                     .collect();
-                integrate_faces_curved(&sec, m, |p| {
+                let used_ref = integrate_faces_curved_with_mode(&sec, m, |p| {
                     area_ov += p.weight;
                     for (j, &mid) in ids.iter().enumerate() {
                         d_m[mid] += p.weight * p.main[j];
@@ -2651,6 +3010,7 @@ mod tests {
                     }
                 })
                 .unwrap();
+                assert!(used_ref, "{label}: expected Branch C reference-space clipping without fallback");
             }
             let p_load = 100.0e6_f64;
             let max_dm_n = d_m.iter().map(|&v| (p_load * v).abs()).fold(0.0_f64, f64::max);
@@ -2842,7 +3202,7 @@ mod tests {
         .unwrap();
         let mut area_ov = 0.0_f64;
         let mut d_ov = [0.0_f64; 8];
-        integrate_faces_curved(&sec, &main, |p| {
+        let used_ref = integrate_faces_curved_with_mode(&sec, &main, |p| {
             assert!(p.weight.is_finite() && p.weight >= 0.0);
             area_ov += p.weight;
             for a in 0..8 {
@@ -2850,6 +3210,7 @@ mod tests {
             }
         })
         .unwrap();
+        assert!(used_ref, "rotated AR=15: expected Branch C reference-space clipping without fallback");
         let area_rel = (area_ov / area_self - 1.0).abs();
         let d_rel = (0..8).map(|a| (d_ov[a] / d_self[a] - 1.0).abs()).fold(0.0_f64, f64::max);
         assert!(area_rel < 1e-4, "rotated AR=15 area_ov/area_self rel err = {area_rel:.3e}");
@@ -2880,7 +3241,7 @@ mod tests {
         .unwrap();
         let mut area_ov = 0.0_f64;
         let mut d_ov = [0.0_f64; 8];
-        integrate_faces_curved(&sec, &main, |p| {
+        let used_ref = integrate_faces_curved_with_mode(&sec, &main, |p| {
             assert!(p.weight.is_finite() && p.weight >= 0.0);
             area_ov += p.weight;
             for a in 0..8 {
@@ -2888,9 +3249,175 @@ mod tests {
             }
         })
         .unwrap();
+        assert!(used_ref, "coarse main: expected Branch C reference-space clipping without fallback");
         let area_rel = (area_ov / area_self - 1.0).abs();
         let d_rel = (0..8).map(|a| (d_ov[a] / d_self[a] - 1.0).abs()).fold(0.0_f64, f64::max);
         assert!(area_rel < 1e-4, "coarse main area_ov/area_self rel err = {area_rel:.3e}");
         assert!(d_rel < 1e-4, "coarse main D rel err = {d_rel:.3e}");
+    }
+
+    #[test]
+    fn tapered_curved_edge_quad8_covered_by_coarse_tri6_issue58() {
+        // Exact flat 1.86:1 tapered Quad8 face from `b1_2_penny_inclined_30_coarse_fast` (`iv_e = 3`,
+        // rotated 30° about Y): inner edge 1.512 mm on [-d_sq, d_sq]^2, outer circular arc 2.810 mm
+        // on r_in = 7.2 mm (max_relative_sagitta ≈ 0.04925 > CURVED_SAGITTA_TOL), covered by 7×
+        // coarser Tri6 main faces.
+        let a = 0.010_f64;
+        let r_box = 0.28 * a;
+        let r_in = a - r_box;
+        let d_sq = 0.42 * r_in;
+        let h_blk = 1.70 * a;
+        let n_phi = 16usize;
+        let n_q = n_phi / 4;
+        let beta = 30.0_f64.to_radians();
+        let (sb, cb) = beta.sin_cos();
+        let rot_y = |p: [f64; 3]| [cb * p[0] + sb * p[2], p[1], -sb * p[0] + cb * p[2]];
+        let sq_ring = |iv: usize| -> [f64; 2] {
+            let u = (iv as f64) / (2.0 * n_q as f64);
+            if u <= 1.0 {
+                [d_sq, -d_sq + 2.0 * d_sq * u]
+            } else if u <= 2.0 {
+                [d_sq - 2.0 * d_sq * (u - 1.0), d_sq]
+            } else if u <= 3.0 {
+                [-d_sq, d_sq - 2.0 * d_sq * (u - 2.0)]
+            } else {
+                [-d_sq + 2.0 * d_sq * (u - 3.0), -d_sq]
+            }
+        };
+        let ring_pt = |iu: usize, iv: usize| -> [f64; 3] {
+            let ivm = iv % (2 * n_phi);
+            let phi = std::f64::consts::TAU * (ivm as f64) / (2.0 * n_phi as f64) - 0.25 * std::f64::consts::PI;
+            let s0 = sq_ring(ivm);
+            let c1 = [r_in * phi.cos(), r_in * phi.sin()];
+            let t = (iu as f64) / 2.0;
+            rot_y([s0[0] * (1.0 - t) + c1[0] * t, s0[1] * (1.0 - t) + c1[1] * t, h_blk])
+        };
+        let sec = vec![ring_pt(0, 6), ring_pt(2, 6), ring_pt(2, 8), ring_pt(0, 8), ring_pt(1, 6), ring_pt(2, 7), ring_pt(1, 8), ring_pt(0, 7)];
+        let sag = max_relative_sagitta(&sec);
+        assert!(sag > 0.045 && sag < 0.055, "expected sagitta ≈ 0.04925, got {sag:.5}");
+        let dist = |p: [f64; 3], q: [f64; 3]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+        let taper = dist(sec[1], sec[2]) / dist(sec[3], sec[0]);
+        assert!(taper > 1.8 && taper < 1.95, "expected taper ≈ 1.86, got {taper:.3}");
+
+        // Build exact dual matrix A = D M^-1 and D_self via integrate_self.
+        let mut m_self = [[0.0_f64; 8]; 8];
+        let mut d_self = [0.0_f64; 8];
+        let mut area_self = 0.0_f64;
+        integrate_self(&sec, |w, _s, phi| {
+            area_self += w;
+            for i in 0..8 {
+                d_self[i] += w * phi[i];
+                for j in 0..8 {
+                    m_self[i][j] += w * phi[i] * phi[j];
+                }
+            }
+        })
+        .unwrap();
+        let mut a_mat = [[0.0_f64; 8]; 8];
+        for r in 0..8 {
+            let mut aug = m_self;
+            let mut rhs = [0.0_f64; 8];
+            rhs[r] = d_self[r];
+            for c in 0..8 {
+                let p = (c..8).max_by(|&i, &j| aug[i][c].abs().total_cmp(&aug[j][c].abs())).unwrap();
+                aug.swap(c, p);
+                rhs.swap(c, p);
+                for rr in 0..8 {
+                    if rr != c {
+                        let fac = aug[rr][c] / aug[c][c];
+                        for k in c..8 {
+                            aug[rr][k] -= fac * aug[c][k];
+                        }
+                        rhs[rr] -= fac * rhs[c];
+                    }
+                }
+            }
+            for c in 0..8 {
+                a_mat[r][c] = rhs[c] / aug[c][c];
+            }
+        }
+
+        let make_tri6 = |c0: [f64; 2], c1: [f64; 2], c2: [f64; 2]| -> Vec<[f64; 3]> {
+            let lift = |p: [f64; 2]| rot_y([p[0], p[1], h_blk]);
+            let mid = |p: [f64; 2], q: [f64; 2]| [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
+            vec![lift(c0), lift(c1), lift(c2), lift(mid(c0, c1)), lift(mid(c1, c2)), lift(mid(c2, c0))]
+        };
+        let cases = [
+            ("single_covering", vec![make_tri6([-0.008, -0.008], [-0.008, 0.020], [0.020, -0.008])]),
+            (
+                "oblique_shared_edge",
+                vec![make_tri6([-0.002, -0.001], [0.009, 0.011], [0.011, 0.0005]), make_tri6([-0.002, -0.001], [-0.003, 0.0095], [0.009, 0.011])],
+            ),
+            (
+                "interior_vertex_fan",
+                vec![
+                    make_tri6([0.0045, 0.0031], [-0.006, -0.006], [0.016, -0.006]),
+                    make_tri6([0.0045, 0.0031], [0.016, -0.006], [0.016, 0.016]),
+                    make_tri6([0.0045, 0.0031], [0.016, 0.016], [-0.006, 0.016]),
+                    make_tri6([0.0045, 0.0031], [-0.006, 0.016], [-0.006, -0.006]),
+                ],
+            ),
+        ];
+
+        for (label, mains) in cases {
+            let mut area_ov = 0.0_f64;
+            let mut d_ov = [0.0_f64; 8];
+            let mut tot = [0.0_f64; 8];
+            for main in &mains {
+                let used_ref = integrate_faces_curved_with_mode(&sec, main, |p| {
+                    assert!(p.weight.is_finite() && p.weight >= 0.0);
+                    area_ov += p.weight;
+                    for i in 0..8 {
+                        d_ov[i] += p.weight * p.multiplier[i];
+                        let psi: f64 = (0..8).map(|b| a_mat[i][b] * p.multiplier[b]).sum();
+                        tot[i] += p.weight * psi;
+                    }
+                })
+                .unwrap();
+                assert!(used_ref, "{label}: expected Branch C reference-space clipping without fallback");
+            }
+            let area_rel = (area_ov / area_self - 1.0).abs();
+            let d_rel = (0..8).map(|i| (d_ov[i] / d_self[i] - 1.0).abs()).fold(0.0_f64, f64::max);
+            let min_cov = (0..8).map(|i| tot[i] / d_self[i]).fold(f64::INFINITY, f64::min);
+            let max_cov = (0..8).map(|i| tot[i] / d_self[i]).fold(f64::NEG_INFINITY, f64::max);
+            eprintln!("[issue58 {label}] area_rel={area_rel:.3e} d_rel={d_rel:.3e} cov=[{min_cov:.6}, {max_cov:.6}]");
+            assert!(area_rel < 1e-6, "{label}: area_ov/area_self rel err = {area_rel:.3e}");
+            assert!(d_rel < 1e-5, "{label}: D_ov/D_self rel err = {d_rel:.3e}");
+            for i in 0..8 {
+                assert!(tot[i] > 0.0, "{label}: node {i} dual total <= 0: {}", tot[i]);
+                let cov_err = (tot[i] / d_self[i] - 1.0).abs();
+                assert!(cov_err < 1e-4, "{label}: node {i} cov err = {cov_err:.3e}");
+            }
+        }
+    }
+
+    #[test]
+    fn ear_clip_ref_poly_rejects_bowtie_self_intersection() {
+        let mut poly: Vec<(Flat<f64>, [f64; 2])> =
+            [[0.0, 0.0], [3.0, 0.0], [0.5, 2.0], [2.5, 1.5]].into_iter().map(|p| (p, p)).collect();
+        assert!(ear_clip_ref_poly(&poly).is_none(), "CCW bowtie must be rejected");
+        poly.reverse();
+        assert!(ear_clip_ref_poly(&poly).is_none(), "CW bowtie must be rejected");
+    }
+
+    #[test]
+    fn ear_clip_ref_poly_non_convex_with_collinear_vertices() {
+        let mut poly: Vec<(Flat<f64>, [f64; 2])> =
+            [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.5, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0], [0.0, 1.0]]
+                .into_iter()
+                .map(|p| (p, p))
+                .collect();
+        for label in ["CCW", "CW"] {
+            let tris = ear_clip_ref_poly(&poly).unwrap_or_else(|| panic!("{label}: L-shape with collinear vertices must triangulate"));
+            assert!(!tris.is_empty(), "{label}: expected non-empty triangulation");
+            let mut sum_area2 = 0.0_f64;
+            for ([c0, c1, c2], _) in &tris {
+                let area2 = cross2(sub2(*c1, *c0), sub2(*c2, *c0));
+                assert!(area2 > 1e-15, "{label}: expected strictly positive triangle area2, got {area2:.3e}");
+                sum_area2 += area2;
+            }
+            assert!((0.5 * sum_area2 - 3.0).abs() < 1e-12, "{label}: area mismatch: {:.15} vs 3.0", 0.5 * sum_area2);
+            poly.reverse();
+        }
     }
 }
