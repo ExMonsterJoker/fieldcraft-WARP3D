@@ -270,6 +270,18 @@ fn solve_5x5_pivoted(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> 
     Some(x)
 }
 
+fn segment_length_diff(dp: [f64; 3], du: [f64; 3]) -> Result<(f64, f64)> {
+    let dq = fem::frame::add(dp, du);
+    let n_dp = fem::frame::norm(dp);
+    let n_dq = fem::frame::norm(dq);
+    if !n_dp.is_finite() || !n_dq.is_finite() {
+        return Err(FractureError::DegenerateFront("non-finite crack-front length in compute_e33".to_string()));
+    }
+    let denom = n_dq + n_dp;
+    let dl_diff = if denom > 0.0 { (2.0 * fem::frame::dot(dp, du) + fem::frame::dot(du, du)) / denom } else { 0.0 };
+    Ok((n_dp, dl_diff))
+}
+
 /// Compute crack-front tangential strain `e_33` over `active_segments` (`di1dsf.f::di_calc_e33`).
 pub fn compute_e33(ctx: &FractureContext, cache: &DomainSubsetCache, front: &CrackFront, active_segments: &[usize]) -> Result<f64> {
     if active_segments.is_empty() {
@@ -277,7 +289,7 @@ pub fn compute_e33(ctx: &FractureContext, cache: &DomainSubsetCache, front: &Cra
     }
 
     let mut len_undisp = 0.0_f64;
-    let mut len_disp = 0.0_f64;
+    let mut delta_len = 0.0_f64;
 
     match front.front_order {
         FrontOrder::Linear => {
@@ -289,10 +301,9 @@ pub fn compute_e33(ctx: &FractureContext, cache: &DomainSubsetCache, front: &Cra
                 let p1 = ctx.node_coords(n1)?;
                 let u0 = front_node_displacement(cache, n0)?;
                 let u1 = front_node_displacement(cache, n1)?;
-                let q0 = fem::frame::add(p0, u0);
-                let q1 = fem::frame::add(p1, u1);
-                len_undisp += fem::frame::norm(fem::frame::sub(p1, p0));
-                len_disp += fem::frame::norm(fem::frame::sub(q1, q0));
+                let (n_dp, dl_diff) = segment_length_diff(fem::frame::sub(p1, p0), fem::frame::sub(u1, u0))?;
+                len_undisp += n_dp;
+                delta_len += dl_diff;
             }
         }
         FrontOrder::Quadratic => {
@@ -305,25 +316,33 @@ pub fn compute_e33(ctx: &FractureContext, cache: &DomainSubsetCache, front: &Cra
                 let p0 = ctx.node_coords(n0)?;
                 let p1 = ctx.node_coords(n1)?;
                 let p2 = ctx.node_coords(n2)?;
-                let q0 = fem::frame::add(p0, front_node_displacement(cache, n0)?);
-                let q1 = fem::frame::add(p1, front_node_displacement(cache, n1)?);
-                let q2 = fem::frame::add(p2, front_node_displacement(cache, n2)?);
+                let u0 = front_node_displacement(cache, n0)?;
+                let u1 = front_node_displacement(cache, n1)?;
+                let u2 = front_node_displacement(cache, n2)?;
+                let p1_rel = fem::frame::sub(p1, p0);
+                let p2_rel = fem::frame::sub(p2, p0);
+                let u1_rel = fem::frame::sub(u1, u0);
+                let u2_rel = fem::frame::sub(u2, u0);
 
                 for &(xi, w) in g4 {
                     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
-                    let dp = [0, 1, 2].map(|c| dsf[0] * p0[c] + dsf[1] * p1[c] + dsf[2] * p2[c]);
-                    let dq = [0, 1, 2].map(|c| dsf[0] * q0[c] + dsf[1] * q1[c] + dsf[2] * q2[c]);
-                    len_undisp += fem::frame::norm(dp) * w;
-                    len_disp += fem::frame::norm(dq) * w;
+                    let dp = [0, 1, 2].map(|c| dsf[1] * p1_rel[c] + dsf[2] * p2_rel[c]);
+                    let du = [0, 1, 2].map(|c| dsf[1] * u1_rel[c] + dsf[2] * u2_rel[c]);
+                    let (n_dp, dl_diff) = segment_length_diff(dp, du)?;
+                    len_undisp += n_dp * w;
+                    delta_len += dl_diff * w;
                 }
             }
         }
     }
 
+    if !len_undisp.is_finite() || !delta_len.is_finite() {
+        return Err(FractureError::DegenerateFront("non-finite crack-front length in compute_e33".to_string()));
+    }
     if len_undisp <= 1e-30 {
         return Ok(0.0);
     }
-    Ok((len_disp - len_undisp) / len_undisp)
+    Ok(delta_len / len_undisp)
 }
 
 fn front_node_displacement(cache: &DomainSubsetCache, node: u32) -> Result<[f64; 3]> {
@@ -354,5 +373,71 @@ mod tests {
         ];
         let fit5 = fit_station_curvature(&five_pts, 10.0, CurvatureMode::Circular);
         assert!((fit5.kappa() - 1.0 / r).abs() < 1e-12);
+    }
+
+    #[test]
+    fn compute_e33_translation_invariant_under_large_offset() -> Result<()> {
+        use crate::snapshot::analytical::AnalyticalSnapshot;
+        use crate::snapshot::context::ElementEntry;
+        use fem::quadrature::Rule;
+        use fem::snapshot::GaussPointData;
+        use model::ElementKind;
+
+        let offset = [1.25e4_f64, -2.5e4_f64, 7.5e3_f64];
+        let e33_exact = 2.0e-4_f64;
+
+        let mut ctx = FractureContext::default();
+        let mut snap = AnalyticalSnapshot::new(1.0, 1);
+        let base_pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ];
+        for (idx, p) in base_pts.iter().enumerate() {
+            let id = (idx + 1) as u32;
+            ctx.nodes.insert(id, [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]]);
+            snap.insert_node_displacement(id, [0.0, 0.0, e33_exact * p[2]]);
+        }
+        ctx.elements.insert(
+            1,
+            ElementEntry { kind: ElementKind::Hex8, nodes: vec![1, 4, 8, 6, 3, 5, 9, 7], rule: Rule::Hex(2), young: 200_000.0, poisson: 0.3 },
+        );
+        let gp = GaussPointData {
+            xyz_ref: [0.0; 3],
+            f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            sigma: [0.0; 6],
+            w_elastic_0: 0.0,
+            w_plastic_0: 0.0,
+            plastic_strain: 0.0,
+            eps_thermal: [0.0; 6],
+            eps_initial: [0.0; 6],
+        };
+        snap.insert_element(1, vec![gp; 8]);
+        // Also populate displacement for node 2 (quadratic midside) in cache via a 2nd element
+        ctx.elements.insert(
+            2,
+            ElementEntry { kind: ElementKind::Hex8, nodes: vec![2, 4, 8, 6, 3, 5, 9, 7], rule: Rule::Hex(2), young: 200_000.0, poisson: 0.3 },
+        );
+        snap.insert_element(2, vec![gp; 8]);
+
+        let cache = DomainSubsetCache::populate(&ctx, &[1, 2], &snap)?;
+
+        let lin_front =
+            CrackFront::build(&ctx, vec![1, 3], false, FrontOrder::Linear, [0.0, 1.0, 0.0], crate::frame::front::SymmetryPlane::None, 1e-6)?;
+        let e33_lin = compute_e33(&ctx, &cache, &lin_front, &[0])?;
+        assert!((e33_lin - e33_exact).abs() / e33_exact < 1e-13, "linear e33={e33_lin:.16e}, expected={e33_exact:.16e}");
+
+        let quad_front =
+            CrackFront::build(&ctx, vec![1, 2, 3], false, FrontOrder::Quadratic, [0.0, 1.0, 0.0], crate::frame::front::SymmetryPlane::None, 1e-6)?;
+        let e33_quad = compute_e33(&ctx, &cache, &quad_front, &[0])?;
+        assert!((e33_quad - e33_exact).abs() / e33_exact < 1e-13, "quadratic e33={e33_quad:.16e}, expected={e33_exact:.16e}");
+
+        Ok(())
     }
 }

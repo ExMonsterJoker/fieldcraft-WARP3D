@@ -171,7 +171,7 @@ fn quad_segment_tangent(ctx: &FractureContext, front: &CrackFront, idx: &[usize]
     let p1 = ctx.node_coords(front.front_nodes[idx[1]])?;
     let p2 = ctx.node_coords(front.front_nodes[idx[2]])?;
     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
-    let dx = [0, 1, 2].map(|c| dsf[0] * p0[c] + dsf[1] * p1[c] + dsf[2] * p2[c]);
+    let dx = [0, 1, 2].map(|c| dsf[1] * (p1[c] - p0[c]) + dsf[2] * (p2[c] - p0[c]));
     unit(dx).ok_or_else(|| FractureError::DegenerateFront("degenerate quadratic front segment tangent".to_string()))
 }
 

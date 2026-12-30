@@ -16,6 +16,7 @@ Crack-front topology, orthonormal local triad construction, front curvature fitt
 - **Front topology**: `CrackFront::build` forbids `FrontNormalX3`/`QuarterX2X3` with `closed_loop`, enforces minimum node counts (`Linear`: `>= 2` open / `>= 3` closed; `Quadratic`: odd `>= 3` open / even `>= 4` closed), and requires `dist3 > 1e-12` between consecutive nodes.
 - **Orthonormal triad**: `LocalTriad::from_normal_and_tangent` enforces right-handed `(X_1, X_2, X_3)` with `dot(x1, hint_vec) >= 0.0` (flipping `x1` and `x3` together if negative).
 - **Curvature & `A_q` guards**: `fit_station_curvature` returns `CurvatureFit::Straight` when `local_xz.len() < 3`, `seg_len <= 0.0`, or `(fit.kappa() * seg_len).abs() <= 1.0e-6`; `compute_front_q_area` requires `front_q_values.len() == front.front_nodes.len()` and `a_q.is_finite() && a_q > 0.0`.
+- **Centered relative tangents & rationalized `compute_e33`**: Quadratic crack-front tangents in `front.rs` (`compute_arc_lengths`), `triad.rs` (`quad_segment_tangent`), `front_area.rs` (`compute_front_q_area`), and `curvature.rs` (`compute_e33`) evaluate derivatives from centered relative coordinates `(p1 - p0)`, `(p2 - p0)` (and relative displacements `(u1 - u0)`, `(u2 - u0)` in `compute_e33`) to prevent large-offset cancellation; `compute_e33` computes segment stretch via the rationalized identity `(2 * dot(dp, du) + dot(du, du)) / (||dp + du|| + ||dp||)` and rejects non-finite lengths (`FractureError::DegenerateFront`).
 
 ## Side Effects
 - None

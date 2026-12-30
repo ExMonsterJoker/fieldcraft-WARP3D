@@ -1,7 +1,7 @@
 # src
 
 ## Overview
-Stateless 3D fracture mechanics post-processor library (`crates/fracture_engine/src`). Consumes converged finite-element fields from Layer 1A (`fieldcraft-WARP3D`) exclusively through `fem::snapshot::GaussPointSnapshot` and produces deterministic, versioned `FractureStepResult` (`schema_version = 1`) outputs for Layer 2 (`crates/ffs_part9`).
+Stateless 3D fracture mechanics post-processor library (`crates/fracture_engine/src`). `ExMonsterJoker/fieldcraft-WARP3D` (`warp3d/develop`) is the single canonical source of truth for `crates/fracture_engine`, superseding the standalone `WARP3D-RUST` repository (`ExMonsterJoker/Fracture-Mechanics-in-Rust`) frozen at tag `fracture-engine-oracle-v1`. Consumes converged finite-element fields from Layer 1A (`fieldcraft-WARP3D`) exclusively through `fem::snapshot::GaussPointSnapshot` and produces deterministic, versioned `FractureStepResult` (`schema_version = 1`) outputs for Layer 2 (`crates/ffs_part9`).
 
 ## Interface
 - **Submodules**:
@@ -29,6 +29,8 @@ Stateless 3D fracture mechanics post-processor library (`crates/fracture_engine/
   - Method exclusions in `evaluate_interaction`: rejects `FiniteStrainConflict::InteractionIntegral`; `evaluate_all` degrades gracefully to `InteractionOutcome::Inapplicable` with `finite_strain_active: true`.
   - Runtime exclusions in `evaluate_j_with_cache`: rejects active thermal strain (`max_norm_inf(&gp.eps_thermal) > 1.0e-12` -> `FiniteStrainConflict::ActiveThermalStrain`) and active initial eigenstrain (`max_norm_inf(&gp.eps_initial) > 1.0e-12` -> `FiniteStrainConflict::ActiveInitialEigenstrain`).
 - **Domain & mechanical-only guards**: `verify_homogeneous_domain` enforces relative `E` and `nu` differences `<= 1.0e-12`; `check_mechanical_only` enforces `max_plastic_strain <= 1e-12`, `max_w_plastic_0 <= 1e-12 * max_domain_w_elastic.max(f64::EPSILON)`, `!baseline_present`, and `!finite_strain_active` (permitting linear-elastic Step-0 `InitialFields::stress` under `SmallStrain` with `ResidualFormulation::InitialStateJ7J8 { baseline: None, .. }` via recovered `eps^{init,eff} = eps^{tot} - eps^{th} - C^{-1} sigma`, as well as active thermal/eigenstrain when inclusion toggles match).
+- **Output & reduction finiteness**: `driver.rs` uses `nan_propagating_max` in `max_norm_inf`, `prepare_halo_eigenstrains`, and `check_mechanical_only` (preventing IEEE `f64::max` from masking `NaN`), and enforces `verify_step_result_finite` before returning from `evaluate_j`, `evaluate_interaction`, and `evaluate_all`.
+- **Front eigenstrain strictness & centered tangents**: `assemble.rs::compute_front_eigenstrain` requires every active front node to exist in `Some(map)` (`FractureError::InvalidInput`), rejects non-finite `total_len`, and evaluates quadratic front tangents from centered differences `(p1 - p0)`, `(p2 - p0)` to avoid large-offset cancellation.
 - **`FractureStepResult` (`schema_version = 1`) boundary**: `evaluate_j`, `evaluate_interaction`, and `evaluate_all` always emit `FractureStepResult` with `schema_version = RESULT_SCHEMA_VERSION` (`1`) and ordered `stations: Vec<StationResult>` for downstream `crates/ffs_part9` consumption.
 
 ## Side Effects

@@ -142,6 +142,8 @@ pub enum FractureError {
     DegenerateFront(String),
     /// Snapshot Gauss-point count does not match the element's quadrature rule.
     RulePointCountMismatch { elem_label: u32, expected: usize, actual: usize },
+    /// Non-finite (`NaN` or `±inf`) numeric field encountered in an upstream snapshot.
+    NonFiniteSnapshotField { elem_label: Option<u32>, gp_idx: Option<usize>, node_label: Option<u32>, field: &'static str },
     /// Invalid input or configuration.
     InvalidInput(String),
     /// Error propagated from `fieldcraft-fem`.
@@ -187,6 +189,12 @@ impl fmt::Display for FractureError {
             Self::RulePointCountMismatch { elem_label, expected, actual } => {
                 write!(f, "Gauss-point count mismatch on element {elem_label}: expected {expected}, got {actual}")
             }
+            Self::NonFiniteSnapshotField { elem_label, gp_idx, node_label, field } => match (elem_label, gp_idx, node_label) {
+                (Some(el), Some(gp), _) => write!(f, "non-finite snapshot field `{field}` at element {el} Gauss point {gp}"),
+                (Some(el), None, _) => write!(f, "non-finite snapshot field `{field}` at element {el}"),
+                (_, _, Some(n)) => write!(f, "non-finite snapshot field `{field}` at node {n}"),
+                _ => write!(f, "non-finite snapshot field `{field}`"),
+            },
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::SnapshotError(err) => write!(f, "snapshot error: {err}"),
             Self::ModelError(err) => write!(f, "model error: {err}"),

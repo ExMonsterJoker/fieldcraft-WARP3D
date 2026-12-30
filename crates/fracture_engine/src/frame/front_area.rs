@@ -41,7 +41,7 @@ pub fn compute_front_q_area(ctx: &FractureContext, front: &CrackFront, front_q_v
                     let xi2 = xi * xi;
                     let sf = [0.5 * (xi2 - xi), 1.0 - xi2, 0.5 * (xi2 + xi)];
                     let dsf = [xi - 0.5, -2.0 * xi, xi + 0.5];
-                    let dx = [0, 1, 2].map(|c| dsf[0] * p0[c] + dsf[1] * p1[c] + dsf[2] * p2[c]);
+                    let dx = [0, 1, 2].map(|c| dsf[1] * (p1[c] - p0[c]) + dsf[2] * (p2[c] - p0[c]));
                     let dl = fem::frame::norm(dx);
                     let q_val = sf[0] * q0 + sf[1] * q1 + sf[2] * q2;
                     a_q += q_val * dl * w;
