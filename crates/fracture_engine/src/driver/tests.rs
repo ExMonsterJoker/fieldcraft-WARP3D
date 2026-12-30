@@ -593,7 +593,7 @@ fn initial_stress_j7_j8_uniform_free_body_and_clamped_t_stress() -> Result<()> {
     let res_free = dom.evaluate_all(&snap_free, StepMetadata { step_index: 0 })?;
     for st in &res_free.stations {
         let InteractionOutcome::Computed(ref int_res) = st.interaction else {
-            panic!("expected Computed interaction outcome");
+            return Err(FractureError::InvalidInput("expected Computed interaction outcome".to_string()));
         };
         assert!(int_res.k_i.abs() < 0.5, "free k_i={}", int_res.k_i);
         assert!(int_res.t_11.abs() < 0.5, "free t_11={}", int_res.t_11);
@@ -624,7 +624,7 @@ fn initial_stress_j7_j8_uniform_free_body_and_clamped_t_stress() -> Result<()> {
     let res_clamped = dom.evaluate_all(&snap_clamped, StepMetadata { step_index: 0 })?;
     for st in &res_clamped.stations {
         let InteractionOutcome::Computed(ref int_res) = st.interaction else {
-            panic!("expected Computed interaction outcome");
+            return Err(FractureError::InvalidInput("expected Computed interaction outcome".to_string()));
         };
         assert!(int_res.k_i.abs() < 0.5, "clamped k_i={}", int_res.k_i);
         assert!((int_res.t_11 - sig0_11).abs() < 1.0e-10, "clamped t_11={} vs expected {}", int_res.t_11, sig0_11);
@@ -744,13 +744,13 @@ fn combined_thermal_and_initial_state_j7_j8_evaluate_all_superposition() -> Resu
     let res_comb = dom.evaluate_all(&snap_comb, StepMetadata { step_index: 0 })?;
 
     let InteractionOutcome::Computed(ref int_th) = res_th.stations[0].interaction else {
-        panic!("expected Computed thermal interaction outcome");
+        return Err(FractureError::InvalidInput("expected Computed thermal interaction outcome".to_string()));
     };
     let InteractionOutcome::Computed(ref int_in) = res_in.stations[0].interaction else {
-        panic!("expected Computed initial-stress interaction outcome");
+        return Err(FractureError::InvalidInput("expected Computed initial-stress interaction outcome".to_string()));
     };
     let InteractionOutcome::Computed(ref int_comb) = res_comb.stations[0].interaction else {
-        panic!("expected Computed combined interaction outcome");
+        return Err(FractureError::InvalidInput("expected Computed combined interaction outcome".to_string()));
     };
 
     // Explicit J6 thermal term must remain 0 in J7+J8 domain J (no double counting)
@@ -883,6 +883,101 @@ fn curvature_indices_skip_quadratic_chord_midpoints() -> Result<()> {
             assert!(idxs.iter().all(|idx| idx % 2 == 0), "chord closed n_seg={n_seg} c_pos={c_pos}: got {idxs:?}");
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn nan_propagating_max_and_verify_step_result_finite() -> Result<()> {
+    assert!(nan_propagating_max(f64::NAN, 1.0).is_nan());
+    assert!(nan_propagating_max(1.0, f64::NAN).is_nan());
+    assert_eq!(nan_propagating_max(2.0, 5.0), 5.0);
+    assert!(max_norm_inf(&[0.0, 1.0, f64::NAN, 0.0, 0.0, 0.0]).is_nan());
+
+    let triad = LocalTriad::from_normal_and_tangent([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+    let base_res = FractureStepResult {
+        schema_version: RESULT_SCHEMA_VERSION,
+        step_index: 0,
+        increment: 1,
+        load_factor: 1.0,
+        kinematics_mode: KinematicsMode::SmallStrain,
+        plane_constraint: PlaneConstraint::PlaneStrain,
+        summary_ring_range: (1, 2),
+        stations: vec![StationResult {
+            station_index: 0,
+            front_node: 1,
+            coords: [0.0; 3],
+            arc_length: 0.0,
+            triad,
+            kappa: 0.0,
+            e33: 0.0,
+            rings: vec![crate::result::RingJTerms {
+                ring: 1,
+                j_mech: 1.0,
+                j_therm: 0.0,
+                j_init_or_j7_j8: 0.0,
+                j_face: 0.0,
+                j_total: 1.0,
+                a_q: 1.0,
+                symmetry_factor: 1.0,
+            }],
+            j_mean: 1.0,
+            k_j: 1.0,
+            ring_spread_pct: Some(0.1),
+            interaction: InteractionOutcome::NotRequested,
+        }],
+    };
+    verify_step_result_finite(&base_res)?;
+
+    let mut bad_j = base_res.clone();
+    bad_j.stations[0].j_mean = f64::NAN;
+    assert!(matches!(verify_step_result_finite(&bad_j), Err(FractureError::InvalidInput(msg)) if msg.contains("j_mean")));
+
+    let mut bad_spread = base_res.clone();
+    bad_spread.stations[0].ring_spread_pct = Some(f64::INFINITY);
+    assert!(matches!(verify_step_result_finite(&bad_spread), Err(FractureError::InvalidInput(msg)) if msg.contains("ring_spread_pct")));
+
+    let mut bad_ring = base_res.clone();
+    bad_ring.stations[0].rings[0].j_mech = f64::NAN;
+    assert!(matches!(verify_step_result_finite(&bad_ring), Err(FractureError::InvalidInput(msg)) if msg.contains("rings.j_mech")));
+
+    let mut bad_int = base_res.clone();
+    bad_int.stations[0].interaction = InteractionOutcome::Computed(crate::result::InteractionStationResult {
+        rings: vec![crate::result::InteractionRingTerms {
+            ring: 1,
+            k_i: 1.0,
+            k_ii: 0.0,
+            k_iii: 0.0,
+            t_11: 0.0,
+            t_33: 0.0,
+            i_mech: Some([0.0, f64::NAN, 0.0, 0.0]),
+            i_therm: None,
+            i_init: None,
+            i_face: None,
+        }],
+        k_i: 1.0,
+        k_ii: 0.0,
+        k_iii: 0.0,
+        t_11: 0.0,
+        t_33: 0.0,
+        j_from_k: 1.0,
+        energy_consistency_rel_err: Some(0.0),
+    });
+    assert!(matches!(verify_step_result_finite(&bad_int), Err(FractureError::InvalidInput(msg)) if msg.contains("interaction.rings.i_mech")));
+
+    let mut bad_diag = base_res;
+    bad_diag.stations[0].interaction = InteractionOutcome::Inapplicable(MechanicalOnlyDiagnostic {
+        max_plastic_strain: f64::NAN,
+        max_w_plastic_0: 0.0,
+        max_thermal_strain: 0.0,
+        max_initial_eigenstrain: 0.0,
+        initial_stress_active: false,
+        baseline_present: false,
+        plasticity_active: true,
+        finite_strain_active: false,
+        initial_state_j7_j8_active: false,
+    });
+    assert!(matches!(verify_step_result_finite(&bad_diag), Err(FractureError::InvalidInput(msg)) if msg.contains("max_plastic_strain")));
 
     Ok(())
 }

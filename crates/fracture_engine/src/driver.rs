@@ -198,7 +198,9 @@ impl PreparedDomain {
     /// Evaluate domain `J`-integrals at the converged snapshot `snap`.
     pub fn evaluate_j(&self, snap: &dyn GaussPointSnapshot, meta: StepMetadata) -> Result<FractureStepResult> {
         let cache = DomainSubsetCache::populate(&self.ctx, &self.halo_elements, snap)?;
-        self.evaluate_j_with_cache(&cache, meta)
+        let res = self.evaluate_j_with_cache(&cache, meta)?;
+        verify_step_result_finite(&res)?;
+        Ok(res)
     }
 
     /// Evaluate small-strain two-state interaction integrals (`K_I, K_II, K_III, T_11, T_33`),
@@ -234,7 +236,7 @@ impl PreparedDomain {
             });
         }
 
-        Ok(FractureStepResult {
+        let res = FractureStepResult {
             schema_version: RESULT_SCHEMA_VERSION,
             step_index: meta.step_index,
             increment: cache.increment(),
@@ -243,7 +245,9 @@ impl PreparedDomain {
             plane_constraint: self.config.plane_constraint,
             summary_ring_range: self.config.summary_ring_range,
             stations: station_results,
-        })
+        };
+        verify_step_result_finite(&res)?;
+        Ok(res)
     }
 
     /// Evaluate domain `J` and (when interaction-eligible) interaction integrals in a single cache pass.
@@ -267,6 +271,7 @@ impl PreparedDomain {
             }
         }
 
+        verify_step_result_finite(&step_res)?;
         Ok(step_res)
     }
 
@@ -342,8 +347,8 @@ impl PreparedDomain {
         for elem_label in cache.element_labels() {
             if let Some(pts) = cache.gauss_points(elem_label) {
                 for gp in pts {
-                    max_thermal = max_thermal.max(max_norm_inf(&gp.eps_thermal));
-                    max_initial = max_initial.max(max_norm_inf(&gp.eps_initial));
+                    max_thermal = nan_propagating_max(max_thermal, max_norm_inf(&gp.eps_thermal));
+                    max_initial = nan_propagating_max(max_initial, max_norm_inf(&gp.eps_initial));
                     if want_j_therm && !has_nonzero_thermal && gp.eps_thermal.iter().any(|&c| c != 0.0) {
                         has_nonzero_thermal = true;
                     }
@@ -636,18 +641,22 @@ impl PreparedDomain {
         for elem_label in cache.element_labels() {
             if let Some(pts) = cache.gauss_points(elem_label) {
                 for gp in pts {
-                    max_plastic_strain = max_plastic_strain.max(gp.plastic_strain.abs());
-                    max_w_plastic_0 = max_w_plastic_0.max(gp.w_plastic_0.abs());
-                    max_domain_w_elastic = max_domain_w_elastic.max(gp.w_elastic_0.abs());
-                    max_thermal_strain = max_thermal_strain.max(max_norm_inf(&gp.eps_thermal));
-                    max_initial_eigenstrain = max_initial_eigenstrain.max(max_norm_inf(&gp.eps_initial));
+                    max_plastic_strain = nan_propagating_max(max_plastic_strain, gp.plastic_strain.abs());
+                    max_w_plastic_0 = nan_propagating_max(max_w_plastic_0, gp.w_plastic_0.abs());
+                    max_domain_w_elastic = nan_propagating_max(max_domain_w_elastic, gp.w_elastic_0.abs());
+                    max_thermal_strain = nan_propagating_max(max_thermal_strain, max_norm_inf(&gp.eps_thermal));
+                    max_initial_eigenstrain = nan_propagating_max(max_initial_eigenstrain, max_norm_inf(&gp.eps_initial));
                 }
             }
         }
 
         let initial_stress_active = self.ctx.initial_stress_active;
         let baseline_present = matches!(self.config.residual, ResidualFormulation::InitialStateJ7J8 { baseline: Some(_), .. });
-        let plasticity_active = max_plastic_strain > 1.0e-12 || max_w_plastic_0 > 1.0e-12 * max_domain_w_elastic.max(f64::EPSILON);
+        let plasticity_active = !max_plastic_strain.is_finite()
+            || !max_w_plastic_0.is_finite()
+            || !max_domain_w_elastic.is_finite()
+            || max_plastic_strain > 1.0e-12
+            || max_w_plastic_0 > 1.0e-12 * nan_propagating_max(max_domain_w_elastic, f64::EPSILON);
         let finite_strain_active = self.config.kinematics == KinematicsMode::FiniteStrain;
         let initial_state_j7_j8_active = matches!(self.config.residual, ResidualFormulation::InitialStateJ7J8 { .. });
 
@@ -878,7 +887,7 @@ fn build_pointwise_station(
         let p_loc = triad.point_to_local(ctx.node_coords(front.front_nodes[idx])?);
         local_xz.push([p_loc[0], p_loc[2]]);
     }
-    let seg_len = front.total_length / (front.segment_count().max(1) as f64);
+    let seg_len = front.total_length / f64::from(u32::try_from(front.segment_count().max(1)).unwrap_or(u32::MAX));
     let curvature = fit_station_curvature(&local_xz, seg_len, config.curvature_mode);
 
     let active_segments = station_active_segments(front, c_pos, n_corners);
@@ -1032,8 +1041,99 @@ fn build_front_local_segments(
     Ok(out)
 }
 
+fn nan_propagating_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+}
+
 fn max_norm_inf(v: &[f64; 6]) -> f64 {
-    v.iter().copied().map(f64::abs).fold(0.0, f64::max)
+    v.iter().copied().map(f64::abs).fold(0.0, nan_propagating_max)
+}
+
+fn check_finite(val: f64, field: &str, station_index: Option<usize>) -> Result<()> {
+    if val.is_finite() {
+        Ok(())
+    } else {
+        let msg = match station_index {
+            Some(idx) => format!("non-finite fracture result field `{field}` at station {idx}"),
+            None => format!("non-finite fracture result field `{field}`"),
+        };
+        Err(FractureError::InvalidInput(msg))
+    }
+}
+
+fn verify_step_result_finite(res: &FractureStepResult) -> Result<()> {
+    check_finite(res.load_factor, "load_factor", None)?;
+    for st in &res.stations {
+        let si = Some(st.station_index);
+        for &c in &st.coords {
+            check_finite(c, "coords", si)?;
+        }
+        check_finite(st.arc_length, "arc_length", si)?;
+        for &c in &st.triad.origin {
+            check_finite(c, "triad.origin", si)?;
+        }
+        for row in &st.triad.axes {
+            for &c in row {
+                check_finite(c, "triad.axes", si)?;
+            }
+        }
+        check_finite(st.kappa, "kappa", si)?;
+        check_finite(st.e33, "e33", si)?;
+        check_finite(st.j_mean, "j_mean", si)?;
+        check_finite(st.k_j, "k_j", si)?;
+        if let Some(spread) = st.ring_spread_pct {
+            check_finite(spread, "ring_spread_pct", si)?;
+        }
+        for r in &st.rings {
+            check_finite(r.j_mech, "rings.j_mech", si)?;
+            check_finite(r.j_therm, "rings.j_therm", si)?;
+            check_finite(r.j_init_or_j7_j8, "rings.j_init_or_j7_j8", si)?;
+            check_finite(r.j_face, "rings.j_face", si)?;
+            check_finite(r.j_total, "rings.j_total", si)?;
+            check_finite(r.a_q, "rings.a_q", si)?;
+            check_finite(r.symmetry_factor, "rings.symmetry_factor", si)?;
+        }
+        match &st.interaction {
+            InteractionOutcome::NotRequested => {}
+            InteractionOutcome::Computed(int) => {
+                check_finite(int.k_i, "interaction.k_i", si)?;
+                check_finite(int.k_ii, "interaction.k_ii", si)?;
+                check_finite(int.k_iii, "interaction.k_iii", si)?;
+                check_finite(int.t_11, "interaction.t_11", si)?;
+                check_finite(int.t_33, "interaction.t_33", si)?;
+                check_finite(int.j_from_k, "interaction.j_from_k", si)?;
+                if let Some(err) = int.energy_consistency_rel_err {
+                    check_finite(err, "interaction.energy_consistency_rel_err", si)?;
+                }
+                for r in &int.rings {
+                    check_finite(r.k_i, "interaction.rings.k_i", si)?;
+                    check_finite(r.k_ii, "interaction.rings.k_ii", si)?;
+                    check_finite(r.k_iii, "interaction.rings.k_iii", si)?;
+                    check_finite(r.t_11, "interaction.rings.t_11", si)?;
+                    check_finite(r.t_33, "interaction.rings.t_33", si)?;
+                    for (name, arr_opt) in [
+                        ("interaction.rings.i_mech", r.i_mech),
+                        ("interaction.rings.i_therm", r.i_therm),
+                        ("interaction.rings.i_init", r.i_init),
+                        ("interaction.rings.i_face", r.i_face),
+                    ] {
+                        if let Some(arr) = arr_opt {
+                            for &v in &arr {
+                                check_finite(v, name, si)?;
+                            }
+                        }
+                    }
+                }
+            }
+            InteractionOutcome::Inapplicable(diag) => {
+                check_finite(diag.max_plastic_strain, "interaction.diag.max_plastic_strain", si)?;
+                check_finite(diag.max_w_plastic_0, "interaction.diag.max_w_plastic_0", si)?;
+                check_finite(diag.max_thermal_strain, "interaction.diag.max_thermal_strain", si)?;
+                check_finite(diag.max_initial_eigenstrain, "interaction.diag.max_initial_eigenstrain", si)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

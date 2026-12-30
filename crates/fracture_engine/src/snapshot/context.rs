@@ -306,9 +306,44 @@ pub struct DomainSubsetCache {
     displacements: BTreeMap<u32, [f64; 3]>,
 }
 
+fn validate_gauss_point_finite(elem_label: u32, gp_idx: usize, gp: &GaussPointData) -> Result<()> {
+    let err =
+        |field: &'static str| FractureError::NonFiniteSnapshotField { elem_label: Some(elem_label), gp_idx: Some(gp_idx), node_label: None, field };
+    if gp.xyz_ref.iter().any(|c| !c.is_finite()) {
+        return Err(err("xyz_ref"));
+    }
+    if gp.f.iter().flatten().any(|c| !c.is_finite()) {
+        return Err(err("f"));
+    }
+    if gp.sigma.iter().any(|c| !c.is_finite()) {
+        return Err(err("sigma"));
+    }
+    if !gp.w_elastic_0.is_finite() {
+        return Err(err("w_elastic_0"));
+    }
+    if !gp.w_plastic_0.is_finite() {
+        return Err(err("w_plastic_0"));
+    }
+    if !gp.plastic_strain.is_finite() {
+        return Err(err("plastic_strain"));
+    }
+    if gp.eps_thermal.iter().any(|c| !c.is_finite()) {
+        return Err(err("eps_thermal"));
+    }
+    if gp.eps_initial.iter().any(|c| !c.is_finite()) {
+        return Err(err("eps_initial"));
+    }
+    Ok(())
+}
+
 impl DomainSubsetCache {
     /// Populate the cache in sorted `elem_label` order, querying each unique element and node once.
     pub fn populate(ctx: &FractureContext, halo_elements: &[u32], snap: &dyn GaussPointSnapshot) -> Result<Self> {
+        let load_factor = snap.load_factor();
+        if !load_factor.is_finite() {
+            return Err(FractureError::NonFiniteSnapshotField { elem_label: None, gp_idx: None, node_label: None, field: "load_factor" });
+        }
+
         let unique_elements: BTreeSet<u32> = halo_elements.iter().copied().collect();
         let mut gauss_points = BTreeMap::new();
         let mut unique_nodes = BTreeSet::new();
@@ -321,6 +356,9 @@ impl DomainSubsetCache {
             if pts.len() != expected {
                 return Err(FractureError::RulePointCountMismatch { elem_label, expected, actual: pts.len() });
             }
+            for (gp_idx, gp) in pts.iter().enumerate() {
+                validate_gauss_point_finite(elem_label, gp_idx, gp)?;
+            }
             gauss_points.insert(elem_label, pts);
             for &node_label in &entry.nodes {
                 unique_nodes.insert(node_label);
@@ -332,10 +370,18 @@ impl DomainSubsetCache {
             let u = snap
                 .node_displacement(node_label)
                 .ok_or_else(|| FractureError::InvalidInput(format!("snapshot missing displacement for halo node {node_label}")))?;
+            if u.iter().any(|c| !c.is_finite()) {
+                return Err(FractureError::NonFiniteSnapshotField {
+                    elem_label: None,
+                    gp_idx: None,
+                    node_label: Some(node_label),
+                    field: "displacement",
+                });
+            }
             displacements.insert(node_label, u);
         }
 
-        Ok(Self { load_factor: snap.load_factor(), increment: snap.increment(), gauss_points, displacements })
+        Ok(Self { load_factor, increment: snap.increment(), gauss_points, displacements })
     }
 
     pub fn load_factor(&self) -> f64 {
@@ -423,5 +469,62 @@ mod tests {
         // Non-finite point rejected
         ctx.crack_faces[0].schedule = LoadSchedule::PiecewiseLinear(vec![[0.0, 0.0], [f64::NAN, 1.0]]);
         assert!(matches!(ctx.validate(), Err(FractureError::UnsupportedLoadSchedule { .. })));
+    }
+
+    #[test]
+    fn domain_subset_cache_rejects_non_finite_snapshot_fields() -> Result<()> {
+        use crate::snapshot::analytical::AnalyticalSnapshot;
+
+        let ctx = single_hex8_ctx(TractionSpec::UniformPressure(10.0), FaceLoadKinematics::ReferenceDead);
+        let base_gp = |xyz: [f64; 3]| GaussPointData {
+            xyz_ref: xyz,
+            f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            sigma: [0.0; 6],
+            w_elastic_0: 0.0,
+            w_plastic_0: 0.0,
+            plastic_strain: 0.0,
+            eps_thermal: [0.0; 6],
+            eps_initial: [0.0; 6],
+        };
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let snap_lf = AnalyticalSnapshot::from_fields(&ctx, bad, 1, base_gp, |_| [0.0; 3])?;
+            assert!(matches!(
+                DomainSubsetCache::populate(&ctx, &[1], &snap_lf),
+                Err(FractureError::NonFiniteSnapshotField { elem_label: None, gp_idx: None, node_label: None, field: "load_factor" })
+            ));
+
+            let mut snap_u = AnalyticalSnapshot::from_fields(&ctx, 1.0, 1, base_gp, |_| [0.0; 3])?;
+            snap_u.insert_node_displacement(2, [0.0, bad, 0.0]);
+            assert!(matches!(
+                DomainSubsetCache::populate(&ctx, &[1], &snap_u),
+                Err(FractureError::NonFiniteSnapshotField { elem_label: None, gp_idx: None, node_label: Some(2), field: "displacement" })
+            ));
+
+            type GpMutator = fn(&mut GaussPointData, f64);
+            let cases: [(&'static str, GpMutator); 8] = [
+                ("xyz_ref", |gp, bad| gp.xyz_ref[2] = bad),
+                ("f", |gp, bad| gp.f[1][2] = bad),
+                ("sigma", |gp, bad| gp.sigma[4] = bad),
+                ("w_elastic_0", |gp, bad| gp.w_elastic_0 = bad),
+                ("w_plastic_0", |gp, bad| gp.w_plastic_0 = bad),
+                ("plastic_strain", |gp, bad| gp.plastic_strain = bad),
+                ("eps_thermal", |gp, bad| gp.eps_thermal[3] = bad),
+                ("eps_initial", |gp, bad| gp.eps_initial[5] = bad),
+            ];
+            for (expected_field, mutate) in cases {
+                let mut snap = AnalyticalSnapshot::from_fields(&ctx, 1.0, 1, base_gp, |_| [0.0; 3])?;
+                let mut pts = snap.element_gauss_points(1)?;
+                mutate(&mut pts[3], bad);
+                snap.insert_element(1, pts);
+                assert!(matches!(
+                    DomainSubsetCache::populate(&ctx, &[1], &snap),
+                    Err(FractureError::NonFiniteSnapshotField { elem_label: Some(1), gp_idx: Some(3), node_label: None, field })
+                        if field == expected_field
+                ));
+            }
+        }
+
+        Ok(())
     }
 }

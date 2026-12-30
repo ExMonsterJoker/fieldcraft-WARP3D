@@ -115,7 +115,7 @@ pub fn evaluate_interaction_face_bar(
         let q_elem = element_q_values(entry, &xyz_local, ring_plan, front, is_ring1, front_q_order);
 
         let n_nodes = entry.nodes.len();
-        let ave_x2 = xyz_local.iter().map(|p| p[1]).sum::<f64>() / (n_nodes as f64);
+        let ave_x2 = xyz_local.iter().map(|p| p[1]).sum::<f64>() / f64::from(u32::try_from(n_nodes).unwrap_or(u32::MAX));
         let on_top_face = ave_x2 >= 0.0;
 
         for &cf_idx in face_indices {
@@ -190,7 +190,9 @@ pub fn evaluate_interaction_face_bar(
     Ok(i_face_bar)
 }
 
-fn collect_face_element_coords(ctx: &FractureContext, triad: &LocalTriad, entry: &ElementEntry) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>)> {
+type FaceElementCoords = (Vec<[f64; 3]>, Vec<[f64; 3]>);
+
+fn collect_face_element_coords(ctx: &FractureContext, triad: &LocalTriad, entry: &ElementEntry) -> Result<FaceElementCoords> {
     let n_nodes = entry.nodes.len();
     let mut xyz_glob = Vec::with_capacity(n_nodes);
     let mut xyz_local = Vec::with_capacity(n_nodes);
@@ -237,13 +239,15 @@ fn face_gp_interpolation_i(face_xyz_g: &[[f64; 3]], face_xyz_l: &[[f64; 3]], fac
     let mut t_xi_g = [0.0_f64; 3];
     let mut t_eta_g = [0.0_f64; 3];
     let mut gp_q = 0.0_f64;
+    let p0 = face_xyz_g[0];
     for (i, ((&pg, &pl), (&ni, (&dxi_i, &deta_i)))) in face_xyz_g.iter().zip(face_xyz_l).zip(n_f.iter().zip(dxi_f.iter().zip(&deta_f))).enumerate() {
         gp_q += ni * q_face[i];
         for k in 0..3 {
+            let dp = pg[k] - p0[k];
             xyz_g[k] += ni * pg[k];
             xyz_l[k] += ni * pl[k];
-            t_xi_g[k] += dxi_i * pg[k];
-            t_eta_g[k] += deta_i * pg[k];
+            t_xi_g[k] += dxi_i * dp;
+            t_eta_g[k] += deta_i * dp;
         }
     }
     Ok(FaceIGp { xyz_g, xyz_l, t_xi_g, t_eta_g, gp_q })
@@ -304,10 +308,22 @@ fn front_face_traction_and_polar(
     front_local_segments: &[([f64; 3], [f64; 3])],
 ) -> Result<([f64; 3], f64, f64)> {
     let t_g = cf.traction.evaluate_traction(xyz_g, n_hat_g).map(|c| c * scale);
+    if t_g.iter().any(|c| !c.is_finite()) {
+        return Err(FractureError::InvalidInput(format!(
+            "non-finite crack-face traction evaluated on element {} face {}",
+            cf.elem_label, cf.face_idx
+        )));
+    }
     let t_l = triad.vector_to_local(t_g);
     let (_, phi, _) = curvature.project_local(xyz_l, front_local_segments);
     let (s_phi, c_phi) = phi.sin_cos();
     let t_tilde = [c_phi * t_l[0] + s_phi * t_l[2], t_l[1], -s_phi * t_l[0] + c_phi * t_l[2]];
+    if t_tilde.iter().any(|c| !c.is_finite()) {
+        return Err(FractureError::InvalidInput(format!(
+            "non-finite crack-face traction evaluated on element {} face {}",
+            cf.elem_label, cf.face_idx
+        )));
+    }
 
     let d = sub(xyz_l, xyz_front_l);
     let x_eff = c_phi * d[0] + s_phi * d[2];
@@ -346,10 +362,22 @@ fn traction_tilde(
     front_local_segments: &[([f64; 3], [f64; 3])],
 ) -> Result<([f64; 3], PolarPoint)> {
     let t_g = cf.traction.evaluate_traction(xyz_g, n_hat_g).map(|c| c * scale);
+    if t_g.iter().any(|c| !c.is_finite()) {
+        return Err(FractureError::InvalidInput(format!(
+            "non-finite crack-face traction evaluated on element {} face {}",
+            cf.elem_label, cf.face_idx
+        )));
+    }
     let t_l = triad.vector_to_local(t_g);
     let polar = polar_coords(xyz_l, curvature, front_local_segments)?;
     let (s_phi, c_phi) = polar.phi.sin_cos();
     let t_tilde = [c_phi * t_l[0] + s_phi * t_l[2], t_l[1], -s_phi * t_l[0] + c_phi * t_l[2]];
+    if t_tilde.iter().any(|c| !c.is_finite()) {
+        return Err(FractureError::InvalidInput(format!(
+            "non-finite crack-face traction evaluated on element {} face {}",
+            cf.elem_label, cf.face_idx
+        )));
+    }
     Ok((t_tilde, polar))
 }
 
@@ -987,6 +1015,78 @@ mod tests {
         for m in 0..4 {
             let scale = i_flat[0].abs().max(1.0);
             assert!((i_rot[m] - i_flat[m]).abs() / scale < 1.0e-12, "mode {m}: flat={:.15e}, rot={:.15e}", i_flat[m], i_rot[m]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn face_i_rejects_non_finite_traction_field() -> Result<()> {
+        let mut ctx = FractureContext::default();
+        let coords = [
+            [-2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-2.0, 1.0, 0.0],
+            [-2.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [-2.0, 1.0, 1.0],
+        ];
+        for (i, &c) in coords.iter().enumerate() {
+            ctx.nodes.insert((i + 1) as u32, c);
+        }
+        ctx.elements
+            .insert(1, ElementEntry { kind: ElementKind::Hex8, nodes: (1..=8).collect(), rule: Rule::Hex(2), young: 200_000.0, poisson: 0.3 });
+        let triad = LocalTriad::from_normal_and_tangent([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        let front = CrackFront::build(&ctx, vec![2, 6], false, FrontOrder::Linear, [0.0, 1.0, 0.0], SymmetryPlane::None, DEFAULT_BOX_TOL_RELAT)?;
+        let ring_plan = RingPlan { ring: 1, elements: vec![1], peak_nodes: BTreeSet::from([2, 6]), zero_sheet_nodes: BTreeSet::new() };
+        let mut by_elem = BTreeMap::new();
+        by_elem.insert(1, vec![0]);
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut c = ctx.clone();
+            c.crack_faces.push(CrackFaceLoad {
+                elem_label: 1,
+                face_idx: 2,
+                traction: TractionSpec::Field(crate::snapshot::context::FaceTractionField::traction(move |_| [bad, 0.0, 0.0])),
+                schedule: LoadSchedule::GlobalLoadFactor,
+                kinematics: FaceLoadKinematics::ReferenceDead,
+            });
+            let snap = AnalyticalSnapshot::from_fields(
+                &c,
+                1.0,
+                1,
+                |xyz| GaussPointData {
+                    xyz_ref: xyz,
+                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    sigma: [0.0; 6],
+                    w_elastic_0: 0.0,
+                    w_plastic_0: 0.0,
+                    plastic_strain: 0.0,
+                    eps_thermal: [0.0; 6],
+                    eps_initial: [0.0; 6],
+                },
+                |_| [0.0; 3],
+            )?;
+            let cache = DomainSubsetCache::populate(&c, &[1], &snap)?;
+            assert!(matches!(
+                evaluate_interaction_face_bar(
+                    &c,
+                    &cache,
+                    &triad,
+                    &front,
+                    &CurvatureFit::Straight,
+                    &[],
+                    &ring_plan,
+                    &BTreeSet::from([1]),
+                    FrontQOrder::Linear,
+                    200_000.0,
+                    0.3,
+                    PlaneConstraint::PlaneStrain,
+                    &by_elem,
+                ),
+                Err(FractureError::InvalidInput(msg)) if msg.contains("non-finite")
+            ));
         }
         Ok(())
     }

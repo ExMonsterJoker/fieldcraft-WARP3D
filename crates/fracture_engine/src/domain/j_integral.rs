@@ -253,12 +253,15 @@ fn evaluate_j_volume_bar_inner(
     Ok(SmallStrainVolumeJBar { j_mech_bar, j_therm_bar, j_init_bar })
 }
 
+type LocalElementData = (Vec<[f64; 3]>, Vec<[f64; 3]>);
+type J7J8NodalFields = (Option<Vec<f64>>, Option<Vec<[f64; 6]>>);
+
 fn collect_element_local_data(
     ctx: &FractureContext,
     cache: &DomainSubsetCache,
     triad: &LocalTriad,
     entry: &ElementEntry,
-) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>)> {
+) -> Result<LocalElementData> {
     let n_nodes = entry.nodes.len();
     let mut xyz_local = Vec::with_capacity(n_nodes);
     let mut u_local = Vec::with_capacity(n_nodes);
@@ -300,11 +303,7 @@ fn baseline_wp0_slice<'a>(j7_j8: Option<&'a J7J8Inputs<'a>>, elem_label: u32, gp
     }
 }
 
-fn collect_j7j8_nodal(
-    j7_j8: Option<&J7J8Inputs<'_>>,
-    entry: &ElementEntry,
-    skip_j78_elem: bool,
-) -> Result<(Option<Vec<f64>>, Option<Vec<[f64; 6]>>)> {
+fn collect_j7j8_nodal(j7_j8: Option<&J7J8Inputs<'_>>, entry: &ElementEntry, skip_j78_elem: bool) -> Result<J7J8NodalFields> {
     if let Some(j78) = j7_j8
         && !skip_j78_elem
     {
@@ -349,8 +348,10 @@ fn gp_jacobian_inverse(xyz_local: &[[f64; 3]], derivatives: &[[f64; 3]], elem_la
     let Some((jac_inv, det_j)) = inverse3(&jac) else {
         return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
     };
-    if det_j <= 0.0 {
-        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("non-positive det(J)={det_j:.3e} in element {elem_label}"))));
+    if !det_j.is_finite() || det_j <= 0.0 || jac_inv.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+            "non-positive or non-finite det(J)={det_j:.3e} in element {elem_label}"
+        ))));
     }
     Ok((jac_inv, det_j))
 }
@@ -590,4 +591,22 @@ fn curved_gp_j_contributions(
         d_init_j7j8 = (sig_deps - dw_dx1) * q_gp * pt_weight * det_j;
     }
     Ok((d_mech, d_therm, d_init_j6, d_init_j7j8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gp_jacobian_inverse_rejects_nan_and_inverted_element() {
+        let shape = hex8([0.0, 0.0, 0.0]);
+        let mut xyz_nan =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        xyz_nan[0][0] = f64::NAN;
+        assert!(matches!(gp_jacobian_inverse(&xyz_nan, shape.derivatives(), 1), Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))));
+
+        let xyz_inv =
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        assert!(matches!(gp_jacobian_inverse(&xyz_inv, shape.derivatives(), 1), Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))));
+    }
 }

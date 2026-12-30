@@ -266,12 +266,15 @@ fn mapped_edge_polar(
     Ok(PolarPoint { r: r_eff, theta: d[1].atan2(x_eff), x_signed: x_eff, y_local: d[1], phi, kappa_local })
 }
 
+type LocalElementData = (Vec<[f64; 3]>, Vec<[f64; 3]>);
+type DepsTildePair = (Option<[[f64; 3]; 3]>, Option<[[f64; 3]; 3]>);
+
 fn collect_element_local_data(
     ctx: &FractureContext,
     cache: &DomainSubsetCache,
     triad: &LocalTriad,
     entry: &ElementEntry,
-) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>)> {
+) -> Result<LocalElementData> {
     let n_nodes = entry.nodes.len();
     let mut xyz_local = Vec::with_capacity(n_nodes);
     let mut u_local = Vec::with_capacity(n_nodes);
@@ -314,8 +317,10 @@ fn gp_jacobian(xyz_local: &[[f64; 3]], derivatives: &[[f64; 3]], elem_label: u32
     let Some((jac_inv, det_j)) = inverse3(&jac) else {
         return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
     };
-    if det_j <= 0.0 {
-        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("non-positive det(J)={det_j:.3e} in element {elem_label}"))));
+    if !det_j.is_finite() || det_j <= 0.0 || jac_inv.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+            "non-positive or non-finite det(J)={det_j:.3e} in element {elem_label}"
+        ))));
     }
     Ok((jac_inv, det_j))
 }
@@ -378,7 +383,7 @@ fn deps_tilde_pair(
     dn_dx2_vec: &[f64],
     c_phi: f64,
     s_phi: f64,
-) -> (Option<[[f64; 3]; 3]>, Option<[[f64; 3]; 3]>) {
+) -> DepsTildePair {
     if elem_eps_th.is_none() && elem_eps_init.is_none() {
         return (None, None);
     }
@@ -447,5 +452,23 @@ fn accumulate_mode_contributions(
             }
         }
         i_init_bar[mode_idx] += aux_dot_deps * q_gp * w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gp_jacobian_rejects_nan_and_inverted_element() {
+        let shape = hex8([0.0, 0.0, 0.0]);
+        let mut xyz_nan =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        xyz_nan[2][1] = f64::NAN;
+        assert!(matches!(gp_jacobian(&xyz_nan, shape.derivatives(), 1), Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))));
+
+        let xyz_inv =
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        assert!(matches!(gp_jacobian(&xyz_inv, shape.derivatives(), 1), Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))));
     }
 }

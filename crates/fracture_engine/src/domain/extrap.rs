@@ -108,7 +108,7 @@ pub fn extrapolate_scalar_halo(
     halo_elements: &[u32],
     gp_scalar: impl Fn(u32, usize) -> Result<f64>,
 ) -> Result<BTreeMap<u32, f64>> {
-    let mut accum: BTreeMap<u32, (f64, usize)> = BTreeMap::new();
+    let mut accum: BTreeMap<u32, (f64, u32)> = BTreeMap::new();
 
     for &elem_label in halo_elements {
         let entry = ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("halo missing element {elem_label}")))?;
@@ -121,11 +121,11 @@ pub fn extrapolate_scalar_halo(
         for (&node_label, val) in entry.nodes.iter().zip(nodal) {
             let slot = accum.entry(node_label).or_insert((0.0, 0));
             slot.0 += val;
-            slot.1 += 1;
+            slot.1 = slot.1.saturating_add(1);
         }
     }
 
-    Ok(accum.into_iter().map(|(n, (sum, cnt))| (n, sum / (cnt as f64))).collect())
+    Ok(accum.into_iter().map(|(n, (sum, cnt))| (n, sum / f64::from(cnt))).collect())
 }
 
 /// Extrapolate a canonical Voigt6 Gauss-point field to nodes and uniformly average over `halo_elements`.
@@ -134,7 +134,7 @@ pub fn extrapolate_voigt6_halo(
     halo_elements: &[u32],
     gp_tensor: impl Fn(u32, usize) -> Result<[f64; 6]>,
 ) -> Result<BTreeMap<u32, [f64; 6]>> {
-    let mut accum: BTreeMap<u32, ([f64; 6], usize)> = BTreeMap::new();
+    let mut accum: BTreeMap<u32, ([f64; 6], u32)> = BTreeMap::new();
 
     for &elem_label in halo_elements {
         let entry = ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("halo missing element {elem_label}")))?;
@@ -156,14 +156,14 @@ pub fn extrapolate_voigt6_halo(
             for (dst, src) in slot.0.iter_mut().zip(val.iter()) {
                 *dst += *src;
             }
-            slot.1 += 1;
+            slot.1 = slot.1.saturating_add(1);
         }
     }
 
     Ok(accum
         .into_iter()
         .map(|(n, (mut sum, cnt))| {
-            let inv = 1.0 / (cnt as f64);
+            let inv = 1.0 / f64::from(cnt);
             for s in &mut sum {
                 *s *= inv;
             }
@@ -250,8 +250,10 @@ pub fn eval_element_scalar_dx1(ctx: &FractureContext, elem_label: u32, triad: &L
         let Some((jac_inv, det_j)) = inverse3(&jac) else {
             return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
         };
-        if det_j <= 0.0 {
-            return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("non-positive det(J)={det_j:.3e} in element {elem_label}"))));
+        if !det_j.is_finite() || det_j <= 0.0 || jac_inv.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+                "non-positive or non-finite det(J)={det_j:.3e} in element {elem_label}"
+            ))));
         }
         let mut df_dx1 = 0.0_f64;
         for (a, &dn) in shape.derivatives().iter().enumerate() {
@@ -334,7 +336,7 @@ fn extrapolate_small_strain_halo_mapped(
     halo_elements: &[u32],
     mut map_gp: impl FnMut(u32, usize, [f64; 6]) -> Result<[f64; 6]>,
 ) -> Result<BTreeMap<u32, [f64; 6]>> {
-    let mut accum: BTreeMap<u32, ([f64; 6], usize)> = BTreeMap::new();
+    let mut accum: BTreeMap<u32, ([f64; 6], u32)> = BTreeMap::new();
 
     for &elem_label in halo_elements {
         let entry = ctx.elements.get(&elem_label).ok_or_else(|| FractureError::InvalidInput(format!("halo missing element {elem_label}")))?;
@@ -360,15 +362,17 @@ fn extrapolate_small_strain_halo_mapped(
             for (a, &dn) in shape.derivatives().iter().enumerate() {
                 for k in 0..3 {
                     for m in 0..3 {
-                        jac[k][m] += xyz[a][k] * dn[m];
+                        jac[k][m] += (xyz[a][k] - xyz[0][k]) * dn[m];
                     }
                 }
             }
             let Some((jac_inv, det_j)) = inverse3(&jac) else {
                 return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("singular Jacobian in element {elem_label}"))));
             };
-            if det_j <= 0.0 {
-                return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!("non-positive det(J)={det_j:.3e} in element {elem_label}"))));
+            if !det_j.is_finite() || det_j <= 0.0 || jac_inv.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(FractureError::SnapshotError(fem::Error::Degenerate(format!(
+                    "non-positive or non-finite det(J)={det_j:.3e} in element {elem_label}"
+                ))));
             }
 
             let mut grad_u = [[0.0_f64; 3]; 3];
@@ -380,7 +384,7 @@ fn extrapolate_small_strain_halo_mapped(
                 ];
                 for i in 0..3 {
                     for k in 0..3 {
-                        grad_u[i][k] += u[a][i] * dn_dx[k];
+                        grad_u[i][k] += (u[a][i] - u[0][i]) * dn_dx[k];
                     }
                 }
             }
@@ -402,14 +406,14 @@ fn extrapolate_small_strain_halo_mapped(
             for (dst, src) in slot.0.iter_mut().zip(val.iter()) {
                 *dst += *src;
             }
-            slot.1 += 1;
+            slot.1 = slot.1.saturating_add(1);
         }
     }
 
     Ok(accum
         .into_iter()
         .map(|(n, (mut sum, cnt))| {
-            let inv = 1.0 / (cnt as f64);
+            let inv = 1.0 / f64::from(cnt);
             for s in &mut sum {
                 *s *= inv;
             }
@@ -449,5 +453,123 @@ mod tests {
                 assert!((s - expected).abs() < 1e-13);
             }
         }
+    }
+
+    #[test]
+    fn extrap_rejects_nan_jacobian() -> Result<()> {
+        use crate::snapshot::analytical::AnalyticalSnapshot;
+        use crate::snapshot::context::ElementEntry;
+        use fem::snapshot::GaussPointData;
+
+        let mut ctx = FractureContext::default();
+        for (idx, xyz) in [
+            [f64::NAN, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ctx.nodes.insert((idx + 1) as u32, xyz);
+        }
+        ctx.elements
+            .insert(1, ElementEntry { kind: ElementKind::Hex8, nodes: (1..=8).collect(), rule: Rule::Hex(2), young: 200_000.0, poisson: 0.3 });
+        let triad = LocalTriad::from_normal_and_tangent([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        let nodal: BTreeMap<u32, f64> = (1..=8).map(|n| (n, 1.0)).collect();
+        assert!(matches!(eval_element_scalar_dx1(&ctx, 1, &triad, &nodal), Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))));
+
+        let mut snap = AnalyticalSnapshot::new(1.0, 1);
+        snap.insert_element(
+            1,
+            vec![
+                GaussPointData {
+                    xyz_ref: [0.0; 3],
+                    f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    sigma: [0.0; 6],
+                    w_elastic_0: 0.0,
+                    w_plastic_0: 0.0,
+                    plastic_strain: 0.0,
+                    eps_thermal: [0.0; 6],
+                    eps_initial: [0.0; 6],
+                };
+                8
+            ],
+        );
+        for n in 1..=8 {
+            snap.insert_node_displacement(n, [0.0; 3]);
+        }
+        let cache = DomainSubsetCache::populate(&ctx, &[1], &snap)?;
+        assert!(matches!(extrapolate_small_strain_halo(&ctx, &cache, &[1]), Err(FractureError::SnapshotError(fem::Error::Degenerate(_)))));
+        Ok(())
+    }
+
+    #[test]
+    fn extrap_small_strain_invariant_under_large_rigid_translation() -> Result<()> {
+        use crate::snapshot::analytical::AnalyticalSnapshot;
+        use crate::snapshot::context::ElementEntry;
+        use fem::snapshot::GaussPointData;
+
+        let coords =
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+        let dummy_gp = vec![
+            GaussPointData {
+                xyz_ref: [0.0; 3],
+                f: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                sigma: [0.0; 6],
+                w_elastic_0: 0.0,
+                w_plastic_0: 0.0,
+                plastic_strain: 0.0,
+                eps_thermal: [0.0; 6],
+                eps_initial: [0.0; 6],
+            };
+            8
+        ];
+        let mut ctx = FractureContext::default();
+        for (idx, xyz) in coords.into_iter().enumerate() {
+            ctx.nodes.insert((idx + 1) as u32, xyz);
+        }
+        ctx.elements
+            .insert(1, ElementEntry { kind: ElementKind::Hex8, nodes: (1..=8).collect(), rule: Rule::Hex(2), young: 200_000.0, poisson: 0.3 });
+
+        // 1. Pure rigid-body translation at extreme magnitude produces exact zero strain.
+        let mut snap_zero = AnalyticalSnapshot::new(1.0, 1);
+        let u_huge = [1.0e12_f64, -2.5e12_f64, 5.0e11_f64];
+        for idx in 0..8 {
+            snap_zero.insert_node_displacement((idx + 1) as u32, u_huge);
+        }
+        snap_zero.insert_element(1, dummy_gp.clone());
+        let cache_zero = DomainSubsetCache::populate(&ctx, &[1], &snap_zero)?;
+        let nodal_zero = extrapolate_small_strain_halo(&ctx, &cache_zero, &[1])?;
+        assert_eq!(nodal_zero.len(), 8);
+        for (&node_id, eps) in &nodal_zero {
+            for (c, &got) in eps.iter().enumerate() {
+                assert_eq!(got, 0.0, "node {node_id} comp {c}: got={got:.16e}, expected=0.0");
+            }
+        }
+
+        // 2. Linear strain + rigid-body translation u0 recovers expected_eps within 1e-13.
+        let u0 = [1.0e2_f64, -5.0e1_f64, 2.5e1_f64];
+        let expected_eps = [1.0e-4, 2.0e-4, 3.0e-4, 4.0e-4, 5.0e-4, 6.0e-4];
+        let mut snap = AnalyticalSnapshot::new(1.0, 1);
+        for (idx, [x, y, z]) in coords.into_iter().enumerate() {
+            let u_lin = [1.0e-4 * x + 2.0e-4 * y + 2.5e-4 * z, 2.0e-4 * x + 2.0e-4 * y + 3.0e-4 * z, 2.5e-4 * x + 3.0e-4 * y + 3.0e-4 * z];
+            snap.insert_node_displacement((idx + 1) as u32, [u_lin[0] + u0[0], u_lin[1] + u0[1], u_lin[2] + u0[2]]);
+        }
+        snap.insert_element(1, dummy_gp);
+
+        let cache = DomainSubsetCache::populate(&ctx, &[1], &snap)?;
+        let nodal = extrapolate_small_strain_halo(&ctx, &cache, &[1])?;
+        assert_eq!(nodal.len(), 8);
+        for (&node_id, eps) in &nodal {
+            for (c, (&got, &exp)) in eps.iter().zip(expected_eps.iter()).enumerate() {
+                assert!((got - exp).abs() < 1.0e-13, "node {node_id} comp {c}: got={got:.16e}, expected={exp:.16e}");
+            }
+        }
+        Ok(())
     }
 }
