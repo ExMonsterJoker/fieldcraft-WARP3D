@@ -400,10 +400,11 @@ mod tests {
             assert_eq!(q["undetermined"]["count"].as_u64().unwrap(), 0, "{q}");
         }
 
-        // Known legacy defect (Doc B2 Risk #3): frozen `templates.rs` places Ring-1 outer
-        // circumferential mid-sides on the curved polar arc instead of straight chords, so the
-        // strict factorized Bernstein certifier rejects `midside_position: "quarter_point"`.
-        let err = s
+        // `midside_position: "quarter_point"` in legacy `templates.rs` now places Ring-1 outer
+        // circumferential mid-sides on straight chords and copies collapsed-tip axial sagitta onto
+        // Ring-1 outer axial mid-sides (Issue #59), so strict factorized Bernstein certification
+        // succeeds with zero invalid/undetermined elements.
+        let qp_res = s
             .execute(
                 "mesh.crack",
                 &json!({
@@ -418,8 +419,14 @@ mod tests {
                     "midside_position": "quarter_point",
                 }),
             )
-            .expect_err("strict Bernstein certifier must catch legacy Risk #3 defect");
-        assert!(err.to_string().contains("inverted or degenerate elements"), "unexpected Risk #3 error: {err}");
+            .unwrap();
+        assert!(qp_res["nodes"].as_u64().unwrap() > 0);
+        assert!(qp_res["elements"].as_u64().unwrap() > 0);
+        assert!(s.model.set("crack_tip_tied").is_some());
+        let qp_q = s.execute("mesh.quality", &json!({})).unwrap();
+        assert!(qp_q["collapsed_wedges"].as_u64().unwrap() > 0, "{qp_q}");
+        assert_eq!(qp_q["invalid"]["count"].as_u64().unwrap(), 0, "{qp_q}");
+        assert_eq!(qp_q["undetermined"]["count"].as_u64().unwrap(), 0, "{qp_q}");
     }
 
     #[test]
