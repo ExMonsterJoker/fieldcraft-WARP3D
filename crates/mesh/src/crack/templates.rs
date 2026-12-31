@@ -6,10 +6,54 @@ use super::tube::{
     NodeInterner, TipRegistry, blended_circumferential_outer, blended_outer_ellipse, circumferential_normal_offset, find_hex20_face, graded_1d,
     hex20_from_3x3x3, normal_offset_ellipse, outer_square_point, phi_knot, ring_radii, sector_split, smooth_graded_1d, uniform_ring_radii,
 };
-use super::{CrackMesh, CrackParams, CrackSets, CrackSummary, TipConnectivity, ValidatedLayout, WallSide};
+use super::{CrackMesh, CrackParams, CrackSets, CrackSummary, MidsidePosition, TipConnectivity, ValidatedLayout, WallSide};
 use crate::Result;
 
 const MOUTH_PHI_TOL: f64 = 1e-12; // unit-factors: dimensionless angle tolerance at crack mouth
+
+#[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn lerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])]
+}
+
+/// Evaluates a node on the shared Ring-1 outer / Ring-2 inner interface for
+/// `MidsidePosition::QuarterPoint`.
+///
+/// By the 20-node serendipity deviation identity on a collapsed wedge (`u = 0`),
+/// exact `u^3` Bernstein divisibility (`dx/du|_{u=0} = 0`, `dx/dv = O(u^2)`) holds when:
+/// - circumferential mid-sides (`iv == 1`) lie on straight 3D chords (`delta_c = 0`), and
+/// - outer axial mid-sides (`iw == 1`) copy the collapsed-tip axial sagitta `delta_tip`
+///   from the exact analytical front midpoint (`delta_a = delta_tip`).
+///
+/// Unlike `block.rs` (whose non-conforming mortar-tied outer wall can stop its ring-by-ring
+/// `origin_blend` short of `1.0`), `templates.rs` conforms at `r = r_box` to the surrounding
+/// structured blocks evaluating `phi_at(2 * j + 1)`. Copying `delta_tip` onto the Ring-1 outer
+/// / Ring-2 inner interface keeps Ring 1 exact `u^3` while leaving Rings 2+ outer faces and all
+/// background blocks untouched and conforming.
+#[inline]
+fn quarter_point_ring1_outer(c00: [f64; 3], c20: [f64; 3], c02: [f64; 3], c22: [f64; 3], delta_tip: [f64; 3], iv: usize, iw: usize) -> [f64; 3] {
+    match (iv, iw) {
+        (0, 0) => c00,
+        (2, 0) => c20,
+        (0, 2) => c02,
+        (2, 2) => c22,
+        (1, 0) => lerp3(c00, c20, 0.5),
+        (1, 2) => lerp3(c02, c22, 0.5),
+        (0, 1) => add3(lerp3(c00, c02, 0.5), delta_tip),
+        (2, 1) => add3(lerp3(c20, c22, 0.5), delta_tip),
+        _ => lerp3(lerp3(c00, c20, 0.5), lerp3(c02, c22, 0.5), 0.5),
+    }
+}
 
 /// Abstraction over the three semi-elliptical surface crack templates (`PlateSurface`,
 /// `PipeAxial`, `PipeCircumferential`) which share the exact same 3D block topology.
@@ -583,18 +627,21 @@ fn build_surface_domain<D: SurfaceDomain>(
     let n_trans = profile.n_trans;
     let radii = &profile.ring_radii;
     let mid_frac = params.midside_position.fraction();
+    let is_quarter_point = params.midside_position == MidsidePosition::QuarterPoint;
 
     let phi_at = |slot: usize| -> f64 { phi_knot((slot as f64) / ((2 * n_phi) as f64), params.phi_clustering) };
     let phi_split = phi_at(2 * k_split);
 
-    // Helper: intern a 3D tube point at `(phi_slot, r, theta)`.
-    let tube_polar = |interner: &mut NodeInterner, phi_slot: usize, r: f64, theta: f64| -> u32 {
+    // Helper: compute a 3D tube point at `(phi_slot, r, theta)`.
+    let tube_polar_xyz = |phi_slot: usize, r: f64, theta: f64| -> [f64; 3] {
         let phi = phi_at(phi_slot);
         let xi = r * libm::cos(theta);
         let eta = r * libm::sin(theta);
         let p = dom.tube_point(phi, xi);
-        interner.intern(dom.to_3d_tube_eta(p, eta))
+        dom.to_3d_tube_eta(p, eta)
     };
+    let tube_polar =
+        |interner: &mut NodeInterner, phi_slot: usize, r: f64, theta: f64| -> u32 { interner.intern(tube_polar_xyz(phi_slot, r, theta)) };
 
     // 1. Tube elements (Ring 1..=n_rings + outer square transition layers).
     let mut tube_elem_ids = Vec::with_capacity((n_rings + n_trans) * n_sectors * n_phi);
@@ -604,6 +651,21 @@ fn build_surface_domain<D: SurfaceDomain>(
         let mut ring_elems = Vec::with_capacity(n_sectors * n_phi);
         for s in 0..n_sectors {
             for j in 0..n_phi {
+                let qp_data = if is_quarter_point && ring_idx <= 1 {
+                    let theta_0 = ((2 * s) as f64) * PI / ((2 * n_sectors) as f64);
+                    let theta_1 = ((2 * s + 2) as f64) * PI / ((2 * n_sectors) as f64);
+                    let tip_0 = dom.to_3d_tube_eta(dom.tube_point(phi_at(2 * j), 0.0), 0.0);
+                    let tip_m = dom.to_3d_tube_eta(dom.tube_point(phi_at(2 * j + 1), 0.0), 0.0);
+                    let tip_1 = dom.to_3d_tube_eta(dom.tube_point(phi_at(2 * j + 2), 0.0), 0.0);
+                    let delta_tip = sub3(tip_m, lerp3(tip_0, tip_1, 0.5));
+                    let c200 = tube_polar_xyz(2 * j, radii[0], theta_0);
+                    let c220 = tube_polar_xyz(2 * j, radii[0], theta_1);
+                    let c202 = tube_polar_xyz(2 * j + 2, radii[0], theta_0);
+                    let c222 = tube_polar_xyz(2 * j + 2, radii[0], theta_1);
+                    Some((tip_0, tip_m, tip_1, delta_tip, c200, c220, c202, c222))
+                } else {
+                    None
+                };
                 let mut g = [[[0u32; 3]; 3]; 3];
                 for (iu, g_u) in g.iter_mut().enumerate() {
                     for (iv, g_uv) in g_u.iter_mut().enumerate() {
@@ -615,7 +677,36 @@ fn build_surface_domain<D: SurfaceDomain>(
                             }
                             let phi_slot = 2 * j + iw;
                             let phi = phi_at(phi_slot);
-                            *slot = if ring_idx == 0 {
+                            *slot = if let Some((tip_0, tip_m, tip_1, delta_tip, c200, c220, c202, c222)) = qp_data {
+                                if ring_idx == 0 {
+                                    if iu == 0 {
+                                        let tip_xyz = match iw {
+                                            0 => tip_0,
+                                            1 => tip_m,
+                                            _ => tip_1,
+                                        };
+                                        tip_reg.get_or_insert(&mut interner, phi_slot, ang_slot, tip_xyz)
+                                    } else if iu == 1 {
+                                        let tip_end = if iw == 0 { tip_0 } else { tip_1 };
+                                        let outer = match (iv, iw) {
+                                            (0, 0) => c200,
+                                            (2, 0) => c220,
+                                            (0, 2) => c202,
+                                            _ => c222,
+                                        };
+                                        interner.intern(lerp3(tip_end, outer, mid_frac))
+                                    } else {
+                                        interner.intern(quarter_point_ring1_outer(c200, c220, c202, c222, delta_tip, iv, iw))
+                                    }
+                                } else if iu == 0 {
+                                    interner.intern(quarter_point_ring1_outer(c200, c220, c202, c222, delta_tip, iv, iw))
+                                } else {
+                                    let r0 = radii[0];
+                                    let r1 = radii[1];
+                                    let r = r0 + 0.5 * (iu as f64) * (r1 - r0);
+                                    tube_polar(&mut interner, phi_slot, r, theta)
+                                }
+                            } else if ring_idx == 0 {
                                 // Ring 1: collapsed wedge
                                 if iu == 0 {
                                     let p = dom.tube_point(phi, 0.0);
@@ -1015,6 +1106,7 @@ pub(crate) fn build_plate_through(params: &CrackParams, layout: ValidatedLayout,
     let n_rings = params.n_rings;
     let radii = ring_radii(layout.r_box, n_rings, params.ring_grading);
     let mid_frac = params.midside_position.fraction();
+    let is_quarter_point = params.midside_position == MidsidePosition::QuarterPoint;
 
     // Cluster toward free surface z = t/2 (slot 0 -> z = 0, slot 2*n_phi -> z = t/2).
     let z_at = |slot: usize| -> f64 {
@@ -1030,6 +1122,25 @@ pub(crate) fn build_plate_through(params: &CrackParams, layout: ValidatedLayout,
         let mut ring_elems = Vec::with_capacity(n_sectors * n_phi);
         for s in 0..n_sectors {
             for j in 0..n_phi {
+                let qp_data = if is_quarter_point && ring_idx <= 1 {
+                    let theta_0 = ((2 * s) as f64) * PI / ((2 * n_sectors) as f64);
+                    let theta_1 = ((2 * s + 2) as f64) * PI / ((2 * n_sectors) as f64);
+                    let z0 = z_at(2 * j);
+                    let zm = z_at(2 * j + 1);
+                    let z1 = z_at(2 * j + 2);
+                    let tip_0 = [layout.a, 0.0, z0];
+                    let tip_m = [layout.a, 0.0, zm];
+                    let tip_1 = [layout.a, 0.0, z1];
+                    let delta_tip = sub3(tip_m, lerp3(tip_0, tip_1, 0.5));
+                    let r0 = radii[0];
+                    let c200 = [layout.a + r0 * libm::cos(theta_0), r0 * libm::sin(theta_0), z0];
+                    let c220 = [layout.a + r0 * libm::cos(theta_1), r0 * libm::sin(theta_1), z0];
+                    let c202 = [layout.a + r0 * libm::cos(theta_0), r0 * libm::sin(theta_0), z1];
+                    let c222 = [layout.a + r0 * libm::cos(theta_1), r0 * libm::sin(theta_1), z1];
+                    Some((tip_0, tip_m, tip_1, delta_tip, c200, c220, c202, c222))
+                } else {
+                    None
+                };
                 let mut g = [[[0u32; 3]; 3]; 3];
                 for (iu, g_u) in g.iter_mut().enumerate() {
                     for (iv, g_uv) in g_u.iter_mut().enumerate() {
@@ -1041,7 +1152,36 @@ pub(crate) fn build_plate_through(params: &CrackParams, layout: ValidatedLayout,
                             }
                             let phi_slot = 2 * j + iw;
                             let z = z_at(phi_slot);
-                            *slot = if ring_idx == 0 {
+                            *slot = if let Some((tip_0, tip_m, tip_1, delta_tip, c200, c220, c202, c222)) = qp_data {
+                                if ring_idx == 0 {
+                                    if iu == 0 {
+                                        let tip_xyz = match iw {
+                                            0 => tip_0,
+                                            1 => tip_m,
+                                            _ => tip_1,
+                                        };
+                                        tip_reg.get_or_insert(&mut interner, phi_slot, ang_slot, tip_xyz)
+                                    } else if iu == 1 {
+                                        let tip_end = if iw == 0 { tip_0 } else { tip_1 };
+                                        let outer = match (iv, iw) {
+                                            (0, 0) => c200,
+                                            (2, 0) => c220,
+                                            (0, 2) => c202,
+                                            _ => c222,
+                                        };
+                                        interner.intern(lerp3(tip_end, outer, mid_frac))
+                                    } else {
+                                        interner.intern(quarter_point_ring1_outer(c200, c220, c202, c222, delta_tip, iv, iw))
+                                    }
+                                } else if iu == 0 {
+                                    interner.intern(quarter_point_ring1_outer(c200, c220, c202, c222, delta_tip, iv, iw))
+                                } else {
+                                    let r0 = radii[0];
+                                    let r1 = radii[1];
+                                    let r = r0 + 0.5 * (iu as f64) * (r1 - r0);
+                                    interner.intern([layout.a + r * libm::cos(theta), r * libm::sin(theta), z])
+                                }
+                            } else if ring_idx == 0 {
                                 if iu == 0 {
                                     tip_reg.get_or_insert(&mut interner, phi_slot, ang_slot, [layout.a, 0.0, z])
                                 } else {

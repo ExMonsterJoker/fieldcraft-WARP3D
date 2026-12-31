@@ -247,13 +247,11 @@ fn tip_connectivity_midside_and_custom_tube_params() {
     }
 }
 
-/// Known legacy defect (Doc B2 Risk #3): frozen `templates.rs` places Ring-1 outer
-/// circumferential mid-sides on the curved polar arc (`templates.rs:625-626`) instead of straight
-/// chords, so the strict factorized Bernstein certifier rejects all `n_sectors * n_phi = 72`
-/// Ring-1 wedges in `MidsidePosition::QuarterPoint` mode. Keep `templates.rs` frozen and keep
-/// the strict certifier intact; the curve-swept engine in `block.rs` fixes this by design.
+/// Verifies that `MidsidePosition::QuarterPoint` in `templates.rs` passes strict factorized
+/// Bernstein certification with exact `u^3` collapsed-wedge multiplicity (`k = 3`) in both
+/// `Untied` and `Tied` modes (Doc B2 Risk #3 / Issue #59 fix).
 #[test]
-fn legacy_templates_quarter_point_known_defect() {
+fn templates_quarter_point_passes_strict_bernstein_and_u3_multiplicity() {
     for tip in [TipConnectivity::Untied, TipConnectivity::Tied] {
         let p = CrackParams {
             template: CrackTemplate::PlateSurface,
@@ -265,9 +263,190 @@ fn legacy_templates_quarter_point_known_defect() {
             n_phi: 12,
             ..Default::default()
         };
-        let err = generate_crack_mesh(&p).expect_err("strict Bernstein certifier must catch legacy Risk #3 defect");
-        let msg = err.to_string();
-        assert!(msg.contains("72 inverted or degenerate elements"), "unexpected Risk #3 error for {tip:?}: {msg}");
+        let mesh = generate_crack_mesh(&p).unwrap();
+        check_mesh_invariants(&mesh, tip == TipConnectivity::Tied, 4, 12, CrackTemplate::PlateSurface);
+        for &eid in &mesh.sets.element_sets["crack_ring_1"] {
+            let xyz: Vec<[f64; 3]> = mesh.elements[eid as usize].iter().map(|&nid| mesh.points[nid as usize]).collect();
+            let check = crate::quality::certify_collapsed_hex20_wedge(&xyz, true).unwrap();
+            assert_eq!(check.validity, crate::quality::Validity::Valid, "Ring-1 wedge {eid} invalid for {tip:?}: {check:?}");
+            assert_eq!(check.collapsed_wedge_multiplicity, Some(3), "Ring-1 wedge {eid} missing u^3 multiplicity for {tip:?}: {check:?}");
+        }
+    }
+}
+
+#[test]
+fn quarter_point_all_templates_coarse_and_tight_pipe_curvature() {
+    let cases = [
+        (
+            "plate_through_coarse_tied",
+            CrackParams {
+                template: CrackTemplate::PlateThrough,
+                a: 0.02,
+                c: None,
+                t: 0.005,
+                width: Some(0.1),
+                height: Some(0.1),
+                tip_connectivity: TipConnectivity::Tied,
+                midside_position: MidsidePosition::QuarterPoint,
+                n_rings: 3,
+                ring_grading: 1.0,
+                n_sectors: 4,
+                n_phi: 8,
+                ..Default::default()
+            },
+        ),
+        (
+            "plate_surface_coarse_untied",
+            CrackParams {
+                template: CrackTemplate::PlateSurface,
+                a: 0.01,
+                c: Some(0.025),
+                t: 0.025,
+                width: Some(0.1),
+                height: Some(0.1),
+                tip_connectivity: TipConnectivity::Untied,
+                midside_position: MidsidePosition::QuarterPoint,
+                n_rings: 4,
+                ring_grading: 1.5,
+                n_sectors: 4,
+                n_phi: 8,
+                ..Default::default()
+            },
+        ),
+        (
+            "plate_surface_small_tube_ratio",
+            CrackParams {
+                template: CrackTemplate::PlateSurface,
+                a: 0.01,
+                c: Some(0.025),
+                t: 0.025,
+                width: Some(0.1),
+                height: Some(0.1),
+                tube_radius_ratio: 0.02,
+                tip_connectivity: TipConnectivity::Tied,
+                midside_position: MidsidePosition::QuarterPoint,
+                n_rings: 4,
+                ring_grading: 1.5,
+                n_sectors: 4,
+                n_phi: 8,
+                ..Default::default()
+            },
+        ),
+        (
+            "pipe_axial_id_rt10_tied",
+            CrackParams {
+                template: CrackTemplate::PipeAxial,
+                wall_side: WallSide::Id,
+                a: 0.006,
+                c: Some(0.03),
+                t: 0.02,
+                r_i: Some(0.2),
+                length: Some(0.16),
+                width: None,
+                height: None,
+                tip_connectivity: TipConnectivity::Tied,
+                midside_position: MidsidePosition::QuarterPoint,
+                n_rings: 4,
+                ring_grading: 1.5,
+                n_sectors: 4,
+                n_phi: 8,
+                ..Default::default()
+            },
+        ),
+        (
+            "pipe_axial_od_rt5_untied",
+            CrackParams {
+                template: CrackTemplate::PipeAxial,
+                wall_side: WallSide::Od,
+                a: 0.012,
+                c: Some(0.03),
+                t: 0.02,
+                r_i: Some(0.1),
+                length: Some(0.16),
+                width: None,
+                height: None,
+                tip_connectivity: TipConnectivity::Untied,
+                midside_position: MidsidePosition::QuarterPoint,
+                n_rings: 3,
+                ring_grading: 1.0,
+                n_sectors: 4,
+                n_phi: 8,
+                ..Default::default()
+            },
+        ),
+        (
+            "pipe_circ_id_rt5_tied",
+            CrackParams {
+                template: CrackTemplate::PipeCircumferential,
+                wall_side: WallSide::Id,
+                a: 0.008,
+                c: Some(0.025),
+                t: 0.02,
+                r_i: Some(0.1),
+                length: Some(0.16),
+                width: None,
+                height: None,
+                tip_connectivity: TipConnectivity::Tied,
+                midside_position: MidsidePosition::QuarterPoint,
+                n_rings: 4,
+                ring_grading: 1.5,
+                n_sectors: 4,
+                n_phi: 8,
+                ..Default::default()
+            },
+        ),
+        (
+            "pipe_circ_od_rt10_untied",
+            CrackParams {
+                template: CrackTemplate::PipeCircumferential,
+                wall_side: WallSide::Od,
+                a: 0.008,
+                c: Some(0.025),
+                t: 0.02,
+                r_i: Some(0.2),
+                length: Some(0.16),
+                width: None,
+                height: None,
+                tip_connectivity: TipConnectivity::Untied,
+                midside_position: MidsidePosition::QuarterPoint,
+                n_rings: 4,
+                ring_grading: 1.5,
+                n_sectors: 4,
+                n_phi: 8,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (name, p) in cases {
+        let mesh = generate_crack_mesh(&p).unwrap_or_else(|e| panic!("{name} failed: {e}"));
+        check_mesh_invariants(&mesh, p.tip_connectivity == TipConnectivity::Tied, p.n_rings, p.n_phi, p.template);
+        for &eid in &mesh.sets.element_sets["crack_ring_1"] {
+            let xyz: Vec<[f64; 3]> = mesh.elements[eid as usize].iter().map(|&nid| mesh.points[nid as usize]).collect();
+            let check = crate::quality::certify_collapsed_hex20_wedge(&xyz, true).unwrap();
+            assert_eq!(check.validity, crate::quality::Validity::Valid, "{name}: Ring-1 wedge {eid} invalid: {check:?}");
+            assert_eq!(check.collapsed_wedge_multiplicity, Some(3), "{name}: Ring-1 wedge {eid} multiplicity != 3: {check:?}");
+        }
+        if matches!(p.template, CrackTemplate::PipeAxial | CrackTemplate::PipeCircumferential) {
+            let r_i = p.r_i.unwrap();
+            let r_o = r_i + p.t;
+            for &(eid, f1) in &mesh.sets.face_sets["bore_wall"] {
+                let face = ElementKind::Hex20.faces()[(f1 - 1) as usize];
+                for &ni in &face[..4] {
+                    let xyz = mesh.points[mesh.elements[eid as usize][ni] as usize];
+                    let r = libm::hypot(xyz[1], xyz[2]);
+                    assert!((r - r_i).abs() <= 1e-12 * r_i, "{name}: bore corner radius error: {r} vs {r_i}");
+                }
+            }
+            for &(eid, f1) in &mesh.sets.face_sets["outer_wall"] {
+                let face = ElementKind::Hex20.faces()[(f1 - 1) as usize];
+                for &ni in &face[..4] {
+                    let xyz = mesh.points[mesh.elements[eid as usize][ni] as usize];
+                    let r = libm::hypot(xyz[1], xyz[2]);
+                    assert!((r - r_o).abs() <= 1e-12 * r_i, "{name}: outer corner radius error: {r} vs {r_o}");
+                }
+            }
+        }
     }
 }
 
